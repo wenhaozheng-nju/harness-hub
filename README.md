@@ -102,6 +102,8 @@ node bin/harness-hub.mjs start
 
 Harness Hub binds to `127.0.0.1:18788` and immediately auto-discovers your already-authenticated local harnesses, running daemons, and desktop/web apps.
 
+Archived Codex threads are excluded from session selection. To continue an archived thread, unarchive it in Codex first or start a new conversation.
+
 ### 3. Access from iPhone, iPad, or LAN Devices (`--lan` + QR Code)
 
 ```bash

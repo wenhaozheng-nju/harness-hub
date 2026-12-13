@@ -988,13 +988,17 @@ await test("Session continuation (resume) passes exact native CLI resume flags f
     `
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
+fs.appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify({ argv, cwd: process.cwd(), codexHome: process.env.CODEX_HOME }) + "\\n");
 const sepIdx = argv.indexOf("--");
 const isResume = argv[0] === "exec" && argv[1] === "resume";
 const threadId = isResume && sepIdx >= 0 && argv[sepIdx + 1] ? argv[sepIdx + 1] : "codex-native-captured-01";
 const prompt = sepIdx >= 0 ? argv[argv.length - 1] : "";
 console.log(JSON.stringify({ type: "thread.started", thread_id: threadId }));
 console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Codex ack: " + prompt } }));
+if (prompt === "Fail after partial output") {
+  console.log(JSON.stringify({ type: "turn.failed", error: { message: "Provider rejected the turn" } }));
+  process.exitCode = 1;
+}
 `
   );
 
@@ -1073,7 +1077,7 @@ console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, da
   try {
     // 1. Codex: brand-new Hub turn -> follow-up Hub turn -> native rollout continuation
     const cxTurn1 = await codex.startTurn({ cwd: workDir, prompt: "First Codex turn", model: "gpt-5-codex", mode: "read-only" });
-    const cxTurn2 = await codex.startTurn({ sessionId: cxTurn1.sessionId, cwd: workDir, prompt: "Second Codex turn", model: "gpt-5-codex", mode: "read-only" });
+    const cxTurn2 = await codex.startTurn({ sessionId: cxTurn1.sessionId, prompt: "Second Codex turn", reasoningEffort: "high", mode: "read-only" });
     assert.equal(cxTurn2.sessionId, cxTurn1.sessionId);
     const cxNativeTurn = await codex.startTurn({ sessionId: "codex-native-rollout-99", cwd: workDir, prompt: "Continue native rollout", model: "o3", mode: "workspace-write" });
     assert.equal(cxNativeTurn.sessionId, "codex-native-rollout-99");
@@ -1081,12 +1085,37 @@ console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, da
     const cxCalls = readLoggedInvocations(codexLog);
     assert.equal(cxCalls.length, 3);
     assert.deepEqual(cxCalls[0].argv, ["exec", "--json", "-s", "read-only", "--cd", workDir, "-m", "gpt-5-codex", "--", "First Codex turn"]);
-    assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-m", "gpt-5-codex", "--", "codex-native-captured-01", "Second Codex turn"]);
+    assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-c", 'model_reasoning_effort="high"', "--", "codex-native-captured-01", "Second Codex turn"]);
+    assert.equal(cxCalls[1].cwd, fs.realpathSync(workDir));
+    assert.equal(cxCalls[1].codexHome, codexHome);
     assert.deepEqual(cxCalls[2].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="workspace-write"', "-m", "o3", "--", "codex-native-rollout-99", "Continue native rollout"]);
     const cxNativeDetail = await codex.getSessionDetail("codex-native-rollout-99");
     assert.equal(cxNativeDetail.messages.length, 4, "Resuming native Codex rollout must preserve prior 2 messages and append 2 new messages");
     assert.equal(cxNativeDetail.messages[0].text, "Existing native Codex question");
     assert.equal(cxNativeDetail.messages[3].text, "Codex ack: Continue native rollout");
+
+    // Codex can archive a thread externally while the Hub's copy remains active.
+    writeCodexStateDb(path.join(codexHome, "state_5.sqlite"), [
+      { id: "codex-native-captured-01", archived: 1 },
+      { id: "codex-native-rollout-99", archived: 1 },
+    ]);
+    assert.deepEqual(await codex.listSessions(), []);
+    const archivedDetail = await codex.getSessionDetail(cxTurn1.sessionId);
+    assert.equal(archivedDetail.session.status, "archived");
+    assert.equal(archivedDetail.canReply, false);
+    for (const sessionId of [cxTurn1.sessionId, "codex-native-captured-01", "codex-native-rollout-99"]) {
+      await assert.rejects(codex.startTurn({ sessionId, prompt: "Do not send this" }), { statusCode: 409 });
+    }
+    await assert.rejects(codex.startTurn({ sessionId: "missing", prompt: "Do not create a new session" }), { statusCode: 404 });
+    assert.equal(readLoggedInvocations(codexLog).length, 3);
+
+    const failureEvents = [];
+    await assert.rejects(codex.startTurn({
+      cwd: workDir,
+      prompt: "Fail after partial output",
+      onEvent: (evt) => failureEvents.push(evt.type),
+    }), /Provider rejected the turn/);
+    assert.deepEqual(failureEvents.filter((type) => type.startsWith("turn.")), ["turn.started", "turn.error"]);
 
     // 2. Claude: brand-new Hub turn -> follow-up Hub turn -> native JSONL continuation
     const clTurn1 = await claude.startTurn({ cwd: workDir, prompt: "First Claude turn", model: "sonnet", mode: "plan" });

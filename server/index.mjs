@@ -524,8 +524,8 @@ export async function createHubServer(opts = {}) {
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
     if (effectiveCwd) {
-      assertPathUnderRoots(effectiveCwd, config.allowedRoots);
-    } else if (config.workspaces.length > 0) {
+      effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
+    } else if (config.workspaces.length > 0 && !(cleanHarness === "codex" && cleanSessionId)) {
       effectiveCwd = config.workspaces[0];
     }
 

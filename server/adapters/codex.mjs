@@ -17,6 +17,10 @@ const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
 const MAX_SCANNED_THREADS = 200;
 
+function makeHttpError(message, statusCode) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
 function parsePositiveTokenInt(raw) {
   if (raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "string") {
     return undefined;
@@ -278,6 +282,32 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "workspace-write");
 
+  const readArchivedThreadIds = async (ids) => {
+    const archivedIds = new Set();
+    if (!ids.length) return archivedIds;
+    const dbPath = assertPathUnderRoots(path.join(codexHome, "state_5.sqlite"), [codexHome]);
+    try {
+      await fs.access(dbPath);
+    } catch (err) {
+      if (err.code === "ENOENT") return archivedIds;
+      throw err;
+    }
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
+        return archivedIds;
+      }
+      const stmt = db.prepare("SELECT archived FROM threads WHERE id = ?");
+      for (const id of ids) {
+        if (stmt.get(id)?.archived) archivedIds.add(id);
+      }
+      return archivedIds;
+    } finally {
+      db.close();
+    }
+  };
+
   const hasActiveProcForSession = (sessionId) => {
     for (const entry of activeProcs.values()) {
       if (entry.sessionId === sessionId) return true;
@@ -314,9 +344,12 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       const match = raw.match(/^\s*model\s*=\s*["']([^"'\n]+)["']/m);
       if (match && match[1]) {
         const cfgModel = match[1].trim();
-        if (!list.some((m) => m.id === cfgModel)) {
-          list.unshift({ id: cfgModel, label: `${cfgModel} (configured)`, provider: "openai", default: true });
-        }
+        const index = list.findIndex((m) => m.id === cfgModel);
+        const configured = index < 0
+          ? { id: cfgModel, label: `${cfgModel} (configured)`, provider: "openai" }
+          : list.splice(index, 1)[0];
+        for (const entry of list) delete entry.default;
+        list.unshift({ ...configured, default: true });
       }
     } catch {
       // ignore missing config.toml
@@ -333,7 +366,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     await fs.rename(tmp, filePath);
   };
 
-  const readCodexStateThreads = async () => {
+  const readCodexStateThreads = async (lookupId) => {
     const dbMap = new Map();
     const dbPath = path.join(codexHome, "state_5.sqlite");
     let confinedDbPath;
@@ -385,6 +418,11 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
       const sql = `SELECT ${selectCols.join(", ")} FROM threads ${whereClause} ORDER BY ${orderExpr} LIMIT ?`;
       const rows = db.prepare(sql).all(MAX_SCANNED_THREADS);
+      if (lookupId && !rows.some((row) => row.id === lookupId)) {
+        const exactClause = whereClause ? `${whereClause} AND id = ?` : "WHERE id = ?";
+        const row = db.prepare(`SELECT ${selectCols.join(", ")} FROM threads ${exactClause}`).get(lookupId);
+        if (row) rows.push(row);
+      }
       const now = Date.now();
 
       for (const row of rows) {
@@ -456,11 +494,11 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
   };
 
-  const scanLocalRollouts = async () => {
+  const scanLocalRollouts = async (lookupId) => {
     const map = new Map();
     const aliasToCanonical = new Map();
     const seenNativeIds = new Set();
-    const dbThreads = await readCodexStateThreads();
+    const dbThreads = await readCodexStateThreads(lookupId);
 
     try {
       const files = await fs.readdir(hubStoreDir);
@@ -553,7 +591,11 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
     const { map } = await scanLocalRollouts();
     const q = String(search || "").trim().toLowerCase();
-    let list = Array.from(map.values()).map((entry) => entry.data.session);
+    const entries = Array.from(map.values());
+    const archivedIds = await readArchivedThreadIds(entries.map(({ data }) => data.cliSessionId || data.session.id));
+    let list = entries
+      .filter(({ data }) => !archivedIds.has(data.cliSessionId || data.session.id))
+      .map(({ data }) => data.session);
     if (q) {
       list = list.filter(
         (s) =>
@@ -591,7 +633,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
-    const { map, aliasToCanonical } = await scanLocalRollouts();
+    const { map, aliasToCanonical } = await scanLocalRollouts(cleanId);
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
     const found = canonicalId ? map.get(canonicalId) : null;
     if (!found) {
@@ -600,6 +642,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
     await hydrateEntryIfNeeded(found);
+    const archived = (await readArchivedThreadIds([found.data.cliSessionId || found.data.session.id])).size > 0;
     if (
       found.kind === "hub" &&
       found.nativeSynced &&
@@ -609,35 +652,34 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       await saveHubSession(found.data).catch(() => {});
     }
     return {
-      session: found.data.session,
+      session: archived ? { ...found.data.session, archived: true, status: "archived" } : found.data.session,
       messages: (found.data.messages || []).slice(-maxLimit),
       artifacts: [],
-      canReply: true,
+      canReply: !archived,
       activeTurnId: null
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {
-      const err = new Error("Prompt is required");
-      err.statusCode = 400;
-      throw err;
+      throw makeHttpError("Prompt is required", 400);
     }
     const binPath = await findBinaryOnPath(
       config.codexBin || process.env.HARNESS_HUB_CODEX_BIN || "codex",
       [path.join(home, ".local", "bin")]
     );
     if (!binPath) {
-      const err = new Error("Codex CLI is not installed on PATH");
-      err.statusCode = 503;
-      throw err;
+      throw makeHttpError("Codex CLI is not installed on PATH", 503);
     }
 
     const safeMode = resolveSafeMode(mode);
-    const resolvedModel = model ? String(model).trim() : "gpt-5-codex";
-    const resolvedCwd = cwd ? String(cwd) : process.cwd();
+    const requestedModel = String(model || "").trim();
+    const effort = String(reasoningEffort || "").trim().toLowerCase();
+    if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) {
+      throw makeHttpError("Invalid Codex reasoning effort", 400);
+    }
     let sid = sessionId ? safeSessionId(sessionId) : `codex_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -645,7 +687,13 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
     let record;
     if (sessionId) {
-      const { map, aliasToCanonical } = await scanLocalRollouts();
+      const assertNotArchived = async (nativeId) => {
+        if ((await readArchivedThreadIds([nativeId])).has(nativeId)) {
+          throw makeHttpError(`Codex session ${nativeId} is archived. Unarchive it before continuing.`, 409);
+        }
+      };
+      await assertNotArchived(sid);
+      const { map, aliasToCanonical } = await scanLocalRollouts(sid);
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
       if (found) {
@@ -670,7 +718,14 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           };
         }
       }
+      if (record?.cliSessionId && record.cliSessionId !== sessionId) {
+        await assertNotArchived(record.cliSessionId);
+      }
+      if (!record?.cliSessionId) throw makeHttpError(`Codex session not found or cannot be resumed: ${sid}`, 404);
     }
+    let resolvedCwd = cwd ? String(cwd) : record?.session.cwd || config.workspaces?.[0] || process.cwd();
+    if (config.allowedRoots?.length) resolvedCwd = assertPathUnderRoots(resolvedCwd, config.allowedRoots);
+    const resolvedModel = requestedModel || record?.session.model || (await listModels())[0].id;
     if (!record) {
       record = {
         session: {
@@ -706,6 +761,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
+    if (effort) record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
     emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
@@ -715,14 +771,13 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     let args;
     if (record.cliSessionId) {
       args = ["exec", "resume", "--json", "-c", `sandbox_mode="${safeMode}"`];
-      if (resolvedModel) args.push("-m", resolvedModel);
-      args.push("--", record.cliSessionId, cleanPrompt);
     } else {
       args = ["exec", "--json", "-s", safeMode];
       if (resolvedCwd) args.push("--cd", resolvedCwd);
-      if (resolvedModel) args.push("-m", resolvedModel);
-      args.push("--", cleanPrompt);
     }
+    if (requestedModel) args.push("-m", requestedModel);
+    if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+    args.push("--", ...(record.cliSessionId ? [record.cliSessionId] : []), cleanPrompt);
 
     let pendingSave = Promise.resolve();
     const persistRecord = () => {
@@ -736,7 +791,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn(binPath, args, {
         cwd: resolvedCwd,
-        env: sanitizeChildEnv(),
+        env: { ...sanitizeChildEnv(), CODEX_HOME: codexHome },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true
       });
@@ -744,6 +799,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
       let stdoutBuf = "";
       let stderrBuf = "";
+      let turnFailure = "";
+      let spawnFailed = false;
 
       const handleJsonLine = (line) => {
         if (!line.trim()) return;
@@ -753,6 +810,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         } catch {
           assistantMsg.text += (assistantMsg.text ? "\n" : "") + line;
           emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+          return;
+        }
+        if (evt?.type === "turn.failed") {
+          turnFailure = evt.error?.message || "Codex turn failed";
           return;
         }
         const capturedId =
@@ -789,6 +850,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       });
 
       child.on("error", async (err) => {
+        spawnFailed = true;
         activeProcs.delete(activeKey);
         const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
         assistantMsg.status = "error";
@@ -799,6 +861,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       });
 
       child.on("close", async (code) => {
+        if (spawnFailed) return;
         if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
         const entry = activeProcs.get(activeKey);
         activeProcs.delete(activeKey);
@@ -814,8 +877,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
-        if (code !== 0 && !assistantMsg.text) {
-          const safeErr = scrubSecrets(stderrBuf.trim() || `codex exited with code ${code}`);
+        if (code !== 0 || turnFailure) {
+          const safeErr = scrubSecrets(turnFailure || stderrBuf.trim() || `codex exited with code ${code}`);
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
           record.session.status = "error";
