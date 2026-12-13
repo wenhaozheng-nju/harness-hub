@@ -163,6 +163,21 @@ async function probeCodex(config = {}) {
     if (!models.includes(m)) models.push(m);
   }
 
+  const noteI18n = running
+    ? {
+        en: "Local app-server detected",
+        zh: "已检测到本地 app-server 服务"
+      }
+    : binPath
+      ? {
+          en: "Official Codex CLI ready (sandboxed workspace-write)",
+          zh: "官方 Codex CLI 已就绪（安全沙箱 workspace-write 模式）"
+        }
+      : {
+          en: "Install @openai/codex to enable",
+          zh: "安装 @openai/codex 后即可启用"
+        };
+
   return {
     id: "codex",
     name: "Codex CLI",
@@ -175,11 +190,8 @@ async function probeCodex(config = {}) {
     source: "local",
     safeDefaultMode: "workspace-write",
     models,
-    note: running
-      ? "Local app-server detected"
-      : binPath
-        ? "Official Codex CLI ready (sandboxed workspace-write)"
-        : "Install @openai/codex to enable"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -192,6 +204,21 @@ async function probeClaude(config = {}) {
   ]);
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
+  const noteI18n = binPath
+    ? {
+        en: "Official Claude Code CLI ready (standard permission mode)",
+        zh: "官方 Claude Code CLI 已就绪（标准权限模式）"
+      }
+    : hasDir
+      ? {
+          en: "Local .claude directory found; install claude CLI on PATH",
+          zh: "已发现本地 .claude 目录，请在 PATH 中安装 claude CLI"
+        }
+      : {
+          en: "Install Claude Code CLI to enable",
+          zh: "安装 Claude Code CLI 后即可启用"
+        };
+
   return {
     id: "claude",
     name: "Claude Code",
@@ -203,11 +230,8 @@ async function probeClaude(config = {}) {
     source: "local",
     safeDefaultMode: "default",
     models: ["sonnet", "opus", "haiku"],
-    note: binPath
-      ? "Official Claude Code CLI ready (standard permission mode)"
-      : hasDir
-        ? "Local .claude directory found; install claude CLI on PATH"
-        : "Install Claude Code CLI to enable"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -220,6 +244,16 @@ async function probeCopilot(config = {}) {
   );
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
+  const noteI18n = binPath
+    ? {
+        en: "Official GitHub Copilot CLI ready",
+        zh: "官方 GitHub Copilot CLI 已就绪"
+      }
+    : {
+        en: "Install official GitHub Copilot CLI to enable",
+        zh: "安装官方 GitHub Copilot CLI 后即可启用"
+      };
+
   return {
     id: "copilot",
     name: "GitHub Copilot CLI",
@@ -231,9 +265,8 @@ async function probeCopilot(config = {}) {
     source: "local",
     safeDefaultMode: "sandbox",
     models: ["claude-sonnet-4.5", "gpt-5", "gemini-2.5-pro", "gpt-4.1"],
-    note: binPath
-      ? "Official GitHub Copilot CLI ready"
-      : "Install official GitHub Copilot CLI to enable"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -247,6 +280,26 @@ async function probeGemini(config = {}) {
   const hasApiKey = Boolean(config.geminiApiKey || process.env.GEMINI_API_KEY);
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
+  const noteI18n = hasApiKey && binPath
+    ? {
+        en: "Official Gemini CLI + API key configured",
+        zh: "官方 Gemini CLI 与 API 密钥均已配置"
+      }
+    : hasApiKey
+      ? {
+          en: "Official Gemini API ready via GEMINI_API_KEY",
+          zh: "已通过 GEMINI_API_KEY 接入官方 Gemini API"
+        }
+      : binPath
+        ? {
+            en: "Official Gemini CLI ready (sandbox mode)",
+            zh: "官方 Gemini CLI 已就绪（沙箱模式）"
+          }
+        : {
+            en: "Install gemini CLI or set GEMINI_API_KEY",
+            zh: "安装 gemini CLI 或设置 GEMINI_API_KEY 后即可启用"
+          };
+
   return {
     id: "gemini",
     name: "Gemini CLI & API",
@@ -259,13 +312,8 @@ async function probeGemini(config = {}) {
     source: "local",
     safeDefaultMode: "sandbox",
     models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
-    note: hasApiKey && binPath
-      ? "Official Gemini CLI + API key configured"
-      : hasApiKey
-        ? "Official Gemini API ready via GEMINI_API_KEY"
-        : binPath
-          ? "Official Gemini CLI ready (sandbox mode)"
-          : "Install gemini CLI or set GEMINI_API_KEY"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -285,6 +333,21 @@ async function probeOpenClaw(config = {}) {
   ]);
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
+  const noteI18n = running
+    ? {
+        en: "Local OpenClaw gateway detected",
+        zh: "已检测到本地 OpenClaw 网关"
+      }
+    : binPath || hasHome
+      ? {
+          en: "Official OpenClaw CLI ready",
+          zh: "官方 OpenClaw CLI 已就绪"
+        }
+      : {
+          en: "Install openclaw CLI to enable",
+          zh: "安装 openclaw CLI 后即可启用"
+        };
+
   return {
     id: "openclaw",
     name: "OpenClaw",
@@ -297,11 +360,8 @@ async function probeOpenClaw(config = {}) {
     source: "local",
     safeDefaultMode: "standard",
     models: ["default"],
-    note: running
-      ? "Local OpenClaw gateway detected"
-      : binPath || hasHome
-        ? "Official OpenClaw CLI ready"
-        : "Install openclaw CLI to enable"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -346,6 +406,21 @@ async function probeOllama(config = {}) {
 
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
+  const noteI18n = running
+    ? {
+        en: `${models.length} local model(s) ready`,
+        zh: `已有 ${models.length} 个本地模型就绪`
+      }
+    : binPath
+      ? {
+          en: "Ollama installed; start ollama serve to expose local models",
+          zh: "已安装 Ollama，启动 ollama serve 即可提供本地模型"
+        }
+      : {
+          en: "Install Ollama or set OPENAI_BASE_URL for local models",
+          zh: "安装 Ollama 或设置 OPENAI_BASE_URL 以接入本地模型"
+        };
+
   return {
     id: "ollama",
     name: openaiBaseUrl && endpoint === openaiBaseUrl ? "OpenAI-Compatible API" : "Ollama Local Models",
@@ -358,11 +433,8 @@ async function probeOllama(config = {}) {
     source: "local",
     safeDefaultMode: "chat",
     models,
-    note: running
-      ? `${models.length} local model(s) ready`
-      : binPath
-        ? "Ollama installed; start ollama serve to expose local models"
-        : "Install Ollama or set OPENAI_BASE_URL for local models"
+    note: noteI18n.en,
+    noteI18n
   };
 }
 
@@ -391,6 +463,10 @@ async function probeOptionalAntigravityDaemon() {
       if (isPidAlive(pid) && port > 0 && port <= 65535) {
         const reachable = await probeTcpPort("127.0.0.1", port, 250);
         if (reachable) {
+          const noteI18n = {
+            en: "Local daemon detected (read-only status)",
+            zh: "已检测到本地守护进程（只读状态）"
+          };
           return {
             id: "antigravity",
             name: "Antigravity Local Daemon",
@@ -401,7 +477,8 @@ async function probeOptionalAntigravityDaemon() {
             source: "local",
             safeDefaultMode: "review",
             models: [],
-            note: "Local daemon detected (read-only status)"
+            note: noteI18n.en,
+            noteI18n
           };
         }
       }
@@ -425,6 +502,10 @@ export async function discoverLocalHarnesses(config = {}) {
 
   const list = [];
   if (config.demo) {
+    const demoNoteI18n = {
+      en: "Interactive bilingual demo with live streaming and sample sessions",
+      zh: "内置中英双语交互演示，支持实时流式输出与示例会话"
+    };
     list.push({
       id: "demo",
       name: "Demo Playground",
@@ -435,7 +516,8 @@ export async function discoverLocalHarnesses(config = {}) {
       source: "local",
       safeDefaultMode: "demo",
       models: ["demo-balanced", "demo-fast", "demo-reasoning"],
-      note: "Interactive bilingual demo with live streaming and sample sessions"
+      note: demoNoteI18n.en,
+      noteI18n: demoNoteI18n
     });
   }
 

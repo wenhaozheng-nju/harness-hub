@@ -31,7 +31,7 @@
         <span class="pill pill-accent mode-badge" id="modeBadge" hidden></span>
       </div>
 
-      <nav class="main-tabs" role="tablist" aria-label="Primary views">
+      <nav class="main-tabs" role="tablist" aria-label="Primary views" data-i18n-aria="nav.primaryViews">
         <button type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-view-tab="workspace" data-i18n="nav.sessions">Workspace</button>
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="discovery" data-i18n="nav.discovery">Discovery &amp; Apps</button>
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="memory" data-i18n="nav.memory">Unified Memory</button>
@@ -75,7 +75,7 @@
     <div class="workspace-body">
       <div class="drawer-backdrop" id="railBackdrop" aria-hidden="true"></div>
 
-      <aside class="session-rail" id="sessionRail" aria-label="Sessions">
+      <aside class="session-rail" id="sessionRail" aria-label="Sessions" data-i18n-aria="rail.title">
         <div class="rail-header">
           <h2 class="rail-title" data-i18n="rail.title">Sessions</h2>
           <div class="rail-header-actions">
@@ -88,7 +88,7 @@
           <input type="search" class="field-input rail-search" id="railSearchInput" autocomplete="off" data-i18n-placeholder="rail.searchPlaceholder" placeholder="Search sessions...">
           <div class="rail-filter-pills" id="railHarnessPills"></div>
           <div class="rail-group-bar">
-            <select class="field-select field-select-sm" id="railGroupMode" aria-label="Group sessions">
+            <select class="field-select field-select-sm" id="railGroupMode" aria-label="Group sessions" data-i18n-aria="rail.groupBy">
               <option value="harness" data-i18n="rail.groupMode.harness">By Harness</option>
               <option value="group" data-i18n="rail.groupMode.group">By Group</option>
               <option value="project" data-i18n="rail.groupMode.project">By Project</option>
@@ -174,8 +174,8 @@
                 <div class="chat-header-left">
                   <button type="button" class="btn btn-ghost btn-sm" id="btnBackLaunchpad">← <span class="hide-xs" data-i18n="chat.backToLaunchpad">Launchpad</span></button>
                   <div class="chat-title-wrap">
-                    <h1 class="chat-title" id="chatTitle">Session</h1>
-                    <span class="status-badge is-muted" id="chatStatusPill">Idle</span>
+                    <h1 class="chat-title" id="chatTitle" data-i18n="chat.defaultTitle">Session</h1>
+                    <span class="status-badge is-muted" id="chatStatusPill" data-i18n="status.idle">Idle</span>
                   </div>
                 </div>
                 <div class="chat-header-actions">
@@ -189,8 +189,8 @@
               <div class="chat-meta-row" id="chatMetaRow">
                 <div class="chat-meta-chips" id="chatMetaChips"></div>
                 <div class="chat-meta-controls">
-                  <select class="field-select field-select-sm" id="chatModelSelect" aria-label="Model"></select>
-                  <select class="field-select field-select-sm" id="chatModeSelect" aria-label="Policy"></select>
+                  <select class="field-select field-select-sm" id="chatModelSelect" aria-label="Model" data-i18n-aria="launchpad.model"></select>
+                  <select class="field-select field-select-sm" id="chatModeSelect" aria-label="Policy" data-i18n-aria="launchpad.mode"></select>
                   <button type="button" class="btn btn-secondary btn-sm mobile-chat-act" data-proxy-click="btnChatHandoff" data-i18n="chat.handoff">Handoff</button>
                   <button type="button" class="btn btn-secondary btn-sm mobile-chat-act" data-proxy-click="btnChatDiff" data-i18n="chat.gitDiff">Git Diff</button>
                   <button type="button" class="btn btn-ghost btn-sm mobile-chat-act" data-proxy-click="btnChatCopyContext" data-i18n="chat.copyContext">Copy Context</button>
@@ -212,7 +212,7 @@
                 <div class="composer-input-row">
                   <button type="button" class="assist-trigger-btn" id="chatSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
                   <button type="button" class="assist-trigger-btn" id="chatAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
-                  <textarea class="composer-textarea composer-inline" id="chatInput" rows="1" placeholder="Send a message..."></textarea>
+                  <textarea class="composer-textarea composer-inline" id="chatInput" rows="1" data-i18n-placeholder="chat.placeholder" placeholder="Send a message..."></textarea>
                   <button type="button" class="btn btn-danger composer-submit-btn" id="btnChatStop" hidden data-i18n="chat.stop">Stop</button>
                   <button type="submit" class="btn btn-primary composer-submit-btn" id="btnChatSend" data-i18n="chat.send">Send</button>
                 </div>
@@ -245,6 +245,9 @@
 
     <div class="auth-overlay" id="authOverlay" hidden>
       <form class="auth-card" id="authForm">
+        <div class="auth-card-top">
+          <button type="button" class="topbar-btn lang-btn auth-lang-btn" id="btnAuthLangToggle" data-i18n-title="nav.language" data-i18n-aria="nav.language">中文</button>
+        </div>
         <div class="auth-brand">
           <img src="/favicon.svg" alt="" width="36" height="36">
           <h1 data-i18n="auth.title">Sign in to Harness Hub</h1>

@@ -275,6 +275,7 @@ export function createDiscoveryViewController({
             const avail = Boolean(h.available);
             const running = Boolean(h.running);
             const modelsCount = Array.isArray(h.models) ? h.models.length : 0;
+            const noteText = pickLocalized(h.noteI18n || h.note, lang);
             return (
               '<article class="entity-card' + (avail ? " is-ready" : " is-muted") + '">' +
                 '<div class="entity-card-head">' +
@@ -288,10 +289,10 @@ export function createDiscoveryViewController({
                 "</div>" +
                 '<div class="entity-meta">' +
                   (h.safeDefaultMode ? '<span class="chip">' + escapeHtml(h.safeDefaultMode) + "</span>" : "") +
-                  (modelsCount ? '<span class="chip">' + escapeHtml(modelsCount + " models") + "</span>" : "") +
+                  (modelsCount ? '<span class="chip">' + escapeHtml(t("discovery.modelsCount", { count: modelsCount }, lang)) + "</span>" : "") +
                   (h.endpoint ? '<span class="chip chip-mono">' + escapeHtml(h.endpoint) + "</span>" : "") +
                 "</div>" +
-                (h.note ? '<p class="entity-desc">' + escapeHtml(h.note) + "</p>" : "") +
+                (noteText ? '<p class="entity-desc">' + escapeHtml(noteText) + "</p>" : "") +
                 '<div class="entity-actions">' +
                   '<button type="button" class="btn btn-sm ' + (avail ? "btn-primary" : "btn-ghost") + '" data-launch-harness="' + escapeHtml(h.id) + '"' + (avail ? "" : " disabled") + ">" +
                     escapeHtml(t("discovery.launch")) +

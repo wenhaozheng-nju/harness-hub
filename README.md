@@ -25,6 +25,7 @@ Harness Hub brings your already-authenticated local AI coding agents, LAN workst
 - **Unified Cross-Harness Memory (SIM v2)** — Pure-Node layered memory (`CURRENT.md`, `INDEX.md`, `SIM.md`, `ROBUST.md`, `TRANSFER.md`, `STALE.md`, `SKILLS.md`) backed by an append-only event log, Latin + CJK bigram search, cross-harness migration checks, SHA-256 Skill Governance Matrix with inline LCS diffs and opt-in symlinking, strictly local read-only native memory probes, and an incremental reflection scanner. Initializes cleanly with zero personal data.
 - **Cross-Harness Collaboration & Workspace Tools** — Live SSE streaming with collapsible reasoning and tool steps, Cross-Harness Handoff and Ask-and-Return Relay, Pending Interaction approval dock, on-demand Git Diff Drawer, `/` and `@` composer autocomplete, session groups and pinning, and a `Cmd/Ctrl+K` command palette.
 - **iPhone, iPad & Desktop PWA Ergonomics** — Safe-area layout (`viewport-fit=cover` and `env(safe-area-inset-*)`), `visualViewport` soft-keyboard adaptation in portrait and landscape on phones and iPads (`<=1024px`), `>=44px` touch targets, `16px` mobile inputs to prevent iOS Safari zoom, slide-over session drawer (`max-width: 85vw`), bottom sheets on phones, split-pane layout on iPad and Desktop, dark/light themes, and live EN/ZH switching.
+- **Full-Stack EN / 中文 Switching** — Live `EN / 中文` toggle in both the main topbar and the LAN login screen (persisted per browser with server default via `--lang en|zh` or `HARNESS_HUB_LANG=en|zh`), bilingual CLI output across `harness-hub`, `harness-memory`, and `hub-ask` (resolving `--lang`, `HARNESS_HUB_LANG`, and system `LANG`), and bilingual backend payloads for local harness discovery notes, desktop/web app descriptions, slash command descriptions, and seeded quick commands.
 - **Safe Defaults & Strict Boundaries** — Loopback-only binding by default, mandatory salted `scrypt` authentication and CSRF/Origin protection in `--lan` mode, realpath workspace confinement, child-process environment sanitization, automatic secret scrubbing, safe adapter sandboxing, and zero unofficial API reverse proxies.
 
 ## Prerequisites & Dependencies
@@ -176,7 +177,7 @@ The Web UI (`web/`) is built with pure browser ESM and CSS with zero external CD
 
 - **iPhone & Mobile** — `viewport-fit=cover` and full `env(safe-area-inset-*)` support across topbar, drawer, sheets, and composer. `visualViewport` soft-keyboard adaptation handles both portrait and landscape orientations. `16px` inputs prevent iOS Safari auto-zoom, touch controls meet `>=44px` ergonomics, the session list slides in as an `85vw` drawer, and pickers/handoffs open as bottom sheets.
 - **iPad & Tablets** — Split-pane layout with coarse-pointer touch targets and `visualViewport` soft-keyboard handling up to `1024px`.
-- **Desktop** — Multi-pane workbench featuring `Cmd/Ctrl+K` Command Palette, on-demand Git Diff Drawer, `/` and `@` composer autocomplete, collapsible reasoning and tool blocks, XSS-safe Markdown/table/code rendering, dark/light themes, and live EN/ZH switching.
+- **Desktop** — Multi-pane workbench featuring `Cmd/Ctrl+K` Command Palette, on-demand Git Diff Drawer, `/` and `@` composer autocomplete, collapsible reasoning and tool blocks, XSS-safe Markdown/table/code rendering, dark/light themes, and a live `EN / 中文` switcher in both the main topbar and the LAN login screen (persisted per browser, defaulting to `--lang` / `HARNESS_HUB_LANG`).
 
 ## CLI Reference
 
@@ -202,6 +203,7 @@ The Web UI (`web/`) is built with pure browser ESM and CSS with zero external CD
 | `--demo` | `false` | Enable the built-in bilingual synthetic demo adapter with streaming responses. |
 | `--name <instance>` | OS hostname | Friendly instance name advertised via mDNS and shown in the UI. |
 | `--no-mdns` | `false` | Disable UDP multicast mDNS broadcasting and browsing. |
+| `--lang <en\|zh>` | `HARNESS_HUB_LANG` or system `LANG` | Set default language for CLI output (`harness-hub`, `harness-memory`, `hub-ask`), backend payloads, and initial Web UI locale. |
 | `--config <path>` | `~/.harness-hub/config.json` | Path to a custom JSON configuration file. |
 
 ## Deployment

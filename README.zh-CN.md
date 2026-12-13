@@ -25,6 +25,7 @@ Harness Hub 将本机已登录运行的 AI 编程代理、局域网内的其他�
 - **跨 Harness 统一记忆（SIM v2）** — 纯 Node 分层记忆引擎（`CURRENT.md`、`INDEX.md`、`SIM.md`、`ROBUST.md`、`TRANSFER.md`、`STALE.md`、`SKILLS.md`），采用追加式事件日志、中英文（Latin + CJK 二元分词）加权检索、跨代理/跨模型迁移复核、多根目录 Skill 双 SHA-256 差异对比与显式确认软链治理、本地只读原生记忆探测及增量复盘扫描。首次初始化完全干净，零个人数据。
 - **跨代理协作与工作区工具** — 支持 SSE 实时流式输出与可折叠思考/工具步骤、跨 Harness 交接（Handoff）与问询回传（Relay）、待确认交互审批栏、按需加载的 Git Diff 抽屉、`/` 与 `@` 输入补全、会话分组置顶以及 `Cmd/Ctrl+K` 命令面板。
 - **iPhone、iPad 与桌面端 PWA 体验** — 完整支持 `viewport-fit=cover` 与四向 `env(safe-area-inset-*)` 安全区、横竖屏手机与 iPad（`<=1024px`）`visualViewport` 软键盘避让、`>=44px` 触控目标、`16px` 移动端输入框防 iOS Safari 自动放大、`85vw` 侧滑会话抽屉、手机底部弹出面板、iPad 与桌面端分栏布局、明暗主题以及中英文实时切换。
+- **全栈 EN / 中文 双语切换** — 主顶栏与局域网登录页均内置实时 `EN / 中文` 切换按钮（按浏览器持久化保存，默认遵循服务端 `--lang en|zh` 或 `HARNESS_HUB_LANG=en|zh`）；`harness-hub`、`harness-memory` 与 `hub-ask` 全线支持双语 CLI 输出（自动解析 `--lang`、`HARNESS_HUB_LANG` 与系统 `LANG`）；后端接口同步返回双语本机代理发现说明、桌面/网页应用描述、斜杠命令说明与预置快捷指令。
 - **默认安全与清晰边界** — 默认仅绑定本机回环地址，`--lan` 强制加盐 `scrypt` 登录与 CSRF/Origin 校验，严格执行真实路径工作区隔离、子进程环境变量净化、敏感信息自动脱敏与默认安全沙盒，绝不包含非官方反代。
 
 ## 运行环境与依赖说明
@@ -176,7 +177,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 
 - **iPhone 与手机端** — 启用 `viewport-fit=cover` 并为顶栏、抽屉、弹窗与输入框配置四向 `env(safe-area-inset-*)`；横竖屏均通过 `visualViewport` 动态适配软键盘高度；输入框采用 `16px` 字号防止 iOS Safari 自动放大；核心触控控件不小于 `44px`；会话栏采用 `85vw` 侧滑抽屉，选择器与交接窗采用底部弹窗。
 - **iPad 与平板端** — 分栏工作区布局，在 `<=1024px` 粗指针设备上同时保持触控目标尺寸与软键盘视口适配。
-- **桌面端** — 多栏工作台配备 `Cmd/Ctrl+K` 命令面板、按需加载的 Git Diff 抽屉、`/` 与 `@` 输入补全、可折叠思考与工具执行块、防 XSS 的 Markdown/表格/代码复制渲染、明暗主题以及中英文实时切换。
+- **桌面端** — 多栏工作台配备 `Cmd/Ctrl+K` 命令面板、按需加载的 Git Diff 抽屉、`/` 与 `@` 输入补全、可折叠思考与工具执行块、防 XSS 的 Markdown/表格/代码复制渲染、明暗主题，以及主顶栏与局域网登录页同步提供的实时 `EN / 中文` 语言切换（按浏览器持久化，默认读取 `--lang` / `HARNESS_HUB_LANG`）。
 
 ## 命令行参考
 
@@ -202,6 +203,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 | `--demo` | `false` | 启用内置双语模拟适配器，支持实时流式演示。 |
 | `--name <实例名>` | 操作系统主机名 | mDNS 广播与界面显示的实例名称。 |
 | `--no-mdns` | `false` | 禁用 UDP 多播 mDNS 广播与监听。 |
+| `--lang <en\|zh>` | `HARNESS_HUB_LANG` 或系统 `LANG` | 指定 CLI 输出（`harness-hub`、`harness-memory`、`hub-ask`）、后端双语数据与 Web UI 初始默认语言。 |
 | `--config <路径>` | `~/.harness-hub/config.json` | 指定自定义 JSON 配置文件路径。 |
 
 ## 部署方式

@@ -589,7 +589,11 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "GET" && pathname === "/api/auth/status") {
-        sendJson(res, 200, auth.getStatus(req));
+        sendJson(res, 200, {
+          ...auth.getStatus(req),
+          defaultLang: config.explicitLang || config.lang,
+          explicitLang: config.explicitLang,
+        });
         return;
       }
 
@@ -748,7 +752,12 @@ export async function createHubServer(opts = {}) {
           })),
         ]);
         sendJson(res, 200, {
-          host: discSnap.host,
+          host: {
+            ...(discSnap.host || {}),
+            lang: config.lang,
+          },
+          defaultLang: config.explicitLang || config.lang,
+          explicitLang: config.explicitLang,
           discovery: discSnap,
           adapters: adapters.listAdapters(),
           models,
@@ -769,6 +778,8 @@ export async function createHubServer(opts = {}) {
             lanMode: config.lan,
             authRequired: config.authRequired,
             instanceName: config.instanceName,
+            lang: config.lang,
+            explicitLang: config.explicitLang,
           },
         });
         return;

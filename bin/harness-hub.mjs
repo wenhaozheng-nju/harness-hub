@@ -3,46 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { APP_VERSION, loadConfig, saveConfigFile } from "../server/config.mjs";
 import { createAuthManager } from "../server/lib/auth.mjs";
+import { createCliTranslator, resolveLang } from "../server/lib/cli-i18n.mjs";
 import { generateQr } from "../server/lib/qr.mjs";
-
-const HELP_TEXT = [
-  "harness-hub v" + APP_VERSION + " - Unified Cross-Harness AI Console (Zero Dependencies)",
-  "",
-  "Usage:",
-  "  harness-hub [start] [options]",
-  "  harness-hub init [--with-examples] [--data-dir <dir>] [--memory-dir <dir>] [--config <path>]",
-  "  harness-hub discover [--timeout <ms>] [--json] [--no-mdns]",
-  "",
-  "Start Options:",
-  "  --host <addr>       Bind address (default: 127.0.0.1; --lan binds 0.0.0.0)",
-  "  --port <num>        HTTP port (default: 18788, use 0 for ephemeral port)",
-  "  --lan               Bind 0.0.0.0, require salted scrypt login, print LAN URLs & QR code",
-  "  --mode <hub|node>   Run full console (hub) or lightweight LAN peer agent (node)",
-  "  --demo              Enable built-in bilingual Demo Playground harness",
-  "  --name <label>      Friendly instance name announced on LAN via mDNS",
-  "  --no-mdns           Disable UDP multicast mDNS discovery/announcement",
-  "  --config <path>     Path to JSON configuration file",
-  "  --data-dir <dir>    State directory (default: ~/.harness-hub)",
-  "  --memory-dir <dir>  Unified Memory directory (default: <data-dir>/memory)",
-  "  --username <name>   Login username when auth is enabled (default: admin)",
-  "  --password <pass>   Bootstrap login password (stored only as salted scrypt hash)",
-  "  --node-token <tok>  Optional shared Bearer token for LAN node endpoints",
-  "  -v, --version       Print version",
-  "  -h, --help          Show this help message",
-  "",
-  "Examples:",
-  "  harness-hub --demo",
-  "  harness-hub --lan",
-  "  harness-hub --mode node --name workstation",
-  "  harness-hub discover --json",
-  "  harness-hub init --with-examples",
-].join("\n");
 
 const VALUE_FLAGS = new Set([
   "host",
   "port",
   "mode",
   "name",
+  "lang",
   "config",
   "data-dir",
   "memory-dir",
@@ -96,6 +65,7 @@ function flagsToConfigOverrides(flags) {
   if (flags.mode !== undefined) overrides.mode = String(flags.mode);
   if (flags.demo) overrides.demo = true;
   if (flags.name !== undefined) overrides.instanceName = String(flags.name);
+  if (flags.lang !== undefined) overrides.lang = String(flags.lang);
   if (flags["no-mdns"]) {
     overrides.mdns = false;
     overrides.noMdns = true;
@@ -109,11 +79,23 @@ function flagsToConfigOverrides(flags) {
   return overrides;
 }
 
+function displayWidth(str) {
+  let w = 0;
+  for (const ch of String(str ?? "")) {
+    const cp = ch.codePointAt(0) || 0;
+    w += cp >= 0x1100 && ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xac00 && cp <= 0xd7af)) ? 2 : 1;
+  }
+  return w;
+}
+
 function formatTable(headers, rows) {
   const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((r) => String(r[i] ?? "").length))
+    Math.max(displayWidth(h), ...rows.map((r) => displayWidth(r[i] ?? "")))
   );
-  const pad = (s, w) => String(s ?? "").padEnd(w, " ");
+  const pad = (s, w) => {
+    const text = String(s ?? "");
+    return text + " ".repeat(Math.max(0, w - displayWidth(text)));
+  };
   const lines = [
     headers.map((h, i) => pad(h, widths[i])).join("  "),
     widths.map((w) => "-".repeat(w)).join("  "),
@@ -127,6 +109,7 @@ function formatTable(headers, rows) {
 async function cmdInit(flags) {
   const overrides = flagsToConfigOverrides(flags);
   const config = loadConfig(overrides);
+  const t = createCliTranslator(config.lang);
   fs.mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
 
   const savedConfig = saveConfigFile(config.configFile, {
@@ -136,6 +119,7 @@ async function cmdInit(flags) {
     lan: config.lan,
     demo: config.demo,
     mdns: config.mdns,
+    ...(config.explicitLang ? { lang: config.explicitLang } : {}),
     instanceName: config.instanceName,
     dataDir: config.dataDir,
     memoryDir: config.memoryDir,
@@ -159,22 +143,24 @@ async function cmdInit(flags) {
     withExamples: Boolean(flags["with-examples"]),
   });
 
-  console.log("Harness Hub initialized successfully:");
-  console.log("  Config file : " + savedConfig);
-  console.log("  Auth file   : " + config.authFile + " (salted scrypt hash, mode 0600)");
-  console.log("  Username    : " + auth.username);
+  console.log(t("hub.init.success"));
+  console.log(t("hub.init.configFile", { path: savedConfig }));
+  console.log(t("hub.init.authFile", { path: config.authFile }));
+  console.log(t("hub.init.username", { username: auth.username }));
   if (auth.generatedPassword) {
-    console.log("  Password    : " + auth.generatedPassword + "  (save this; shown once)");
+    console.log(t("hub.init.password", { password: auth.generatedPassword }));
   }
-  console.log("  Memory dir  : " + (memResult?.memoryDir || config.memoryDir));
+  console.log(t("hub.init.lang", { lang: config.lang }));
+  console.log(t("hub.init.memoryDir", { dir: memResult?.memoryDir || config.memoryDir }));
   if (Array.isArray(memResult?.createdFiles) && memResult.createdFiles.length > 0) {
-    console.log("  Created     : " + memResult.createdFiles.join(", "));
+    console.log(t("hub.init.created", { files: memResult.createdFiles.join(", ") }));
   }
 }
 
 async function cmdDiscover(flags) {
   const overrides = flagsToConfigOverrides(flags);
   const config = loadConfig(overrides);
+  const t = createCliTranslator(config.lang);
   const timeoutMs = Math.max(200, Math.min(15_000, Number(flags.timeout) || 3000));
 
   const { createDiscoveryService } = await import("../server/discovery/index.mjs");
@@ -190,48 +176,79 @@ async function cmdDiscover(flags) {
       return;
     }
 
-    console.log("Harness Hub Discovery (" + snapshot.host.instanceName + " / " + snapshot.host.platform + ")");
+    console.log(
+      t("hub.discover.header", {
+        name: snapshot.host.instanceName,
+        platform: snapshot.host.platform,
+      })
+    );
     console.log("");
-    console.log("Local Harnesses:");
+    console.log(t("hub.discover.localHarnesses"));
     console.log(
       formatTable(
-        ["ID", "Name", "Status", "Default Mode", "Version"],
+        [
+          t("hub.discover.col.id"),
+          t("hub.discover.col.name"),
+          t("hub.discover.col.status"),
+          t("hub.discover.col.defaultMode"),
+          t("hub.discover.col.version"),
+        ],
         (snapshot.localHarnesses || []).map((h) => [
           h.id,
           h.name,
-          h.running ? "running" : h.available ? "available" : "not found",
+          h.running
+            ? t("hub.discover.status.running")
+            : h.available
+            ? t("hub.discover.status.available")
+            : t("hub.discover.status.notFound"),
           h.safeDefaultMode || "-",
           h.version || "-",
         ])
       )
     );
     console.log("");
-    console.log("Desktop & Web Apps:");
+    console.log(t("hub.discover.apps"));
     console.log(
       formatTable(
-        ["ID", "Name", "Kind", "Status", "Connector"],
+        [
+          t("hub.discover.col.id"),
+          t("hub.discover.col.name"),
+          t("hub.discover.col.kind"),
+          t("hub.discover.col.status"),
+          t("hub.discover.col.connector"),
+        ],
         (snapshot.apps || []).map((a) => [
           a.id,
           a.name,
           a.kind,
-          a.running ? "running" : a.installed ? "installed" : "web",
+          a.running
+            ? t("hub.discover.status.running")
+            : a.installed
+            ? t("hub.discover.status.installed")
+            : t("hub.discover.status.web"),
           a.connectorType,
         ])
       )
     );
     console.log("");
-    console.log("LAN Peers (" + (snapshot.lanPeers || []).length + "):");
+    console.log(t("hub.discover.lanPeers", { count: (snapshot.lanPeers || []).length }));
     if ((snapshot.lanPeers || []).length === 0) {
-      console.log("  None discovered on LAN yet. Start peer machines with: harness-hub --mode node");
+      console.log(t("hub.discover.lanEmpty"));
     } else {
       console.log(
         formatTable(
-          ["Node ID", "Name", "Endpoint", "Status", "Harnesses"],
+          [
+            t("hub.discover.col.nodeId"),
+            t("hub.discover.col.name"),
+            t("hub.discover.col.endpoint"),
+            t("hub.discover.col.status"),
+            t("hub.discover.col.harnesses"),
+          ],
           snapshot.lanPeers.map((p) => [
             p.nodeId,
             p.name,
             p.host + ":" + p.port,
-            p.online ? "online" : "offline",
+            p.online ? t("hub.discover.status.online") : t("hub.discover.status.offline"),
             (p.harnesses || []).join(",") || "-",
           ])
         )
@@ -246,38 +263,54 @@ async function cmdStart(flags) {
   const overrides = flagsToConfigOverrides(flags);
   const { createHubServer } = await import("../server/index.mjs");
   const hub = await createHubServer(overrides);
+  const t = createCliTranslator(hub.config.lang);
   const snap = hub.discovery.getSnapshot();
   const availHarnesses = (snap.localHarnesses || [])
     .filter((h) => h.available)
     .map((h) => h.id);
 
-  console.log("Harness Hub v" + hub.config.version + " started (" + hub.config.mode + " mode)");
-  console.log("  Local URL   : " + hub.url);
+  console.log(t("hub.start.banner", { version: hub.config.version, mode: hub.config.mode }));
+  console.log(t("hub.start.localUrl", { url: hub.url }));
   if (hub.lanUrls.length > 0 && (hub.config.lan || hub.config.mode === "node")) {
     for (const u of hub.lanUrls) {
-      console.log("  LAN URL     : " + u);
+      console.log(t("hub.start.lanUrl", { url: u }));
     }
   }
-  console.log("  Instance    : " + hub.config.instanceName + " (" + (snap.host?.nodeId || "local") + ")");
-  console.log("  Harnesses   : " + (availHarnesses.length > 0 ? availHarnesses.join(", ") : "none detected"));
-  console.log("  mDNS LAN    : " + (hub.config.mdns ? "enabled (_harness-hub._tcp.local)" : "disabled"));
-  console.log("  Memory dir  : " + hub.config.memoryDir);
+  console.log(
+    t("hub.start.instance", {
+      name: hub.config.instanceName,
+      nodeId: snap.host?.nodeId || "local",
+    })
+  );
+  console.log(
+    t("hub.start.harnesses", {
+      list: availHarnesses.length > 0 ? availHarnesses.join(", ") : t("hub.start.harnessesNone"),
+    })
+  );
+  console.log(
+    t("hub.start.mdns", {
+      state: hub.config.mdns ? t("hub.start.mdnsEnabled") : t("hub.start.mdnsDisabled"),
+    })
+  );
+  console.log(t("hub.start.memoryDir", { dir: hub.config.memoryDir }));
+  console.log(t("hub.start.lang", { lang: hub.config.lang }));
 
   if (hub.config.demo) {
-    console.log("  Demo mode   : enabled (bilingual starter sessions ready)");
+    console.log(t("hub.start.demoEnabled"));
   }
 
   if (hub.config.mode === "node") {
     console.log(
-      "  Node access : " +
-        (hub.config.nodeToken
-          ? "protected by optional HARNESS_HUB_NODE_TOKEN"
-          : "direct trusted-LAN auto-discovery enabled")
+      t("hub.start.nodeAccess", {
+        state: hub.config.nodeToken
+          ? t("hub.start.nodeAccessToken")
+          : t("hub.start.nodeAccessDirect"),
+      })
     );
   } else if (hub.config.authRequired) {
-    console.log("  Auth        : required (salted scrypt, username=" + hub.auth.username + ")");
+    console.log(t("hub.start.authRequired", { username: hub.auth.username }));
     if (hub.generatedPassword) {
-      console.log("  Password    : " + hub.generatedPassword + "  (generated once; stored hashed in auth.json)");
+      console.log(t("hub.start.generatedPassword", { password: hub.generatedPassword }));
     }
   }
 
@@ -286,7 +319,7 @@ async function cmdStart(flags) {
     try {
       const qr = generateQr(qrTarget, { quietZone: 1 });
       console.log("");
-      console.log("Scan from iPhone / iPad (" + qrTarget + "):");
+      console.log(t("hub.start.qrTitle", { url: qrTarget }));
       console.log(qr.ascii);
     } catch {
       // Skip QR rendering if URL exceeds capacity.
@@ -306,12 +339,13 @@ async function cmdStart(flags) {
 
 async function main() {
   const { flags, positionals } = parseArgs(process.argv.slice(2));
+  const t = createCliTranslator(resolveLang({ flagLang: flags.lang }));
   if (flags.version) {
     console.log(APP_VERSION);
     return;
   }
   if (flags.help) {
-    console.log(HELP_TEXT);
+    console.log(t("hub.help", { version: APP_VERSION }));
     return;
   }
   const sub = (positionals[0] || "start").toLowerCase();
@@ -322,15 +356,17 @@ async function main() {
   } else if (sub === "start") {
     await cmdStart(flags);
   } else if (sub === "help") {
-    console.log(HELP_TEXT);
+    console.log(t("hub.help", { version: APP_VERSION }));
   } else {
-    console.error("Unknown command: " + sub);
-    console.error("Run 'harness-hub --help' for usage.");
+    console.error(t("hub.err.unknownCommand", { cmd: sub }));
+    console.error(t("hub.err.helpHint"));
     process.exit(1);
   }
 }
 
 main().catch((err) => {
-  console.error("harness-hub error:", err?.message || err);
+  const { flags } = parseArgs(process.argv.slice(2));
+  const t = createCliTranslator(resolveLang({ flagLang: flags.lang }));
+  console.error(t("hub.err.prefix"), err?.message || err);
   process.exit(1);
 });

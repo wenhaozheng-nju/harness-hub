@@ -202,4 +202,10 @@ Accessible directly on a trusted LAN, or gated by `Authorization: Bearer <token>
 - **Soft-Keyboard Adaptation** — Tracks `window.visualViewport` resize and scroll events across portrait phones, landscape phones, and coarse-pointer iPads (`<=1024px`) so the composer stays docked cleanly above the on-screen keyboard.
 - **Touch Ergonomics** — Touch-device controls maintain `>=44px` hit areas. Mobile text inputs use `16px` font size to avoid iOS Safari automatic zoom.
 - **Adaptive Surfaces** — Phones present the session rail as an accessible `max-width: 85vw` slide-over drawer and modals as smooth bottom sheets. iPad and Desktop switch automatically to a split-pane workbench with `Cmd/Ctrl+K` navigation.
-- **Zero-CDN Localization & Theming** — `web/i18n.js` drives live EN/ZH switching with zero hardcoded CSS pseudo-element copy, alongside dark/light CSS custom properties.
+- **Zero-CDN Theming** — Dark and light themes run purely on CSS custom properties with zero external font or script CDNs.
+
+## Full-Stack EN / 中文 Localization
+
+- **Web UI (Topbar & LAN Login Screen)** — `web/i18n.js` drives live `EN / 中文` switching from both the main topbar and the `--lan` login screen with zero hardcoded CSS pseudo-element copy. Choices persist per browser and fall back to the server default (`--lang en|zh` or `HARNESS_HUB_LANG=en|zh`).
+- **Bilingual CLIs** — `bin/harness-hub.mjs`, `bin/harness-memory.mjs`, and `bin/hub-ask.mjs` emit English or Simplified Chinese output using the precedence `--lang en|zh` -> `HARNESS_HUB_LANG` -> system `LANG` auto-detection.
+- **Bilingual Backend Payloads** — Local harness discovery notes, desktop/web app descriptions, `/` slash command catalog descriptions, and seeded quick commands ship localized EN/ZH metadata so switching languages updates server-driven copy seamlessly without reload.

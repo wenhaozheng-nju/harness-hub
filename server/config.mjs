@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeLang, resolveLang } from "./lib/cli-i18n.mjs";
 import { isLoopbackAddress } from "./lib/security.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -170,6 +171,17 @@ export function loadConfig(overrides = {}) {
     ? false
     : parseBool(overrides.mdns ?? env.HARNESS_HUB_MDNS ?? fileCfg.mdns, true);
 
+  const explicitLang =
+    normalizeLang(overrides.lang) ||
+    normalizeLang(env.HARNESS_HUB_LANG) ||
+    normalizeLang(fileCfg.lang) ||
+    "";
+  const lang = resolveLang({
+    flagLang: overrides.lang,
+    configLang: fileCfg.lang,
+    env,
+  });
+
   const defaultName = os.hostname().replace(/\.local$/i, "") || "harness-hub";
   const instanceName = String(
     overrides.instanceName ??
@@ -250,6 +262,8 @@ export function loadConfig(overrides = {}) {
     mode,
     demo,
     mdns,
+    lang,
+    explicitLang,
     instanceName,
     nodeToken,
     authRequired,

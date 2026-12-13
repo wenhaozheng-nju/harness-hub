@@ -1,8 +1,22 @@
 // "/" Command and "@" Mention Composer Autocomplete.
 // Pure trigger helpers are Node-importable; UI controller preserves iOS soft-keyboard focus.
 
-import { t } from "./i18n.js";
+import { getLang, pickLocalized, t } from "./i18n.js";
 import { escapeHtml } from "./rich-render.js";
+
+function collectBilingualText(...values) {
+  const parts = [];
+  for (const val of values) {
+    if (!val) continue;
+    if (typeof val === "string") {
+      parts.push(val);
+    } else if (typeof val === "object") {
+      if (typeof val.en === "string") parts.push(val.en);
+      if (typeof val.zh === "string") parts.push(val.zh);
+    }
+  }
+  return parts.join(" ").toLowerCase();
+}
 
 export function detectAssistTrigger(text, cursorPos) {
   const value = String(text || "");
@@ -87,6 +101,7 @@ export function createComposerAssistController({
 
   function render() {
     if (!popoverEl || !activeTrigger) return;
+    const lang = getLang();
     const headerLabel = activeTrigger.kind === "command" ? t("assist.commands") : t("assist.mentions");
     if (!items.length) {
       popoverEl.innerHTML =
@@ -99,8 +114,17 @@ export function createComposerAssistController({
 
     const rows = items
       .map((item, idx) => {
-        const label = item.label || item.name || item.command || item.insertText || "";
-        const desc = item.description || item.detail || item.path || "";
+        const label =
+          pickLocalized(item.labelI18n || item.label, lang) ||
+          item.name ||
+          item.command ||
+          pickLocalized(item.insertTextI18n || item.insertText, lang) ||
+          "";
+        const desc =
+          pickLocalized(item.descriptionI18n || item.description, lang) ||
+          item.detail ||
+          item.path ||
+          "";
         const badge = item.kind || item.category || "";
         return (
           '<button type="button" class="assist-item' + (idx === activeIndex ? " is-active" : "") + '" data-assist-idx="' + idx + '">' +
@@ -124,7 +148,14 @@ export function createComposerAssistController({
   function choose(index) {
     const item = items[index];
     if (!item || !activeTrigger || !textarea) return;
-    const rawInsert = String(item.insertText || item.command || item.value || item.label || "").trimEnd();
+    const lang = getLang();
+    const rawInsert = String(
+      pickLocalized(item.insertTextI18n || item.insertText, lang) ||
+      item.command ||
+      item.value ||
+      pickLocalized(item.labelI18n || item.label, lang) ||
+      ""
+    ).trimEnd();
     const hasPrefix = rawInsert.startsWith("/") || rawInsert.startsWith("@") || rawInsert.startsWith("$");
     const insertion = activeTrigger.kind === "command" && !rawInsert.startsWith("/")
       ? "/" + rawInsert
@@ -157,7 +188,15 @@ export function createComposerAssistController({
         const raw = await fetchCatalog(ctx.harness || "");
         const q = trigger.query.toLowerCase();
         list = (Array.isArray(raw) ? raw : []).filter((c) => {
-          const hay = ((c.command || c.label || "") + " " + (c.description || "")).toLowerCase();
+          const hay = collectBilingualText(
+            c.command,
+            c.label,
+            c.labelI18n,
+            c.description,
+            c.descriptionI18n,
+            c.insertText,
+            c.insertTextI18n
+          );
           return !q || hay.includes(q);
         });
       } else {
@@ -260,6 +299,7 @@ export function createComposerAssistController({
 
   return {
     refresh,
+    render,
     close,
     handleKeyDown,
     insertTriggerChar,

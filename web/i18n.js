@@ -10,6 +10,7 @@ export const MESSAGES = {
   "nav.sessions": "Workspace",
   "nav.discovery": "Discovery & Apps",
   "nav.memory": "Unified Memory",
+  "nav.primaryViews": "Primary views",
   "nav.toggleDrawer": "Toggle sessions drawer",
   "nav.commandPalette": "Command Palette",
   "nav.theme": "Switch theme",
@@ -51,6 +52,7 @@ export const MESSAGES = {
   "rail.title": "Sessions",
   "rail.searchPlaceholder": "Search sessions...",
   "rail.allHarnesses": "All",
+  "rail.groupBy": "Group sessions",
   "rail.groupMode.harness": "By Harness",
   "rail.groupMode.group": "By Group",
   "rail.groupMode.project": "By Project",
@@ -110,6 +112,7 @@ export const MESSAGES = {
   "launchpad.starter.debug.title": "Trace a tricky bug",
   "launchpad.starter.debug.prompt": "Help me trace a failing behavior step-by-step, form hypotheses, and verify the root cause.",
   "chat.backToLaunchpad": "Launchpad",
+  "chat.defaultTitle": "Session",
   "chat.handoff": "Handoff",
   "chat.gitDiff": "Git Diff",
   "chat.copyContext": "Copy Context",
@@ -122,6 +125,7 @@ export const MESSAGES = {
   "chat.send": "Send",
   "chat.stop": "Stop",
   "chat.stopping": "Stopping...",
+  "chat.placeholder": "Send a message...",
   "chat.composerPlaceholder": "Message {harness}... (/ commands, @ mentions)",
   "chat.readOnly": "This session is read-only.",
   "chat.streaming": "Streaming response...",
@@ -162,6 +166,7 @@ export const MESSAGES = {
   "handoff.running": "Launching...",
   "handoff.success": "Cross-harness handoff started.",
   "handoff.relaySuccess": "Relay response received.",
+  "handoff.defaultRelayPrompt": "Review and summarize the current context.",
   "handoff.noTargets": "No other available harnesses found.",
   "diff.title": "Workspace Git Diff",
   "diff.refresh": "Refresh",
@@ -221,6 +226,7 @@ export const MESSAGES = {
   "discovery.handoffEmpty": "No active session yet — copied a clean starter context template for {app}.",
   "discovery.harnessesLabel": "Harnesses",
   "discovery.appsLabel": "Apps",
+  "discovery.modelsCount": "{count} models",
   "manualNode.title": "Add LAN Node URL",
   "manualNode.subtitle": "Connect directly to a Harness Hub node on your LAN when multicast mDNS is unavailable.",
   "manualNode.url": "Node URL",
@@ -368,6 +374,7 @@ export const MESSAGES = {
   "nav.sessions": "工作台",
   "nav.discovery": "发现与应用",
   "nav.memory": "统一记忆",
+  "nav.primaryViews": "主导航视图",
   "nav.toggleDrawer": "展开或收起会话抽屉",
   "nav.commandPalette": "命令面板",
   "nav.theme": "切换主题",
@@ -409,6 +416,7 @@ export const MESSAGES = {
   "rail.title": "会话列表",
   "rail.searchPlaceholder": "搜索会话...",
   "rail.allHarnesses": "全部",
+  "rail.groupBy": "会话分组方式",
   "rail.groupMode.harness": "按引擎",
   "rail.groupMode.group": "按分组",
   "rail.groupMode.project": "按项目",
@@ -468,6 +476,7 @@ export const MESSAGES = {
   "launchpad.starter.debug.title": "逐步排查疑难问题",
   "launchpad.starter.debug.prompt": "帮我按步骤追踪一个异常现象，列出假设并验证根因。",
   "chat.backToLaunchpad": "启动台",
+  "chat.defaultTitle": "会话",
   "chat.handoff": "跨端交接",
   "chat.gitDiff": "Git 变更",
   "chat.copyContext": "复制上下文",
@@ -480,6 +489,7 @@ export const MESSAGES = {
   "chat.send": "发送",
   "chat.stop": "中断",
   "chat.stopping": "正在中断...",
+  "chat.placeholder": "发送消息...",
   "chat.composerPlaceholder": "向 {harness} 发送消息...（/ 命令，@ 引用）",
   "chat.readOnly": "当前会话为只读模式。",
   "chat.streaming": "正在实时输出...",
@@ -520,6 +530,7 @@ export const MESSAGES = {
   "handoff.running": "正在发起...",
   "handoff.success": "已发起跨引擎交接。",
   "handoff.relaySuccess": "已收到跨引擎返回结果。",
+  "handoff.defaultRelayPrompt": "请审查并总结当前会话上下文。",
   "handoff.noTargets": "暂未发现其他可用引擎。",
   "diff.title": "工作区 Git 变更",
   "diff.refresh": "刷新",
@@ -579,6 +590,7 @@ export const MESSAGES = {
   "discovery.handoffEmpty": "当前没有活跃会话，已为 {app} 复制通用上下文模板。",
   "discovery.harnessesLabel": "可用引擎",
   "discovery.appsLabel": "应用",
+  "discovery.modelsCount": "{count} 个模型",
   "manualNode.title": "添加局域网节点地址",
   "manualNode.subtitle": "当网络不支持 mDNS 组播时，直接填写局域网节点 URL 即可接入。",
   "manualNode.url": "节点地址",
@@ -722,6 +734,24 @@ export const MESSAGES = {
 }
 };
 
+function normalizeLangCode(lang) {
+  const raw = String(lang || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "zh" || raw.startsWith("zh-") || raw.startsWith("zh_")) return "zh";
+  if (raw === "en" || raw.startsWith("en-") || raw.startsWith("en_")) return "en";
+  return "";
+}
+
+export function hasStoredLangPreference() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      return saved === "en" || saved === "zh";
+    }
+  } catch {}
+  return false;
+}
+
 function detectInitialLang() {
   try {
     if (typeof localStorage !== "undefined") {
@@ -741,6 +771,23 @@ let currentLang = detectInitialLang();
 const listeners = new Set();
 
 export function getLang() {
+  return currentLang;
+}
+
+export function applyDefaultLang(lang) {
+  const next = normalizeLangCode(lang);
+  if (!next || hasStoredLangPreference()) return currentLang;
+  const changed = currentLang !== next;
+  currentLang = next;
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = next === "zh" ? "zh-CN" : "en";
+    applyI18nToDom(document);
+  }
+  if (changed) {
+    for (const fn of listeners) {
+      try { fn(next); } catch {}
+    }
+  }
   return currentLang;
 }
 

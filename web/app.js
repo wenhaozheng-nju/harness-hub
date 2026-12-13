@@ -3,10 +3,12 @@
 // dynamic auto-discovery, direct LAN nodes, Unified Memory console, and Cmd/Ctrl+K palette.
 
 import {
+  applyDefaultLang,
   applyI18nToDom,
   formatRelativeTime,
   getLang,
   onLangChange,
+  pickLocalized,
   t,
   toggleLang
 } from "./i18n.js";
@@ -191,8 +193,11 @@ function initTheme() {
 }
 
 function updateLangButton() {
-  const btn = $("btnLangToggle");
-  if (btn) btn.textContent = getLang() === "en" ? "中文" : "EN";
+  const label = getLang() === "en" ? "中文" : "EN";
+  const topBtn = $("btnLangToggle");
+  if (topBtn) topBtn.textContent = label;
+  const authBtn = $("btnAuthLangToggle");
+  if (authBtn) authBtn.textContent = label;
 }
 
 /* Modal / Bottom Sheet Controller */
@@ -723,12 +728,17 @@ function renderLaunchpad() {
 
   const qcEl = $("lpQuickCommands");
   if (qcEl) {
+    const lang = getLang();
     qcEl.innerHTML = state.quickCommands
-      .map((qc) => (
-        '<button type="button" class="chip-btn" data-use-quick-cmd="' + escapeHtml(qc.prompt) + '">' +
-          escapeHtml(qc.label) +
-        "</button>"
-      ))
+      .map((qc) => {
+        const label = pickLocalized(qc.labelI18n || qc.label, lang);
+        const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
+        return (
+          '<button type="button" class="chip-btn" data-use-quick-cmd="' + escapeHtml(prompt) + '">' +
+            escapeHtml(label) +
+          "</button>"
+        );
+      })
       .join("");
   }
 }
@@ -1285,19 +1295,24 @@ function openManageGroupsModal() {
 function openQuickCommandsModal() {
   const renderList = () => {
     if (!state.quickCommands.length) return '<div class="panel-empty">' + escapeHtml(t("quickCmd.empty")) + "</div>";
+    const lang = getLang();
     return state.quickCommands
-      .map((qc) => (
-        '<div class="entity-card" style="margin-bottom:8px">' +
-          '<div class="entity-card-head">' +
-            '<strong>' + escapeHtml(qc.label) + "</strong>" +
-            '<div class="view-header-actions">' +
-              '<button type="button" class="btn btn-secondary btn-xs" data-qc-use="' + escapeHtml(qc.prompt) + '">' + escapeHtml(t("quickCmd.insert")) + "</button>" +
-              '<button type="button" class="btn btn-ghost btn-xs is-danger-text" data-qc-del="' + escapeHtml(qc.id) + '">' + escapeHtml(t("common.delete")) + "</button>" +
+      .map((qc) => {
+        const label = pickLocalized(qc.labelI18n || qc.label, lang);
+        const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
+        return (
+          '<div class="entity-card" style="margin-bottom:8px">' +
+            '<div class="entity-card-head">' +
+              '<strong>' + escapeHtml(label) + "</strong>" +
+              '<div class="view-header-actions">' +
+                '<button type="button" class="btn btn-secondary btn-xs" data-qc-use="' + escapeHtml(prompt) + '">' + escapeHtml(t("quickCmd.insert")) + "</button>" +
+                '<button type="button" class="btn btn-ghost btn-xs is-danger-text" data-qc-del="' + escapeHtml(qc.id) + '">' + escapeHtml(t("common.delete")) + "</button>" +
+              "</div>" +
             "</div>" +
-          "</div>" +
-          '<p class="entity-desc">' + escapeHtml(qc.prompt) + "</p>" +
-        "</div>"
-      ))
+            '<p class="entity-desc">' + escapeHtml(prompt) + "</p>" +
+          "</div>"
+        );
+      })
       .join("");
   };
 
@@ -1457,7 +1472,7 @@ function openHandoffModal() {
                 fromSessionId: s.id,
                 toHarness: targetHarness,
                 model: targetModel,
-                prompt: note || "Review and summarize the current context."
+                prompt: note || t("handoff.defaultRelayPrompt")
               })
             });
             closeModal();
@@ -1539,7 +1554,27 @@ function openCommandPalette() {
       }
     }));
 
-    const all = [...actions, ...sessionItems, ...harnessItems];
+    const lang = getLang();
+    const quickItems = state.quickCommands.map((qc) => {
+      const label = pickLocalized(qc.labelI18n || qc.label, lang);
+      const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
+      return {
+        section: t("palette.section.commands"),
+        title: label,
+        sub: prompt.slice(0, 80),
+        run: () => {
+          switchView("workspace");
+          const targetInput = state.activeSession ? $("chatInput") : $("lpPromptInput");
+          if (targetInput) {
+            targetInput.value = prompt;
+            if (state.activeSession) autoGrowTextarea(targetInput);
+            targetInput.focus();
+          }
+        }
+      };
+    });
+
+    const all = [...actions, ...sessionItems, ...harnessItems, ...quickItems];
     return q
       ? all.filter((item) => (item.title + " " + item.sub).toLowerCase().includes(q))
       : all;
@@ -1877,6 +1912,10 @@ function showAuthOverlay(visible) {
 async function bootApp() {
   try {
     const authStatus = await apiFetch("/api/auth/status");
+    if (authStatus?.defaultLang) {
+      applyDefaultLang(authStatus.defaultLang);
+      updateLangButton();
+    }
     state.auth = { ...state.auth, ...authStatus };
     const logoutBtn = $("btnLogout");
     if (logoutBtn) logoutBtn.hidden = !state.auth.authRequired;
@@ -1887,6 +1926,11 @@ async function bootApp() {
     }
     showAuthOverlay(false);
     const boot = await apiFetch("/api/bootstrap");
+    const serverDefaultLang = boot?.defaultLang || boot?.config?.defaultLang;
+    if (serverDefaultLang) {
+      applyDefaultLang(serverDefaultLang);
+      updateLangButton();
+    }
     applyBootstrap(boot);
     connectSse();
   } catch (err) {
@@ -1913,6 +1957,7 @@ function bindEvents() {
   $("btnCommandPalette")?.addEventListener("click", () => openCommandPalette());
   $("btnInteractionsBanner")?.addEventListener("click", () => openGlobalInteractionsModal());
   $("btnLangToggle")?.addEventListener("click", () => toggleLang());
+  $("btnAuthLangToggle")?.addEventListener("click", () => toggleLang());
   $("btnThemeToggle")?.addEventListener("click", () => {
     applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
   });
@@ -2213,6 +2258,8 @@ function bindEvents() {
     if (state.view === "discovery") discoveryView.render();
     if (state.view === "memory") memoryView.render();
     if (diffDrawer.isOpen()) diffDrawer.render();
+    if (lpAssist.isOpen()) lpAssist.render();
+    if (chatAssist.isOpen()) chatAssist.render();
   });
 }
 

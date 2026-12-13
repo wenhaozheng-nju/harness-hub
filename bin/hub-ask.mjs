@@ -4,29 +4,12 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { createCliTranslator, resolveLang } from "../server/lib/cli-i18n.mjs";
 
 const DEFAULT_HUB_URL = process.env.HARNESS_HUB_URL || "http://127.0.0.1:18788";
 const DEFAULT_TOKEN_FILE =
   process.env.HARNESS_HUB_RELAY_TOKEN_FILE ||
   path.join(os.homedir(), ".harness-hub", "relay-token");
-
-const USAGE = [
-  "hub-ask - Cross-harness session collaboration CLI (zero dependencies)",
-  "",
-  "Usage:",
-  "  hub-ask list [--harness <id>] [--limit <n>] [--search <q>] [--json]",
-  "  hub-ask read <harness> <sessionId> [--turns <n>] [--json]",
-  "  hub-ask send <toHarness> <prompt...> [--session <id>] [--from <h:id>] [--model <m>] [--cwd <dir>] [--mode <mode>] [--wait|--no-wait] [--timeout <ms>] [--depth <n>] [--chain <a,b>] [--json]",
-  "  hub-ask wait <relayId> [--timeout <ms>] [--json]",
-  "  hub-ask handoff <fromH:fromId> <toHarness> [--mode summary|recent] [--turns <n>] [--diff] [--note <text>] [--title <t>] [--cwd <dir>] [--model <m>] [--preview] [--json]",
-  "  hub-ask links [<harness> <sessionId>] [--limit <n>] [--json]",
-  "",
-  "Environment:",
-  "  HARNESS_HUB_URL               Hub base URL (default http://127.0.0.1:18788)",
-  "  HARNESS_HUB_RELAY_TOKEN_FILE  Loopback relay Bearer token path",
-  "  HARNESS_HUB_RELAY_DEPTH       Default relay recursion depth",
-  "  HARNESS_HUB_RELAY_CHAIN       Comma-separated visited session chain",
-].join("\n");
 
 const VALUE_FLAGS = new Set([
   "harness",
@@ -45,6 +28,7 @@ const VALUE_FLAGS = new Set([
   "note",
   "url",
   "token-file",
+  "lang",
 ]);
 
 function parseArgs(argv) {
@@ -88,7 +72,7 @@ function readOptionalRelayToken(tokenFile) {
   }
 }
 
-function requestHubJson({ baseUrl, token, method = "GET", reqPath, body = null, timeoutMs = 120_000 }) {
+function requestHubJson({ baseUrl, token, method = "GET", reqPath, body = null, timeoutMs = 120_000, t }) {
   const target = new URL(reqPath, baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
   const isHttps = target.protocol === "https:";
   const transport = isHttps ? https : http;
@@ -123,14 +107,14 @@ function requestHubJson({ baseUrl, token, method = "GET", reqPath, body = null, 
           try {
             parsed = raw ? JSON.parse(raw) : {};
           } catch {
-            parsed = { ok: false, error: raw || "Invalid JSON response" };
+            parsed = { ok: false, error: raw || t("ask.err.invalidJson") };
           }
           resolve({ status: res.statusCode || 0, data: parsed });
         });
       }
     );
     req.setTimeout(Math.max(5000, timeoutMs + 5000), () => {
-      req.destroy(new Error("Request to Harness Hub timed out"));
+      req.destroy(new Error(t("ask.err.timeout")));
     });
     req.on("error", reject);
     if (payload) req.write(payload);
@@ -138,12 +122,12 @@ function requestHubJson({ baseUrl, token, method = "GET", reqPath, body = null, 
   });
 }
 
-function parseSessionSpec(spec) {
+function parseSessionSpec(spec, t) {
   const s = String(spec || "").trim();
   if (!s) return { harness: "", sessionId: "" };
   const idx = s.lastIndexOf(":");
   if (idx <= 0 || idx === s.length - 1) {
-    throw new Error("Invalid session spec (expected <harness>:<sessionId>): " + s);
+    throw new Error(t("ask.err.invalidSpec", { spec: s }));
   }
   return { harness: s.slice(0, idx).trim().toLowerCase(), sessionId: s.slice(idx + 1).trim() };
 }
@@ -158,9 +142,10 @@ function assertOk(res) {
 
 async function main() {
   const { flags, positionals } = parseArgs(process.argv.slice(2));
+  const t = createCliTranslator(resolveLang({ flagLang: flags.lang }));
   const cmd = (positionals[0] || "").toLowerCase();
   if (flags.help || !cmd || cmd === "help") {
-    console.log(USAGE);
+    console.log(t("ask.help"));
     return;
   }
 
@@ -174,14 +159,14 @@ async function main() {
     if (flags.limit) qs.set("limit", String(flags.limit));
     if (flags.search) qs.set("search", String(flags.search));
     const data = assertOk(
-      await requestHubJson({ baseUrl, token, reqPath: "/api/sessions?" + qs.toString() })
+      await requestHubJson({ baseUrl, token, reqPath: "/api/sessions?" + qs.toString(), t })
     );
     if (asJson) {
       console.log(JSON.stringify(data, null, 2));
       return;
     }
     for (const s of data.sessions || []) {
-      console.log([s.harness + ":" + s.id, "[" + s.status + "]", s.title || "(untitled)"].join("  "));
+      console.log([s.harness + ":" + s.id, "[" + s.status + "]", s.title || t("ask.untitled")].join("  "));
     }
     return;
   }
@@ -189,7 +174,7 @@ async function main() {
   if (cmd === "read") {
     const harness = positionals[1];
     const sessionId = positionals[2];
-    if (!harness || !sessionId) throw new Error("Usage: hub-ask read <harness> <sessionId>");
+    if (!harness || !sessionId) throw new Error(t("ask.err.usageRead"));
     const limit = Math.max(2, (Number(flags.turns) || 6) * 2);
     const data = assertOk(
       await requestHubJson({
@@ -202,6 +187,7 @@ async function main() {
           encodeURIComponent(sessionId) +
           "?limit=" +
           limit,
+        t,
       })
     );
     if (asJson) {
@@ -219,9 +205,9 @@ async function main() {
     const toHarness = positionals[1];
     const prompt = positionals.slice(2).join(" ").trim();
     if (!toHarness || !prompt) {
-      throw new Error("Usage: hub-ask send <toHarness> <prompt...>");
+      throw new Error(t("ask.err.usageSend"));
     }
-    const from = flags.from ? parseSessionSpec(flags.from) : { harness: "", sessionId: "" };
+    const from = flags.from ? parseSessionSpec(flags.from, t) : { harness: "", sessionId: "" };
     const wait = !flags["no-wait"];
     const timeoutMs = Number(flags.timeout) || 60_000;
     const data = assertOk(
@@ -231,6 +217,7 @@ async function main() {
         method: "POST",
         reqPath: "/api/cross-harness/relay",
         timeoutMs,
+        t,
         body: {
           fromHarness: from.harness,
           fromSessionId: from.sessionId,
@@ -254,14 +241,20 @@ async function main() {
     if (data.reply) {
       console.log(data.reply);
     } else {
-      console.log("Relay started: relayId=" + data.relayId + " session=" + data.harness + ":" + data.sessionId);
+      console.log(
+        t("ask.relayStarted", {
+          relayId: data.relayId,
+          harness: data.harness,
+          sessionId: data.sessionId,
+        })
+      );
     }
     return;
   }
 
   if (cmd === "wait") {
     const relayId = positionals[1];
-    if (!relayId) throw new Error("Usage: hub-ask wait <relayId>");
+    if (!relayId) throw new Error(t("ask.err.usageWait"));
     const deadline = Date.now() + (Number(flags.timeout) || 60_000);
     let latest = null;
     while (Date.now() < deadline) {
@@ -270,6 +263,7 @@ async function main() {
           baseUrl,
           token,
           reqPath: "/api/cross-harness/relays/" + encodeURIComponent(relayId),
+          t,
         })
       );
       latest = data.relay;
@@ -280,7 +274,7 @@ async function main() {
       console.log(JSON.stringify(latest, null, 2));
       return;
     }
-    console.log(latest?.reply || ("Status: " + (latest?.status || "unknown")));
+    console.log(latest?.reply || t("ask.statusLine", { status: latest?.status || t("ask.statusUnknown") }));
     return;
   }
 
@@ -288,9 +282,9 @@ async function main() {
     const fromSpec = positionals[1];
     const toHarness = positionals[2];
     if (!fromSpec || !toHarness) {
-      throw new Error("Usage: hub-ask handoff <fromH:fromId> <toHarness>");
+      throw new Error(t("ask.err.usageHandoff"));
     }
-    const from = parseSessionSpec(fromSpec);
+    const from = parseSessionSpec(fromSpec, t);
     const endpoint = flags.preview ? "/api/cross-harness/handoff/preview" : "/api/cross-harness/handoff";
     const data = assertOk(
       await requestHubJson({
@@ -298,6 +292,7 @@ async function main() {
         token,
         method: "POST",
         reqPath: endpoint,
+        t,
         body: {
           sourceHarness: from.harness,
           sourceSessionId: from.sessionId,
@@ -319,7 +314,13 @@ async function main() {
     if (flags.preview) {
       console.log(data.prompt || "");
     } else {
-      console.log("Handoff started: " + data.harness + ":" + data.sessionId + " (runId=" + data.runId + ")");
+      console.log(
+        t("ask.handoffStarted", {
+          harness: data.harness,
+          sessionId: data.sessionId,
+          runId: data.runId,
+        })
+      );
     }
     return;
   }
@@ -332,7 +333,7 @@ async function main() {
     }
     if (flags.limit) qs.set("limit", String(flags.limit));
     const data = assertOk(
-      await requestHubJson({ baseUrl, token, reqPath: "/api/cross-harness/links?" + qs.toString() })
+      await requestHubJson({ baseUrl, token, reqPath: "/api/cross-harness/links?" + qs.toString(), t })
     );
     if (asJson) {
       console.log(JSON.stringify(data, null, 2));
@@ -346,10 +347,12 @@ async function main() {
     return;
   }
 
-  throw new Error("Unknown subcommand: " + cmd);
+  throw new Error(t("ask.err.unknownCmd", { cmd }));
 }
 
 main().catch((err) => {
-  console.error("hub-ask error:", err?.message || err);
+  const { flags } = parseArgs(process.argv.slice(2));
+  const t = createCliTranslator(resolveLang({ flagLang: flags.lang }));
+  console.error(t("ask.err.prefix"), err?.message || err);
   process.exit(1);
 });

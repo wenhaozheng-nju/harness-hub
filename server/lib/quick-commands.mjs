@@ -17,8 +17,16 @@ function buildDefaultCommands(now = Date.now()) {
     {
       id: "qc_git_review",
       label: "Review Git Diff",
+      labelI18n: {
+        en: "Review Git Diff",
+        zh: "审查当前 Git 改动",
+      },
       prompt:
         "Inspect the current workspace git diff and changed files. Highlight edge-case bugs, regressions, and concrete improvements.",
+      promptI18n: {
+        en: "Inspect the current workspace git diff and changed files. Highlight edge-case bugs, regressions, and concrete improvements.",
+        zh: "请查看当前工作区的 git diff 与变更文件，重点指出边界缺陷、回归风险和具体改进建议。",
+      },
       scope: "global",
       cwd: "",
       harness: "",
@@ -28,8 +36,16 @@ function buildDefaultCommands(now = Date.now()) {
     {
       id: "qc_root_cause",
       label: "Root Cause & Minimal Fix",
+      labelI18n: {
+        en: "Root Cause & Minimal Fix",
+        zh: "定位根因并最小化修复",
+      },
       prompt:
         "Gather logs and code evidence to isolate the root cause first, apply a minimal clean fix, and run relevant verification checks.",
+      promptI18n: {
+        en: "Gather logs and code evidence to isolate the root cause first, apply a minimal clean fix, and run relevant verification checks.",
+        zh: "请先收集日志与代码证据定位根因，再实施最小且彻底的修复，并运行相关测试完成验证。",
+      },
       scope: "global",
       cwd: "",
       harness: "",
@@ -39,8 +55,16 @@ function buildDefaultCommands(now = Date.now()) {
     {
       id: "qc_test_verify",
       label: "Run Tests & Summarize",
+      labelI18n: {
+        en: "Run Tests & Summarize",
+        zh: "运行测试并汇总结果",
+      },
       prompt:
         "Run the project's test suite and static checks, then summarize pass/fail counts, key evidence, and any remaining risks.",
+      promptI18n: {
+        en: "Run the project's test suite and static checks, then summarize pass/fail counts, key evidence, and any remaining risks.",
+        zh: "请运行项目相关回归测试与静态检查，汇总通过/失败数量、关键证据以及剩余风险。",
+      },
       scope: "global",
       cwd: "",
       harness: "",
@@ -50,8 +74,16 @@ function buildDefaultCommands(now = Date.now()) {
     {
       id: "qc_progress_summary",
       label: "Progress & Next Steps",
+      labelI18n: {
+        en: "Progress & Next Steps",
+        zh: "阶段进展与下一步",
+      },
       prompt:
         "Provide a concise summary of completed work, open blockers, verification evidence, and the recommended next action.",
+      promptI18n: {
+        en: "Provide a concise summary of completed work, open blockers, verification evidence, and the recommended next action.",
+        zh: "请简明汇总当前已完成项、未解决阻塞点、验证证据以及建议的下一步动作。",
+      },
       scope: "global",
       cwd: "",
       harness: "",
@@ -59,6 +91,25 @@ function buildDefaultCommands(now = Date.now()) {
       updatedAtMs: now - 1000,
     },
   ];
+}
+
+const DEFAULT_I18N_BY_ID = new Map(
+  buildDefaultCommands(0).map((item) => [
+    item.id,
+    { labelI18n: item.labelI18n, promptI18n: item.promptI18n },
+  ])
+);
+
+function normalizeI18nMap(raw, maxLen) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const out = {};
+  if (typeof raw.en === "string" && raw.en.trim()) {
+    out.en = raw.en.trim().slice(0, maxLen);
+  }
+  if (typeof raw.zh === "string" && raw.zh.trim()) {
+    out.zh = raw.zh.trim().slice(0, maxLen);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeCwd(raw) {
@@ -84,10 +135,19 @@ function normalizeEntry(raw, fallbackNow = Date.now()) {
   const harness = normalizeHarness(raw.harness);
   const createdAtMs = Number(raw.createdAtMs) || fallbackNow;
   const updatedAtMs = Number(raw.updatedAtMs) || createdAtMs;
+  const defaults = DEFAULT_I18N_BY_ID.get(id);
+  const labelI18n =
+    normalizeI18nMap(raw.labelI18n, 60) ||
+    (defaults && label === defaults.labelI18n.en ? { ...defaults.labelI18n } : undefined);
+  const promptI18n =
+    normalizeI18nMap(raw.promptI18n, 4000) ||
+    (defaults && prompt === defaults.promptI18n.en ? { ...defaults.promptI18n } : undefined);
   return {
     id,
     label,
+    ...(labelI18n ? { labelI18n } : {}),
     prompt,
+    ...(promptI18n ? { promptI18n } : {}),
     scope,
     cwd: scope === "project" ? cwd : "",
     harness,
@@ -160,7 +220,7 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
       });
   }
 
-  function upsert({ id, label, prompt, scope, cwd, harness } = {}) {
+  function upsert({ id, label, prompt, labelI18n, promptI18n, scope, cwd, harness } = {}) {
     const cleanLabel = String(label || "").trim().slice(0, 60);
     const cleanPrompt = String(prompt || "").trim().slice(0, 4000);
     if (!cleanLabel) throw httpErr("Quick command label is required", 400);
@@ -168,14 +228,17 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
     const normCwd = normalizeCwd(cwd);
     const normScope = scope === "project" && normCwd ? "project" : "global";
     const normHarness = normalizeHarness(harness);
+    const normLabelI18n = normalizeI18nMap(labelI18n, 60);
+    const normPromptI18n = normalizeI18nMap(promptI18n, 4000);
     const now = Date.now();
     const cleanId = String(id || "").trim();
     const existingIdx = cleanId ? commands.findIndex((c) => c.id === cleanId) : -1;
 
     let record;
     if (existingIdx >= 0) {
+      const prev = commands[existingIdx];
       record = {
-        ...commands[existingIdx],
+        ...prev,
         label: cleanLabel,
         prompt: cleanPrompt,
         scope: normScope,
@@ -183,6 +246,10 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
         harness: normHarness,
         updatedAtMs: now,
       };
+      if (normLabelI18n) record.labelI18n = normLabelI18n;
+      else if (labelI18n === null || cleanLabel !== prev.label) delete record.labelI18n;
+      if (normPromptI18n) record.promptI18n = normPromptI18n;
+      else if (promptI18n === null || cleanPrompt !== prev.prompt) delete record.promptI18n;
       commands[existingIdx] = record;
     } else {
       if (commands.length >= MAX_COMMANDS) {
@@ -194,7 +261,9 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
             ? cleanId
             : "qc_" + crypto.randomBytes(5).toString("hex"),
         label: cleanLabel,
+        ...(normLabelI18n ? { labelI18n: normLabelI18n } : {}),
         prompt: cleanPrompt,
+        ...(normPromptI18n ? { promptI18n: normPromptI18n } : {}),
         scope: normScope,
         cwd: normScope === "project" ? normCwd : "",
         harness: normHarness,

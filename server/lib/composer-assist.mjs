@@ -132,6 +132,10 @@ export function getSlashCatalog({
       label: "/diff",
       category: "workspace",
       description: "Open or summarize current workspace git diff",
+      descriptionI18n: {
+        en: "Open or summarize current workspace git diff",
+        zh: "打开或汇总当前工作区的 Git 变更差异",
+      },
       insertText: "/diff ",
       action: "open_diff",
     },
@@ -141,6 +145,10 @@ export function getSlashCatalog({
       label: "/memory",
       category: "memory",
       description: "Query Unified Cross-Harness Memory (SIM v2)",
+      descriptionI18n: {
+        en: "Query Unified Cross-Harness Memory (SIM v2)",
+        zh: "查询跨 Harness 统一记忆库（SIM v2）",
+      },
       insertText: "/memory ",
       action: "open_memory",
     },
@@ -150,6 +158,10 @@ export function getSlashCatalog({
       label: "/handoff",
       category: "cross-harness",
       description: "Hand off current session context to another harness",
+      descriptionI18n: {
+        en: "Hand off current session context to another harness",
+        zh: "将当前会话上下文交接给另一个 Harness",
+      },
       insertText: "/handoff ",
       action: "open_handoff",
     },
@@ -159,6 +171,10 @@ export function getSlashCatalog({
       label: "/model <name>",
       category: "directive",
       description: "Override model for this turn",
+      descriptionI18n: {
+        en: "Override model for this turn",
+        zh: "为本轮对话临时指定模型",
+      },
       insertText: "/model ",
     },
     {
@@ -167,6 +183,10 @@ export function getSlashCatalog({
       label: "/mode <safe-mode>",
       category: "directive",
       description: "Switch harness execution mode (safe defaults enforced)",
+      descriptionI18n: {
+        en: "Switch harness execution mode (safe defaults enforced)",
+        zh: "切换 Harness 执行模式（默认保持安全权限）",
+      },
       insertText: "/mode ",
     },
     {
@@ -175,6 +195,10 @@ export function getSlashCatalog({
       label: "/help",
       category: "general",
       description: "Show available commands and shortcuts",
+      descriptionI18n: {
+        en: "Show available commands and shortcuts",
+        zh: "查看可用斜杠命令与快捷键",
+      },
       insertText: "/help",
     },
   ];
@@ -186,6 +210,10 @@ export function getSlashCatalog({
       label: "/stop",
       category: "session",
       description: "Interrupt the active run",
+      descriptionI18n: {
+        en: "Interrupt the active run",
+        zh: "中断当前正在进行的回复",
+      },
       insertText: "/stop",
       action: "interrupt",
     });
@@ -194,13 +222,23 @@ export function getSlashCatalog({
   for (const qc of Array.isArray(quickCommands) ? quickCommands.slice(0, 20) : []) {
     if (!qc?.id || !qc?.label) continue;
     if (qc.harness && harness && harness !== "all" && qc.harness !== harness) continue;
+    const descriptionI18n =
+      qc.promptI18n && typeof qc.promptI18n === "object"
+        ? {
+            ...(qc.promptI18n.en ? { en: String(qc.promptI18n.en).slice(0, 90) } : {}),
+            ...(qc.promptI18n.zh ? { zh: String(qc.promptI18n.zh).slice(0, 90) } : {}),
+          }
+        : undefined;
     commands.push({
       id: "qc:" + qc.id,
       command: "/" + qc.id,
       label: qc.label,
+      ...(qc.labelI18n ? { labelI18n: qc.labelI18n } : {}),
       category: "quick-command",
       description: String(qc.prompt || "").slice(0, 90),
+      ...(descriptionI18n && Object.keys(descriptionI18n).length > 0 ? { descriptionI18n } : {}),
       insertText: qc.prompt || "",
+      ...(qc.promptI18n ? { insertTextI18n: qc.promptI18n } : {}),
     });
   }
 

@@ -2471,6 +2471,7 @@ button {
 }
 
 .auth-card {
+  position: relative;
   width: min(400px, 100%);
   background: var(--bg-elev);
   border: 1px solid var(--border-strong);
@@ -2482,8 +2483,21 @@ button {
   gap: 14px;
 }
 
+.auth-card-top {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+}
+
+.auth-lang-btn {
+  min-width: 44px;
+}
+
 .auth-brand {
   text-align: center;
+  padding: 6px 40px 0;
 }
 
 .auth-brand h1 {
