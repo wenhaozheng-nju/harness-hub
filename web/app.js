@@ -30,6 +30,7 @@ import {
   renderSessionRailList
 } from "./session-groups.js";
 import { createComposerAssistController } from "./composer-assist.js";
+import { bindComposerEnter } from "./composer-enter.js";
 import { createDiffDrawerController } from "./diff-drawer.js";
 import { createDiscoveryViewController } from "./discovery-view.js";
 import { createSkillsViewController } from "./skills-view.js";
@@ -2283,6 +2284,15 @@ function handleSsePayload(evt) {
   const type = evt.type || "";
 
   if (type === "hello") {
+    if (evt.replayReset) {
+      state.lastEventSeq = Number(evt.seq) || 0;
+      scheduleBootstrapRefresh(0);
+      if (state.activeSession && state.view === "workspace") {
+        const { harness, id } = state.activeSession;
+        void selectSession(harness, id, { syncHash: false }).catch(() => {});
+      }
+      if (state.view === "assistant") void assistantView.activate({ force: true }).catch(() => {});
+    }
     if (evt.clientId) {
       sseClientId = String(evt.clientId);
       if (state.activeSession) {
@@ -2773,13 +2783,7 @@ function bindEvents() {
   lpPromptHistory.attach($("lpPromptInput"), { isSuspended: () => lpAssist.isOpen() });
   chatPromptHistory.attach($("chatInput"), { isSuspended: () => chatAssist.isOpen() });
 
-  $("lpPromptInput")?.addEventListener("keydown", (e) => {
-    if (lpAssist.handleKeyDown(e)) return;
-    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      $("launchpadForm")?.requestSubmit();
-    }
-  });
+  bindComposerEnter($("lpPromptInput"), $("launchpadForm"), { handleKeyDown: lpAssist.handleKeyDown });
 
   $("launchpadForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2931,13 +2935,7 @@ function bindEvents() {
     }
   });
 
-  $("chatInput")?.addEventListener("keydown", (e) => {
-    if (chatAssist.handleKeyDown(e)) return;
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isTouchCompactViewport()) {
-      e.preventDefault();
-      $("chatComposerForm")?.requestSubmit();
-    }
-  });
+  bindComposerEnter($("chatInput"), $("chatComposerForm"), { handleKeyDown: chatAssist.handleKeyDown });
 
   $("chatComposerForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();

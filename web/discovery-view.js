@@ -449,6 +449,85 @@ export function createDiscoveryViewController({
     }
   }
 
+  function openMuseSyncModal() {
+    const lang = getLang();
+    const l = (en, zh) => lang === "zh" ? zh : en;
+    const messages = {
+      browseros_offline: l("BrowserOS is offline or its runtime file is unavailable.", "BrowserOS 离线或运行配置不可读。"),
+      login_required: l("Sign in to Muse in BrowserOS, then retry.", "请先在 BrowserOS 登录 Muse，再重试。"),
+      no_muse_tab: l("Open the target Muse conversation in BrowserOS.", "请在 BrowserOS 打开目标 Muse 会话。"),
+      ambiguous_tab: l("More than one Muse tab is open. Enter its tab ID or close the others.", "有多个 Muse 标签页，请输入标签页 ID 或关闭其他页面。"),
+      ambiguous_prompt: l("The prompt appears more than once. Use a unique message.", "该消息重复出现，请选择一条唯一消息。"),
+      not_found: l("No matching reply was found. Check the conversation and the exact message.", "未找到对应回复，请核对会话和完整原消息。"),
+      still_running: l("Muse is still generating a reply. Retry when it finishes.", "Muse 仍在生成回复，完成后可重试。"),
+      reply_changed: l("The reply changed during sync. Retry when it finishes.", "同步时回复发生变化，请在生成结束后重试。"),
+      busy: l("Another Muse sync is running.", "另有一个 Muse 同步正在运行。"),
+      invalid_input: l("Enter a valid message and optional numeric tab ID.", "请输入原消息，标签页 ID 仅可填数字。"),
+      reply_too_large: l("The reply exceeds the sync size limit.", "回复超过同步大小上限。"),
+    };
+    openModal({
+      title: l("Sync a Muse reply", "同步 Muse 回复"),
+      subtitle: l("Read a reply from an open Muse tab in BrowserOS.", "从 BrowserOS 中已打开的 Muse 标签页读取回复。"),
+      bodyHtml: '<form data-muse-sync-form>' +
+        '<label class="form-field">' + l("Exact user message", "完整原始消息") +
+        '<textarea name="prompt" rows="4" maxlength="24000" required></textarea></label>' +
+        '<label class="form-field">' + l("BrowserOS tab ID (optional)", "BrowserOS 标签页 ID（可选）") +
+        '<input name="pageId" inputmode="numeric" pattern="[0-9]{1,12}"></label>' +
+        '<div class="modal-actions"><button type="submit" class="btn btn-primary">' +
+        l("Sync reply", "同步回复") + '</button></div></form>' +
+        '<p data-muse-sync-status role="status"></p><div data-muse-sync-result></div>',
+      onMount(root) {
+        const form = root.querySelector("[data-muse-sync-form]");
+        const status = root.querySelector("[data-muse-sync-status]");
+        const result = root.querySelector("[data-muse-sync-result]");
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const button = form.querySelector("button");
+          if (button.disabled) return;
+          button.disabled = true;
+          result.replaceChildren();
+          status.textContent = l("Reading Muse reply…", "正在读取 Muse 回复…");
+          try {
+            const data = new FormData(form);
+            const pageId = data.get("pageId");
+            const response = await apiFetch("/api/discovery/apps/muse/sync", {
+              method: "POST",
+              body: JSON.stringify({ prompt: data.get("prompt"), ...(pageId ? { pageId } : {}) }),
+            });
+            if (response.status !== "synced") {
+              const ids = response.status === "ambiguous_tab" && Array.isArray(response.pageIds)
+                ? " " + response.pageIds.join(", ") : "";
+              status.textContent = (messages[response.status] || l("Could not read the Muse reply.", "暂时无法读取 Muse 回复。")) + ids;
+              return;
+            }
+            status.textContent = l("Muse reply synced", "Muse 回复已同步");
+            const preview = document.createElement("textarea");
+            preview.readOnly = true;
+            preview.rows = 9;
+            preview.className = "composer-textarea";
+            preview.setAttribute("aria-label", l("Muse reply", "Muse 回复"));
+            preview.value = response.replyText;
+            result.append(preview);
+            for (const url of response.artifactUrls || []) {
+              if (!/^https:\/\/muse\.ai\/library\/artifacts\/[a-z0-9-]+$/i.test(url)) continue;
+              const link = document.createElement("a");
+              link.className = "btn btn-secondary btn-sm";
+              link.href = url;
+              link.target = "_blank";
+              link.rel = "noopener noreferrer";
+              link.textContent = l("Open artifact", "打开产物");
+              result.append(link);
+            }
+          } catch (error) {
+            status.textContent = error?.message || l("Muse sync failed.", "Muse 同步失败。");
+          } finally {
+            button.disabled = false;
+          }
+        });
+      },
+    });
+  }
+
   function openManualNodeModal() {
     openModal({
       title: t("manualNode.title"),
@@ -754,6 +833,10 @@ export function createDiscoveryViewController({
               '<button type="button" class="btn btn-secondary btn-sm" data-copy-app-handoff="' + escapeHtml(app.name || app.id) + '">' +
                 escapeHtml(t("discovery.copyHandoff")) +
               "</button>" +
+              (app.id === "muse" && snap.museSyncEnabled
+                ? '<button type="button" class="btn btn-secondary btn-sm" data-muse-sync>' +
+                  (lang === "zh" ? "同步回复" : "Sync reply") + "</button>"
+                : "") +
               (app.custom
                 ? '<button type="button" class="btn btn-ghost btn-sm is-danger-text" data-remove-app="' + escapeHtml(app.id) + '" data-remove-app-name="' + escapeHtml(app.name || app.id) + '">' +
                     escapeHtml(t("discovery.removeApp")) +
@@ -825,6 +908,10 @@ export function createDiscoveryViewController({
     });
 
     containerEl.addEventListener("click", async (e) => {
+      if (e.target.closest("[data-muse-sync]")) {
+        openMuseSyncModal();
+        return;
+      }
       if (e.target.closest("[data-disc-rescan]")) {
         await rescan(true);
         return;

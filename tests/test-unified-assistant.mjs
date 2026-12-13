@@ -13,6 +13,7 @@ import {
   createUnifiedAssistantManager,
 } from "../server/lib/unified-assistant.mjs";
 import { parseHashRoute, formatHashRoute } from "../web/orca-ux.js";
+import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
 const results = [];
 async function test(name, fn) {
@@ -145,6 +146,15 @@ await test("rankExistingSessions prioritizes matching project, recency, and curr
   assert.equal(ranked[0].online, true);
 });
 
+await test("worker brief restores exact current-request URL without rewriting unrelated URLs", () => {
+  const link = "https://example.test/case?ticket=1&signature=synthetic%2Bvalue#summary";
+  const unrelated = "https://example.test/case?ticket=9";
+  assert.equal(preservePromptUrls("Open [link removed].", link), "Open " + link + ".");
+  assert.equal(preservePromptUrls("Open https://example.test/case?ticket=1…", link), "Open " + link);
+  assert.equal(preservePromptUrls("See " + unrelated, link), "See " + unrelated + "\nOriginal URLs from this request\n" + link);
+  assert.equal(preservePromptUrls("[link removed]", ""), "[link removed]");
+});
+
 await test("manager executes continue_session, acceptance verification, runtime-error cross-harness escalation, and plan-first override", async () => {
   const tmp = makeTempDir();
   const stateFile = path.join(tmp, "assistant-threads.json");
@@ -270,10 +280,15 @@ await test("manager executes continue_session, acceptance verification, runtime-
 
     mode = "runtime_error";
     mgr.updatePreferences({ autoEscalate: true });
-    const sub2 = mgr.submitUserMessage(sub1.thread.id, { prompt: "Fix complex race condition in web-app", lang: "en" });
+    const fixtureLink = "https://example.test/issue?case=31&signature=placeholder";
+    const sub2 = mgr.submitUserMessage(sub1.thread.id, {
+      prompt: "Fix complex race condition in web-app " + fixtureLink, lang: "en",
+    });
     await sub2.done;
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(launched.length, 3);
+    assert.ok(launched[1].body.prompt.includes(fixtureLink));
+    assert.ok(launched[2].body.prompt.includes(fixtureLink));
     assert.equal(sub2.turn.dispatches.length, 2);
     assert.equal(sub2.turn.dispatches[0].acceptance.verdict, "failed");
     assert.equal(sub2.turn.dispatches[1].harness, "claude");
@@ -290,11 +305,13 @@ await test("manager executes continue_session, acceptance verification, runtime-
       harness: "claude",
       model: "claude-opus-4",
       reasoningEffort: "max",
+      promptToWorker: "Add structured logging to web-app.",
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(launched.length, 4);
     assert.equal(launched[3].harness, "claude");
     assert.equal(launched[3].body.model, "claude-opus-4");
+    assert.ok(!launched[3].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

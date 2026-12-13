@@ -190,6 +190,11 @@ Harness Hub probes local tools, desktop/web apps, and LAN nodes in parallel so y
 
 See [docs/LAN-AND-APPS.md](docs/LAN-AND-APPS.md) for step-by-step LAN setup, Muse/Gemini/custom app connectors, mDNS fallback, and firewall notes.
 
+### Optional desktop integrations
+
+- Set `HARNESS_HUB_ANTIGRAVITY_QUOTA=1` on the desktop host and open **Skills & Models → Models**. The Hub reads quota from the local Antigravity daemon. A reported zero appears as `0%` and missing data appears as unavailable.
+- Set `HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE` to the local BrowserOS runtime JSON file, and open the target conversation in the signed-in BrowserOS browser. In **Discovery → Muse → Sync reply**, paste the original user message. The Hub reads the matching reply and artifact links into the dialog for review or copying. The dialog does not add the transcript to Hub history. This action requires a loopback Hub or an authenticated Hub login.
+
 ## Unified Cross-Harness Memory (SIM v2)
 
 Working across Codex, Claude Code, Official Copilot CLI, Gemini, and OpenClaw typically fragments lessons learned and causes skill folders to diverge. Harness Hub ships a pure-Node **Unified Cross-Harness Memory** engine with zero Python dependency and zero preloaded personal data.

@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import zlib from "node:zlib";
+import { createCodexAdapter } from "../server/adapters/codex.mjs";
+
+async function createFixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-codex-rollouts-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const codexHome = path.join(root, ".codex");
+  const archivedRoot = path.join(codexHome, "archived_sessions");
+  await fs.mkdir(archivedRoot, { recursive: true });
+  const db = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER)");
+  const addThread = (id, file, archived = 1) => db.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(id, file, archived);
+  const mockCodexBin = path.join(root, "mock-codex");
+  await fs.writeFile(mockCodexBin, [
+    "#!/bin/sh",
+    "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"race-thread\"}'",
+    "printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"Thread race-thread is archived\"}}'",
+    "exit 1"
+  ].join("\n"), { mode: 0o755 });
+  const stateDir = path.join(root, "hub");
+  const codex = createCodexAdapter({ config: { codexHome, codexBin: mockCodexBin, stateDir, workspaces: [root] } });
+  return { archivedRoot, addThread, codex, stateDir };
+}
+
+function transcript(text) {
+  return JSON.stringify({
+    type: "response_item",
+    payload: { id: "fixture-message", type: "message", role: "assistant", content: text }
+  }) + "\n";
+}
+
+test("archived SQLite paths can be read through the native ID and Hub alias", async (t) => {
+  const { archivedRoot, addThread, codex, stateDir } = await createFixture(t);
+  const archivedPath = path.join(archivedRoot, "rollout-archived.jsonl");
+  await fs.writeFile(archivedPath, transcript("archived reply"));
+  addThread("archived-native", archivedPath);
+  const nativeDetail = await codex.getSessionDetail("archived-native");
+  assert.equal(nativeDetail.session.id, "archived-native");
+  assert.equal(nativeDetail.canReply, false);
+  assert.equal(nativeDetail.messages[0]?.text, "archived reply");
+  const hubSessions = path.join(stateDir, "sessions", "codex");
+  await fs.mkdir(hubSessions, { recursive: true });
+  await fs.writeFile(path.join(hubSessions, "archived-alias.json"), JSON.stringify({
+    session: { id: "archived-alias", harness: "codex", status: "idle", updatedAtMs: 0 },
+    cliSessionId: "archived-native",
+    messages: []
+  }));
+  for (const id of ["archived-native", "archived-alias"]) {
+    const detail = await codex.getSessionDetail(id);
+    assert.equal(detail.session.id, "archived-alias");
+    assert.equal(detail.session.status, "archived");
+    assert.equal(detail.canReply, false);
+    assert.equal(detail.messages[0]?.text, "archived reply");
+    await assert.rejects(codex.startTurn({ sessionId: id, prompt: "Continue" }), { statusCode: 409 });
+  }
+  assert.deepEqual(await codex.listSessions(), []);
+});
+
+test("SQLite rollouts fall back between plain and compressed paths with bounded zstd reads", {
+  skip: typeof zlib.zstdCompressSync !== "function"
+}, async (t) => {
+  const { archivedRoot, addThread, codex } = await createFixture(t);
+  const oldPath = path.join(archivedRoot, "rollout-compressed.jsonl");
+  const compressedPath = oldPath + ".zst";
+  await fs.writeFile(compressedPath, zlib.zstdCompressSync(transcript("first reply")));
+  addThread("compressed-native", oldPath);
+  assert.equal((await codex.getSessionDetail("compressed-native")).messages[0]?.text, "first reply");
+  await fs.writeFile(compressedPath, zlib.zstdCompressSync(transcript("next reply")));
+  assert.equal((await codex.getSessionDetail("compressed-native")).messages[0]?.text, "next reply");
+
+  const forcedFallback = path.join(archivedRoot, "rollout-oversized.jsonl");
+  await fs.writeFile(forcedFallback, transcript("plain fallback"));
+  addThread("oversized-native", forcedFallback + ".zst");
+  await fs.writeFile(forcedFallback + ".zst", zlib.zstdCompressSync(Buffer.from(
+    " ".repeat(32 * 1024 * 1024) + "\n" + transcript("must not read")
+  )));
+  assert.equal((await codex.getSessionDetail("oversized-native")).messages[0]?.text, "plain fallback");
+});
+
+test("an archive race on CLI resume rejects before a turn is announced", async (t) => {
+  const { archivedRoot, addThread, codex } = await createFixture(t);
+  const rolloutPath = path.join(archivedRoot, "rollout-race.jsonl");
+  await fs.writeFile(rolloutPath, transcript("prior reply"));
+  addThread("race-thread", rolloutPath, 0);
+  const events = [];
+  await assert.rejects(codex.startTurn({
+    sessionId: "race-thread", prompt: "Continue", onEvent: (event) => events.push(event)
+  }), { statusCode: 409 });
+  assert.deepEqual(events, []);
+  assert.equal((await codex.getSessionDetail("race-thread")).messages.length, 1);
+});

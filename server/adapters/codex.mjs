@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import {
   assertPathUnderRoots,
@@ -17,9 +18,21 @@ const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
 const MAX_SCANNED_THREADS = 200;
+const MAX_ZST_COMPRESSED_BYTES = 16 * 1024 * 1024;
+const MAX_ZST_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+const MAX_ZST_CACHE_ENTRIES = 4;
+const decompressZstd = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
 
 function makeHttpError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
+}
+
+function archivedSessionError(id) {
+  return makeHttpError(`Codex session ${id} is archived. Unarchive it before continuing.`, 409);
+}
+
+function isArchivedCliError(message) {
+  return /\b(?:thread|session) (?:[\w.:@-]+ )?is archived\b/i.test(message);
 }
 
 function parsePositiveTokenInt(raw) {
@@ -47,36 +60,49 @@ const PUBLIC_CODEX_MODELS = Object.freeze([
   { id: "o3", label: "o3", provider: "openai" }
 ]);
 
-async function readBoundedText(filePath, maxBytes = MAX_JSONL_BYTES) {
-  if (String(filePath || "").endsWith(".zst")) {
-    if (typeof zlib.zstdDecompressSync !== "function") return "";
-    try {
-      const compressed = await fs.readFile(filePath);
-      const raw = zlib.zstdDecompressSync(compressed);
-      const slice = raw.length > maxBytes ? raw.subarray(raw.length - maxBytes) : raw;
-      let text = slice.toString("utf8");
-      if (raw.length > maxBytes) {
-        const firstNl = text.indexOf("\n");
-        if (firstNl >= 0) text = text.slice(firstNl + 1);
-      }
-      return text;
-    } catch {
-      return "";
-    }
-  }
+function rolloutTail(buffer, truncated) {
+  const text = buffer.toString("utf8");
+  if (!truncated) return text;
+  const firstNl = text.indexOf("\n");
+  return firstNl >= 0 ? text.slice(firstNl + 1) : "";
+}
+
+async function readBoundedText(filePath, compressedCache) {
   const handle = await fs.open(filePath, "r");
   try {
     const stat = await handle.stat();
-    const size = Math.min(stat.size, maxBytes);
+    if (!stat.isFile()) return "";
+    if (filePath.endsWith(".zst")) {
+      if (!decompressZstd || !stat.size || stat.size > MAX_ZST_COMPRESSED_BYTES) return "";
+      const key = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      const cached = compressedCache.get(filePath);
+      if (cached?.key === key) {
+        compressedCache.delete(filePath);
+        compressedCache.set(filePath, cached);
+        return cached.text;
+      }
+      const compressed = Buffer.alloc(stat.size);
+      let offset = 0;
+      while (offset < compressed.length) {
+        const { bytesRead } = await handle.read(compressed, offset, compressed.length - offset, offset);
+        if (!bytesRead) return "";
+        offset += bytesRead;
+      }
+      const raw = await decompressZstd(compressed, { maxOutputLength: MAX_ZST_DECOMPRESSED_BYTES });
+      const tail = Math.max(0, raw.length - MAX_JSONL_BYTES);
+      const text = rolloutTail(raw.subarray(tail), tail > 0);
+      compressedCache.delete(filePath);
+      if (compressedCache.size >= MAX_ZST_CACHE_ENTRIES) {
+        compressedCache.delete(compressedCache.keys().next().value);
+      }
+      compressedCache.set(filePath, { key, text });
+      return text;
+    }
+    const size = Math.min(stat.size, MAX_JSONL_BYTES);
     const offset = Math.max(0, stat.size - size);
     const buf = Buffer.alloc(size);
     const { bytesRead } = await handle.read(buf, 0, size, offset);
-    let text = buf.subarray(0, bytesRead).toString("utf8");
-    if (offset > 0) {
-      const firstNl = text.indexOf("\n");
-      if (firstNl >= 0) text = text.slice(firstNl + 1);
-    }
-    return text;
+    return rolloutTail(buf.subarray(0, bytesRead), offset > 0);
   } finally {
     await handle.close();
   }
@@ -296,6 +322,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const hubStoreDir = path.join(stateDir, "sessions", "codex");
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
+  const compressedCache = new Map();
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "workspace-write");
 
@@ -383,7 +410,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     await fs.rename(tmp, filePath);
   };
 
-  const readCodexStateThreads = async (lookupId) => {
+  const readCodexStateThreads = async (lookupIds) => {
     const dbMap = new Map();
     const dbPath = path.join(codexHome, "state_5.sqlite");
     let confinedDbPath;
@@ -420,7 +447,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         "updated_at",
         "updated_at_ms",
         "rollout_path",
-        "is_pinned"
+        "is_pinned",
+        "archived"
       ]) {
         if (colSet.has(col)) selectCols.push(col);
       }
@@ -435,9 +463,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
       const sql = `SELECT ${selectCols.join(", ")} FROM threads ${whereClause} ORDER BY ${orderExpr} LIMIT ?`;
       const rows = db.prepare(sql).all(MAX_SCANNED_THREADS);
-      if (lookupId && !rows.some((row) => row.id === lookupId)) {
-        const exactClause = whereClause ? `${whereClause} AND id = ?` : "WHERE id = ?";
-        const row = db.prepare(`SELECT ${selectCols.join(", ")} FROM threads ${exactClause}`).get(lookupId);
+      for (const lookupId of lookupIds) {
+        if (rows.some((row) => row.id === lookupId)) continue;
+        const row = db.prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ?`).get(lookupId);
         if (row) rows.push(row);
       }
       const now = Date.now();
@@ -461,9 +489,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           preview,
           cwd: String(row.cwd || "").trim() || process.cwd(),
           model: String(row.model || "").trim() || "gpt-5-codex",
-          status: "idle",
+          status: row.archived ? "archived" : "idle",
           createdAtMs,
           updatedAtMs,
+          ...(row.archived ? { archived: true } : {}),
           ...(row.is_pinned ? { pinned: true } : {}),
           ...(tokensUsed !== undefined ? { tokensUsed } : {})
         };
@@ -489,33 +518,43 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const readRolloutFromPath = async (rolloutPath, dbSession = null) => {
-    if (!rolloutPath || !rolloutPath.endsWith(".jsonl")) return null;
-    try {
-      const confinedRollout = assertPathUnderRoots(rolloutPath, [codexSessionsDir, codexHome]);
-      const stat = await fs.stat(confinedRollout);
-      const text = await readBoundedText(confinedRollout, MAX_JSONL_BYTES);
-      const parsed = parseCodexRollout(text, {
-        path: confinedRollout,
-        mtimeMs: stat.mtimeMs,
-        birthtimeMs: stat.birthtimeMs || stat.mtimeMs
-      });
-      if (dbSession?.tokensUsed !== undefined) {
-        parsed.session.tokensUsed = dbSession.tokensUsed;
+    if (!/\.jsonl(?:\.zst)?$/.test(rolloutPath)) return null;
+    const alternatePath = rolloutPath.endsWith(".zst") ? rolloutPath.slice(0, -4) : `${rolloutPath}.zst`;
+    for (const candidate of [rolloutPath, alternatePath]) {
+      try {
+        const confinedRollout = assertPathUnderRoots(candidate, [codexSessionsDir, codexHome]);
+        const stat = await fs.stat(confinedRollout);
+        if (!stat.isFile()) continue;
+        const text = await readBoundedText(confinedRollout, compressedCache);
+        if (!text) continue;
+        const parsed = parseCodexRollout(text, {
+          path: confinedRollout,
+          mtimeMs: stat.mtimeMs,
+          birthtimeMs: stat.birthtimeMs || stat.mtimeMs
+        });
+        // SQLite supplies the original identity and session metadata even if
+        // the bounded rollout tail no longer includes its opening metadata.
+        if (dbSession) {
+          parsed.session.id = dbSession.id;
+          if (dbSession.tokensUsed !== undefined) parsed.session.tokensUsed = dbSession.tokensUsed;
+          if (dbSession.pinned) parsed.session.pinned = true;
+          if (dbSession.archived) {
+            parsed.session.archived = true;
+            parsed.session.status = "archived";
+          }
+        }
+        return parsed;
+      } catch {
+        // Try the sibling file when a rollout is migrated between formats.
       }
-      if (dbSession?.pinned) {
-        parsed.session.pinned = true;
-      }
-      return parsed;
-    } catch {
-      return null;
     }
+    return null;
   };
 
   const scanLocalRollouts = async (lookupId) => {
     const map = new Map();
     const aliasToCanonical = new Map();
     const seenNativeIds = new Set();
-    const dbThreads = await readCodexStateThreads(lookupId);
 
     try {
       const files = await fs.readdir(hubStoreDir);
@@ -547,12 +586,16 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       // hub store may not exist yet
     }
 
+    const nativeLookupId = map.get(lookupId)?.data?.cliSessionId;
+    const lookupIds = [...new Set([lookupId, nativeLookupId].filter(Boolean))];
+    const dbThreads = await readCodexStateThreads(lookupIds);
     const files = await walkJsonlFiles(codexSessionsDir);
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
     for (const fileInfo of files.slice(0, MAX_SCANNED_FILES)) {
       try {
         const confined = assertPathUnderRoots(fileInfo.path, allowedRoots);
-        const text = await readBoundedText(confined, MAX_JSONL_BYTES);
+        const text = await readBoundedText(confined, compressedCache);
+        if (!text) continue;
         const parsed = parseCodexRollout(text, fileInfo);
         const nativeId = parsed.session.id;
         if (seenNativeIds.has(nativeId)) continue;
@@ -706,7 +749,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     if (sessionId) {
       const assertNotArchived = async (nativeId) => {
         if ((await readArchivedThreadIds([nativeId])).has(nativeId)) {
-          throw makeHttpError(`Codex session ${nativeId} is archived. Unarchive it before continuing.`, 409);
+          throw archivedSessionError(nativeId);
         }
       };
       await assertNotArchived(sid);
@@ -787,9 +830,15 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     if (effort) record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
-    emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
-    emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...userMsg } });
-    emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
+    let announcedStart = false;
+    const announceStart = () => {
+      if (announcedStart) return;
+      announcedStart = true;
+      emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
+      emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...userMsg } });
+      emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
+    };
+    if (!sessionId) announceStart();
 
     let args;
     if (record.cliSessionId) {
@@ -832,7 +881,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           evt = JSON.parse(line);
         } catch {
           assistantMsg.text += (assistantMsg.text ? "\n" : "") + line;
-          emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+          if (announcedStart) {
+            emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+          }
           return;
         }
         if (evt?.type === "turn.failed") {
@@ -845,8 +896,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           "";
         if (capturedId && record.cliSessionId !== capturedId) {
           record.cliSessionId = capturedId;
-          persistRecord().catch(() => {});
+          if (announcedStart) persistRecord().catch(() => {});
         }
+        if (evt?.type === "turn.started" || String(evt?.type || "").startsWith("item.")) announceStart();
         const deltaText =
           evt?.delta ||
           evt?.item?.text ||
@@ -854,7 +906,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           (evt?.type === "item.completed" && evt?.item?.type === "agent_message" ? evt.item.text : "");
         if (deltaText && typeof deltaText === "string") {
           const piece = evt?.type === "item.completed" && assistantMsg.text.includes(deltaText) ? "" : deltaText;
-          if (piece) {
+          if (piece && announcedStart) {
             assistantMsg.text += piece;
             emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: piece, text: assistantMsg.text });
           }
@@ -876,6 +928,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         spawnFailed = true;
         activeProcs.delete(activeKey);
         const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
+        if (!announcedStart) {
+          reject(new Error(safeErr));
+          return;
+        }
         assistantMsg.status = "error";
         record.session.status = "error";
         await persistRecord().catch(() => {});
@@ -890,6 +946,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         activeProcs.delete(activeKey);
 
         if (entry?.interrupted) {
+          announceStart();
           assistantMsg.status = "completed";
           record.session.status = "idle";
           record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
@@ -901,6 +958,16 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         }
 
         if (code !== 0 || turnFailure) {
+          if (sessionId && !announcedStart) {
+            const failure = turnFailure || stderrBuf.trim() || assistantMsg.text;
+            const archivedIds = await readArchivedThreadIds([record.cliSessionId]).catch(() => new Set());
+            if (archivedIds.size || isArchivedCliError(failure)) {
+              reject(archivedSessionError(record.cliSessionId));
+            } else {
+              reject(new Error(scrubSecrets(failure || `codex exited with code ${code}`)));
+            }
+            return;
+          }
           const safeErr = scrubSecrets(turnFailure || stderrBuf.trim() || `codex exited with code ${code}`);
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
@@ -911,6 +978,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
+        announceStart();
         assistantMsg.status = "completed";
         record.session.status = "idle";
         record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);

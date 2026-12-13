@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadConfig } from "./config.mjs";
+import { createMuseSync } from "./adapters/muse.mjs";
 import { createAuthManager } from "./lib/auth.mjs";
 import {
   getSlashCatalog,
@@ -39,6 +40,7 @@ import {
 import {
   applySecurityHeaders,
   assertPathUnderRoots,
+  isLoopbackAddress,
   safeHarnessId,
   safeSessionId,
 } from "./lib/security.mjs";
@@ -49,6 +51,37 @@ import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_EVENT_BUFFER = 500;
 const SSE_HEARTBEAT_MS = 20_000;
+const MAX_REPLAY_BYTES = 256 * 1024;
+const MAX_REPLAY_EVENT_BYTES = 32 * 1024;
+const MAX_EVENT_BUFFER_BYTES = 1024 * 1024;
+const MAX_SSE_CLIENT_BYTES = 2 * 1024 * 1024;
+const MAX_RUN_RECEIPTS = 200;
+const MAX_RUN_JOURNAL_BYTES = 256 * 1024;
+const RECOVERY_CHECK_MS = 30_000;
+const MAX_RECOVERY_ATTEMPTS = 3;
+const TERMINAL_TURN_STATES = new Map([
+  ["turn.completed", "completed"],
+  ["turn_completed", "completed"],
+  ["turn.error", "error"],
+  ["turn_error", "error"],
+  ["turn.interrupted", "interrupted"],
+  ["turn_interrupted", "interrupted"],
+]);
+
+function getReplayDedupeKey(payload) {
+  const { type, threadId, turnId, turn, attempt, harness, sessionId, session } = payload;
+  if (type === "assistant.turn.updated" && threadId && turn?.id) {
+    return JSON.stringify([type, threadId, turn.id]);
+  }
+  if (type === "assistant.dispatch.progress" && threadId && turnId && attempt != null) {
+    return JSON.stringify([type, threadId, turnId, attempt]);
+  }
+  if (type === "session.snapshot" && (harness || session?.harness) && (sessionId || session?.id)) {
+    return JSON.stringify([type, harness || session.harness, sessionId || session.id]);
+  }
+  if (type === "sessions.sync") return JSON.stringify([type, harness || ""]);
+  return "";
+}
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -323,6 +356,8 @@ async function loadDefaultServiceFactories() {
 export async function createHubServer(opts = {}) {
   const config = loadConfig(opts);
   const startedAtMs = Date.now();
+  const museSyncEnabled = config.mode === "hub" && Boolean(config.museBrowserosRuntimeFile);
+  const museSync = createMuseSync({ runtimeFile: config.museBrowserosRuntimeFile });
 
   const auth = createAuthManager({
     authFile: config.authFile,
@@ -379,11 +414,93 @@ export async function createHubServer(opts = {}) {
   }
 
   // SSE event bus with bounded replay ring buffer
-  let eventSeq = 0;
+  let eventSeq = Date.now() * 1024;
+  let replayFloor = eventSeq;
+  let eventBufferBytes = 0;
   const eventBuffer = [];
   const sseClients = new Map(); // clientId -> { res, nodeScope, focus, heartbeat }
   const activeRuns = new Map(); // runId -> { runId, harness, sessionId, turnId, status, startedAtMs }
   const openSockets = new Set();
+  const runJournalFile = path.join(config.dataDir, "turn-receipts.json");
+  const runReceipts = new Map();
+  const recoveryRuns = new Map();
+  let recoveryTimer;
+  let stopping;
+
+  try {
+    if (fs.statSync(runJournalFile).size <= MAX_RUN_JOURNAL_BYTES) {
+      const stored = JSON.parse(fs.readFileSync(runJournalFile, "utf8"));
+      for (const receipt of Array.isArray(stored) ? stored.slice(-MAX_RUN_RECEIPTS) : []) {
+        if (!receipt || !/^run_[a-f0-9]{12}$/.test(receipt.runId)) continue;
+        if (!["running", "completed", "interrupted", "error"].includes(receipt.status)) continue;
+        for (const field of ["harness", "sessionId", "turnId", "assistantMessageId"]) {
+          if (typeof receipt[field] !== "string" || receipt[field].length > 250) {
+            receipt[field] = "";
+          }
+        }
+        if (!receipt.harness || !receipt.sessionId) continue;
+        try {
+          const record = {
+            runId: receipt.runId,
+            harness: safeHarnessId(receipt.harness),
+            sessionId: safeSessionId(receipt.sessionId),
+            turnId: receipt.turnId,
+            assistantMessageId: receipt.assistantMessageId,
+            status: receipt.status,
+          };
+          runReceipts.set(record.runId, record);
+          recoveryRuns.set(record.runId, { ...record, attempts: 0 });
+        } catch {
+          // An invalid receipt need not prevent recovery of the remaining runs.
+        }
+      }
+    }
+  } catch {
+    // The journal is optional on first run or when no valid receipts are available.
+  }
+
+  function saveRunReceipts() {
+    const tempFile = runJournalFile + "." + crypto.randomBytes(6).toString("hex") + ".tmp";
+    try {
+      fs.writeFileSync(tempFile, JSON.stringify([...runReceipts.values()]), { mode: 0o600, flag: "wx" });
+      fs.renameSync(tempFile, runJournalFile);
+    } catch {
+      try { fs.rmSync(tempFile, { force: true }); } catch {}
+    }
+  }
+
+  function persistRunReceipt(run) {
+    if (!run.sessionId) return;
+    const receipt = {
+      runId: run.runId,
+      harness: run.harness,
+      sessionId: run.sessionId,
+      turnId: run.turnId || "",
+      assistantMessageId: run.assistantMessageId || "",
+      status: run.status,
+    };
+    const existing = runReceipts.get(receipt.runId);
+    if (existing && Object.keys(receipt).every((key) => receipt[key] === existing[key])) return;
+    runReceipts.delete(receipt.runId);
+    runReceipts.set(receipt.runId, receipt);
+    while (runReceipts.size > MAX_RUN_RECEIPTS) {
+      const oldestTerminal = [...runReceipts.values()].find((record) => record.status !== "running");
+      runReceipts.delete(oldestTerminal?.runId || runReceipts.keys().next().value);
+    }
+    saveRunReceipts();
+  }
+
+  async function withDeadline(work, timeoutMs) {
+    let timeout;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(work),
+        new Promise((resolve) => { timeout = setTimeout(resolve, timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 
   let discovery = opts.discovery || null;
   let adapters = opts.adapters || null;
@@ -415,22 +532,23 @@ export async function createHubServer(opts = {}) {
     if (payload.session && typeof payload.session === "object") {
       payload.session = sanitizeSessionPreview(payload.session);
     }
-    eventBuffer.push({ seq, payload });
-    if (eventBuffer.length > MAX_EVENT_BUFFER) {
-      eventBuffer.splice(0, eventBuffer.length - MAX_EVENT_BUFFER);
-    }
     const frame = "event: message\nid: " + seq + "\ndata: " + JSON.stringify(payload) + "\n\n";
-    for (const [cid, client] of sseClients.entries()) {
-      if (client.nodeScope && payload.harness && String(payload.harness).startsWith("remote:")) {
-        continue;
+    const bytes = Buffer.byteLength(frame);
+    const sourceHarness = String(payload.harness || payload.session?.harness || "");
+    if (bytes <= MAX_REPLAY_EVENT_BYTES) {
+      eventBuffer.push({ seq, sourceHarness, frame, bytes, key: getReplayDedupeKey(payload) });
+      eventBufferBytes += bytes;
+      while (eventBuffer.length > MAX_EVENT_BUFFER || eventBufferBytes > MAX_EVENT_BUFFER_BYTES) {
+        const discarded = eventBuffer.shift();
+        eventBufferBytes -= discarded.bytes;
+        replayFloor = Math.max(replayFloor, discarded.seq);
       }
-      try {
-        if (!client.res.writableEnded) {
-          client.res.write(frame);
-        }
-      } catch {
-        cleanupSseClient(cid);
-      }
+    } else {
+      replayFloor = seq;
+    }
+    for (const [cid, client] of sseClients) {
+      if (client.nodeScope && sourceHarness.startsWith("remote:")) continue;
+      writeSseFrame(cid, frame, bytes);
     }
     const evtType = String(payload.type || "");
     if (evtType && !evtType.startsWith("assistant.") && unifiedAssistant) {
@@ -440,13 +558,31 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  function cleanupSseClient(clientId) {
+  function writeSseFrame(clientId, frame, bytes = Buffer.byteLength(frame)) {
+    const client = sseClients.get(clientId);
+    if (!client || client.res.writableEnded || client.res.destroyed) {
+      cleanupSseClient(clientId);
+      return;
+    }
+    if (client.res.writableLength + bytes > MAX_SSE_CLIENT_BYTES) {
+      cleanupSseClient(clientId, { destroy: true });
+      return;
+    }
+    try {
+      client.res.write(frame);
+    } catch {
+      cleanupSseClient(clientId, { destroy: true });
+    }
+  }
+
+  function cleanupSseClient(clientId, { destroy = false } = {}) {
     const client = sseClients.get(clientId);
     if (!client) return;
     sseClients.delete(clientId);
     if (client.heartbeat) clearInterval(client.heartbeat);
     try {
-      if (!client.res.writableEnded) client.res.end();
+      if (destroy) client.res.destroy();
+      else if (!client.res.writableEnded) client.res.end();
     } catch {
       // Ignore close errors.
     }
@@ -465,62 +601,44 @@ export async function createHubServer(opts = {}) {
       "X-Accel-Buffering": "no",
     });
 
+    const replayFrames = [];
+    let replayReset = afterSeq > 0 && (afterSeq < replayFloor || afterSeq > eventSeq);
+    if (afterSeq > 0 && !replayReset) {
+      const seen = new Set();
+      let replayBytes = 0;
+      for (let i = eventBuffer.length - 1; i >= 0; i -= 1) {
+        const item = eventBuffer[i];
+        if (item.seq <= afterSeq) break;
+        if (nodeScope && item.sourceHarness.startsWith("remote:")) continue;
+        if (item.key && seen.has(item.key)) continue;
+        if (item.key) seen.add(item.key);
+        replayBytes += item.bytes;
+        if (replayBytes > MAX_REPLAY_BYTES) {
+          replayReset = true;
+          break;
+        }
+        replayFrames.push(item);
+      }
+    }
+
+    const helloSeq = replayFrames.length > 0 && !replayReset ? afterSeq : eventSeq;
     const helloPayload = {
       type: "hello",
-      seq: eventSeq,
+      seq: helloSeq,
       clientId,
       mode: config.mode,
       serverTimeMs: Date.now(),
+      ...(replayReset ? { replayReset: true } : {}),
     };
-    res.write("event: message\nid: " + eventSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
-
-    const getReplayDedupeKey = (p) => {
-      const t = String(p?.type || "");
-      if (t === "assistant.turn.updated" && p?.threadId && p?.turn?.id) {
-        return "ast:turn:" + p.threadId + ":" + p.turn.id;
-      }
-      if (t === "assistant.dispatch.progress" && p?.threadId && p?.turnId && p?.attempt != null) {
-        return "ast:prog:" + p.threadId + ":" + p.turnId + ":" + p.attempt;
-      }
-      if (t === "session.snapshot" && p?.harness && p?.sessionId) {
-        return "snap:" + p.harness + ":" + p.sessionId;
-      }
-      return "";
-    };
-    const replayCandidates = [];
-    const lastIdxByKey = new Map();
-    for (const item of eventBuffer) {
-      if (item.seq <= afterSeq) continue;
-      if (nodeScope && item.payload?.harness && String(item.payload.harness).startsWith("remote:")) {
-        continue;
-      }
-      const idx = replayCandidates.length;
-      replayCandidates.push(item);
-      const dk = getReplayDedupeKey(item.payload);
-      if (dk) lastIdxByKey.set(dk, idx);
-    }
-    for (let i = 0; i < replayCandidates.length; i += 1) {
-      const item = replayCandidates[i];
-      const dk = getReplayDedupeKey(item.payload);
-      if (dk && lastIdxByKey.get(dk) !== i) continue;
-      res.write("event: message\nid: " + item.seq + "\ndata: " + JSON.stringify(item.payload) + "\n\n");
-    }
-
-    const heartbeat = setInterval(() => {
-      if (res.writableEnded) {
-        cleanupSseClient(clientId);
-        return;
-      }
-      try {
-        res.write(": keepalive\n\n");
-      } catch {
-        cleanupSseClient(clientId);
-      }
-    }, SSE_HEARTBEAT_MS);
+    const heartbeat = setInterval(() => writeSseFrame(clientId, ": keepalive\n\n"), SSE_HEARTBEAT_MS);
     heartbeat.unref?.();
-
     sseClients.set(clientId, { res, nodeScope, focus: null, heartbeat });
-    req.on("close", () => cleanupSseClient(clientId));
+    res.once("close", () => cleanupSseClient(clientId));
+
+    writeSseFrame(clientId, "event: message\nid: " + helloSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
+    if (!replayReset) {
+      for (const item of replayFrames.reverse()) writeSseFrame(clientId, item.frame, item.bytes);
+    }
   }
 
   function decorateSessionList(list) {
@@ -534,6 +652,7 @@ export async function createHubServer(opts = {}) {
 
   async function runAdapterTurn(harness, body, { localOnly = false } = {}) {
     const cleanHarness = safeHarnessId(harness);
+    if (closed) throw makeHttpError("Hub is shutting down", 503);
     if (localOnly && cleanHarness.startsWith("remote:")) {
       throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
     }
@@ -566,6 +685,7 @@ export async function createHubServer(opts = {}) {
         adapters.getSessionDetail(safeHarnessId(refHarness), safeSessionId(refId), { limit: 30 }),
     });
     effectivePrompt = expanded.prompt;
+    if (closed) throw makeHttpError("Hub is shutting down", 503);
 
     const runId = "run_" + crypto.randomBytes(6).toString("hex");
     const runRecord = {
@@ -621,14 +741,19 @@ export async function createHubServer(opts = {}) {
       }
 
       const evtType = String(evt.type || "");
-      if (
-        evtType === "turn.completed" ||
-        evtType === "turn.interrupted" ||
-        evtType === "turn.error" ||
-        evtType === "turn_completed" ||
-        evtType === "turn_error"
-      ) {
+      const terminalStatus = TERMINAL_TURN_STATES.get(evtType);
+      if (terminalStatus) {
+        if (runRecord.terminalEmitted) return;
         runRecord.terminalEmitted = true;
+        runRecord.status = terminalStatus;
+        runRecord.completedAtMs = Date.now();
+        if (terminalStatus === "error") runRecord.error = evt.error || "Turn execution failed";
+      }
+      if (evt.message?.role === "assistant" && evt.message?.id) {
+        runRecord.assistantMessageId = String(evt.message.id);
+      }
+      if (evtType === "turn.started" || evt.message?.role === "assistant" || terminalStatus) {
+        persistRunReceipt(runRecord);
       }
 
       if (evtType === "interaction.request" || evtType === "interaction_request") {
@@ -682,6 +807,7 @@ export async function createHubServer(opts = {}) {
       })
     );
 
+    runRecord.turnPromise = turnPromise;
     turnPromise.then(
       (result) => {
         const finalSessionId = String(result?.sessionId || runRecord.sessionId || cleanSessionId || "");
@@ -690,8 +816,9 @@ export async function createHubServer(opts = {}) {
         runRecord.sessionId = finalSessionId;
         runRecord.turnId = finalTurnId;
         runRecord.reply = finalReply;
-        runRecord.status = "completed";
+        if (!runRecord.terminalEmitted) runRecord.status = "completed";
         runRecord.completedAtMs = Date.now();
+        persistRunReceipt(runRecord);
 
         resolveStarted({
           runId,
@@ -713,9 +840,10 @@ export async function createHubServer(opts = {}) {
         }
       },
       (err) => {
-        runRecord.status = "error";
-        runRecord.error = err?.message || "Turn execution failed";
+        if (!runRecord.terminalEmitted) runRecord.status = "error";
+        if (runRecord.status === "error") runRecord.error = err?.message || "Turn execution failed";
         runRecord.completedAtMs = Date.now();
+        persistRunReceipt(runRecord);
         rejectStarted(err);
         if (!runRecord.terminalEmitted) {
           runRecord.terminalEmitted = true;
@@ -742,23 +870,17 @@ export async function createHubServer(opts = {}) {
   async function interruptActiveRunById(runId) {
     const run = activeRuns.get(runId);
     if (!run) return { ok: false, error: "Active run not found" };
-    const res = await adapters.interruptTurn(run.harness, {
-      runId,
-      sessionId: run.sessionId,
-      turnId: run.turnId,
-    });
-    run.status = "interrupted";
-    broadcastEvent({
-      type: "turn.interrupted",
-      runId,
-      harness: run.harness,
-      sessionId: run.sessionId,
-    });
-    return res || { ok: true };
+    if (run.terminalEmitted || run.status !== "running") {
+      return { ok: false, error: "Run is no longer active" };
+    }
+    // Pass the run identity alone. An adapter's session fallback can select another
+    // concurrent turn when this run has just exited.
+    return adapters.interruptTurn(run.harness, { runId, turnId: run.turnId });
   }
 
   const unifiedAssistant = createUnifiedAssistantManager({
     stateFile: config.assistantFile,
+    recoverableRunIds: new Set(recoveryRuns.keys()),
     assistantConfig: config.assistant || {},
     getRuntimeContext: async () => {
       const telemetryHomes = getTelemetryHomes();
@@ -795,6 +917,77 @@ export async function createHubServer(opts = {}) {
       ? { discoverProviders: opts.discoverMasterProviders }
       : {}),
   });
+
+
+  async function reconcileRunReceipts() {
+    if (closed || !recoveryRuns.size) return;
+    // Distinguish prior receipts from runs launched by the current Hub process.
+    const batch = [...recoveryRuns.values()].slice(0, 12);
+    let receiptsChanged = false;
+    await Promise.allSettled(batch.map(async (receipt) => {
+      const { runId, harness, sessionId, turnId, assistantMessageId } = receipt;
+      try {
+        receipt.attempts += 1;
+        const detail = await withDeadline(
+          () => adapters.getSessionDetail(harness, sessionId, { limit: 32 }),
+          1500
+        ).catch(() => null);
+        if (closed) return;
+        const message = detail?.messages?.find(
+          (item) => item.role === "assistant" && item.id === assistantMessageId
+        );
+        let status = receipt.status;
+        let error = "";
+        if (status === "running") {
+          if (message?.status === "error") {
+            status = "error";
+            error = "The recovered worker response records an error.";
+          } else if (turnId && detail?.activeTurnId === turnId) {
+            // This is the same turn, not merely another turn on the same session.
+            return;
+          } else if (message?.status === "completed") {
+            status = "completed";
+          } else if (receipt.attempts < MAX_RECOVERY_ATTEMPTS) {
+            return;
+          } else {
+            status = "error";
+            error = "Hub restarted before the worker outcome could be verified. Check the worker session.";
+          }
+        }
+        const reply = status === "completed" && message?.status === "completed"
+          ? String(message.text || "")
+          : "";
+        if (status === "error" && !error) error = "The worker recorded an error before the Hub restarted.";
+        const result = { status, sessionId, reply, error, recovered: true };
+        unifiedAssistant.settleRecoveredRun(runId, result);
+        if (closed) return;
+        broadcastEvent({
+          type: "turn." + status,
+          runId,
+          harness,
+          sessionId,
+          turnId: turnId || null,
+          ...(reply ? { reply } : {}),
+          ...(error ? { error } : {}),
+          recovered: true,
+        });
+        recoveryRuns.delete(runId);
+        runReceipts.delete(runId);
+        receiptsChanged = true;
+      } finally {
+        // Rotate unresolved items so one live turn cannot block later receipts.
+        if (recoveryRuns.has(runId)) {
+          recoveryRuns.delete(runId);
+          recoveryRuns.set(runId, receipt);
+        }
+      }
+    }));
+    if (receiptsChanged) saveRunReceipts();
+    if (!closed && recoveryRuns.size) {
+      recoveryTimer = setTimeout(() => { void reconcileRunReceipts(); }, RECOVERY_CHECK_MS);
+      recoveryTimer.unref?.();
+    }
+  }
 
   function serveStaticAsset(req, res, pathname) {
     if (pathname.includes("\0") || pathname.includes("\\")) {
@@ -1035,14 +1228,7 @@ export async function createHubServer(opts = {}) {
         if (method === "POST" && nodeIntMatch) {
           const runId = safeSessionId(safeDecodeSegment(nodeIntMatch[1]));
           const run = activeRuns.get(runId);
-          if (run) {
-            await adapters.interruptTurn(run.harness, {
-              runId,
-              sessionId: run.sessionId,
-              turnId: run.turnId,
-            });
-            run.status = "interrupted";
-          }
+          if (run && !run.harness.startsWith("remote:")) await interruptActiveRunById(runId);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -1095,7 +1281,7 @@ export async function createHubServer(opts = {}) {
           },
           defaultLang: config.explicitLang || config.lang,
           explicitLang: config.explicitLang,
-          discovery: discSnap,
+          discovery: { ...discSnap, museSyncEnabled },
           adapters: adaptersList,
           models,
           sessions: decorateSessionList(rawSessions),
@@ -1200,7 +1386,22 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/discovery") {
         const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
         const snapshot = await discovery.discoverAll({ fresh });
-        sendJson(res, 200, snapshot);
+        sendJson(res, 200, { ...snapshot, museSyncEnabled });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/discovery/apps/muse/sync") {
+        if (!museSyncEnabled) throw makeHttpError("Muse synchronization is disabled", 404);
+        const localOrigin = URL.parse("http://" + (req.headers.host || ""))?.hostname;
+        if (isRelayCli || (!config.authRequired &&
+            (!isLoopbackAddress(config.host) || !isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackAddress(localOrigin)))) {
+          throw makeHttpError("Muse synchronization requires a local or authenticated Hub connection", 403);
+        }
+        if (!auth.verifySameOrigin(req).ok || !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+          throw makeHttpError("Muse synchronization requires a same-origin JSON request", 403);
+        }
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await museSync.syncSession({ prompt: body?.prompt, pageId: body?.pageId }));
         return;
       }
 
@@ -2088,38 +2289,33 @@ export async function createHubServer(opts = {}) {
     socket.on("close", () => openSockets.delete(socket));
   });
 
-  async function stop() {
-    if (closed) return;
+  function stop() {
+    if (stopping) return stopping;
     closed = true;
-    for (const cid of Array.from(sseClients.keys())) {
-      cleanupSseClient(cid);
-    }
-    if (typeof unsubscribeDiscovery === "function") {
-      try {
-        unsubscribeDiscovery();
-      } catch {
-        // Ignore unsubscribe error.
+    clearTimeout(recoveryTimer);
+    stopping = (async () => {
+      for (const cid of sseClients.keys()) cleanupSseClient(cid);
+      if (typeof unsubscribeDiscovery === "function") {
+        try { unsubscribeDiscovery(); } catch {}
+        unsubscribeDiscovery = null;
       }
-      unsubscribeDiscovery = null;
-    }
-    if (discovery?.stop) {
-      await discovery.stop().catch(() => {});
-    }
-    await new Promise((resolve) => {
-      try {
+      const serverClosed = new Promise((resolve) => {
         server.close(() => resolve());
         server.closeIdleConnections?.();
-        for (const sock of openSockets) {
-          try {
-            sock.destroy();
-          } catch {
-            // Ignore socket teardown error.
-          }
-        }
-      } catch {
-        resolve();
-      }
-    });
+      });
+      await withDeadline(() => Promise.allSettled([
+        Promise.resolve().then(() => discovery?.stop?.()),
+        ...[...activeRuns.values()]
+          .filter((run) => run.status === "running" && !run.terminalEmitted)
+          .map(async (run) => {
+            const result = await interruptActiveRunById(run.runId);
+            if (result?.ok) await run.turnPromise;
+          }),
+      ]), 1500);
+      for (const socket of openSockets) socket.destroy();
+      await withDeadline(() => serverClosed, 1000);
+    })();
+    return stopping;
   }
 
   // Bind HTTP socket first so ephemeral port 0 resolves before discovery/mDNS announce
@@ -2163,6 +2359,8 @@ export async function createHubServer(opts = {}) {
       broadcastEvent({ type: "discovery.updated", discovery: snapshot });
     });
   }
+
+  if (recoveryRuns.size) void reconcileRunReceipts();
 
   const lanUrls = config.getLanUrls(actualPort);
 

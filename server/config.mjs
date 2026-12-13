@@ -309,6 +309,13 @@ export function loadConfig(overrides = {}) {
     nodeIdentityFile: path.join(dataDir, "node-identity.json"),
     assistantFile: path.join(dataDir, "assistant-threads.json"),
     assistant: assistantCfg,
+    museBrowserosRuntimeFile: String(
+      overrides.museBrowserosRuntimeFile ?? env.HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE ??
+      fileCfg.museBrowserosRuntimeFile ?? ""
+    ).trim(),
+    antigravityQuota: parseBool(
+      overrides.antigravityQuota ?? env.HARNESS_HUB_ANTIGRAVITY_QUOTA ?? fileCfg.antigravityQuota
+    ),
     host,
     port,
     lan,

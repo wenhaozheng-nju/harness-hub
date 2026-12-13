@@ -1,4 +1,5 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
+import { bindComposerEnter } from "./composer-enter.js";
 import { escapeHtml, hydrateMermaidBlocks, renderMarkdown } from "./rich-render.js";
 
 function fmtElapsed(startMs, endMs) {
@@ -289,13 +290,7 @@ export function createAssistantViewController({
       ta.style.height = "auto";
       ta.style.height = Math.min(160, Math.max(28, ta.scrollHeight)) + "px";
     });
-    ta?.addEventListener("keydown", (e) => {
-      if (e.isComposing) return;
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        form?.requestSubmit?.();
-      }
-    });
+    bindComposerEnter(ta, form);
     form?.addEventListener("submit", async (e) => {
       e.preventDefault();
       await submitPrompt();

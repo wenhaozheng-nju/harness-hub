@@ -240,10 +240,11 @@ export function createSkillsViewController({
     for (const harnessId of orderedIds) {
       const rawList = Array.isArray(modelsMap[harnessId]) ? modelsMap[harnessId] : [];
       if (!rawList.length) continue;
+      const readOnly = harnessId === "antigravity";
       const adapter = adapterById.get(harnessId) || {
         id: harnessId,
-        name: harnessId,
-        available: false,
+        name: readOnly ? "Antigravity" : harnessId,
+        available: readOnly,
         running: false,
         remote: false,
         defaultMode: ""
@@ -270,6 +271,10 @@ export function createSkillsViewController({
           modelId,
           label,
           provider,
+          readOnly,
+          quotaPct: Number.isInteger(raw?.quotaPct) && raw.quotaPct >= 0 && raw.quotaPct <= 100
+            ? raw.quotaPct
+            : null,
           isDefault: Boolean(typeof raw === "object" && raw?.default)
         });
         count += 1;
@@ -344,15 +349,20 @@ export function createSkillsViewController({
           (item.defaultMode
             ? '<span class="chip chip-mono">' + escapeHtml(t("skills.modelPolicy", { mode: item.defaultMode })) + "</span>"
             : "") +
+          (item.readOnly
+            ? '<span class="chip">' + escapeHtml(item.quotaPct === null
+              ? t("skills.modelQuotaUnknown")
+              : t("skills.modelQuota", { percent: item.quotaPct })) + "</span>"
+            : "") +
         "</div>" +
-        '<div class="entity-actions">' +
+        (item.readOnly ? "" : '<div class="entity-actions">' +
           '<button type="button" class="btn btn-primary btn-sm" data-launch-model-harness="' + escapeHtml(item.harnessId) + '" data-launch-model-id="' + escapeHtml(item.modelId) + '"' + (item.available ? "" : " disabled") + ">" +
             escapeHtml(t("skills.startSession")) +
           "</button>" +
           (!item.available
             ? '<span class="status-badge is-muted">' + escapeHtml(t("status.offline")) + "</span>"
             : "") +
-        "</div>" +
+        "</div>") +
       "</article>"
     );
   }

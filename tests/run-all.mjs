@@ -12,8 +12,13 @@ const SUITES = [
   { name: "unified-memory", file: "test-unified-memory.mjs" },
   { name: "runtime-telemetry", file: "test-runtime-telemetry.mjs" },
   { name: "adapters-and-api", file: "test-adapters-and-api.mjs" },
+  { name: "codex-rollouts", file: "test-codex-rollouts.mjs" },
   { name: "antigravity-quota", file: "test-antigravity-quota.mjs" },
+  { name: "antigravity-desktop", file: "test-antigravity-desktop.mjs" },
+  { name: "muse", file: "test-muse.mjs" },
+  { name: "runtime-recovery", file: "test-runtime-recovery.mjs" },
   { name: "unified-assistant", file: "test-unified-assistant.mjs" },
+  { name: "composer-enter", file: "test-composer-enter.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
 ];
 

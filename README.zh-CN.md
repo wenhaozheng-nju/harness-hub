@@ -190,6 +190,11 @@ Harness Hub 并行扫描本机工具、桌面/网页应用以及局域网节点�
 
 详细部署步骤、Muse/Gemini/自定义应用连接器、多播受限网络回退及防火墙建议请查看 [docs/LAN-AND-APPS.zh-CN.md](docs/LAN-AND-APPS.zh-CN.md)。
 
+### 可选桌面集成
+
+- 在桌面主机设置 `HARNESS_HUB_ANTIGRAVITY_QUOTA=1`，打开 **技能与模型 → 模型**。Hub 从本地 Antigravity 守护进程读取配额，真实的零显示为 `0%`，缺失数据则显示配额未知。
+- 将 `HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE` 设为本机 BrowserOS 运行时 JSON 文件路径，在已登录的 BrowserOS 中打开目标会话。进入 **发现 → Muse → 同步回复**，粘贴完整原消息。Hub 读取对应回复与产物链接，供查看或复制。弹窗内容不会写入 Hub 会话历史。此操作需要通过回环地址访问 Hub，或登录已启用认证的 Hub。
+
 ## 跨 Harness 统一记忆（SIM v2）
 
 在 Codex、Claude Code、官方 Copilot CLI、Gemini 与 OpenClaw 之间切换工作时，经验容易分散在不同历史中，Skill 目录也容易各自漂移。Harness Hub 内置纯 Node **跨 Harness 统一记忆引擎（SIM v2）**，无需 Python 且开箱零个人数据：

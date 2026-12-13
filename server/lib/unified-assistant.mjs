@@ -2,10 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { toPlainPreview } from "./sanitize.mjs";
+import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 
 const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
 const MAX_AUTO_ESCALATIONS = 1;
+
+function workerPromptWithLinks(text, userPrompt, lang) {
+  return preservePromptUrls(text, userPrompt, L(lang, "Original URLs from this request", "本次请求中的原始链接"));
+}
+
+function promptTitle(text, limit) {
+  return toPlainPreview(redactHttpUrls(text), limit);
+}
 
 const DEFAULT_PREFERENCES = Object.freeze({
   masterModel: "auto",
@@ -957,8 +966,8 @@ export function validateAndNormalizeRoutingDecision({
       title: c.title,
       score: c.score,
     })),
-    promptToWorker,
-    titleForNewSession: safeTrim(d.titleForNewSession, 48),
+    promptToWorker: workerPromptWithLinks(promptToWorker, prompt, lang),
+    titleForNewSession: safeTrim(redactHttpUrls(d.titleForNewSession), 48),
     rationale:
       safeTrim(d.rationale, 500) ||
       L(
@@ -1074,7 +1083,7 @@ export function buildHeuristicRoutingDecision({
     projectCwd: ws.cwd,
     model: picked.model,
     reasoningEffort: picked.effort,
-    titleForNewSession: toPlainPreview(prompt, 32),
+    titleForNewSession: promptTitle(prompt, 32),
     promptToWorker: prompt,
     rationale: L(
       lang,
@@ -1199,6 +1208,7 @@ function buildRoutingMessages({
     "4. Context Reuse: If an online, capable candidate session already covers the same topic/workspace (especially one recently dispatched from this thread), choose action=\"continue_session\" with exact targetSessionId.",
     "5. Direct Reply: Only use action=\"direct_reply\" for trivial meta-questions or pure chat that requires no workspace or tool execution.",
     "6. Write all human-readable fields (rationale, quotaRationale, contextMatchReason, outcomeCriteria, assistantReply, titleForNewSession) in " + responseLang + ".",
+    "7. Preserve the user's HTTP(S) URLs verbatim in promptToWorker, including query strings and fragments. Keep URLs out of session titles.",
     "",
     "Output ONLY one valid JSON object with fields:",
     "{",
@@ -1500,6 +1510,7 @@ export async function defaultCallMasterLlm({
 
 export function createUnifiedAssistantManager({
   stateFile,
+  recoverableRunIds,
   assistantConfig = {},
   getRuntimeContext,
   listSessions,
@@ -1543,6 +1554,12 @@ export function createUnifiedAssistantManager({
             t.errorText = "Hub restarted while routing was in progress.";
             dirty = true;
           }
+          const last = t.dispatches?.at(-1);
+          if (recoverableRunIds && last && !last.acceptance &&
+            ["worker_running", "verifying"].includes(t.status) && !recoverableRunIds.has(last.runId)) {
+            applyRecoveredOutcome(t, last, { status: "error" });
+            dirty = true;
+          }
         }
       }
       if (dirty) saveStore();
@@ -1566,6 +1583,38 @@ export function createUnifiedAssistantManager({
   }
 
   loadStore();
+
+  function applyRecoveredOutcome(turn, dispatch, result) {
+    const lang = turn.lang || "en";
+    dispatch.status = result.status;
+    dispatch.finishedAtMs = nowMs();
+    dispatch.replyPreview = String(result.reply || "").slice(0, 1800);
+    dispatch.errorText = result.status === "error"
+      ? L(lang, "Hub restarted before the worker outcome could be verified. Inspect the worker session.",
+        "Hub 重启前未能确认任务结果，请查看执行会话。")
+      : "";
+    dispatch.progressText = dispatch.errorText || L(lang, "Worker state recovered. Review the result in the session.",
+      "已恢复执行状态，请在会话中核对结果。");
+    turn.status = "needs_escalation";
+    turn.updatedAtMs = nowMs();
+  }
+
+  function settleRecoveredRun(runId, result) {
+    for (const th of store.threads) {
+      for (const turn of th.turns || []) {
+        const last = turn.dispatches?.at(-1);
+        if (last?.runId !== runId || last.acceptance ||
+          !["worker_running", "verifying"].includes(turn.status)) continue;
+        if (last.sessionId !== result.sessionId) return;
+        applyRecoveredOutcome(turn, last, result);
+        th.updatedAtMs = turn.updatedAtMs;
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+        return;
+      }
+    }
+  }
 
   function emit(type, payload) {
     if (typeof broadcastEvent === "function") {
@@ -1778,7 +1827,7 @@ export function createUnifiedAssistantManager({
       (actionOverride || routing.action) === "continue_session" && Boolean(routing.targetSessionId);
 
     const body = {
-      prompt: routing.promptToWorker || turn.userPrompt,
+      prompt: workerPromptWithLinks(routing.promptToWorker || turn.userPrompt, turn.userPrompt, lang),
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
       ...(routing.reasoningEffort ? { reasoningEffort: routing.reasoningEffort } : {}),
@@ -1812,7 +1861,7 @@ export function createUnifiedAssistantManager({
         sessionTitle:
           routing.targetSessionTitle ||
           routing.titleForNewSession ||
-          toPlainPreview(turn.userPrompt, 28),
+          promptTitle(turn.userPrompt, 28),
         projectName: routing.projectName || "",
         cwd: routing.projectCwd || "",
         model: routing.model || "",
@@ -1849,7 +1898,7 @@ export function createUnifiedAssistantManager({
       sessionTitle:
         routing.targetSessionTitle ||
         routing.titleForNewSession ||
-        toPlainPreview(turn.userPrompt, 30),
+        promptTitle(turn.userPrompt, 30),
       projectName: routing.projectName || "",
       cwd: routing.projectCwd || "",
       model: routing.model || "",
@@ -2017,7 +2066,7 @@ export function createUnifiedAssistantManager({
         reasoningEffort: backup.reasoningEffort || "",
         reason: reason || backup.reason,
         handoffPrompt:
-          handoffPrompt ||
+          (handoffPrompt && workerPromptWithLinks(handoffPrompt, turn.userPrompt, lang)) ||
           L(
             lang,
             "The previous attempt on " +
@@ -2216,7 +2265,7 @@ export function createUnifiedAssistantManager({
           reasoningEffort: plan.reasoningEffort,
           promptToWorker: plan.handoffPrompt,
           titleForNewSession:
-            L(lang, "Escalated: ", "升级重试 · ") + toPlainPreview(turn.userPrompt, 24),
+            L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
         },
         {
           actionOverride: "create_session",
@@ -2394,7 +2443,7 @@ export function createUnifiedAssistantManager({
       turn.routing = normalized;
       turn.assistantReply = normalized.assistantReply;
       if (!th.titleLocked && th.turns.length === 1) {
-        th.title = normalized.titleForNewSession || toPlainPreview(turn.userPrompt, 32);
+        th.title = normalized.titleForNewSession || promptTitle(turn.userPrompt, 32);
       }
 
       if (normalized.action === "direct_reply") {
@@ -2438,7 +2487,7 @@ export function createUnifiedAssistantManager({
     }
     const lang = isZh(body.lang) ? "zh" : "en";
     let th = threadId ? getThread(threadId) : null;
-    if (!th) th = createThread({ title: toPlainPreview(prompt, 32) });
+    if (!th) th = createThread({ title: promptTitle(prompt, 32) });
 
     const masterModel = safeTrim(body.masterModel) || store.preferences.masterModel;
     const dispatchMode =
@@ -2469,7 +2518,7 @@ export function createUnifiedAssistantManager({
     };
     th.turns.push(turn);
     if (!th.titleLocked && th.turns.length === 1) {
-      th.title = toPlainPreview(prompt, 32);
+      th.title = promptTitle(prompt, 32);
     }
     th.updatedAtMs = now;
     saveStore();
@@ -2635,7 +2684,7 @@ export function createUnifiedAssistantManager({
         reasoningEffort: targetEffort,
         promptToWorker: handoffPrompt,
         titleForNewSession:
-          L(lang, "Escalated: ", "升级重试 · ") + toPlainPreview(turn.userPrompt, 24),
+          L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
       },
       {
         actionOverride: "create_session",
@@ -2716,6 +2765,7 @@ export function createUnifiedAssistantManager({
     escalateTurn,
     reverifyTurn,
     stopTurnDispatch,
+    settleRecoveredRun,
     handleWorkerBroadcastEvent,
   };
 }

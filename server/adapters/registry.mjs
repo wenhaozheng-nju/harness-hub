@@ -1,4 +1,5 @@
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
+import { createAntigravityDesktopCatalog } from "../lib/antigravity-desktop.mjs";
 import { createClaudeAdapter } from "./claude.mjs";
 import { createCodexAdapter } from "./codex.mjs";
 import { createCopilotAdapter } from "./copilot.mjs";
@@ -16,6 +17,9 @@ export { formatRemoteHarnessId, parseRemoteHarnessId };
 
 export function createAdapterRegistry({ config = {}, discovery, interactions } = {}) {
   const localAdapters = new Map();
+  const listAntigravityModels = config.antigravityQuota && !config.demo
+    ? createAntigravityDesktopCatalog()
+    : null;
 
   const demoAdapter = createDemoAdapter({ config, enabled: Boolean(config.demo) });
   const codexAdapter = createCodexAdapter({ config, discovery, interactions });
@@ -118,6 +122,9 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
 
   const listModels = async (harnessId) => {
     if (harnessId) {
+      if (harnessId === "antigravity" && listAntigravityModels) {
+        return { antigravity: await listAntigravityModels() };
+      }
       const adapter = getAdapter(harnessId);
       if (!adapter) return {};
       const models = await adapter.listModels().catch(() => []);
@@ -136,9 +143,11 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
       }
     }
 
-    const settled = await Promise.allSettled(
-      targets.map(async (adapter) => [adapter.id, await adapter.listModels()])
-    );
+    const queries = targets.map(async (adapter) => [adapter.id, await adapter.listModels()]);
+    if (listAntigravityModels) {
+      queries.push(listAntigravityModels().then((models) => ["antigravity", models]));
+    }
+    const settled = await Promise.allSettled(queries);
     const result = {};
     for (const item of settled) {
       if (item.status === "fulfilled") {
