@@ -12,6 +12,7 @@ const SUITES = [
   { name: "unified-memory", file: "test-unified-memory.mjs" },
   { name: "runtime-telemetry", file: "test-runtime-telemetry.mjs" },
   { name: "adapters-and-api", file: "test-adapters-and-api.mjs" },
+  { name: "antigravity-quota", file: "test-antigravity-quota.mjs" },
   { name: "unified-assistant", file: "test-unified-assistant.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
 ];

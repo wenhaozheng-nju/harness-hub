@@ -20,6 +20,7 @@
   },
   "exports": {
     ".": "./server/index.mjs",
+    "./antigravity-quota": "./server/lib/antigravity-quota.mjs",
     "./config": "./server/config.mjs",
     "./security": "./server/lib/security.mjs"
   },
