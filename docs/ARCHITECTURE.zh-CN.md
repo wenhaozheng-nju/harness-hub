@@ -31,7 +31,9 @@ harness-hub/
 │   │   ├── interactions.mjs     # 待确认审批与交互输入中转
 │   │   ├── cross-harness.mjs    # 跨 Harness 交接（Handoff）与问询回传（Relay）
 │   │   ├── workspace-git.mjs    # 路径受限的 Git 状态、Diff 与 Worktree 查询
-│   │   ├── composer-assist.mjs  # "/" 指令目录与 "@" 上下文引用补全
+│   │   ├── composer-assist.mjs  # "/" 安全指令解析、"$" 技能与 "@" 上下文引用补全
+│   │   ├── media-store.mjs      # 内容寻址图片缓存、受控文件读取与 SVG 沙盒 CSP
+│   │   ├── runtime-telemetry.mjs# 主机资源水位、只读 OpenClaw Cron 与本地 SQLite 用量汇总
 │   │   └── qr.mjs               # 纯 Node SVG 与 ASCII 二维码生成器
 │   ├── discovery/
 │   │   ├── index.mjs            # createDiscoveryService(config) 协调器
@@ -63,15 +65,21 @@ harness-hub/
 │   ├── index.html               # PWA 入口页（viewport-fit=cover，零 CDN）
 │   ├── manifest.json            # iPhone / iPad / Desktop PWA 清单
 │   ├── favicon.svg              # 矢量应用图标
+│   ├── vendor/
+│   │   ├── katex/               # 本地离线 KaTeX 库与 .woff2 字体（MIT，零 CDN）
+│   │   └── mermaid/             # 本地离线 Mermaid 库（MIT，securityLevel: strict）
 │   ├── i18n.js                  # 实时中英文国际化词表
 │   ├── styles.css               # 响应式布局、安全区与明暗主题变量
 │   ├── app.js                   # 主工作台控制器与 SSE 客户端
-│   ├── rich-render.js           # 防 XSS Markdown、表格与代码复制渲染
-│   ├── discovery-view.js        # 本机代理、局域网节点、二维码与应用启动台
-│   ├── memory-view.js           # 统一记忆与 Skill 治理控制台
-│   ├── diff-drawer.js           # 按需加载 Git Diff 抽屉
+│   ├── rich-render.js           # 防 XSS Markdown、KaTeX 公式、Mermaid 图表与图片卡片
+│   ├── discovery-view.js        # 主机资源、本地用量、OpenClaw Cron、局域网节点与应用启动台
+│   ├── skills-view.js           # 独立技能与模型页签（双 SHA-256 矩阵 + 零反代官方/本地模型目录）
+│   ├── memory-view.js           # 跨 Harness 统一记忆（SIM v2）控制台
+│   ├── orca-ux.js               # 活动通知铃铛、后续消息队列/Steer、Prompt Jump Rail、计划进度与 Hash 路由
+│   ├── cross-harness-sheet.js   # 双页签跨端交接/协同问答面板与增强血缘链条
+│   ├── diff-drawer.js           # 支持逐文件钻取与行级批注的按需 Git Diff 抽屉
 │   ├── session-groups.js        # 会话分组与置顶管理
-│   └── composer-assist.js       # "/" 与 "@" 输入补全弹层
+│   └── composer-assist.js       # 支持输入法防误触的 "/"、"@" 与 "$" 补全弹层
 └── deploy/                      # Dockerfile、Compose、Nginx SSE、systemd、launchd
 ```
 
@@ -154,6 +162,13 @@ sequenceDiagram
 - `startTurn(harness, { runId, sessionId?, cwd?, prompt, model?, mode?, onEvent })`
 - `interruptTurn(harness, { runId, sessionId?, turnId? })`、`deleteSession(harness, sessionId)`
 
+#### Hub 与原生会话双向同步
+
+Codex、Claude Code 与官方 GitHub Copilot CLI 适配器均与各自本机原生会话存储双向同步：
+
+- **Hub → 原生** — 发起新轮次时调用官方 CLI 持久化原生记录，捕获返回的原生 `cliSessionId`（`thread_id` / `session_id`）；后续续聊通过原生恢复参数（`codex exec resume`、`claude --resume`、`copilot --resume=`）直接写回原生会话，原生 CLI 与桌面端即时可见。
+- **原生 → Hub** — `listSessions()` 按 `cliSessionId` 将 Hub 记录与原生磁盘文件合并去重（杜绝侧边栏重复项），取最新 `updatedAtMs`、摘要与真实本地 `tokensUsed`；非流式运行态下 `getSessionDetail()` 自动回读原生侧新增轮次。
+
 ### `server/memory/index.mjs`
 
 `createMemoryService({ memoryDir?, workspaces?, skillRoots? })` 提供完整记忆能力：
@@ -181,11 +196,11 @@ sequenceDiagram
 
 | 分组 | 路由列表 |
 | --- | --- |
-| **启动与自动发现** | `GET /api/bootstrap`、`GET /api/discovery?fresh=0\|1`、`POST /api/discovery/nodes/manual`、`DELETE /api/discovery/nodes/:nodeId`、`GET /api/discovery/qr`、`POST /api/discovery/apps`、`DELETE /api/discovery/apps/:id` |
-| **会话与流式输出** | `GET /api/sessions?harness=all&search=&limit=80`、`GET /api/sessions/:harness/:id`、`POST /api/sessions/:harness/send`、`PATCH /api/sessions/:harness/:id`、`DELETE /api/sessions/:harness/:id`、`POST /api/runs/:runId/interrupt`、`GET /api/events?afterSeq=0`、`POST /api/events/focus` |
-| **交互与组织管理** | `GET /api/interactions`、`POST /api/interactions/:requestId/respond`、`GET/POST /api/groups`、`PATCH/DELETE /api/groups/:id`、`GET/POST /api/quick-commands`、`DELETE /api/quick-commands/:id` |
-| **工作区与跨代理协作** | `GET /api/workspace/diff?cwd=...`、`GET /api/assist/catalog?harness=...`、`GET /api/assist/mentions?q=&cwd=`、`GET /api/cross-harness/links`、`POST /api/cross-harness/handoff/preview`、`POST /api/cross-harness/handoff`、`POST /api/cross-harness/relay` |
-| **统一记忆与 Skill 治理** | `GET /api/kb`、`GET /api/kb/doc/:name`、`GET /api/kb/query`、`POST /api/kb/attempts`、`POST /api/kb/attempts/:id/verify`、`POST /api/kb/aliases`、`POST /api/kb/refresh`、`POST /api/kb/scan`、`GET /api/skills`、`GET /api/skills/:folder`、`POST /api/skills/:folder/link` |
+| **启动、发现与运行遥测** | `GET /api/bootstrap`、`GET /api/overview`、`GET /api/health-metrics`、`GET /api/discovery?fresh=0\|1`、`POST /api/discovery/nodes/manual`、`DELETE /api/discovery/nodes/:nodeId`、`GET /api/discovery/qr`、`POST /api/discovery/apps`、`DELETE /api/discovery/apps/:id` |
+| **会话、流式输出与媒体** | `GET /api/sessions?harness=all&search=&limit=80`、`GET /api/sessions/:harness/:id`、`POST /api/sessions/:harness/send`、`PATCH /api/sessions/:harness/:id`、`DELETE /api/sessions/:harness/:id`、`POST /api/runs/:runId/interrupt`、`GET /api/events?afterSeq=0`、`POST /api/events/focus`、`GET/HEAD /api/media/blob/:filename`、`GET/HEAD /api/media/file?path=...` |
+| **交互与组织管理** | `GET /api/interactions`、`POST /api/interactions/:requestId/respond`、`POST /api/sessions/:harness/:id/interactions/:requestId/respond`、`GET/POST /api/groups`、`PATCH/DELETE /api/groups/:id`、`GET/POST /api/quick-commands`、`DELETE /api/quick-commands/:id` |
+| **工作区与跨代理协作** | `GET /api/workspace/diff?cwd=...&file=...`、`GET /api/assist/catalog?harness=...`、`GET /api/assist/mentions?q=&cwd=`、`GET /api/cross-harness/links`、`GET /api/cross-harness/snippet`、`GET /api/cross-harness/sessions`、`POST /api/cross-harness/handoff/preview`、`POST /api/cross-harness/handoff`、`POST /api/cross-harness/relay`、`GET /api/cross-harness/relay(s)/:id?wait=1` |
+| **统一记忆与 Skill 治理** | `GET /api/kb`、`GET /api/kb/current`、`GET /api/kb/doc/:name`、`GET /api/kb/query`（`stateFilter`、`includeNative`、`offset`、`limit`、`skill`、`catalog`）、`POST /api/kb/attempts`、`POST /api/kb/attempts/:id/verify`、`POST /api/kb/aliases`、`POST /api/kb/refresh`、`POST /api/kb/scan`（`dryRun`）、`GET /api/skills`、`GET /api/skills/:folder`、`POST /api/skills/:folder/link` |
 
 ### 局域网节点接口（`--mode node`）
 
@@ -198,6 +213,9 @@ sequenceDiagram
 
 ## 响应式与 PWA 前端架构
 
+- **四大主视图与 Hash 路由** — 顶栏主导航覆盖 **工作台**（`workspace`）、**发现与应用**（`discovery`）、**技能与模型**（`skills`）与 **统一记忆**（`memory`），并与 URL Hash 路由（`#view=...`、`#session=<harness>/<id>`）双向同步，刷新与浏览器前进后退状态不丢失。
+- **离线富文本渲染与 Media Lightbox** — `web/vendor/katex/` 与 `web/vendor/mermaid/` 全部纯本地分发、零外部 CDN；`web/rich-render.js` 渲染 KaTeX 公式、严格沙盒 Mermaid 图表（支持明暗主题自动重绘）与图片卡片，并接入全屏缩放/上下切换/SVG 下载灯箱。
+- **深度工作台体验（`web/orca-ux.js` 与 `web/cross-harness-sheet.js`）** — 提供 4 状态注意力收件箱与活动通知铃铛、会话级后续消息队列与 Mid-Turn Steer、50 条输入历史、纵向 Prompt Jump Rail、计划与实时进度条、双页签 Handoff/Relay 协作面板以及 4 类标准化待确认交互栏。
 - **安全区与视口适配** — `web/index.html` 声明 `viewport-fit=cover`，顶栏、侧滑抽屉、输入框与底部弹窗全面应用 `env(safe-area-inset-top/bottom/left/right)`，完整避让刘海屏与横屏指示条。
 - **软键盘视口追踪** — 监听 `window.visualViewport` 的尺寸与滚动变化，覆盖竖屏手机、横屏手机以及粗指针 iPad（`<=1024px`），确保输入框始终紧贴软键盘上方。
 - **触控人体工学** — 触控设备按钮保持 `>=44px` 点击热区；移动端输入域使用 `16px` 字号防止 iOS Safari 聚焦时自动放大页面。

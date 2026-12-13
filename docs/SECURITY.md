@@ -18,7 +18,8 @@ Harness Hub is built for local and trusted-LAN AI engineering workflows with saf
 - Binding any non-loopback address automatically enables `authRequired: true`.
 - Passwords are stored as salted `scrypt` hashes in `<dataDir>/auth.json` with `0o600` permissions. Plaintext `HARNESS_HUB_PASSWORD` is used only to bootstrap the hashed credential file.
 - Successful `POST /api/auth/login` issues a random session token stored in an `HttpOnly`, `SameSite=Lax` cookie. `POST /api/auth/logout` revokes the token server-side and clears the cookie.
-- State-mutating `/api/*` requests verify same-origin `Origin` / `Referer` headers to prevent cross-site request forgery.
+- State-mutating `/api/*` requests verify `Sec-Fetch-Site`, `Origin`, and `Referer` fallback headers against the target host to prevent cross-site request forgery.
+- In Hub mode (`--mode hub`, the default), all `/api/node/*` routes are disabled and return `404`, ensuring LAN callers cannot bypass Hub cookie authentication or CSRF checks.
 - When running behind a TLS reverse proxy, set `HARNESS_HUB_TRUST_PROXY=1` and `HARNESS_HUB_COOKIE_SECURE=1` (or leave `auto` with `X-Forwarded-Proto: https`).
 
 ### Trusted-LAN Node Mode (`--mode node`)
@@ -32,7 +33,7 @@ Harness Hub is built for local and trusted-LAN AI engineering workflows with saf
 | Guard | Protection |
 | --- | --- |
 | `safeSessionId(id)` | Rejects path traversal (`..`, slashes, null bytes) and malformed session identifiers across all adapters and routes. |
-| `assertPathUnderRoots(targetPath, roots)` | Resolves symbolic links via `realpath` before authorizing workspace Git diffs, `@` file mentions, or skill symlinks. |
+| `assertPathUnderRoots(targetPath, roots)` | Resolves symbolic links via `realpath` before authorizing workspace Git diffs, `@` file mentions, `/api/media/file` reads, or skill symlinks. |
 | `assertLoopbackUrl(urlStr)` | Restricts local daemon and loopback service probes strictly to loopback hosts, preventing SSRF. |
 | `sanitizeChildEnv(extra)` | Constructs a clean environment before spawning local harness CLIs so unrelated secrets do not leak to child processes. |
 | `scrubSecrets(text)` | Redacts bearer tokens, API keys, private key headers, and credential strings before persisting Unified Memory events or returning sanitized logs. |
@@ -40,9 +41,10 @@ Harness Hub is built for local and trusted-LAN AI engineering workflows with saf
 
 ## 3. Safe Adapter & Workspace Defaults
 
-- **Sandboxed Execution by Default** — Every coding harness adapter starts in a restricted sandbox mode (such as `workspace-write`, `on-request`, or explicit approval defaults). Any interactive tool approval or user question is routed to the **Pending Interactions** dock (`/api/interactions`) rather than silently auto-approved in the background.
-- **Scoped Skill Symlinking** — Multi-root skill governance (`POST /api/skills/:folder/link`) refuses to overwrite diverged skill copies, verifies `linkable: true` and realpath root containment, and requires an explicit `confirm: true` parameter.
-- **Frontend Content Security** — The web UI renders Markdown safely without executing embedded scripts, ships zero external CDN dependencies, and serves restrictive HTTP security headers.
+- **Sandboxed Execution & Explicit Inspection by Default** — Every coding harness adapter starts in a restricted sandbox mode (such as `workspace-write`, `default`, or `sandbox`). Any interactive tool approval or user question is routed to the full **Pending Interactions** inspection dock (`/api/interactions`). Clicking a pending item in the Activity/Notifications popover jumps to the session and opens the full inspection dock with command/cwd/diff details — zero blind one-click approval.
+- **Strict Workspace & Media Confinement** — When `HARNESS_HUB_WORKSPACES` (or `workspaces` in config) is explicitly configured, `allowedRoots` is restricted strictly to those resolved workspace directories (with no implicit `$HOME` or `/tmp` widening) across Git diffs, `@` mentions, session `cwd`, and `GET /api/media/file`. Media routes require authentication, enforce `X-Content-Type-Options: nosniff`, and attach a strict SVG sandbox CSP (`default-src 'none'; style-src 'unsafe-inline'; sandbox`) to SVG responses.
+- **Scoped Skill Symlinking** — Multi-root skill governance (`POST /api/skills/:folder/link`) refuses to overwrite diverged skill copies, hides auto-link actions on diverged skills in the UI, verifies `linkable: true` and realpath root containment, and requires an explicit `confirm: true` parameter.
+- **Frontend Content Security** — The web UI renders Markdown, local vendored KaTeX math (`trust: false`), and local vendored Mermaid diagrams (`securityLevel: "strict"`) without executing embedded scripts, ships zero external CDN dependencies, and serves restrictive HTTP security headers.
 
 ## 4. Explicit Non-Goals
 

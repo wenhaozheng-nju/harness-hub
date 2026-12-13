@@ -31,7 +31,9 @@ harness-hub/
 │   │   ├── interactions.mjs     # Pending approval & user-input broker
 │   │   ├── cross-harness.mjs    # Handoff & Ask-and-Return relay engine
 │   │   ├── workspace-git.mjs    # Root-confined git status, diff & worktrees
-│   │   ├── composer-assist.mjs  # "/" slash catalog & "@" mentions provider
+│   │   ├── composer-assist.mjs  # "/" safe directives, "$" skills & "@" mentions provider
+│   │   ├── media-store.mjs      # Content-addressed blob cache, allowedRoots file reader & SVG sandbox CSP
+│   │   ├── runtime-telemetry.mjs# Host CPU/RAM/disk/uptime, read-only OpenClaw cron & SQLite usage rollups
 │   │   └── qr.mjs               # Pure-Node SVG & ASCII QR generator
 │   ├── discovery/
 │   │   ├── index.mjs            # createDiscoveryService(config) coordinator
@@ -63,15 +65,21 @@ harness-hub/
 │   ├── index.html               # PWA shell (viewport-fit=cover, zero CDN)
 │   ├── manifest.json            # Web App Manifest for iPhone/iPad/Desktop PWA
 │   ├── favicon.svg              # Vector app icon
+│   ├── vendor/
+│   │   ├── katex/               # Local offline KaTeX bundle & .woff2 fonts (MIT, zero CDN)
+│   │   └── mermaid/             # Local offline Mermaid bundle (MIT, securityLevel: strict)
 │   ├── i18n.js                  # Live EN / ZH localization strings
 │   ├── styles.css               # Responsive layout, safe-area & theme tokens
 │   ├── app.js                   # Main workbench controller & SSE client
-│   ├── rich-render.js           # XSS-safe Markdown, tables & code copy
-│   ├── discovery-view.js        # Local harnesses, LAN nodes, QR & app launcher
-│   ├── memory-view.js           # Unified Memory & Skill Matrix console
-│   ├── diff-drawer.js           # On-demand Git Diff Drawer
+│   ├── rich-render.js           # XSS-safe Markdown, KaTeX math, Mermaid diagrams & image figures
+│   ├── discovery-view.js        # Host resources, local recorded usage, OpenClaw cron, LAN nodes & apps
+│   ├── skills-view.js           # Dedicated Skills & Models tab (SHA-256 matrix + official/local model catalog)
+│   ├── memory-view.js           # Unified Cross-Harness Memory (SIM v2) console
+│   ├── orca-ux.js               # Attention inbox, follow-up queue/steer, prompt jump rail, plan strip & hash routing
+│   ├── cross-harness-sheet.js   # Dual-tab Handoff & Ask-and-Return Relay sheet + enhanced lineage strip
+│   ├── diff-drawer.js           # On-demand Git Diff Drawer with per-file drilldown & inline review annotations
 │   ├── session-groups.js        # Session grouping & pinning
-│   └── composer-assist.js       # "/" & "@" composer autocomplete
+│   └── composer-assist.js       # "/", "@" & "$" composer autocomplete with IME guards
 └── deploy/                      # Dockerfile, Compose, Nginx SSE, systemd, launchd
 ```
 
@@ -154,6 +162,13 @@ sequenceDiagram
 - `startTurn(harness, { runId, sessionId?, cwd?, prompt, model?, mode?, onEvent })`
 - `interruptTurn(harness, { runId, sessionId?, turnId? })`, `deleteSession(harness, sessionId)`
 
+#### Bidirectional Native ↔ Hub Session Sync
+
+Adapters for Codex, Claude Code, and Official GitHub Copilot CLI synchronize bidirectionally with their native on-disk session stores:
+
+- **Hub → Native** — Starting a turn runs the official CLI so native transcripts persist on disk, capturing the emitted native `cliSessionId` (`thread_id` / `session_id`). Follow-up turns invoke native resume flags (`codex exec resume`, `claude --resume`, `copilot --resume=`), writing turns straight back into native CLI and desktop sessions.
+- **Native → Hub** — `listSessions()` deduplicates Hub records and native files by `cliSessionId` (eliminating duplicate sidebar entries), merges the freshest `updatedAtMs`, preview, and real local `tokensUsed`, and `getSessionDetail()` reads back newer native turns whenever the session is not actively streaming inside the Hub.
+
 ### `server/memory/index.mjs`
 
 `createMemoryService({ memoryDir?, workspaces?, skillRoots? })` exposes:
@@ -181,11 +196,11 @@ Default listener is `127.0.0.1:18788`.
 
 | Group | Routes |
 | --- | --- |
-| **Bootstrap & Discovery** | `GET /api/bootstrap`, `GET /api/discovery?fresh=0\|1`, `POST /api/discovery/nodes/manual`, `DELETE /api/discovery/nodes/:nodeId`, `GET /api/discovery/qr`, `POST /api/discovery/apps`, `DELETE /api/discovery/apps/:id` |
-| **Sessions & Streaming** | `GET /api/sessions?harness=all&search=&limit=80`, `GET /api/sessions/:harness/:id`, `POST /api/sessions/:harness/send`, `PATCH /api/sessions/:harness/:id`, `DELETE /api/sessions/:harness/:id`, `POST /api/runs/:runId/interrupt`, `GET /api/events?afterSeq=0`, `POST /api/events/focus` |
-| **Interactions & Organization** | `GET /api/interactions`, `POST /api/interactions/:requestId/respond`, `GET/POST /api/groups`, `PATCH/DELETE /api/groups/:id`, `GET/POST /api/quick-commands`, `DELETE /api/quick-commands/:id` |
-| **Workspace & Cross-Harness** | `GET /api/workspace/diff?cwd=...`, `GET /api/assist/catalog?harness=...`, `GET /api/assist/mentions?q=&cwd=`, `GET /api/cross-harness/links`, `POST /api/cross-harness/handoff/preview`, `POST /api/cross-harness/handoff`, `POST /api/cross-harness/relay` |
-| **Unified Memory & Skills** | `GET /api/kb`, `GET /api/kb/doc/:name`, `GET /api/kb/query`, `POST /api/kb/attempts`, `POST /api/kb/attempts/:id/verify`, `POST /api/kb/aliases`, `POST /api/kb/refresh`, `POST /api/kb/scan`, `GET /api/skills`, `GET /api/skills/:folder`, `POST /api/skills/:folder/link` |
+| **Bootstrap, Discovery & Telemetry** | `GET /api/bootstrap`, `GET /api/overview`, `GET /api/health-metrics`, `GET /api/discovery?fresh=0\|1`, `POST /api/discovery/nodes/manual`, `DELETE /api/discovery/nodes/:nodeId`, `GET /api/discovery/qr`, `POST /api/discovery/apps`, `DELETE /api/discovery/apps/:id` |
+| **Sessions, Streaming & Media** | `GET /api/sessions?harness=all&search=&limit=80`, `GET /api/sessions/:harness/:id`, `POST /api/sessions/:harness/send`, `PATCH /api/sessions/:harness/:id`, `DELETE /api/sessions/:harness/:id`, `POST /api/runs/:runId/interrupt`, `GET /api/events?afterSeq=0`, `POST /api/events/focus`, `GET/HEAD /api/media/blob/:filename`, `GET/HEAD /api/media/file?path=...` |
+| **Interactions & Organization** | `GET /api/interactions`, `POST /api/interactions/:requestId/respond`, `POST /api/sessions/:harness/:id/interactions/:requestId/respond`, `GET/POST /api/groups`, `PATCH/DELETE /api/groups/:id`, `GET/POST /api/quick-commands`, `DELETE /api/quick-commands/:id` |
+| **Workspace & Cross-Harness** | `GET /api/workspace/diff?cwd=...&file=...`, `GET /api/assist/catalog?harness=...`, `GET /api/assist/mentions?q=&cwd=`, `GET /api/cross-harness/links`, `GET /api/cross-harness/snippet`, `GET /api/cross-harness/sessions`, `POST /api/cross-harness/handoff/preview`, `POST /api/cross-harness/handoff`, `POST /api/cross-harness/relay`, `GET /api/cross-harness/relay(s)/:id?wait=1` |
+| **Unified Memory & Skills** | `GET /api/kb`, `GET /api/kb/current`, `GET /api/kb/doc/:name`, `GET /api/kb/query` (`stateFilter`, `includeNative`, `offset`, `limit`, `skill`, `catalog`), `POST /api/kb/attempts`, `POST /api/kb/attempts/:id/verify`, `POST /api/kb/aliases`, `POST /api/kb/refresh`, `POST /api/kb/scan` (`dryRun`), `GET /api/skills`, `GET /api/skills/:folder`, `POST /api/skills/:folder/link` |
 
 ### Node-Mode Routes (`--mode node`)
 
@@ -198,6 +213,9 @@ Accessible directly on a trusted LAN, or gated by `Authorization: Bearer <token>
 
 ## Responsive & PWA Frontend Architecture
 
+- **4 Top-Level Tabs & Hash Deep-Linking** — Primary navigation spans **Workspace** (`workspace`), **Discovery & Apps** (`discovery`), **Skills & Models** (`skills`), and **Unified Memory** (`memory`), synchronized with URL hash routes (`#view=...` and `#session=<harness>/<id>`) across reloads and browser history.
+- **Offline Rich Rendering & Media Lightbox** — `web/vendor/katex/` and `web/vendor/mermaid/` are served strictly from local static assets with zero external CDN requests. `web/rich-render.js` renders KaTeX math, strict-sandboxed Mermaid diagrams (re-hydrating on dark/light toggle), and image figures that open in a fullscreen gallery lightbox with zoom and SVG download.
+- **Workspace Ergonomics (`web/orca-ux.js` & `web/cross-harness-sheet.js`)** — Provides the 4-state attention inbox and Activity Bell popover, persistent per-session Follow-Up Queue with Mid-Turn Steer, 50-item prompt history, vertical Prompt Jump Rail, Plan & Live Progress strips, Dual-Tab Handoff/Relay sheet, and 4-kind Pending Interaction Dock.
 - **Safe-Area & Viewport Handling** — `web/index.html` sets `viewport-fit=cover`. Topbar, slide-over drawer, composer, and bottom sheets apply `env(safe-area-inset-top/bottom/left/right)` for notched iPhones and landscape home indicators.
 - **Soft-Keyboard Adaptation** — Tracks `window.visualViewport` resize and scroll events across portrait phones, landscape phones, and coarse-pointer iPads (`<=1024px`) so the composer stays docked cleanly above the on-screen keyboard.
 - **Touch Ergonomics** — Touch-device controls maintain `>=44px` hit areas. Mobile text inputs use `16px` font size to avoid iOS Safari automatic zoom.

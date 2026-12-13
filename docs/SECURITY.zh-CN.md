@@ -18,7 +18,8 @@ Harness Hub 面向本机与受信任局域网的 AI 工程协作场景，以最�
 - 一旦绑定非回环地址，系统自动强制启用 `authRequired: true`。
 - 登录密码以加盐 `scrypt` 哈希存储于 `<dataDir>/auth.json`（文件权限 `0o600`）；明文 `HARNESS_HUB_PASSWORD` 仅用于首次引导生成哈希凭据文件。
 - `POST /api/auth/login` 成功后签发随机令牌并写入 `HttpOnly`、`SameSite=Lax` Cookie；`POST /api/auth/logout` 在服务端立即吊销会话并清除 Cookie。
-- 所有状态变更类 `/api/*` 请求均校验同源 `Origin` / `Referer` 请求头，防范跨站请求伪造（CSRF）。
+- 所有状态变更类 `/api/*` 请求均校验 `Sec-Fetch-Site`、`Origin` 以及 `Referer` 回退请求头与目标 Host 一致性，防范跨站请求伪造（CSRF）。
+- 在主控模式（`--mode hub`，默认）下，所有 `/api/node/*` 路由均关闭并返回 `404`，确保局域网请求无法绕过 Hub Cookie 登录与同源校验。
 - 部署于 TLS 反向代理之后时，请开启 `HARNESS_HUB_TRUST_PROXY=1` 与 `HARNESS_HUB_COOKIE_SECURE=1`（或保持 `auto` 并透传 `X-Forwarded-Proto: https`）。
 
 ### 受信任局域网节点模式（`--mode node`）
@@ -32,7 +33,7 @@ Harness Hub 面向本机与受信任局域网的 AI 工程协作场景，以最�
 | 防护函数 | 安全作用 |
 | --- | --- |
 | `safeSessionId(id)` | 在全部适配器与路由中拒绝路径穿越（`..`、斜杠、空字节）与非法会话 ID。 |
-| `assertPathUnderRoots(targetPath, roots)` | 在执行工作区 Git Diff、`@` 文件补全或 Skill 软链前解析 `realpath`，确保目标严格位于允许根目录内。 |
+| `assertPathUnderRoots(targetPath, roots)` | 在执行工作区 Git Diff、`@` 文件补全、`/api/media/file` 读取或 Skill 软链前解析 `realpath`，确保目标严格位于允许根目录内。 |
 | `assertLoopbackUrl(urlStr)` | 将本地守护进程探测严格限制在本机回环地址，防范 SSRF。 |
 | `sanitizeChildEnv(extra)` | 启动本地代理 CLI 子进程前构造干净的环境变量集合，避免无关机密泄露。 |
 | `scrubSecrets(text)` | 在持久化统一记忆或输出脱敏日志前自动替换 Bearer 令牌、API Key、私钥头与常见凭据模式。 |
@@ -40,9 +41,10 @@ Harness Hub 面向本机与受信任局域网的 AI 工程协作场景，以最�
 
 ## 3. 安全适配器与工作区默认态
 
-- **默认受限沙盒执行** — 每个编程代理适配器默认以受限沙盒模式启动（如 `workspace-write`、`on-request` 或显式审批默认态）。所有高风险工具调用与人工确认统一汇总至 **待确认交互栏**（`/api/interactions`），不在后台静默放行。
-- **受控 Skill 软链治理** — `POST /api/skills/:folder/link` 检测到内容分叉时拒绝覆盖，强制校验 `linkable: true` 与真实路径根目录边界，并要求显式传入 `confirm: true`。
-- **前端内容安全** — Web UI 渲染 Markdown 时防 XSS 注入，不加载任何外部 CDN 脚本，并下发严格的安全响应头。
+- **默认受限沙盒与显式核查审批** — 每个编程代理适配器默认以受限沙盒模式启动（如 `workspace-write`、`default` 或 `sandbox`）。所有高风险工具调用与人工确认统一汇总至完整 **待确认交互栏**（`/api/interactions`）；从活动通知铃铛点击待审批项时始终跳转会话并展开完整审批详情（命令、工作目录与差异），绝不提供盲点一键放行。
+- **严格工作区与媒体路径隔离** — 显式配置 `HARNESS_HUB_WORKSPACES`（或配置文件中的 `workspaces`）后，`allowedRoots` 将严格收敛在已配置的真实工作区目录内（不隐式放宽至 `$HOME` 或 `/tmp`），统一覆盖 Git Diff、`@` 引用、会话 `cwd` 与 `GET /api/media/file`。媒体路由要求认证、附带 `X-Content-Type-Options: nosniff`，并对 SVG 响应强制附加严格沙盒 CSP（`default-src 'none'; style-src 'unsafe-inline'; sandbox`）。
+- **受控 Skill 软链治理** — `POST /api/skills/:folder/link` 检测到内容分叉时拒绝覆盖并在前端隐藏自动软链控件，强制校验 `linkable: true` 与真实路径根目录边界，并要求显式传入 `confirm: true`。
+- **前端内容安全** — Web UI 渲染 Markdown、本地离线 KaTeX 公式（`trust: false`）与本地离线 Mermaid 图表（`securityLevel: "strict"`）时防 XSS 注入，不加载任何外部 CDN 脚本，并下发严格的安全响应头。
 
 ## 4. 明确非目标（Non-Goals）
 

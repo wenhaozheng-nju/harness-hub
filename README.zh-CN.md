@@ -18,15 +18,44 @@
 
 Harness Hub 将本机已登录运行的 AI 编程代理、局域网内的其他主机、桌面与网页 AI 应用以及跨代理统一工程记忆汇聚到一个轻快、自托管的 Web 工作台中。项目采用纯 Node.js ESM 实现，零第三方运行时依赖，启动即自动发现可用代理与局域网节点，通过 Server-Sent Events（SSE）实时流式呈现对话，并深度适配 iPhone、iPad 与桌面端浏览器。
 
+## 产品演示与界面一览
+
+<div align="center">
+  <a href="docs/assets/harness-hub-demo.mp4">
+    <img src="docs/assets/harness-hub-preview.gif" alt="Harness Hub 1080p 产品发布演示预览" width="900">
+  </a>
+  <p>
+    <strong>查看完整 1080p 产品演示视频：</strong> <a href="docs/assets/harness-hub-demo.mp4">docs/assets/harness-hub-demo.mp4</a> · <a href="docs/assets/harness-hub-poster.jpg">封面帧</a>
+  </p>
+</div>
+
+> **隐私说明：** 公开仓库中的全部演示视频与截图均在隔离沙盒中使用 100% 合成脱敏数据渲染（`studio-hub`、`dev-workstation`、`ml-worker-01`、`10.0.0.x`），不含任何个人真实会话、主机名或私有局域网 IP。自部署运行时，界面仅读取你本机与受信任局域网节点的真实会话和本地统计记录。
+
+| 工作台（实时 SSE、KaTeX 公式、Mermaid 图表与血缘链条） | 自动发现、主机资源水位与真实本地用量 |
+| :---: | :---: |
+| ![工作台对话](docs/assets/01-workspace-chat.png) | ![自动发现与本地用量](docs/assets/02-discovery-usage.png) |
+| **零仪式 mDNS 局域网节点与桌面/网页 AI 应用** | **独立技能与模型治理页签（零反代）** |
+| ![局域网节点与应用启动台](docs/assets/03-lan-nodes-apps.png) | ![技能与模型目录](docs/assets/04-skills-models.png) |
+| **跨 Harness 统一记忆（SIM v2，浅色主题）** | **iPad 分栏中文界面（实时 EN / 中文切换）** |
+| ![统一记忆 SIM v2](docs/assets/05-unified-memory.png) | ![iPad 中文界面](docs/assets/06-ipad-zh.png) |
+
+<div align="center">
+  <p><strong>iPhone 移动端 PWA 与局域网扫码接入</strong></p>
+  <img src="docs/assets/07-iphone-mobile.png" alt="iPhone 移动端界面" width="340">
+</div>
+
 ## 核心亮点
 
+- **四大独立顶栏视图** — 清晰划分为 **工作台**（多代理会话、启动台、实时流式对话与跨端协作）、**发现与应用**（本机引擎与 TCP 探活延迟、主机 CPU/内存/磁盘/运行时间水位条、真实本地活跃度与已记录 Token 用量、只读 OpenClaw Cron 看板、局域网节点及桌面/网页 AI 应用）、**技能与模型**（跨代理双 SHA-256 Skill 治理矩阵 + 零反代官方/本地模型目录一键发起会话）以及 **统一记忆**（SIM v2 知识库控制台）。
 - **30 秒开箱即用** — 默认安全监听 `127.0.0.1:18788`；内置双语 `--demo` 沙盒无需预装任何 CLI 即可体验全部界面；`--lan` 自动启用加盐 `scrypt` 登录并打印局域网二维码；局域网内其他 Windows、macOS、Linux 主机运行 `--mode node` 即可免仪式自动接入。
-- **零仪式本机、局域网与应用自动发现** — 自动探测本机已安装的代理（Codex、Claude Code、官方 GitHub Copilot CLI、Gemini CLI/API、OpenClaw、Ollama）及运行中的本地/局域网端点（如 Ollama `:11434`、OpenClaw 网关、Codex app-server、Antigravity 守护进程），内置桌面与网页 AI 应用发现（Muse、Gemini、Claude Desktop、ChatGPT、Cursor、Ollama 及自定义连接器），并通过纯 Node UDP 多播 mDNS（`_harness-hub._tcp.local`）直连局域网节点。对更严格的网络环境可选配置 `HARNESS_HUB_NODE_TOKEN`。
-- **跨 Harness 统一记忆（SIM v2）** — 纯 Node 分层记忆引擎（`CURRENT.md`、`INDEX.md`、`SIM.md`、`ROBUST.md`、`TRANSFER.md`、`STALE.md`、`SKILLS.md`），采用追加式事件日志、中英文（Latin + CJK 二元分词）加权检索、跨代理/跨模型迁移复核、多根目录 Skill 双 SHA-256 差异对比与显式确认软链治理、本地只读原生记忆探测及增量复盘扫描。首次初始化完全干净，零个人数据。
-- **跨代理协作与工作区工具** — 支持 SSE 实时流式输出与可折叠思考/工具步骤、跨 Harness 交接（Handoff）与问询回传（Relay）、待确认交互审批栏、按需加载的 Git Diff 抽屉、`/` 与 `@` 输入补全、会话分组置顶以及 `Cmd/Ctrl+K` 命令面板。
+- **零仪式本机、局域网与应用自动发现** — 自动探测本机已安装的代理（Codex、Claude Code、官方 GitHub Copilot CLI、Gemini CLI/API、OpenClaw、Ollama）及运行中的本地/局域网端点与 TCP 延迟（Ollama `:11434`、OpenClaw 网关、Codex app-server、Antigravity 守护进程），内置桌面与网页 AI 应用发现（Muse、Gemini、Claude Desktop、ChatGPT、Cursor、Ollama 及自定义连接器），并通过纯 Node UDP 多播 mDNS（`_harness-hub._tcp.local`）直连局域网节点。对更严格的网络环境可选配置 `HARNESS_HUB_NODE_TOKEN`。
+- **Hub 与原生会话双向同步** — 在 Harness Hub 发起或续聊会话时，直接通过各官方 CLI 原生恢复参数写回（`codex exec resume`、`claude --resume`、`copilot --resume=`）；你在原生 CLI 或桌面端继续产生的最新轮次也会自动合并去重同步回 Harness Hub，避免侧边栏重复会话或读回过期历史。
+- **真实本地用量、主机遥测与只读 OpenClaw Cron（零反代）** — 仅从官方本地记录（Codex `state_5.sqlite`、Claude JSONL `usage`、Copilot 与 OpenClaw 只读 SQLite）汇总真实会话数、近 7 天活跃度与已记录 Token（零估算、零反代），配套跨平台主机资源水位条与不触发网关重载的只读 OpenClaw Cron 任务看板。
+- **跨 Harness 统一记忆（SIM v2）与技能治理** — 纯 Node 分层记忆引擎（`CURRENT.md`、`INDEX.md`、`SIM.md`、`ROBUST.md`、`TRANSFER.md`、`STALE.md`、`SKILLS.md`），提供追加式事件日志、中英文二元分词检索、三态解决筛选（`resolved` / `observing` / `action_needed`）、CRSI 跨代理迁移复核、分组只读原生记忆探测、支持 `dryRun` 的增量复盘扫描，以及独立 **技能与模型** 页签（双 SHA-256 哈希、完整 `SKILL.md` 预览、LCS 统一 Diff、分叉保护与显式确认软链）。
+- **富文本渲染与深度工作台体验** — 内置纯本地离线 KaTeX 数学公式与严格沙盒 Mermaid 图表（零 CDN）、受 `allowedRoots` 约束的 Media Lightbox 图片/SVG 灯箱、活动与未读通知铃铛（待审批项一律跳转完整审批栏检查，绝不盲点一键放行）、运行中后续消息队列与 Mid-Turn Steer、Prompt Jump Rail、计划与实时进度条、双页签跨代理交接/协同问答（Handoff & Relay）面板、4 类标准化交互审批栏（`approval` / `user_input` / `form_elicitation` / `exit_plan_mode`）、支持逐文件钻取与行级批注的 Git Diff 抽屉、`/` / `@` / `$` 补全、URL Hash 直达路由（`#view=...`、`#session=...`）及 `Cmd/Ctrl+K`（`Cmd/Ctrl+J`）命令面板。
 - **iPhone、iPad 与桌面端 PWA 体验** — 完整支持 `viewport-fit=cover` 与四向 `env(safe-area-inset-*)` 安全区、横竖屏手机与 iPad（`<=1024px`）`visualViewport` 软键盘避让、`>=44px` 触控目标、`16px` 移动端输入框防 iOS Safari 自动放大、`85vw` 侧滑会话抽屉、手机底部弹出面板、iPad 与桌面端分栏布局、明暗主题以及中英文实时切换。
 - **全栈 EN / 中文 双语切换** — 主顶栏与局域网登录页均内置实时 `EN / 中文` 切换按钮（按浏览器持久化保存，默认遵循服务端 `--lang en|zh` 或 `HARNESS_HUB_LANG=en|zh`）；`harness-hub`、`harness-memory` 与 `hub-ask` 全线支持双语 CLI 输出（自动解析 `--lang`、`HARNESS_HUB_LANG` 与系统 `LANG`）；后端接口同步返回双语本机代理发现说明、桌面/网页应用描述、斜杠命令说明与预置快捷指令。
-- **默认安全与清晰边界** — 默认仅绑定本机回环地址，`--lan` 强制加盐 `scrypt` 登录与 CSRF/Origin 校验，严格执行真实路径工作区隔离、子进程环境变量净化、敏感信息自动脱敏与默认安全沙盒，绝不包含非官方反代。
+- **默认安全与清晰边界** — 默认仅绑定本机回环地址，`--lan` 强制加盐 `scrypt` 登录与 `Sec-Fetch-Site` / `Origin` / `Referer` 同源 CSRF 校验，`/api/node/*` 严格仅在 `--mode node` 开启，显式 `HARNESS_HUB_WORKSPACES` 严格收敛路径边界，`/api/media/file` 路径隔离并附带 SVG 沙盒 CSP，子进程环境变量净化、敏感信息自动脱敏与默认安全沙盒，绝不包含非官方反代。
 
 ## 运行环境与依赖说明
 
@@ -118,7 +147,8 @@ flowchart TB
   subgraph Hub["Harness Hub 服务端（Node.js >=22.16 ESM，零外部依赖）"]
     HTTP["HTTP 与 SSE 网关<br/>server/index.mjs (:18788)<br/>认证 + CSRF + 安全守卫"]
     Disc["自动发现服务<br/>server/discovery/*<br/>本机 CLI + 应用 + UDP mDNS"]
-    Adapters["适配器注册中心<br/>server/adapters/*<br/>默认安全沙盒"]
+    Telemetry["运行态遥测与媒体存储<br/>runtime-telemetry.mjs + media-store.mjs<br/>主机资源、Cron 与隔离媒体"]
+    Adapters["适配器注册中心<br/>server/adapters/*<br/>双向同步 + 默认安全沙盒"]
     Memory["统一记忆引擎（SIM v2）<br/>server/memory/*<br/>分层文档 + Skill 治理 + 复盘"]
     Collab["工作区与协作模块<br/>Git Diff + 跨代理交接 + 交互审批"]
   end
@@ -135,6 +165,7 @@ flowchart TB
 
   Phone & Tablet & Desktop -->|"HTTP + SSE (/api/events)"| HTTP
   HTTP --> Disc
+  HTTP --> Telemetry
   HTTP --> Adapters
   HTTP --> Memory
   HTTP --> Collab
@@ -177,7 +208,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 
 - **iPhone 与手机端** — 启用 `viewport-fit=cover` 并为顶栏、抽屉、弹窗与输入框配置四向 `env(safe-area-inset-*)`；横竖屏均通过 `visualViewport` 动态适配软键盘高度；输入框采用 `16px` 字号防止 iOS Safari 自动放大；核心触控控件不小于 `44px`；会话栏采用 `85vw` 侧滑抽屉，选择器与交接窗采用底部弹窗。
 - **iPad 与平板端** — 分栏工作区布局，在 `<=1024px` 粗指针设备上同时保持触控目标尺寸与软键盘视口适配。
-- **桌面端** — 多栏工作台配备 `Cmd/Ctrl+K` 命令面板、按需加载的 Git Diff 抽屉、`/` 与 `@` 输入补全、可折叠思考与工具执行块、防 XSS 的 Markdown/表格/代码复制渲染、明暗主题，以及主顶栏与局域网登录页同步提供的实时 `EN / 中文` 语言切换（按浏览器持久化，默认读取 `--lang` / `HARNESS_HUB_LANG`）。
+- **桌面端** — 四标签页多栏工作台配备 `Cmd/Ctrl+K` / `Cmd/Ctrl+J` 命令面板、活动与未读通知铃铛、运行中后续消息队列与 Prompt Jump Rail、支持行级批注的 Git Diff 抽屉、`/` / `@` / `$` 补全、离线 KaTeX 公式与 Mermaid 图表、Media Lightbox 灯箱、URL Hash 路由、明暗主题，以及主顶栏与局域网登录页同步提供的实时 `EN / 中文` 语言切换（按浏览器持久化，默认读取 `--lang` / `HARNESS_HUB_LANG`）。
 
 ## 命令行参考
 
@@ -190,7 +221,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 | `node bin/harness-hub.mjs init [--with-examples]` | `npm run init` | 初始化凭据、配置文件与干净的统一记忆模板。 |
 | `node bin/harness-hub.mjs discover [--timeout 3000] [--json]` | `npm run discover` | 扫描并输出本机代理、桌面/网页应用及局域网节点。 |
 | `node bin/harness-memory.mjs <子命令>` | `npm run memory:init` / `memory:build` | 通过命令行管理统一记忆与 Skill 矩阵。 |
-| `node bin/hub-ask.mjs <问题>` | — | 向运行中的 Hub 发起单次查询或跨代理问询。 |
+| `node bin/hub-ask.mjs send <代理> <问题>` | — | 跨代理命令行工具（`list`、`read`、`send`、`wait`、`handoff`、`links`），支持 `--context`、`--agent`、`--effort`、`--thinking` 与 `--no-wait`。 |
 
 ### `harness-hub start` 启动参数
 
@@ -228,9 +259,9 @@ HARNESS_HUB_PASSWORD="change-me" docker compose -f deploy/docker-compose.yaml up
 
 Harness Hub 在保证受信任局域网零仪式直连的同时，维持严格的安全边界：
 
-- **默认安全网络与认证** — 默认仅监听 `127.0.0.1`。开启 `--lan` 自动强制加盐 `scrypt` 登录、`HttpOnly` `SameSite=Lax` 会话 Cookie、登出吊销及 CSRF/Origin 校验。受信任局域网 `--mode node` 开箱直连，并支持通过 `HARNESS_HUB_NODE_TOKEN` 为严格环境启用共享 Bearer 令牌校验。
-- **路径隔离与输入净化** — 工作区文件访问、Git Diff 与 Skill 软链均经过真实路径边界校验（`assertPathUnderRoots`）；会话 ID 经 `safeSessionId` 严格验证；本地探测经 `assertLoopbackUrl` 限制回环；子进程使用 `sanitizeChildEnv` 剥离冗余环境变量；敏感文件经 `isSensitiveFilename` 拦截；记忆落盘前经 `scrubSecrets` 自动脱敏。
-- **安全适配器默认态** — 所有编码代理适配器默认以受限沙盒模式启动，高风险操作经由待确认交互栏显式审批。
+- **默认安全网络与认证** — 默认仅监听 `127.0.0.1`。开启 `--lan` 自动强制加盐 `scrypt` 登录、`HttpOnly` `SameSite=Lax` 会话 Cookie、登出吊销及 `Sec-Fetch-Site` / `Origin` / `Referer` 同源 CSRF 校验。`/api/node/*` 严格仅在 `--mode node` 启用（Hub 模式下返回 `404`），并支持通过 `HARNESS_HUB_NODE_TOKEN` 为严格环境启用共享 Bearer 令牌校验。
+- **路径隔离与输入净化** — 工作区文件访问、Git Diff、`/api/media/file` 与 Skill 软链均经过真实路径边界校验（`assertPathUnderRoots`），显式配置 `HARNESS_HUB_WORKSPACES` 时严格限定允许根目录，SVG 附带沙盒 CSP 响应头；会话 ID 经 `safeSessionId` 严格验证；本地探测经 `assertLoopbackUrl` 限制回环；子进程使用 `sanitizeChildEnv` 剥离冗余环境变量；敏感文件经 `isSensitiveFilename` 拦截；输出与记忆落盘前经 `sanitizeMessageText` 与 `scrubSecrets` 净化脱敏。
+- **安全适配器默认态与显式审批** — 所有编码代理适配器默认以受限沙盒模式启动，活动铃铛中的待处理项一律跳转至完整待确认交互审批栏核查（零盲点一键批准）。
 - **明确非目标（Non-Goals）** — 本项目刻意**不提供**非官方 API 反向代理、凭据转发中继、浏览器 Cookie/历史或私有应用数据库抓取、界面/剪贴板自动化劫持以及跨机任意 SSH 命令执行。如需在受信任局域网之外访问，请务必前置 TLS 终止反向代理（Nginx/Caddy）或通过私有 VPN 接入。
 
 完整威胁模型与加固清单请阅读 [docs/SECURITY.zh-CN.md](docs/SECURITY.zh-CN.md)。
