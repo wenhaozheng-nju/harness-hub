@@ -15,7 +15,7 @@ const MAX_JUMP_TICKS = 24;
 const JUMP_FLASH_MS = 1200;
 const BACKTICK = String.fromCharCode(96);
 
-const KNOWN_VIEWS = new Set(["workspace", "discovery", "skills", "memory", "launchpad"]);
+const KNOWN_VIEWS = new Set(["assistant", "workspace", "discovery", "skills", "memory", "launchpad"]);
 
 const RUNNING_STATUSES = new Set(["running", "in_progress", "streaming", "starting"]);
 const WAITING_STATUSES = new Set([
@@ -799,6 +799,7 @@ export function parseHashRoute(hash) {
     let view = "";
     let harness = "";
     let sessionId = "";
+    let threadId = "";
     for (const seg of segments) {
       const eqIdx = seg.indexOf("=");
       if (eqIdx < 0) continue;
@@ -813,10 +814,15 @@ export function parseHashRoute(hash) {
       } else if (k === "view" && v) {
         const decoded = safeDecode(v).trim().toLowerCase();
         if (KNOWN_VIEWS.has(decoded)) view = decoded;
+      } else if (k === "thread" && v) {
+        threadId = safeDecode(v).trim();
       }
     }
     if (harness && sessionId) {
       return { view: view || "workspace", harness, sessionId };
+    }
+    if (view === "assistant" && threadId) {
+      return { view: "assistant", harness: "", sessionId: "", threadId, id: threadId };
     }
     if (view) {
       return { view, harness: "", sessionId: "" };
@@ -838,6 +844,12 @@ export function parseHashRoute(hash) {
       return { view: "workspace", harness, sessionId };
     }
   }
+  if (head === "assistant" && parts.length >= 2) {
+    const threadId = safeDecode(parts.slice(1).join("/")).trim();
+    if (threadId) {
+      return { view: "assistant", harness: "", sessionId: "", threadId, id: threadId };
+    }
+  }
   if (KNOWN_VIEWS.has(head)) {
     return { view: head, harness: "", sessionId: "" };
   }
@@ -856,6 +868,9 @@ export function formatHashRoute(route = {}) {
 
   if (harness && sid && (!view || view === "workspace" || view === "session")) {
     return "#session=" + encodeURIComponent(harness) + "/" + encodeURIComponent(sid);
+  }
+  if (view === "assistant" && (route.threadId || route.id)) {
+    return "#view=assistant&thread=" + encodeURIComponent(String(route.threadId || route.id).trim());
   }
   if (KNOWN_VIEWS.has(view)) {
     return "#view=" + encodeURIComponent(view);

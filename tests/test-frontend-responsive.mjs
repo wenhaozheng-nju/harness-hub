@@ -58,10 +58,12 @@ await test("index.html, manifest.json, and favicon.svg meet PWA, asset-link, and
   const viewTabs = [...html.matchAll(/data-view-tab=["']([^"']+)["']/g)].map((m) => m[1]);
   assert.deepEqual(
     viewTabs,
-    ["workspace", "discovery", "skills", "memory"],
+    ["assistant", "workspace", "discovery", "skills", "memory"],
     `Expected 4 top-level data-view-tab entries in order, got: ${viewTabs.join(", ")}`
   );
   assert.match(html, /id=["']viewSkills["']/, "index.html must include #viewSkills view pane");
+  assert.match(html, /id=["']viewAssistant["']/, "index.html must include #viewAssistant view pane");
+  assert.match(html, /href=["']\/assistant-view\.css["']/, "index.html must load /assistant-view.css");
   const discIdx = html.indexOf('id="viewDiscovery"');
   const skillsIdx = html.indexOf('id="viewSkills"');
   const memIdx = html.indexOf('id="viewMemory"');
@@ -94,6 +96,20 @@ await test("skills-view.js exports createSkillsViewController and wires cleanly 
   assert.ok(appJs.includes("createSkillsViewController"), "app.js must wire createSkillsViewController");
   assert.ok(appJs.includes('viewName === "skills"'), "app.js switchView must handle skills view");
   assert.ok(appJs.includes("palette.action.skills"), "app.js command palette must include skills view action");
+
+  const astViewPath = path.join(WEB_DIR, "assistant-view.js");
+  assert.ok(fs.existsSync(astViewPath), "web/assistant-view.js must exist");
+  const astMod = await import("../web/assistant-view.js");
+  assert.equal(typeof astMod.createAssistantViewController, "function", "assistant-view.js must export createAssistantViewController");
+  assert.ok(appJs.includes("createAssistantViewController"), "app.js must wire createAssistantViewController");
+  assert.ok(appJs.includes('viewName === "assistant"'), "app.js switchView must handle assistant view");
+  assert.ok(appJs.includes("palette.action.assistant"), "app.js command palette must include assistant view action");
+
+  const astCss = fs.readFileSync(path.join(WEB_DIR, "assistant-view.css"), "utf8");
+  assert.match(astCss, /font-size\s*:\s*16px/i, "assistant-view.css must set 16px mobile input font-size");
+  assert.match(astCss, /1024px/, "assistant-view.css must include tablet/iPad breakpoint");
+  assert.match(astCss, /680px/, "assistant-view.css must include mobile breakpoint");
+  assert.ok(!/[\u4e00-\u9fff]/.test(astCss), "assistant-view.css must not hardcode CJK strings");
 
   const memJs = fs.readFileSync(path.join(WEB_DIR, "memory-view.js"), "utf8");
   assert.ok(memJs.includes("data-open-skills-view"), "memory-view.js must provide clickable skills KPI shortcuts");
@@ -153,7 +169,7 @@ await test("i18n.js provides EN and ZH dictionaries with key parity and clean lo
   const missingInEn = zhKeys.filter((k) => !(k in en));
   assert.deepEqual(missingInZh, [], `Missing ZH keys: ${missingInZh.slice(0, 10).join(", ")}`);
   assert.deepEqual(missingInEn, [], `Missing EN keys: ${missingInEn.slice(0, 10).join(", ")}`);
-  for (const requiredKey of ["nav.skills", "palette.action.skills", "skills.title", "skills.section.matrix", "skills.section.models", "skills.startSession"]) {
+  for (const requiredKey of ["nav.assistant", "palette.action.assistant", "assistant.title", "assistant.welcomeTitle", "assistant.confirmDispatch", "assistant.btnEscalateSuggested", "nav.skills", "palette.action.skills", "skills.title", "skills.section.matrix", "skills.section.models", "skills.startSession"]) {
     assert.ok(requiredKey in en && requiredKey in zh, `Missing required bilingual key: ${requiredKey}`);
   }
 

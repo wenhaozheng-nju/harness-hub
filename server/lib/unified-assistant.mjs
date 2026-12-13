@@ -1,0 +1,2713 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { toPlainPreview } from "./sanitize.mjs";
+
+const MAX_THREADS = 60;
+const MAX_TURNS_PER_THREAD = 100;
+const MAX_AUTO_ESCALATIONS = 1;
+
+const DEFAULT_PREFERENCES = Object.freeze({
+  masterModel: "auto",
+  dispatchMode: "auto",
+  autoEscalate: false,
+  autoFallbackMaster: true,
+});
+
+const EFFORT_RANK = Object.freeze({
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+});
+
+export const HARNESS_PROFILES = Object.freeze({
+  codex: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Local coding, debugging, refactoring, shell tests, and git workflows",
+    strengthsZh: "本地代码开发、调试、重构、终端测试与 Git 工作流",
+  },
+  claude: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Deep codebase reasoning, multi-file editing, architecture, and verification",
+    strengthsZh: "深度代码推理、多文件编辑、架构设计与测试验证",
+  },
+  copilot: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Local repository editing, planning, code review, and terminal execution",
+    strengthsZh: "本地仓库修改、规划落地、代码审查与终端执行",
+  },
+  gemini: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Long-context repository analysis, research, and CLI coding tasks",
+    strengthsZh: "超长上下文分析、调研综合与 CLI 开发任务",
+  },
+  openclaw: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Multi-agent automation, scheduled workflows, and gateway orchestration",
+    strengthsZh: "多 Agent 自动化、定时工作流与网关编排任务",
+  },
+  ollama: {
+    canEditLocalFiles: false,
+    canRunShell: false,
+    isLocalFree: true,
+    isRemote: false,
+    strengthsEn: "Zero-cost local offline inference for quick Q&A, drafting, and lightweight analysis",
+    strengthsZh: "零费用本地离线推理，适合轻量问答、文案整理与简单分析",
+  },
+  demo: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: true,
+    isRemote: false,
+    strengthsEn: "Built-in bilingual sandbox harness for offline preview and workflow testing",
+    strengthsZh: "内置双语演示引擎，适合离线体验与流程验证",
+  },
+});
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "from", "have", "please", "help",
+  "into", "about", "just", "some", "make", "more", "check", "also", "then", "need",
+  "一下", "帮我", "帮忙", "请问", "可以", "这个", "那个", "现在", "目前", "需要",
+  "问题", "看看", "查一下", "怎么", "为什么", "如果", "一个", "还是", "进行", "使用",
+  "处理", "解决", "一下吧", "给我", "我们", "没有", "已经", "就是", "然后", "继续",
+]);
+
+function safeTrim(v, maxLen = 0) {
+  const s = String(v ?? "").trim();
+  return maxLen > 0 && s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function nowMs() {
+  return Date.now();
+}
+
+function isZh(lang) {
+  return String(lang || "en").toLowerCase().startsWith("zh");
+}
+
+function L(lang, en, zh) {
+  return isZh(lang) ? zh : en;
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = filePath + ".tmp." + process.pid + "." + Date.now();
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmpPath, filePath);
+}
+
+export function getHarnessProfile(harnessId, descriptor = null) {
+  const id = String(harnessId || "").toLowerCase();
+  if (id.startsWith("remote:") || descriptor?.remote) {
+    return {
+      canEditLocalFiles: true,
+      canRunShell: true,
+      isLocalFree: false,
+      isRemote: true,
+      strengthsEn: "Remote LAN peer harness for tasks targeting that machine",
+      strengthsZh: "局域网远端节点引擎，适合在目标机器上执行任务",
+    };
+  }
+  return (
+    HARNESS_PROFILES[id] || {
+      canEditLocalFiles: Boolean(descriptor?.capabilities?.workspace),
+      canRunShell: Boolean(descriptor?.capabilities?.workspace),
+      isLocalFree: false,
+      isRemote: false,
+      strengthsEn: "General-purpose connected harness",
+      strengthsZh: "通用已接入引擎",
+    }
+  );
+}
+
+export function extractJsonObjectFromText(rawText) {
+  const text = String(rawText || "").trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+
+  const fenceRegex = new RegExp("\\x60\\x60\\x60(?:json)?\\s*([\\s\\S]*?)\\x60\\x60\\x60", "gi");
+  let m;
+  while ((m = fenceRegex.exec(text)) !== null) {
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+
+  const firstIdx = text.indexOf("{");
+  if (firstIdx < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = firstIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          const parsed = JSON.parse(text.slice(firstIdx, i + 1));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        } catch {}
+        break;
+      }
+    }
+  }
+  return null;
+}
+
+export function classifyModelTier(harness, modelId) {
+  const id = String(modelId || "").toLowerCase();
+  if (!id) return "tier2";
+  if (harness === "demo") return "tier1";
+  if (
+    /(?:opus|o3(?![0-9])|gpt-5(?!-mini|-nano)|gpt-4\.1(?!-mini|-nano)|codex|gemini-2\.5-pro|gemini-pro|deepseek-r1|qwen3-coder|70b|72b|120b|405b)/i.test(
+      id
+    )
+  ) {
+    return "tier1";
+  }
+  if (
+    /(?:haiku|flash-lite|flash(?![a-z0-9-]*pro)|mini|nano|small|tiny|3b|4b|7b|8b|fast|lite)/i.test(
+      id
+    ) &&
+    !/opus|sonnet|gpt-5(?!-mini|-nano)|pro/i.test(id)
+  ) {
+    return "tier3";
+  }
+  return "tier2";
+}
+
+export function inferTaskProfile(prompt) {
+  const text = String(prompt || "");
+  const needsCodeExecution =
+    /(?:fix|bug|debug|refactor|implement|feature|add a|write test|unit test|e2e|pytest|npm test|git |commit|diff|deploy|build|compile|docker|nginx|sqlite|script|codebase|repository|repo|endpoint|api route|frontend|backend|css|html|\.mjs\b|\.js\b|\.ts\b|\.py\b|\.go\b|\.rs\b|修改代码|改代码|加一个功能|新增功能|开发|实现|重构|修复|修bug|排查|调试|测试|部署|脚本|仓库|源码|前端|后端|接口|报错|异常|性能|配置)/i.test(
+      text
+    );
+
+  const wantsPureChat =
+    !needsCodeExecution &&
+    /(?:translate|summarize|explain|what is|compare|brainstorm|draft an email|rewrite|hello|hi\b|翻译|润色|解释一下|什么是|对比|头脑风暴|写一篇|总结|你好)/i.test(
+      text
+    );
+
+  const wantsReadOnly =
+    /(?:read-only|readonly|do not edit|don't edit|only inspect|只读|不要改|仅排查|只分析)/i.test(
+      text
+    );
+
+  let inferredDifficulty = "medium";
+  if (
+    /(?:architecture|end-to-end|multi-file|concurrency|deadlock|race condition|memory leak|security audit|production incident|full-stack|migration|refactor|架构|全栈|端到端|重构|生产事故|并发|多模块|跨端|复杂|根因|深度排查|死锁|内存泄漏|安全漏洞)/i.test(
+      text
+    ) ||
+    text.length > 260
+  ) {
+    inferredDifficulty = "hard";
+  } else if (
+    /(?:quick check|status|typo|one line|translate|explain|what is|hello|hi\b|看一眼|查一下状态|翻译|润色|改个文案|改个标题|简单问|一句话|什么是)/i.test(
+      text
+    ) &&
+    text.length < 80
+  ) {
+    inferredDifficulty = "simple";
+  }
+
+  return {
+    needsCodeExecution,
+    wantsPureChat,
+    wantsReadOnly,
+    inferredDifficulty,
+  };
+}
+
+export function extractQueryTokens(text) {
+  const raw = String(text || "");
+  const out = new Set();
+
+  const latinMatches = raw.match(/[A-Za-z0-9][A-Za-z0-9._:/-]{1,48}/g) || [];
+  for (const tok of latinMatches) {
+    const clean = tok.toLowerCase().replace(/^[:/.-]+|[:/.-]+$/g, "");
+    if (clean.length >= 2 && !STOP_WORDS.has(clean)) {
+      out.add(clean);
+      if (clean.includes("/") || clean.includes("_") || clean.includes("-")) {
+        for (const sub of clean.split(/[/_:-]+/)) {
+          if (sub.length >= 2 && !STOP_WORDS.has(sub)) out.add(sub);
+        }
+      }
+    }
+  }
+
+  const cjkRuns = raw.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    if (run.length <= 4 && !STOP_WORDS.has(run)) out.add(run);
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const bi = run.slice(i, i + 2);
+      if (!STOP_WORDS.has(bi)) out.add(bi);
+    }
+    for (let i = 0; i <= run.length - 3; i += 1) {
+      const tri = run.slice(i, i + 3);
+      if (!STOP_WORDS.has(tri)) out.add(tri);
+    }
+  }
+
+  return Array.from(out).slice(0, 60);
+}
+
+export function rankExistingSessions({
+  prompt,
+  sessions = [],
+  thread = null,
+  availableHarnessIds = null,
+  limit = 16,
+}) {
+  const recentAssistantContext = Array.isArray(thread?.turns)
+    ? thread.turns
+        .slice(-3)
+        .map((t) => t.userPrompt || "")
+        .join(" ")
+    : "";
+  const queryTokens = extractQueryTokens(prompt);
+  const threadTokens = recentAssistantContext ? extractQueryTokens(recentAssistantContext) : [];
+  const linkedMap = new Map();
+  for (const ls of thread?.linkedSessions || []) {
+    if (ls?.harness && ls?.sessionId) {
+      linkedMap.set(ls.harness + ":" + ls.sessionId, ls);
+    }
+  }
+
+  const now = nowMs();
+  const scored = [];
+  for (const s of sessions || []) {
+    if (!s || !s.id || !s.harness || s.archived) continue;
+    const key = s.harness + ":" + s.id;
+    const title = String(s.title || "");
+    const cwd = String(s.cwd || "");
+    const projectName = String(s.projectName || (cwd ? path.basename(cwd) : ""));
+    const preview = String(s.preview || s.lastMessagePreview || "");
+    const hayTitle = (title + " " + projectName + " " + cwd).toLowerCase();
+    const hayPreview = preview.toLowerCase();
+
+    let score = 0;
+    const matchedTokens = [];
+    for (const tok of queryTokens) {
+      if (hayTitle.includes(tok)) {
+        score += tok.length >= 4 ? 4.5 : 2.5;
+        matchedTokens.push(tok);
+      } else if (hayPreview.includes(tok)) {
+        score += tok.length >= 4 ? 2.0 : 1.0;
+        matchedTokens.push(tok);
+      }
+    }
+    for (const tok of threadTokens) {
+      if (hayTitle.includes(tok)) score += 0.6;
+    }
+
+    const linked = linkedMap.get(key);
+    if (linked) score += 5.5;
+
+    const ageHours = Math.max(0, (now - Number(s.updatedAtMs || 0)) / 3_600_000);
+    if (ageHours <= 2) score += 3.0;
+    else if (ageHours <= 24) score += 2.0;
+    else if (ageHours <= 72) score += 1.0;
+    else if (ageHours <= 168) score += 0.4;
+    else if (ageHours > 336) score -= 1.0;
+
+    if (s.status === "running" || s.status === "waiting_input") score += 0.8;
+
+    const online = !availableHarnessIds || availableHarnessIds.has(s.harness);
+    if (!online) score -= 4;
+
+    scored.push({
+      harness: s.harness,
+      sessionId: s.id,
+      title: title || s.id,
+      projectName,
+      cwd,
+      model: s.model || "",
+      status: s.status || "idle",
+      updatedAtMs: Number(s.updatedAtMs || 0),
+      ageHours: Number(ageHours.toFixed(1)),
+      preview: toPlainPreview(preview, 180),
+      linkedToCurrentAssistantThread: Boolean(linked),
+      online,
+      score: Number(score.toFixed(2)),
+      matchedTokens: Array.from(new Set(matchedTokens)).slice(0, 6),
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.updatedAtMs - a.updatedAtMs);
+
+  const picked = [];
+  const seen = new Set();
+  for (const item of scored) {
+    if (item.linkedToCurrentAssistantThread && !seen.has(item.harness + ":" + item.sessionId)) {
+      picked.push(item);
+      seen.add(item.harness + ":" + item.sessionId);
+      if (picked.length >= 4) break;
+    }
+  }
+  for (const item of scored) {
+    if (picked.length >= limit) break;
+    const k = item.harness + ":" + item.sessionId;
+    if (seen.has(k)) continue;
+    picked.push(item);
+    seen.add(k);
+  }
+  return picked;
+}
+
+function normalizeModelList(rawModels) {
+  if (!Array.isArray(rawModels)) return [];
+  return rawModels
+    .map((m) => {
+      if (typeof m === "string") {
+        return { id: m, name: m, efforts: ["low", "medium", "high"] };
+      }
+      if (!m || !m.id) return null;
+      return {
+        id: String(m.id),
+        name: String(m.displayName || m.name || m.id),
+        efforts: Array.isArray(m.efforts) ? m.efforts : ["low", "medium", "high", "max"],
+      };
+    })
+    .filter(Boolean);
+}
+
+function desiredEffortForDifficulty(difficulty, harness) {
+  if (harness === "ollama") return "";
+  if (difficulty === "expert") return "max";
+  if (difficulty === "hard") return "high";
+  if (difficulty === "medium") return "medium";
+  return "low";
+}
+
+function pickClosestEffort(validEfforts, desired) {
+  if (!Array.isArray(validEfforts) || validEfforts.length === 0) return "";
+  if (!desired) return validEfforts.includes("high") ? "high" : validEfforts[0];
+  if (validEfforts.includes(desired)) return desired;
+  const targetRank = EFFORT_RANK[desired] ?? 3;
+  const sorted = [...validEfforts].sort((a, b) => (EFFORT_RANK[a] ?? 3) - (EFFORT_RANK[b] ?? 3));
+  const atOrAbove = sorted.find((e) => (EFFORT_RANK[e] ?? 3) >= targetRank);
+  return atOrAbove || sorted[sorted.length - 1];
+}
+
+function pickBestModelForHarness(harness, modelsByHarness, difficulty) {
+  const models = normalizeModelList(modelsByHarness?.[harness]);
+  if (!models.length) {
+    return {
+      model: "",
+      effort: desiredEffortForDifficulty(difficulty, harness),
+    };
+  }
+  const tier1 = models.filter((m) => classifyModelTier(harness, m.id) === "tier1");
+  const tier2 = models.filter((m) => classifyModelTier(harness, m.id) === "tier2");
+  const tier3 = models.filter((m) => classifyModelTier(harness, m.id) === "tier3");
+
+  let chosen = null;
+  if (difficulty === "expert" || difficulty === "hard") {
+    chosen = tier1[0] || tier2[0] || models[0];
+  } else if (difficulty === "medium") {
+    chosen = tier2[0] || tier1[0] || models[0];
+  } else {
+    chosen = tier3[0] || tier2[0] || models[0];
+  }
+
+  return {
+    model: chosen.id,
+    effort: pickClosestEffort(chosen.efforts, desiredEffortForDifficulty(difficulty, harness)),
+  };
+}
+
+function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "") {
+  const list = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
+  const cleaned = safeTrim(rawCwd);
+  if (cleaned) {
+    const exact = list.find(
+      (w) =>
+        w === cleaned ||
+        path.basename(w).toLowerCase() === cleaned.toLowerCase() ||
+        path.basename(w).toLowerCase() === path.basename(cleaned).toLowerCase()
+    );
+    if (exact) {
+      return { cwd: exact, projectName: path.basename(exact) || exact };
+    }
+    try {
+      if (fs.existsSync(cleaned) && fs.statSync(cleaned).isDirectory()) {
+        return { cwd: cleaned, projectName: path.basename(cleaned) || cleaned };
+      }
+    } catch {}
+  }
+
+  if (prompt && list.length > 0) {
+    const lower = prompt.toLowerCase();
+    const hit = list.find((w) => {
+      const base = path.basename(w).toLowerCase();
+      return base.length >= 2 && lower.includes(base);
+    });
+    if (hit) return { cwd: hit, projectName: path.basename(hit) || hit };
+  }
+
+  if (list.length > 0) {
+    return { cwd: list[0], projectName: path.basename(list[0]) || list[0] };
+  }
+  return { cwd: "", projectName: "" };
+}
+
+export function extractTelemetrySnapshot({
+  usageSummary = null,
+  localUsageRollups = null,
+  resources = null,
+  adapters = [],
+} = {}) {
+  const byHarness = {};
+  const rollups = localUsageRollups?.byHarness || localUsageRollups || {};
+  for (const ad of adapters || []) {
+    const r = rollups?.[ad.id] || {};
+    byHarness[ad.id] = {
+      available: Boolean(ad.available),
+      remote: Boolean(ad.remote),
+      sessions24h: Number(r.sessions24h || r.recentSessions || 0),
+      tokens24h: Number(r.tokens24h || r.totalTokens24h || 0),
+      tokens7d: Number(r.tokens7d || r.totalTokens7d || 0),
+    };
+  }
+  return {
+    capturedAtMs: nowMs(),
+    readyHarnesses: Number(
+      usageSummary?.readyHarnesses ?? (adapters || []).filter((a) => a.available).length
+    ),
+    totalHarnesses: Number(usageSummary?.totalHarnesses ?? (adapters || []).length),
+    totalSessions: Number(usageSummary?.totalSessions ?? 0),
+    activeRuns: Number(usageSummary?.activeRuns ?? 0),
+    totalTokens24h: Number(localUsageRollups?.totalTokens24h || 0),
+    totalTokens7d: Number(localUsageRollups?.totalTokens7d || 0),
+    memUsedPct: typeof resources?.memory?.usedPct === "number" ? resources.memory.usedPct : null,
+    cpuLoad1m: typeof resources?.cpu?.load1m === "number" ? resources.cpu.load1m : null,
+    byHarness,
+  };
+}
+
+function chooseBestCapableHarness({
+  adapters = [],
+  telemetry = {},
+  profile = {},
+  preferredHarness = "",
+}) {
+  const available = (adapters || []).filter((a) => a && a.available);
+  if (!available.length) {
+    return (adapters || [])[0]?.id || "demo";
+  }
+
+  const capable = profile.needsCodeExecution
+    ? available.filter((a) => getHarnessProfile(a.id, a).canEditLocalFiles)
+    : available;
+  const pool = capable.length ? capable : available;
+
+  if (preferredHarness && pool.some((a) => a.id === preferredHarness)) {
+    return preferredHarness;
+  }
+
+  if (!profile.needsCodeExecution && profile.inferredDifficulty === "simple") {
+    const ollama = pool.find((a) => a.id === "ollama");
+    if (ollama) return ollama.id;
+  }
+
+  const baseOrder = ["codex", "claude", "copilot", "gemini", "openclaw", "demo", "ollama"];
+  const scored = pool.map((a) => {
+    const idx = baseOrder.indexOf(a.id);
+    let score = idx >= 0 ? 100 - idx * 8 : a.remote ? 45 : 50;
+    const usage = telemetry?.byHarness?.[a.id];
+    if (usage && usage.tokens24h > 0) {
+      score -= Math.min(12, Math.log10(usage.tokens24h + 1) * 1.5);
+    }
+    return { id: a.id, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0].id;
+}
+
+export function buildDefaultEscalationBackup({
+  currentHarness,
+  currentModel,
+  currentEffort,
+  adapters = [],
+  modelsByHarness = {},
+  failureKind = "reasoning_gap",
+  lang = "en",
+}) {
+  const curModels = normalizeModelList(modelsByHarness?.[currentHarness]);
+  const curModelObj = curModels.find((m) => m.id === currentModel);
+  const curEfforts = Array.isArray(curModelObj?.efforts)
+    ? curModelObj.efforts
+    : ["low", "medium", "high", "max"];
+  const curTier = classifyModelTier(currentHarness, currentModel);
+
+  if (failureKind !== "runtime_error" && curTier !== "tier1") {
+    const top = pickBestModelForHarness(currentHarness, modelsByHarness, "expert");
+    if (top.model && top.model !== currentModel) {
+      return {
+        harness: currentHarness,
+        model: top.model,
+        reasoningEffort: top.effort || "high",
+        reason: L(
+          lang,
+          "Upgrade to the flagship model tier with higher reasoning effort on the same harness.",
+          "升级至同引擎旗舰模型与更高推理深度以彻底解决问题。"
+        ),
+      };
+    }
+  }
+
+  const curRank = EFFORT_RANK[currentEffort] ?? 3;
+  const maxEffort = curEfforts.length
+    ? [...curEfforts].sort((a, b) => (EFFORT_RANK[b] ?? 0) - (EFFORT_RANK[a] ?? 0))[0]
+    : "";
+  if (failureKind !== "runtime_error" && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
+    return {
+      harness: currentHarness,
+      model: currentModel,
+      reasoningEffort: maxEffort,
+      reason: L(
+        lang,
+        "Keep the flagship model and raise reasoning effort to " + maxEffort + ".",
+        "保持旗舰模型并将推理深度提升至 " + maxEffort + "。"
+      ),
+    };
+  }
+
+  const alternatives = (adapters || []).filter(
+    (a) =>
+      a &&
+      a.available &&
+      a.id !== currentHarness &&
+      getHarnessProfile(a.id, a).canEditLocalFiles
+  );
+  if (alternatives.length > 0) {
+    const alt = alternatives[0];
+    const top = pickBestModelForHarness(alt.id, modelsByHarness, "expert");
+    return {
+      harness: alt.id,
+      model: top.model,
+      reasoningEffort: top.effort || "high",
+      reason: L(
+        lang,
+        "Switch to an independent available harness (" + (alt.name || alt.id) + ") with a flagship model to recover.",
+        "跨引擎切换至另一个可用的独立引擎（" + (alt.name || alt.id) + "）及旗舰模型接力解决。"
+      ),
+    };
+  }
+
+  return {
+    harness: currentHarness,
+    model: currentModel,
+    reasoningEffort: maxEffort || currentEffort || "high",
+    reason: L(
+      lang,
+      "Retry with maximum reasoning effort and failure handoff context.",
+      "提升推理深度并携带上一轮失败上下文重试。"
+    ),
+  };
+}
+
+export function validateAndNormalizeRoutingDecision({
+  rawDecision,
+  prompt,
+  adapters = [],
+  modelsByHarness = {},
+  workspaces = [],
+  telemetry = {},
+  candidates = [],
+  lang = "en",
+}) {
+  const adjustments = [];
+  const profile = inferTaskProfile(prompt);
+  const d = rawDecision && typeof rawDecision === "object" ? rawDecision : {};
+  const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
+  const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
+
+  let action = ["create_session", "continue_session", "direct_reply"].includes(d.action)
+    ? d.action
+    : "create_session";
+
+  let difficulty = ["simple", "medium", "hard", "expert"].includes(d.difficulty)
+    ? d.difficulty
+    : profile.inferredDifficulty;
+
+  if (profile.inferredDifficulty === "hard" && difficulty === "simple") {
+    difficulty = "hard";
+    adjustments.push(
+      L(
+        lang,
+        "Task involves multi-module or complex changes; raised difficulty floor from simple to hard.",
+        "任务涉及多模块或复杂改动，已将难度底线从 simple 修正为 hard。"
+      )
+    );
+  }
+
+  if (action === "direct_reply" && profile.needsCodeExecution) {
+    action = "create_session";
+    adjustments.push(
+      L(
+        lang,
+        "Task requires local repository or shell execution; switched from direct reply to harness dispatch.",
+        "任务涉及本地代码或终端执行，已从直接回答修正为派发到可执行引擎。"
+      )
+    );
+  }
+
+  if (action === "direct_reply") {
+    return {
+      action: "direct_reply",
+      difficulty,
+      requiredCapabilities: Array.isArray(d.requiredCapabilities)
+        ? d.requiredCapabilities.map((x) => safeTrim(x, 40)).filter(Boolean).slice(0, 6)
+        : ["direct_qa"],
+      harness: "",
+      projectCwd: "",
+      projectName: "",
+      model: "",
+      reasoningEffort: "",
+      mode: "",
+      targetSessionId: "",
+      targetSessionTitle: "",
+      contextMatchReason: safeTrim(d.contextMatchReason, 280),
+      candidateSessionsChecked: candidates.slice(0, 6).map((c) => ({
+        harness: c.harness,
+        sessionId: c.sessionId,
+        title: c.title,
+        score: c.score,
+      })),
+      promptToWorker: "",
+      titleForNewSession: "",
+      rationale:
+        safeTrim(d.rationale, 400) ||
+        L(
+          lang,
+          "No repository edits or shell tools are needed; answering directly saves time and tokens.",
+          "该问题无需修改代码或调用工具，由主 Agent 直接回答更省时省 Token。"
+        ),
+      quotaRationale:
+        safeTrim(d.quotaRationale, 280) ||
+        L(lang, "Direct reply avoids spawning a worker session.", "直接回答无需拉起子会话。"),
+      outcomeCriteria: Array.isArray(d.outcomeCriteria)
+        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter(Boolean).slice(0, 5)
+        : [],
+      guardrailAdjustments: adjustments,
+      escalationBackup: null,
+      assistantReply:
+        safeTrim(d.assistantReply || d.directAnswer, 8000) ||
+        L(
+          lang,
+          "Please share a bit more detail so I can route this task.",
+          "请补充更具体的目标，我再为你派发会话。"
+        ),
+    };
+  }
+
+  let harness = adapterById.has(d.harness) ? d.harness : "";
+  let targetSession = null;
+
+  if (action === "continue_session") {
+    const reqSid = safeTrim(d.targetSessionId);
+    targetSession =
+      candidates.find((c) => c.sessionId === reqSid && (!harness || c.harness === harness)) ||
+      candidates.find((c) => c.sessionId === reqSid) ||
+      null;
+    if (!targetSession) {
+      action = "create_session";
+      adjustments.push(
+        L(
+          lang,
+          "Requested existing session was not found in active candidates; creating a new session instead.",
+          "指定的已有会话不在活跃候选列表中，已改为新建会话。"
+        )
+      );
+    } else if (!availableSet.has(targetSession.harness)) {
+      action = "create_session";
+      targetSession = null;
+      adjustments.push(
+        L(
+          lang,
+          "Matched existing session belongs to an offline harness; creating a new session on an online harness.",
+          "命中的已有会话所属引擎当前不可用，已改为在在线引擎新建会话。"
+        )
+      );
+    } else {
+      harness = targetSession.harness;
+    }
+  }
+
+  const chosenProfile = getHarnessProfile(harness, adapterById.get(harness));
+  if (profile.needsCodeExecution && (!harness || !chosenProfile.canEditLocalFiles)) {
+    const prev = harness || "none";
+    harness = chooseBestCapableHarness({ adapters, telemetry, profile });
+    if (action === "continue_session" && targetSession && targetSession.harness !== harness) {
+      action = "create_session";
+      targetSession = null;
+    }
+    adjustments.push(
+      L(
+        lang,
+        "Task requires local workspace/shell tools; switched from " + prev + " to " + harness + " so the problem can be solved end-to-end.",
+        "任务需要本地代码与终端执行能力，已从 " + prev + " 修正为 " + harness + " 以保障问题能被彻底解决。"
+      )
+    );
+  }
+
+  if (!harness || (availableSet.size > 0 && !availableSet.has(harness))) {
+    const prev = harness;
+    harness = chooseBestCapableHarness({ adapters, telemetry, profile });
+    if (prev && prev !== harness) {
+      adjustments.push(
+        L(
+          lang,
+          "Selected harness " + prev + " is unavailable; switched to online harness " + harness + ".",
+          "原选引擎 " + prev + " 不可用，已切换至在线引擎 " + harness + "。"
+        )
+      );
+    }
+    if (action === "continue_session" && targetSession?.harness !== harness) {
+      action = "create_session";
+      targetSession = null;
+    }
+  }
+
+  const ws =
+    action === "continue_session" && targetSession
+      ? {
+          cwd: targetSession.cwd || "",
+          projectName:
+            targetSession.projectName || (targetSession.cwd ? path.basename(targetSession.cwd) : ""),
+        }
+      : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt);
+
+  const availModels = normalizeModelList(modelsByHarness?.[harness]);
+  const reqModel = safeTrim(d.model);
+  let matchedModel =
+    availModels.find((m) => m.id.toLowerCase() === reqModel.toLowerCase()) ||
+    availModels.find((m) => m.name.toLowerCase() === reqModel.toLowerCase()) ||
+    null;
+
+  if (!matchedModel && availModels.length > 0) {
+    const picked = pickBestModelForHarness(harness, modelsByHarness, difficulty);
+    matchedModel = availModels.find((m) => m.id === picked.model) || availModels[0];
+    if (reqModel) {
+      adjustments.push(
+        L(
+          lang,
+          "Model " + reqModel + " is not listed on " + harness + "; resolved to " + matchedModel.id + ".",
+          "模型 " + reqModel + " 不在 " + harness + " 可用列表中，已匹配为 " + matchedModel.id + "。"
+        )
+      );
+    }
+  }
+
+  let finalModel = matchedModel?.id || reqModel || "";
+  const tier = classifyModelTier(harness, finalModel);
+  if ((difficulty === "hard" || difficulty === "expert") && tier !== "tier1" && availModels.length > 0) {
+    const upgraded = pickBestModelForHarness(harness, modelsByHarness, difficulty);
+    if (
+      upgraded.model &&
+      upgraded.model !== finalModel &&
+      classifyModelTier(harness, upgraded.model) === "tier1"
+    ) {
+      adjustments.push(
+        L(
+          lang,
+          "Hard tasks avoid weak models to prevent wasted retries; upgraded " + finalModel + " to " + upgraded.model + ".",
+          "高难度任务禁止降配到弱模型，已将 " + finalModel + " 升级为旗舰模型 " + upgraded.model + "。"
+        )
+      );
+      finalModel = upgraded.model;
+      matchedModel = availModels.find((m) => m.id === finalModel) || matchedModel;
+    }
+  } else if (difficulty === "medium" && profile.needsCodeExecution && tier === "tier3" && availModels.length > 0) {
+    const upgraded = pickBestModelForHarness(harness, modelsByHarness, "medium");
+    if (upgraded.model && upgraded.model !== finalModel) {
+      adjustments.push(
+        L(
+          lang,
+          "Avoided lightweight model on coding task; adjusted " + finalModel + " to " + upgraded.model + ".",
+          "本地代码任务避免弱模型返工，已将 " + finalModel + " 调整为 " + upgraded.model + "。"
+        )
+      );
+      finalModel = upgraded.model;
+      matchedModel = availModels.find((m) => m.id === finalModel) || matchedModel;
+    }
+  }
+
+  const validEfforts = matchedModel?.efforts || ["low", "medium", "high", "max"];
+  let finalEffort = safeTrim(d.reasoningEffort || d.thinking || "").toLowerCase();
+  const minDesired = desiredEffortForDifficulty(difficulty, harness);
+  if (validEfforts.length > 0 && harness !== "ollama") {
+    const reqRank = finalEffort ? EFFORT_RANK[finalEffort] ?? 3 : -1;
+    const minRank = EFFORT_RANK[minDesired] ?? 3;
+    if (!finalEffort) {
+      finalEffort = pickClosestEffort(validEfforts, minDesired);
+    } else if ((difficulty === "hard" || difficulty === "expert") && reqRank < minRank) {
+      const bumped = pickClosestEffort(validEfforts, minDesired);
+      if (bumped !== finalEffort) {
+        adjustments.push(
+          L(
+            lang,
+            "Raised reasoning effort from " + finalEffort + " to " + bumped + " for a " + difficulty + " task.",
+            "高难度任务推理深度保底，已将推理档位从 " + finalEffort + " 提升至 " + bumped + "。"
+          )
+        );
+      }
+      finalEffort = bumped;
+    } else if (!validEfforts.includes(finalEffort)) {
+      finalEffort = pickClosestEffort(validEfforts, finalEffort);
+    }
+  } else {
+    finalEffort = "";
+  }
+
+  const adapterDesc = adapterById.get(harness);
+  const supportedModes = Array.isArray(adapterDesc?.modes)
+    ? adapterDesc.modes.map((m) => m.id || m)
+    : [];
+  let mode = safeTrim(d.mode);
+  if (mode && supportedModes.length > 0 && !supportedModes.includes(mode)) {
+    mode = "";
+  }
+  if (!mode && supportedModes.length > 0) {
+    if (profile.wantsReadOnly && supportedModes.includes("read-only")) mode = "read-only";
+    else mode = adapterDesc?.defaultMode || supportedModes[0] || "";
+  }
+
+  let promptToWorker = safeTrim(d.promptToWorker, 12000) || prompt;
+  if (
+    action === "create_session" &&
+    d.action === "continue_session" &&
+    d.targetSessionId &&
+    d.harness &&
+    d.harness !== harness &&
+    !promptToWorker.includes("@session:")
+  ) {
+    promptToWorker =
+      L(
+        lang,
+        "Please review prior context @session:" + d.harness + ":" + d.targetSessionId + " and complete the following task:\n\n",
+        "请先参考历史上下文 @session:" + d.harness + ":" + d.targetSessionId + " ，并在此基础上完成以下任务：\n\n"
+      ) + promptToWorker;
+  }
+
+  const escalationBackup = buildDefaultEscalationBackup({
+    currentHarness: harness,
+    currentModel: finalModel,
+    currentEffort: finalEffort,
+    adapters,
+    modelsByHarness,
+    lang,
+  });
+
+  const adapterLabel = adapterDesc?.name || harness;
+  return {
+    action,
+    difficulty,
+    requiredCapabilities: Array.isArray(d.requiredCapabilities)
+      ? d.requiredCapabilities.map((x) => safeTrim(x, 40)).filter(Boolean).slice(0, 6)
+      : profile.needsCodeExecution
+      ? ["workspace_edit", "shell_verification"]
+      : ["analysis"],
+    harness,
+    projectCwd: ws.cwd,
+    projectName: ws.projectName,
+    model: finalModel,
+    reasoningEffort: finalEffort,
+    mode,
+    targetSessionId: action === "continue_session" ? targetSession?.sessionId || "" : "",
+    targetSessionTitle: action === "continue_session" ? targetSession?.title || "" : "",
+    contextMatchReason: safeTrim(d.contextMatchReason, 320),
+    candidateSessionsChecked: candidates.slice(0, 6).map((c) => ({
+      harness: c.harness,
+      sessionId: c.sessionId,
+      title: c.title,
+      score: c.score,
+    })),
+    promptToWorker,
+    titleForNewSession: safeTrim(d.titleForNewSession, 48),
+    rationale:
+      safeTrim(d.rationale, 500) ||
+      L(
+        lang,
+        "Selected " + adapterLabel + (finalModel ? " (" + finalModel + ")" : "") + " for this " + difficulty + " task to ensure reliable end-to-end completion.",
+        "基于任务难度（" + difficulty + "）与工具能力需求，选定 " + adapterLabel + (finalModel ? "（" + finalModel + "）" : "") + " 以保障一次性彻底解决问题。"
+      ),
+    quotaRationale:
+      safeTrim(d.quotaRationale, 320) ||
+      formatDefaultUsageRationale(harness, telemetry, lang),
+    outcomeCriteria:
+      Array.isArray(d.outcomeCriteria) && d.outcomeCriteria.length
+        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter(Boolean).slice(0, 5)
+        : [
+            L(
+              lang,
+              "Deliver a complete, verified solution to the user request without unresolved errors.",
+              "完整解决用户的核心目标并给出可核实的执行或验证结果。"
+            ),
+          ],
+    guardrailAdjustments: adjustments,
+    escalationBackup,
+    assistantReply: safeTrim(d.assistantReply, 2000),
+  };
+}
+
+function formatDefaultUsageRationale(harness, telemetry = {}, lang = "en") {
+  const ready = telemetry?.readyHarnesses ?? 0;
+  const total = telemetry?.totalHarnesses ?? 0;
+  const tok24 = telemetry?.totalTokens24h || 0;
+  const tokLabel = tok24 > 0 ? Math.round(tok24 / 1000) + "k" : "0";
+  if (harness === "ollama") {
+    return L(
+      lang,
+      "Using local Ollama for zero-cost inference (" + ready + "/" + total + " harnesses ready).",
+      "使用本机 Ollama 零费用推理（当前 " + ready + "/" + total + " 个引擎就绪）。"
+    );
+  }
+  return L(
+    lang,
+    "Balanced across " + ready + "/" + total + " ready harnesses (recent 24h local usage: " + tokLabel + " tokens), prioritizing first-pass solving capability.",
+    "结合当前 " + ready + "/" + total + " 个就绪引擎与近 24h 本地用量（约 " + tokLabel + " tokens）做均衡，优先保障一次解决能力。"
+  );
+}
+
+export function buildHeuristicRoutingDecision({
+  prompt,
+  adapters = [],
+  modelsByHarness = {},
+  workspaces = [],
+  telemetry = {},
+  candidates = [],
+  lang = "en",
+}) {
+  const profile = inferTaskProfile(prompt);
+  const topCand = candidates.find((c) => {
+    if (!c.online) return false;
+    const prof = getHarnessProfile(c.harness, adapters.find((a) => a.id === c.harness));
+    if (profile.needsCodeExecution && !prof.canEditLocalFiles) return false;
+    return c.score >= 7.5 || (c.linkedToCurrentAssistantThread && c.score >= 5.5);
+  });
+
+  if (topCand) {
+    const picked = pickBestModelForHarness(
+      topCand.harness,
+      modelsByHarness,
+      profile.inferredDifficulty
+    );
+    return {
+      action: "continue_session",
+      difficulty: profile.inferredDifficulty,
+      harness: topCand.harness,
+      targetSessionId: topCand.sessionId,
+      model: topCand.model || picked.model,
+      reasoningEffort: picked.effort,
+      contextMatchReason: L(
+        lang,
+        'Matched existing session "' + topCand.title + '" (score ' + topCand.score + (topCand.matchedTokens.length ? ", keywords: " + topCand.matchedTokens.join(", ") : "") + ").",
+        "命中已有会话「" + topCand.title + "」（相关度 " + topCand.score + (topCand.matchedTokens.length ? "，命中词：" + topCand.matchedTokens.join("、") : "") + "）。"
+      ),
+      promptToWorker: prompt,
+      rationale: L(
+        lang,
+        "Continuing the active " + topCand.harness + " session preserves working context and avoids re-exploring the codebase.",
+        "复用已有 " + topCand.harness + " 会话上下文，避免重复索引仓库并更快解决问题。"
+      ),
+      quotaRationale: formatDefaultUsageRationale(topCand.harness, telemetry, lang),
+      outcomeCriteria: [
+        L(
+          lang,
+          "Resolve the follow-up request cleanly using the existing session context.",
+          "基于已有上下文完整解决本次跟进需求并确认无遗留报错。"
+        ),
+      ],
+      assistantReply: L(
+        lang,
+        'Found an existing relevant session "' + topCand.title + '" on ' + topCand.harness + ". Continuing there to preserve context.",
+        "已识别到高度相关的历史会话「" + topCand.title + "」（" + topCand.harness + "），正在继续向该会话发送指令。"
+      ),
+    };
+  }
+
+  const harness = chooseBestCapableHarness({ adapters, telemetry, profile });
+  const picked = pickBestModelForHarness(harness, modelsByHarness, profile.inferredDifficulty);
+  const ws = resolveWorkspacePath("", workspaces, prompt);
+  const desc = adapters.find((a) => a.id === harness);
+  const label = desc?.name || harness;
+
+  return {
+    action: "create_session",
+    difficulty: profile.inferredDifficulty,
+    harness,
+    projectCwd: ws.cwd,
+    model: picked.model,
+    reasoningEffort: picked.effort,
+    titleForNewSession: toPlainPreview(prompt, 32),
+    promptToWorker: prompt,
+    rationale: L(
+      lang,
+      "Selected " + label + (picked.model ? " with " + picked.model : "") + " (" + (picked.effort || "default") + " effort) to match this " + profile.inferredDifficulty + " task's required execution capabilities.",
+      "按 " + profile.inferredDifficulty + " 难度与执行环境需求，选定 " + label + (picked.model ? " · " + picked.model : "") + "（推理：" + (picked.effort || "默认") + "）确保一次性解决。"
+    ),
+    quotaRationale: formatDefaultUsageRationale(harness, telemetry, lang),
+    outcomeCriteria: profile.needsCodeExecution
+      ? [
+          L(lang, "Implement or fix the target behavior cleanly in the workspace.", "在目标工作区完成准确修复或功能实现。"),
+          L(lang, "Verify the result with tests or concrete runtime checks.", "通过测试或实际运行核验确认生效。"),
+        ]
+      : [
+          L(lang, "Provide an accurate, actionable answer directly addressing the request.", "给出准确、可直接落地的完整回答。"),
+        ],
+    assistantReply: L(
+      lang,
+      "Dispatching a new " + label + " session" + (ws.projectName ? " in " + ws.projectName : "") + (picked.model ? " using " + picked.model : "") + ".",
+      "已为你选定 " + label + (ws.projectName ? "（" + ws.projectName + "）" : "") + (picked.model ? " · " + picked.model : "") + "，正在创建新会话处理。"
+    ),
+  };
+}
+
+function buildCompactCatalogPrompt(adapters = [], modelsByHarness = {}, workspaces = []) {
+  const lines = [];
+  for (const ad of adapters || []) {
+    const prof = getHarnessProfile(ad.id, ad);
+    const models = normalizeModelList(modelsByHarness?.[ad.id])
+      .slice(0, 12)
+      .map((m) => m.id + (m.efforts?.length ? "[" + m.efforts.join("/") + "]" : ""))
+      .join(", ");
+    lines.push(
+      "- " +
+        ad.id +
+        " (" +
+        (ad.name || ad.id) +
+        ") | available=" +
+        Boolean(ad.available) +
+        " | localCode=" +
+        prof.canEditLocalFiles +
+        " | bestFor=" +
+        prof.strengthsEn +
+        " | models=" +
+        (models || "default")
+    );
+  }
+  const wsLine =
+    Array.isArray(workspaces) && workspaces.length
+      ? "Configured workspaces: " + workspaces.slice(0, 20).join(", ")
+      : "Configured workspaces: (default workspace)";
+  return lines.join("\n") + "\n" + wsLine;
+}
+
+function buildRoutingMessages({
+  prompt,
+  thread,
+  adapters,
+  modelsByHarness,
+  workspaces,
+  telemetry,
+  candidates,
+  lang,
+}) {
+  const recentTurns = (thread?.turns || [])
+    .slice(-5)
+    .map((t) => {
+      const lastD = (t.dispatches || [])[t.dispatches.length - 1];
+      const info = lastD
+        ? " -> dispatched [" +
+          lastD.harness +
+          "/" +
+          (lastD.model || "default") +
+          " session=" +
+          lastD.sessionId +
+          " status=" +
+          lastD.status +
+          (lastD.acceptance ? " verdict=" + lastD.acceptance.verdict : "") +
+          "]"
+        : "";
+      return "User: " + toPlainPreview(t.userPrompt, 160) + info;
+    })
+    .join("\n");
+
+  const candLines = (candidates || []).length
+    ? candidates
+        .map(
+          (c, i) =>
+            i +
+            1 +
+            ". [" +
+            c.harness +
+            "] id=" +
+            c.sessionId +
+            " | title=" +
+            c.title +
+            " | project=" +
+            (c.projectName || c.cwd || "none") +
+            " | model=" +
+            (c.model || "default") +
+            " | status=" +
+            c.status +
+            " | " +
+            c.ageHours +
+            "h ago" +
+            (c.linkedToCurrentAssistantThread ? " | *from-this-thread" : "") +
+            " | preview=" +
+            (c.preview || "none") +
+            (c.recentSnippet ? " | recent=" + c.recentSnippet : "")
+        )
+        .join("\n")
+    : "(No matching existing sessions)";
+
+  const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
+  const systemPrompt = [
+    "You are the Unified Assistant Master Orchestrator for Harness Hub.",
+    "Your job is to route the user's request to the best available harness, workspace, model, and reasoning effort — or continue an existing session if it already has closely relevant context.",
+    "",
+    "CORE PRINCIPLE: Solving the user's problem reliably is the primary acceptance criterion. Never under-provision a hard task with a weak model or a tool-less harness just to save tokens; failing wastes both time and tokens.",
+    "1. Capability Gate: Tasks involving local code edits, debugging, tests, git, or shell execution MUST go to an available coding-capable harness.",
+    "2. Difficulty Floor: Hard/expert tasks MUST use a Tier-1 flagship model and high/max reasoning effort. Medium tasks use strong balanced models. Simple tasks may use fast models or local free Ollama.",
+    "3. Load & Token Awareness: Prefer healthy available harnesses and balance load when multiple equally capable harnesses exist; never downgrade solving power on hard tasks.",
+    "4. Context Reuse: If an online, capable candidate session already covers the same topic/workspace (especially one recently dispatched from this thread), choose action=\"continue_session\" with exact targetSessionId.",
+    "5. Direct Reply: Only use action=\"direct_reply\" for trivial meta-questions or pure chat that requires no workspace or tool execution.",
+    "6. Write all human-readable fields (rationale, quotaRationale, contextMatchReason, outcomeCriteria, assistantReply, titleForNewSession) in " + responseLang + ".",
+    "",
+    "Output ONLY one valid JSON object with fields:",
+    "{",
+    '  "action": "create_session" | "continue_session" | "direct_reply",',
+    '  "difficulty": "simple" | "medium" | "hard" | "expert",',
+    '  "requiredCapabilities": ["workspace_edit"],',
+    '  "harness": "<available harness id>",',
+    '  "projectCwd": "<exact workspace path if applicable>",',
+    '  "model": "<valid model id for that harness>",',
+    '  "reasoningEffort": "low" | "medium" | "high" | "max" | "",',
+    '  "mode": "<optional supported policy/mode>",',
+    '  "targetSessionId": "<only for continue_session>",',
+    '  "contextMatchReason": "<why continuing or creating new>",',
+    '  "titleForNewSession": "<short title for new session>",',
+    '  "promptToWorker": "<clear executable brief preserving all user details>",',
+    '  "rationale": "<why this harness/model/effort will solve the task>",',
+    '  "quotaRationale": "<how live usage/availability informed the pick>",',
+    '  "outcomeCriteria": ["concrete verifiable criterion 1", "criterion 2"],',
+    '  "assistantReply": "<1-3 concise sentences to the user (or full answer for direct_reply)>"',
+    "}",
+  ].join("\n");
+
+  const userMsg = [
+    "[Live Telemetry & Availability]",
+    "Ready harnesses: " +
+      telemetry.readyHarnesses +
+      "/" +
+      telemetry.totalHarnesses +
+      " | Active runs: " +
+      telemetry.activeRuns +
+      " | Recent 24h local tokens: " +
+      (telemetry.totalTokens24h || 0),
+    "",
+    "[Available Harnesses, Models & Workspaces]",
+    buildCompactCatalogPrompt(adapters, modelsByHarness, workspaces),
+    "",
+    "[Recent Turns in This Assistant Thread]",
+    recentTurns || "(New thread)",
+    "",
+    "[Candidate Existing Sessions]",
+    candLines,
+    "",
+    "[Current User Request]",
+    prompt,
+  ].join("\n");
+
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userMsg },
+  ];
+}
+
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang }) {
+  const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
+  const systemPrompt = [
+    "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
+    "Evaluate strictly whether the worker session actually solved the user's request:",
+    "- passed: Core goal is substantively solved with no unresolved errors or material gaps.",
+    "- partial: Only partial progress or advice without concrete completion/verification.",
+    "- failed: Runtime error, blocked permissions/tools, empty/off-topic output, or core goal unsolved.",
+    "Write summary, unmetGaps, escalationReason, and handoffPrompt in " + responseLang + ".",
+    "",
+    "Output ONLY one valid JSON object:",
+    "{",
+    '  "verdict": "passed" | "partial" | "failed",',
+    '  "summary": "<2-3 concise sentences summarizing what was actually delivered or where it failed>",',
+    '  "unmetGaps": ["<specific unmet item, empty array when passed>"],',
+    '  "shouldEscalate": true | false,',
+    '  "escalationReason": "<why a stronger model/effort/harness is needed if not passed>",',
+    '  "handoffPrompt": "<concise handoff instructions for the escalated attempt>"',
+    "}",
+  ].join("\n");
+
+  const userMsg = [
+    "[Original User Request]",
+    userPrompt,
+    "",
+    "[Expected Outcome Criteria]",
+    (routing?.outcomeCriteria || []).map((c, i) => i + 1 + ". " + c).join("\n") ||
+      "Solve the request completely",
+    "",
+    "[Worker Execution Info]",
+    "Harness: " +
+      dispatch.harness +
+      " | Project: " +
+      (dispatch.projectName || "default") +
+      " | Model: " +
+      (dispatch.model || "default") +
+      " | Effort: " +
+      (dispatch.reasoningEffort || "default"),
+    "Terminal status: " +
+      dispatch.status +
+      (dispatch.errorText ? " | Error: " + dispatch.errorText : ""),
+    toolSummary ? "Tool calls: " + toolSummary : "",
+    "",
+    "[Worker Final Reply (truncated to 4000 chars)]",
+    String(workerReply || "(No text output)").slice(0, 4000),
+  ].join("\n");
+
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userMsg },
+  ];
+}
+
+export async function discoverMasterProviders({
+  assistantConfig = {},
+  fetchImpl = fetch,
+  timeoutMs = 3000,
+} = {}) {
+  const models = [];
+  const seen = new Set();
+  const addModel = (spec) => {
+    if (!spec?.id || seen.has(spec.id)) return;
+    seen.add(spec.id);
+    models.push(spec);
+  };
+
+  const health = {
+    checkedAtMs: nowMs(),
+    customEndpoint: { configured: false, ok: false, error: "" },
+    ollama: { ok: false, modelCount: 0, error: "" },
+  };
+
+  if (Array.isArray(assistantConfig.providers)) {
+    for (const p of assistantConfig.providers) {
+      if (!p || !p.baseUrl || !p.model) continue;
+      const pid = safeTrim(p.id || "custom:" + p.model, 80);
+      addModel({
+        id: pid,
+        provider: "openai-compat",
+        baseUrl: String(p.baseUrl).replace(/\/+$/, ""),
+        apiKey: String(p.apiKey || ""),
+        model: String(p.model),
+        label: String(p.label || p.model),
+        badgeEn: String(p.badgeEn || "Configured OpenAI-compatible"),
+        badgeZh: String(p.badgeZh || "已配置 OpenAI 兼容端点"),
+      });
+    }
+  }
+
+  const primaryBase = String(assistantConfig.baseUrl || "").replace(/\/+$/, "");
+  if (primaryBase) {
+    health.customEndpoint.configured = true;
+    const primaryModel = String(assistantConfig.model || "gpt-4.1");
+    addModel({
+      id: "openai-compat:" + primaryModel,
+      provider: "openai-compat",
+      baseUrl: primaryBase,
+      apiKey: String(assistantConfig.apiKey || ""),
+      model: primaryModel,
+      label: "OpenAI-Compatible · " + primaryModel,
+      badgeEn: "Configured master endpoint",
+      badgeZh: "已配置主调度端点",
+    });
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const headers = {};
+      if (assistantConfig.apiKey) headers.Authorization = "Bearer " + assistantConfig.apiKey;
+      const modelsUrl = primaryBase.endsWith("/v1")
+        ? primaryBase + "/models"
+        : primaryBase + "/v1/models";
+      const res = await fetchImpl(modelsUrl, { method: "GET", headers, signal: ctrl.signal });
+      clearTimeout(timer);
+      health.customEndpoint.ok = res.ok;
+      if (!res.ok) health.customEndpoint.error = "HTTP " + res.status;
+      else {
+        const data = await res.json().catch(() => null);
+        const list = Array.isArray(data?.data) ? data.data : [];
+        for (const item of list.slice(0, 6)) {
+          if (item?.id && item.id !== primaryModel) {
+            addModel({
+              id: "openai-compat:" + item.id,
+              provider: "openai-compat",
+              baseUrl: primaryBase,
+              apiKey: String(assistantConfig.apiKey || ""),
+              model: String(item.id),
+              label: "OpenAI-Compatible · " + item.id,
+              badgeEn: "Discovered from endpoint",
+              badgeZh: "端点自动发现",
+            });
+          }
+        }
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      health.customEndpoint.ok = false;
+      health.customEndpoint.error = err?.message || String(err);
+    }
+  }
+
+  const ollamaHost = String(assistantConfig.ollamaHost || "http://127.0.0.1:11434").replace(
+    /\/+$/,
+    ""
+  );
+  if (ollamaHost) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 1800));
+    try {
+      const res = await fetchImpl(ollamaHost + "/api/tags", { method: "GET", signal: ctrl.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const tags = Array.isArray(data?.models) ? data.models : [];
+        health.ollama.ok = true;
+        health.ollama.modelCount = tags.length;
+        for (const m of tags.slice(0, 6)) {
+          const name = String(m?.name || m?.model || "").trim();
+          if (!name) continue;
+          addModel({
+            id: "ollama:" + name,
+            provider: "ollama",
+            baseUrl: ollamaHost + "/v1",
+            apiKey: "",
+            model: name,
+            label: "Ollama · " + name,
+            badgeEn: "Local zero-cost LLM",
+            badgeZh: "本机零费用模型",
+          });
+        }
+      } else {
+        health.ollama.error = "HTTP " + res.status;
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      health.ollama.error = err?.message || String(err);
+    }
+  }
+
+  addModel({
+    id: "builtin:heuristic",
+    provider: "builtin",
+    baseUrl: "",
+    apiKey: "",
+    model: "heuristic",
+    label: "Built-in Smart Router",
+    labelZh: "内置智能路由器",
+    badgeEn: "Zero-config · Works offline & in Demo",
+    badgeZh: "零配置 · 离线与 Demo 可用",
+  });
+
+  const publicModels = models.map(({ apiKey: _secret, ...rest }) => rest);
+  return { models, publicModels, health };
+}
+
+export async function defaultCallMasterLlm({
+  spec,
+  messages,
+  timeoutMs = 75_000,
+  fetchImpl = fetch,
+}) {
+  if (!spec || spec.provider === "builtin" || !spec.baseUrl) {
+    throw new Error("No external LLM endpoint configured for selected master model");
+  }
+  const url = spec.baseUrl.endsWith("/chat/completions")
+    ? spec.baseUrl
+    : spec.baseUrl.endsWith("/v1")
+    ? spec.baseUrl + "/chat/completions"
+    : spec.baseUrl + "/v1/chat/completions";
+
+  const headers = { "Content-Type": "application/json" };
+  if (spec.apiKey) headers.Authorization = "Bearer " + spec.apiKey;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        model: spec.model,
+        stream: false,
+        temperature: 0.15,
+        max_tokens: 2000,
+        messages,
+      }),
+    });
+    clearTimeout(timer);
+    const rawText = await res.text();
+    if (!res.ok) {
+      throw new Error(spec.label + " HTTP " + res.status + ": " + rawText.slice(0, 200));
+    }
+    const parsed = JSON.parse(rawText);
+    const content = String(parsed?.choices?.[0]?.message?.content || "").trim();
+    if (!content) throw new Error(spec.label + " returned empty content");
+    return {
+      text: content,
+      modelUsed: spec.id,
+      responseModel: String(parsed?.model || spec.model),
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+export function createUnifiedAssistantManager({
+  stateFile,
+  assistantConfig = {},
+  getRuntimeContext,
+  listSessions,
+  getSessionDetail,
+  launchSessionTurn,
+  interruptRun,
+  broadcastEvent,
+  callMasterLlm = defaultCallMasterLlm,
+  discoverProviders = discoverMasterProviders,
+}) {
+  let store = {
+    version: 1,
+    preferences: { ...DEFAULT_PREFERENCES },
+    threads: [],
+  };
+
+  const trackedRuns = new Map();
+  const lastProgressBroadcastMs = new Map();
+  let cachedProviders = null;
+  let cachedProvidersAt = 0;
+
+  function loadStore() {
+    if (!stateFile) return;
+    try {
+      if (!fs.existsSync(stateFile)) return;
+      const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+      if (raw && typeof raw === "object") {
+        store.preferences = {
+          ...DEFAULT_PREFERENCES,
+          ...(raw.preferences && typeof raw.preferences === "object" ? raw.preferences : {}),
+        };
+        if (Array.isArray(raw.threads)) {
+          store.threads = raw.threads.slice(0, MAX_THREADS);
+        }
+      }
+      let dirty = false;
+      for (const th of store.threads) {
+        for (const t of th.turns || []) {
+          if (t.status === "routing" || t.status === "dispatching") {
+            t.status = "error";
+            t.errorText = "Hub restarted while routing was in progress.";
+            dirty = true;
+          }
+        }
+      }
+      if (dirty) saveStore();
+    } catch {
+      store = { version: 1, preferences: { ...DEFAULT_PREFERENCES }, threads: [] };
+    }
+  }
+
+  function saveStore() {
+    if (!stateFile) return;
+    try {
+      store.threads.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
+      if (store.threads.length > MAX_THREADS) store.threads = store.threads.slice(0, MAX_THREADS);
+      for (const th of store.threads) {
+        if (Array.isArray(th.turns) && th.turns.length > MAX_TURNS_PER_THREAD) {
+          th.turns = th.turns.slice(-MAX_TURNS_PER_THREAD);
+        }
+      }
+      writeJsonAtomic(stateFile, store);
+    } catch {}
+  }
+
+  loadStore();
+
+  function emit(type, payload) {
+    if (typeof broadcastEvent === "function") {
+      try {
+        broadcastEvent({ type, ...payload });
+      } catch {}
+    }
+  }
+
+  async function ensureProviders({ force = false } = {}) {
+    const now = nowMs();
+    if (!force && cachedProviders && now - cachedProvidersAt < 15_000) {
+      return cachedProviders;
+    }
+    cachedProviders = await discoverProviders({ assistantConfig });
+    cachedProvidersAt = nowMs();
+    return cachedProviders;
+  }
+
+  function resolveEffectiveMasterSpec(requestedId, providers) {
+    const list = providers?.models || [];
+    if (requestedId && requestedId !== "auto") {
+      const exact = list.find((m) => m.id === requestedId || m.model === requestedId);
+      if (exact) return exact;
+    }
+    const primary = list.find((m) => m.provider === "openai-compat");
+    if (primary && providers?.health?.customEndpoint?.ok !== false) return primary;
+    const ollama = list.find((m) => m.provider === "ollama");
+    if (ollama) return ollama;
+    return list.find((m) => m.provider === "builtin") || list[0];
+  }
+
+  function summarizeThread(th) {
+    const turns = Array.isArray(th.turns) ? th.turns : [];
+    const lastTurn = turns[turns.length - 1] || null;
+    const hasRunning = turns.some(
+      (t) =>
+        t.status === "routing" ||
+        t.status === "dispatching" ||
+        t.status === "worker_running" ||
+        t.status === "verifying" ||
+        (t.dispatches || []).some((d) => d.status === "running" || d.status === "waiting_input")
+    );
+    const hasNeedsEscalation = turns.some((t) => t.status === "needs_escalation");
+    const hasAwaitingConfirm = turns.some((t) => t.status === "awaiting_confirm");
+    return {
+      id: th.id,
+      title: th.title || "New Assistant Thread",
+      createdAtMs: th.createdAtMs,
+      updatedAtMs: th.updatedAtMs,
+      turnCount: turns.length,
+      linkedSessionCount: (th.linkedSessions || []).length,
+      preview: lastTurn
+        ? toPlainPreview(lastTurn.userPrompt || lastTurn.assistantReply || "", 80)
+        : "",
+      status: hasRunning
+        ? "running"
+        : hasAwaitingConfirm
+        ? "awaiting_confirm"
+        : hasNeedsEscalation
+        ? "needs_escalation"
+        : "idle",
+    };
+  }
+
+  function getThread(threadId) {
+    return store.threads.find((t) => t.id === threadId) || null;
+  }
+
+  function createThread({ title = "" } = {}) {
+    const now = nowMs();
+    const th = {
+      id: "ast_" + crypto.randomUUID().slice(0, 12),
+      title: safeTrim(title, 60) || "",
+      createdAtMs: now,
+      updatedAtMs: now,
+      linkedSessions: [],
+      turns: [],
+    };
+    store.threads.unshift(th);
+    saveStore();
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+    return th;
+  }
+
+  function renameThread(threadId, title) {
+    const th = getThread(threadId);
+    if (!th) return null;
+    const clean = safeTrim(title, 60);
+    if (!clean) return th;
+    th.title = clean;
+    th.titleLocked = true;
+    th.updatedAtMs = nowMs();
+    saveStore();
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+    return th;
+  }
+
+  function deleteThread(threadId) {
+    const idx = store.threads.findIndex((t) => t.id === threadId);
+    if (idx < 0) return false;
+    store.threads.splice(idx, 1);
+    saveStore();
+    emit("assistant.thread.deleted", { threadId });
+    return true;
+  }
+
+  function updatePreferences(patch = {}) {
+    if (typeof patch.masterModel === "string" && patch.masterModel.trim()) {
+      store.preferences.masterModel = patch.masterModel.trim().slice(0, 120);
+    }
+    if (patch.dispatchMode === "auto" || patch.dispatchMode === "plan") {
+      store.preferences.dispatchMode = patch.dispatchMode;
+    }
+    if (typeof patch.autoEscalate === "boolean") {
+      store.preferences.autoEscalate = patch.autoEscalate;
+    }
+    if (typeof patch.autoFallbackMaster === "boolean") {
+      store.preferences.autoFallbackMaster = patch.autoFallbackMaster;
+    }
+    saveStore();
+    emit("assistant.preferences.updated", { preferences: { ...store.preferences } });
+    return { ...store.preferences };
+  }
+
+  async function getStateSnapshot({ threadId = "", probe = true } = {}) {
+    const [ctx, providers] = await Promise.all([
+      Promise.resolve()
+        .then(() => getRuntimeContext())
+        .catch(() => ({
+          adapters: [],
+          models: {},
+          workspaces: [],
+          usageSummary: null,
+          localUsageRollups: null,
+          resources: null,
+        })),
+      ensureProviders({ force: probe }),
+    ]);
+    const telemetry = extractTelemetrySnapshot(ctx);
+    const activeThread = threadId ? getThread(threadId) : store.threads[0] || null;
+    const effective = resolveEffectiveMasterSpec(store.preferences.masterModel, providers);
+    return {
+      preferences: { ...store.preferences },
+      effectiveMasterModel: effective?.id || "builtin:heuristic",
+      masterModels: providers.publicModels,
+      masterHealth: providers.health,
+      telemetry,
+      adapters: (ctx.adapters || []).map((a) => ({
+        id: a.id,
+        name: a.name || a.id,
+        available: Boolean(a.available),
+        remote: Boolean(a.remote),
+      })),
+      threads: store.threads.map(summarizeThread),
+      activeThread,
+    };
+  }
+
+  function rememberLinkedSession(th, { harness, sessionId, title, projectName, cwd, model, effort }) {
+    if (!harness || !sessionId) return;
+    th.linkedSessions = Array.isArray(th.linkedSessions) ? th.linkedSessions : [];
+    const idx = th.linkedSessions.findIndex((x) => x.harness === harness && x.sessionId === sessionId);
+    const rec = {
+      harness,
+      sessionId,
+      title: title || sessionId,
+      projectName: projectName || "",
+      cwd: cwd || "",
+      model: model || "",
+      effort: effort || "",
+      lastUsedAtMs: nowMs(),
+    };
+    if (idx >= 0) th.linkedSessions[idx] = rec;
+    else th.linkedSessions.unshift(rec);
+    if (th.linkedSessions.length > 20) th.linkedSessions = th.linkedSessions.slice(0, 20);
+  }
+
+  async function enrichTopCandidatesWithSnippets(candidates, topN = 6) {
+    const out = candidates.map((c) => ({ ...c, recentSnippet: "" }));
+    const slice = out.slice(0, topN);
+    await Promise.allSettled(
+      slice.map(async (cand) => {
+        if (!cand.online || typeof getSessionDetail !== "function") return;
+        const detail = await Promise.race([
+          getSessionDetail(cand.harness, cand.sessionId, { limit: 10 }).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 800)),
+        ]);
+        const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
+        const meaningful = msgs
+          .filter((m) => (m.role === "user" || m.role === "assistant") && m.text)
+          .slice(-4)
+          .map((m) => (m.role === "user" ? "U:" : "A:") + toPlainPreview(m.text, 90))
+          .join(" / ");
+        if (meaningful) cand.recentSnippet = meaningful.slice(0, 360);
+      })
+    );
+    return out;
+  }
+
+  async function executeDispatch(
+    th,
+    turn,
+    routing,
+    { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "" } = {}
+  ) {
+    const lang = turn.lang || "en";
+    const attempt = (turn.dispatches || []).length + 1;
+    const isContinue =
+      (actionOverride || routing.action) === "continue_session" && Boolean(routing.targetSessionId);
+
+    const body = {
+      prompt: routing.promptToWorker || turn.userPrompt,
+      ...(routing.model ? { model: routing.model } : {}),
+      ...(routing.mode ? { mode: routing.mode } : {}),
+      ...(routing.reasoningEffort ? { reasoningEffort: routing.reasoningEffort } : {}),
+      ...(isContinue
+        ? { sessionId: routing.targetSessionId }
+        : {
+            ...(routing.projectCwd ? { cwd: routing.projectCwd } : {}),
+            ...(routing.titleForNewSession ? { title: routing.titleForNewSession } : {}),
+          }),
+    };
+
+    turn.status = "dispatching";
+    turn.updatedAtMs = nowMs();
+    saveStore();
+    emit("assistant.turn.updated", { threadId: th.id, turn });
+
+    let launched;
+    try {
+      launched = await launchSessionTurn(routing.harness, body);
+    } catch (err) {
+      const failedDispatch = {
+        attempt,
+        ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
+        action: escalatedFromAttempt
+          ? "escalate_session"
+          : isContinue
+          ? "continue_session"
+          : "create_session",
+        harness: routing.harness,
+        sessionId: routing.targetSessionId || "",
+        sessionTitle:
+          routing.targetSessionTitle ||
+          routing.titleForNewSession ||
+          toPlainPreview(turn.userPrompt, 28),
+        projectName: routing.projectName || "",
+        cwd: routing.projectCwd || "",
+        model: routing.model || "",
+        reasoningEffort: routing.reasoningEffort || "",
+        runId: "",
+        status: "error",
+        startedAtMs: nowMs(),
+        finishedAtMs: nowMs(),
+        progressText: L(lang, "Dispatch failed: ", "派活启动失败：") + (err?.message || String(err)),
+        replyPreview: "",
+        errorText: err?.message || String(err),
+        acceptance: null,
+      };
+      turn.dispatches.push(failedDispatch);
+      await finalizeAndVerifyDispatch(th, turn, failedDispatch, "");
+      return failedDispatch;
+    }
+
+    const started = launched?.started || launched || {};
+    const runRecord = launched?.runRecord || null;
+    const runId = started.runId || runRecord?.runId || "";
+    const sessionId = started.sessionId || runRecord?.sessionId || routing.targetSessionId || "";
+
+    const dispatch = {
+      attempt,
+      ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
+      action: escalatedFromAttempt
+        ? "escalate_session"
+        : isContinue
+        ? "continue_session"
+        : "create_session",
+      harness: started.harness || routing.harness,
+      sessionId,
+      sessionTitle:
+        routing.targetSessionTitle ||
+        routing.titleForNewSession ||
+        toPlainPreview(turn.userPrompt, 30),
+      projectName: routing.projectName || "",
+      cwd: routing.projectCwd || "",
+      model: routing.model || "",
+      reasoningEffort: routing.reasoningEffort || "",
+      runId,
+      status:
+        runRecord?.status === "error"
+          ? "error"
+          : runRecord?.status === "completed"
+          ? "completed"
+          : "running",
+      startedAtMs: nowMs(),
+      progressText: isContinue
+        ? L(lang, "Message sent to existing session...", "已向已有会话发送消息，等待执行…")
+        : L(lang, "New session created and running...", "已新建子会话并开始执行…"),
+      replyPreview: String(runRecord?.reply || "").slice(0, 1800),
+      errorText: runRecord?.error || "",
+      acceptance: null,
+    };
+
+    turn.dispatches.push(dispatch);
+    turn.status = dispatch.status === "running" ? "worker_running" : "verifying";
+    turn.updatedAtMs = nowMs();
+    th.updatedAtMs = nowMs();
+    rememberLinkedSession(th, {
+      harness: dispatch.harness,
+      sessionId: dispatch.sessionId,
+      title: dispatch.sessionTitle,
+      projectName: dispatch.projectName,
+      cwd: dispatch.cwd,
+      model: dispatch.model,
+      effort: dispatch.reasoningEffort,
+    });
+    saveStore();
+    emit("assistant.turn.updated", { threadId: th.id, turn });
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+
+    if (runId && dispatch.status === "running") {
+      trackedRuns.set(runId, { threadId: th.id, turnId: turn.id, attempt: dispatch.attempt });
+      if (launched?.turnPromise && typeof launched.turnPromise.then === "function") {
+        launched.turnPromise.then(
+          (res) => {
+            onTrackedRunFinished(runId, {
+              status: runRecord?.status === "interrupted" ? "interrupted" : "completed",
+              sessionId: res?.sessionId || runRecord?.sessionId || dispatch.sessionId,
+              reply:
+                typeof res?.reply === "string"
+                  ? res.reply
+                  : runRecord?.reply || dispatch.replyPreview,
+            }).catch(() => {});
+          },
+          (err) => {
+            onTrackedRunFinished(runId, {
+              status: "error",
+              sessionId: runRecord?.sessionId || dispatch.sessionId,
+              error: err?.message || String(err),
+              reply: runRecord?.reply || dispatch.replyPreview,
+            }).catch(() => {});
+          }
+        );
+      }
+    } else {
+      await finalizeAndVerifyDispatch(th, turn, dispatch, dispatch.replyPreview);
+    }
+
+    return dispatch;
+  }
+
+  async function onTrackedRunFinished(runId, result) {
+    const ref = trackedRuns.get(runId);
+    if (!ref) return;
+    trackedRuns.delete(runId);
+    lastProgressBroadcastMs.delete(runId);
+
+    const th = getThread(ref.threadId);
+    if (!th) return;
+    const turn = (th.turns || []).find((t) => t.id === ref.turnId);
+    if (!turn) return;
+    const dispatch = (turn.dispatches || []).find((d) => d.attempt === ref.attempt);
+    if (!dispatch || dispatch.acceptance) return;
+
+    const lang = turn.lang || "en";
+    if (result?.sessionId) dispatch.sessionId = String(result.sessionId);
+    dispatch.status =
+      result?.status === "error"
+        ? "error"
+        : result?.status === "interrupted"
+        ? "interrupted"
+        : "completed";
+    dispatch.finishedAtMs = nowMs();
+    if (result?.error) dispatch.errorText = String(result.error);
+
+    let finalReply = String(result?.reply || dispatch.replyPreview || "").trim();
+    let toolSummary = "";
+    if (dispatch.sessionId && typeof getSessionDetail === "function") {
+      const detail = await getSessionDetail(dispatch.harness, dispatch.sessionId, {
+        limit: 24,
+      }).catch(() => null);
+      if (detail?.session?.title) dispatch.sessionTitle = detail.session.title;
+      const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
+      if (!finalReply) {
+        const lastAsst = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
+        if (lastAsst?.text) finalReply = String(lastAsst.text);
+      }
+      toolSummary = msgs
+        .filter((m) => m.role === "tool")
+        .slice(-6)
+        .map((m) => toPlainPreview(m.title || m.text || "tool", 60))
+        .join("; ");
+    }
+
+    dispatch.replyPreview = finalReply.slice(0, 1800);
+    dispatch.progressText =
+      dispatch.status === "error"
+        ? L(lang, "Error: ", "执行出错：") + (dispatch.errorText || "unknown")
+        : dispatch.status === "interrupted"
+        ? L(lang, "Stopped by user", "已手动停止")
+        : toPlainPreview(finalReply || L(lang, "Completed", "已完成"), 120);
+
+    rememberLinkedSession(th, {
+      harness: dispatch.harness,
+      sessionId: dispatch.sessionId,
+      title: dispatch.sessionTitle,
+      projectName: dispatch.projectName,
+      cwd: dispatch.cwd,
+      model: dispatch.model,
+      effort: dispatch.reasoningEffort,
+    });
+
+    await finalizeAndVerifyDispatch(th, turn, dispatch, finalReply, toolSummary);
+  }
+
+  async function finalizeAndVerifyDispatch(th, turn, dispatch, workerReply, toolSummary = "") {
+    const lang = turn.lang || "en";
+    turn.status = "verifying";
+    turn.updatedAtMs = nowMs();
+    saveStore();
+    emit("assistant.turn.updated", { threadId: th.id, turn });
+
+    const ctx = await Promise.resolve()
+      .then(() => getRuntimeContext())
+      .catch(() => ({ adapters: [], models: {}, workspaces: [] }));
+
+    const backup = buildDefaultEscalationBackup({
+      currentHarness: dispatch.harness,
+      currentModel: dispatch.model,
+      currentEffort: dispatch.reasoningEffort,
+      adapters: ctx.adapters || [],
+      modelsByHarness: ctx.models || {},
+      failureKind: dispatch.status === "error" ? "runtime_error" : "reasoning_gap",
+      lang,
+    });
+
+    const buildEscalationPlan = (reason, handoffPrompt) => {
+      const ws = resolveWorkspacePath(
+        dispatch.cwd || turn.routing?.projectCwd || "",
+        ctx.workspaces || [],
+        turn.userPrompt
+      );
+      return {
+        harness: backup.harness,
+        projectCwd: ws.cwd,
+        projectName: ws.projectName,
+        model: backup.model,
+        reasoningEffort: backup.reasoningEffort || "",
+        reason: reason || backup.reason,
+        handoffPrompt:
+          handoffPrompt ||
+          L(
+            lang,
+            "The previous attempt on " +
+              dispatch.harness +
+              " (" +
+              (dispatch.model || "default") +
+              ") did not satisfy acceptance criteria" +
+              (dispatch.errorText ? " (error: " + dispatch.errorText + ")" : "") +
+              (dispatch.sessionId
+                ? " (see @session:" + dispatch.harness + ":" + dispatch.sessionId + ")"
+                : "") +
+              ". Please solve the original request completely and verify the result:\n\n" +
+              turn.userPrompt,
+            "上一轮由 " +
+              dispatch.harness +
+              "（" +
+              (dispatch.model || "默认模型") +
+              "）执行未达到验收" +
+              (dispatch.errorText ? "，报错：" + dispatch.errorText : "") +
+              (dispatch.sessionId
+                ? "（可参考 @session:" + dispatch.harness + ":" + dispatch.sessionId + "）"
+                : "") +
+              "。请直接彻底解决原始需求并验证结果：\n\n" +
+              turn.userPrompt
+          ),
+      };
+    };
+
+    if (dispatch.status === "error" || dispatch.status === "interrupted") {
+      const isInterrupted = dispatch.status === "interrupted";
+      dispatch.acceptance = {
+        verdict: "failed",
+        checkedAtMs: nowMs(),
+        verifierModel: "deterministic",
+        summary: isInterrupted
+          ? L(lang, "Worker turn was stopped before completion.", "子任务已被手动停止，目标尚未完成。")
+          : L(
+              lang,
+              "Worker execution failed (" +
+                (dispatch.errorText || "unknown error") +
+                ") and did not meet acceptance criteria.",
+              "子任务执行失败（" + (dispatch.errorText || "未知异常") + "），未达到验收标准。"
+            ),
+        unmetGaps: [
+          isInterrupted
+            ? L(lang, "Turn interrupted", "任务被中断")
+            : L(lang, "Execution error: ", "执行报错：") + (dispatch.errorText || "error"),
+        ],
+        shouldEscalate: !isInterrupted,
+        escalationPlan: isInterrupted ? null : buildEscalationPlan("", ""),
+      };
+    } else {
+      const providers = await ensureProviders({ force: false });
+      const spec = resolveEffectiveMasterSpec(
+        turn.masterModelRequested || store.preferences.masterModel,
+        providers
+      );
+      if (spec && spec.provider !== "builtin") {
+        try {
+          const llmRes = await callMasterLlm({
+            spec,
+            messages: buildAcceptanceMessages({
+              userPrompt: turn.userPrompt,
+              routing: turn.routing,
+              dispatch,
+              workerReply,
+              toolSummary,
+              lang,
+            }),
+            timeoutMs: 60_000,
+          });
+          const parsed = extractJsonObjectFromText(llmRes.text);
+          const verdict = ["passed", "partial", "failed"].includes(parsed?.verdict)
+            ? parsed.verdict
+            : workerReply.trim().length > 0
+            ? "passed"
+            : "failed";
+          const shouldEscalate =
+            verdict !== "passed" && (parsed?.shouldEscalate !== false || verdict === "failed");
+          dispatch.acceptance = {
+            verdict,
+            checkedAtMs: nowMs(),
+            verifierModel: llmRes.modelUsed,
+            summary:
+              safeTrim(parsed?.summary, 420) ||
+              L(
+                lang,
+                verdict === "passed"
+                  ? "Worker session completed the goal with a clear output."
+                  : "Worker output still has gaps; review or escalate recommended.",
+                verdict === "passed"
+                  ? "子会话已完成目标并给出明确结果。"
+                  : "子会话输出仍有缺口，建议复核或升级重试。"
+              ),
+            unmetGaps: Array.isArray(parsed?.unmetGaps)
+              ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean).slice(0, 5)
+              : [],
+            shouldEscalate,
+            escalationPlan: shouldEscalate
+              ? buildEscalationPlan(
+                  safeTrim(parsed?.escalationReason, 240),
+                  safeTrim(parsed?.handoffPrompt, 3000)
+                )
+              : null,
+          };
+        } catch {
+          const hasReply = Boolean(workerReply && workerReply.trim().length > 12);
+          dispatch.acceptance = {
+            verdict: hasReply ? "passed" : "partial",
+            checkedAtMs: nowMs(),
+            verifierModel: "builtin:heuristic",
+            summary: hasReply
+              ? L(
+                  lang,
+                  "Worker completed cleanly and returned a concrete response.",
+                  "子会话已正常结束并返回明确结果。"
+                )
+              : L(
+                  lang,
+                  "Worker finished with minimal output; consider inspecting or escalating.",
+                  "子会话返回内容较少，建议点开原会话确认或一键升级重试。"
+                ),
+            unmetGaps: hasReply ? [] : [L(lang, "Minimal worker output", "输出内容不足")],
+            shouldEscalate: !hasReply,
+            escalationPlan: !hasReply ? buildEscalationPlan("", "") : null,
+          };
+        }
+      } else {
+        const looksFailed =
+          /(?:fatal error|unhandled exception|permission denied|failed to solve|无法解决|执行失败)/i.test(
+            workerReply
+          );
+        const hasReply = Boolean(workerReply && workerReply.trim().length > 10);
+        const verdict = !hasReply ? "partial" : looksFailed ? "partial" : "passed";
+        dispatch.acceptance = {
+          verdict,
+          checkedAtMs: nowMs(),
+          verifierModel: "builtin:heuristic",
+          summary:
+            verdict === "passed"
+              ? L(
+                  lang,
+                  "Worker completed cleanly with a substantive response.",
+                  "子会话已正常完成并输出实质结果。"
+                )
+              : L(
+                  lang,
+                  "Worker output may be incomplete or contain unresolved errors; review or escalate.",
+                  "子会话结果可能不完整或包含未解决异常，建议复核或一键升级重试。"
+                ),
+          unmetGaps:
+            verdict === "passed"
+              ? []
+              : [
+                  L(
+                    lang,
+                    "Needs outcome verification or stronger model retry",
+                    "需复核结果或升级更强模型重试"
+                  ),
+                ],
+          shouldEscalate: verdict !== "passed",
+          escalationPlan: verdict !== "passed" ? buildEscalationPlan("", "") : null,
+        };
+      }
+    }
+
+    const canAutoEscalate =
+      store.preferences.autoEscalate &&
+      dispatch.acceptance?.verdict === "failed" &&
+      dispatch.acceptance?.shouldEscalate &&
+      dispatch.acceptance?.escalationPlan &&
+      dispatch.attempt <= MAX_AUTO_ESCALATIONS;
+
+    if (canAutoEscalate) {
+      const plan = dispatch.acceptance.escalationPlan;
+      turn.status = "dispatching";
+      turn.updatedAtMs = nowMs();
+      saveStore();
+      emit("assistant.acceptance.updated", {
+        threadId: th.id,
+        turnId: turn.id,
+        attempt: dispatch.attempt,
+        acceptance: dispatch.acceptance,
+        turn,
+      });
+      await executeDispatch(
+        th,
+        turn,
+        {
+          ...(turn.routing || {}),
+          action: "create_session",
+          harness: plan.harness,
+          projectCwd: plan.projectCwd,
+          projectName: plan.projectName,
+          model: plan.model,
+          reasoningEffort: plan.reasoningEffort,
+          promptToWorker: plan.handoffPrompt,
+          titleForNewSession:
+            L(lang, "Escalated: ", "升级重试 · ") + toPlainPreview(turn.userPrompt, 24),
+        },
+        {
+          actionOverride: "create_session",
+          escalatedFromAttempt: dispatch.attempt,
+          escalationReason: plan.reason,
+        }
+      );
+      return;
+    }
+
+    turn.status = dispatch.acceptance?.verdict === "passed" ? "completed" : "needs_escalation";
+    turn.updatedAtMs = nowMs();
+    th.updatedAtMs = nowMs();
+    saveStore();
+    emit("assistant.acceptance.updated", {
+      threadId: th.id,
+      turnId: turn.id,
+      attempt: dispatch.attempt,
+      acceptance: dispatch.acceptance,
+      turn,
+    });
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+  }
+
+  function handleWorkerBroadcastEvent(evt) {
+    if (!evt || !evt.runId) return;
+    const ref = trackedRuns.get(evt.runId);
+    if (!ref) return;
+    const th = getThread(ref.threadId);
+    if (!th) return;
+    const turn = (th.turns || []).find((t) => t.id === ref.turnId);
+    if (!turn) return;
+    const dispatch = (turn.dispatches || []).find((d) => d.attempt === ref.attempt);
+    if (!dispatch) return;
+
+    const lang = turn.lang || "en";
+    let changed = false;
+    let urgent = false;
+    if (evt.sessionId && !dispatch.sessionId) {
+      dispatch.sessionId = String(evt.sessionId);
+      changed = true;
+      urgent = true;
+    }
+    const type = String(evt.type || "");
+    if (type === "message.delta" && typeof evt.text === "string") {
+      dispatch.replyPreview = evt.text.slice(0, 1800);
+      dispatch.progressText = toPlainPreview(evt.text, 110);
+      changed = true;
+    } else if (type === "message.created" || type === "message.completed") {
+      if (evt.message?.role === "tool") {
+        dispatch.progressText = toPlainPreview(evt.message.title || evt.message.text || "tool", 90);
+        changed = true;
+      } else if (evt.message?.role === "assistant" && evt.message.text) {
+        dispatch.replyPreview = String(evt.message.text).slice(0, 1800);
+        dispatch.progressText = toPlainPreview(evt.message.text, 110);
+        changed = true;
+      }
+    } else if (type === "interaction.created" || type === "interaction.request") {
+      dispatch.status = "waiting_input";
+      dispatch.progressText = L(lang, "Waiting for user input or approval", "子会话等待你的确认或回复");
+      changed = true;
+      urgent = true;
+    } else if (type === "interaction.resolved") {
+      if (dispatch.status === "waiting_input") {
+        dispatch.status = "running";
+        dispatch.progressText = L(lang, "Input received, continuing...", "已收到回复，继续执行…");
+        changed = true;
+        urgent = true;
+      }
+    } else if (type === "turn.interrupted") {
+      onTrackedRunFinished(evt.runId, {
+        status: "interrupted",
+        sessionId: dispatch.sessionId,
+      }).catch(() => {});
+      return;
+    }
+
+    if (!changed) return;
+    const now = nowMs();
+    const lastAt = lastProgressBroadcastMs.get(evt.runId) || 0;
+    if (urgent || now - lastAt >= 650) {
+      lastProgressBroadcastMs.set(evt.runId, now);
+      emit("assistant.dispatch.progress", {
+        threadId: th.id,
+        turnId: turn.id,
+        attempt: dispatch.attempt,
+        dispatch,
+      });
+    }
+  }
+
+  async function processTurnAsync(th, turn, { dispatchMode, masterModel, lang }) {
+    try {
+      const [ctx, sessions, providers] = await Promise.all([
+        getRuntimeContext(),
+        listSessions({ limit: 150 }).catch(() => []),
+        ensureProviders({ force: false }),
+      ]);
+      const adapters = ctx.adapters || [];
+      const modelsByHarness = ctx.models || {};
+      const workspaces = ctx.workspaces || [];
+      const telemetry = extractTelemetrySnapshot(ctx);
+      turn.telemetrySnapshot = telemetry;
+
+      const availableSet = new Set(adapters.filter((a) => a && a.available).map((a) => a.id));
+      const ranked = rankExistingSessions({
+        prompt: turn.userPrompt,
+        sessions,
+        thread: th,
+        availableHarnessIds: availableSet,
+        limit: 16,
+      });
+      const enriched = await enrichTopCandidatesWithSnippets(ranked, 6);
+
+      const spec = resolveEffectiveMasterSpec(masterModel, providers);
+      let rawDecision = null;
+      if (spec && spec.provider !== "builtin") {
+        const messages = buildRoutingMessages({
+          prompt: turn.userPrompt,
+          thread: th,
+          adapters,
+          modelsByHarness,
+          workspaces,
+          telemetry,
+          candidates: enriched,
+          lang,
+        });
+        try {
+          const llmRes = await callMasterLlm({ spec, messages, timeoutMs: 75_000 });
+          turn.masterModelUsed = llmRes.modelUsed;
+          rawDecision = extractJsonObjectFromText(llmRes.text);
+          if (!rawDecision) {
+            const prof = inferTaskProfile(turn.userPrompt);
+            if (!prof.needsCodeExecution && llmRes.text.length > 10) {
+              rawDecision = {
+                action: "direct_reply",
+                difficulty: "simple",
+                assistantReply: llmRes.text,
+              };
+            }
+          }
+        } catch (err) {
+          if (!store.preferences.autoFallbackMaster) throw err;
+          turn.masterFallbackUsed = true;
+          turn.masterFallbackReason = err?.message || String(err);
+          turn.masterModelUsed = "builtin:heuristic";
+        }
+      } else {
+        turn.masterModelUsed = "builtin:heuristic";
+      }
+
+      if (!rawDecision) {
+        rawDecision = buildHeuristicRoutingDecision({
+          prompt: turn.userPrompt,
+          adapters,
+          modelsByHarness,
+          workspaces,
+          telemetry,
+          candidates: enriched,
+          lang,
+        });
+      }
+
+      const normalized = validateAndNormalizeRoutingDecision({
+        rawDecision,
+        prompt: turn.userPrompt,
+        adapters,
+        modelsByHarness,
+        workspaces,
+        telemetry,
+        candidates: enriched,
+        lang,
+      });
+
+      turn.routing = normalized;
+      turn.assistantReply = normalized.assistantReply;
+      if (!th.titleLocked && th.turns.length === 1) {
+        th.title = normalized.titleForNewSession || toPlainPreview(turn.userPrompt, 32);
+      }
+
+      if (normalized.action === "direct_reply") {
+        turn.status = "direct_replied";
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+        return;
+      }
+
+      if (dispatchMode === "plan") {
+        turn.status = "awaiting_confirm";
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+        return;
+      }
+
+      await executeDispatch(th, turn, normalized);
+    } catch (err) {
+      turn.status = "error";
+      turn.errorText = err?.message || String(err);
+      turn.updatedAtMs = nowMs();
+      th.updatedAtMs = nowMs();
+      saveStore();
+      emit("assistant.turn.updated", { threadId: th.id, turn });
+      emit("assistant.thread.updated", { thread: summarizeThread(th) });
+    }
+  }
+
+  function submitUserMessage(threadId, body = {}) {
+    const prompt = safeTrim(body.prompt, 16000);
+    if (!prompt) {
+      const err = new Error("Prompt is required");
+      err.statusCode = 400;
+      throw err;
+    }
+    const lang = isZh(body.lang) ? "zh" : "en";
+    let th = threadId ? getThread(threadId) : null;
+    if (!th) th = createThread({ title: toPlainPreview(prompt, 32) });
+
+    const masterModel = safeTrim(body.masterModel) || store.preferences.masterModel;
+    const dispatchMode =
+      body.dispatchMode === "auto" || body.dispatchMode === "plan"
+        ? body.dispatchMode
+        : store.preferences.dispatchMode;
+    if (typeof body.autoEscalate === "boolean") {
+      store.preferences.autoEscalate = body.autoEscalate;
+    }
+
+    const now = nowMs();
+    const turn = {
+      id: "turn_" + crypto.randomUUID().slice(0, 12),
+      lang,
+      createdAtMs: now,
+      updatedAtMs: now,
+      userPrompt: prompt,
+      status: "routing",
+      masterModelRequested: masterModel,
+      masterModelUsed: "",
+      masterFallbackUsed: false,
+      masterFallbackReason: "",
+      assistantReply: "",
+      routing: null,
+      telemetrySnapshot: null,
+      dispatches: [],
+      errorText: "",
+    };
+    th.turns.push(turn);
+    if (!th.titleLocked && th.turns.length === 1) {
+      th.title = toPlainPreview(prompt, 32);
+    }
+    th.updatedAtMs = now;
+    saveStore();
+    emit("assistant.turn.updated", { threadId: th.id, turn });
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+
+    const done = processTurnAsync(th, turn, { dispatchMode, masterModel, lang });
+    return { thread: th, turn, done };
+  }
+
+  async function confirmTurnDispatch(threadId, turnId, overrides = {}) {
+    const th = getThread(threadId);
+    if (!th) {
+      const err = new Error("Assistant thread not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const turn = (th.turns || []).find((t) => t.id === turnId);
+    if (!turn || !turn.routing) {
+      const err = new Error("Pending routing plan not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
+    const switchedHarness =
+      Boolean(overrides.harness) && overrides.harness !== turn.routing.harness;
+    const mergedRaw = {
+      ...turn.routing,
+      ...(switchedHarness
+        ? {
+            action: overrides.action || "create_session",
+            targetSessionId: "",
+            targetSessionTitle: "",
+            model: overrides.model || "",
+          }
+        : {}),
+      ...(overrides.action && !switchedHarness ? { action: overrides.action } : {}),
+      ...(overrides.harness ? { harness: overrides.harness } : {}),
+      ...(overrides.projectCwd !== undefined ? { projectCwd: overrides.projectCwd } : {}),
+      ...(overrides.model ? { model: overrides.model } : {}),
+      ...(overrides.reasoningEffort !== undefined
+        ? { reasoningEffort: overrides.reasoningEffort }
+        : {}),
+      ...(overrides.mode ? { mode: overrides.mode } : {}),
+      ...(overrides.targetSessionId !== undefined
+        ? { targetSessionId: overrides.targetSessionId }
+        : {}),
+      ...(overrides.promptToWorker ? { promptToWorker: overrides.promptToWorker } : {}),
+    };
+    const candidates =
+      mergedRaw.action === "continue_session" && mergedRaw.targetSessionId
+      ? [
+          {
+            harness: mergedRaw.harness || turn.routing.harness,
+            sessionId: mergedRaw.targetSessionId,
+            title: turn.routing.targetSessionTitle || "",
+            cwd: turn.routing.projectCwd || "",
+            projectName: turn.routing.projectName || "",
+            online: true,
+          },
+        ]
+      : [];
+    const normalized = validateAndNormalizeRoutingDecision({
+      rawDecision: mergedRaw,
+      prompt: turn.userPrompt,
+      adapters: ctx.adapters || [],
+      modelsByHarness: ctx.models || {},
+      workspaces: ctx.workspaces || [],
+      telemetry: extractTelemetrySnapshot(ctx),
+      candidates,
+      lang: turn.lang || "en",
+    });
+    turn.routing = normalized;
+    const dispatch = await executeDispatch(th, turn, normalized);
+    return { thread: th, turn, dispatch };
+  }
+
+  async function escalateTurn(threadId, turnId, overrides = {}) {
+    const th = getThread(threadId);
+    if (!th) {
+      const err = new Error("Assistant thread not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const turn = (th.turns || []).find((t) => t.id === turnId);
+    if (!turn) {
+      const err = new Error("Assistant turn not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const lang = turn.lang || "en";
+    const lastDispatch = (turn.dispatches || [])[turn.dispatches.length - 1] || null;
+    const suggested = lastDispatch?.acceptance?.escalationPlan || null;
+    const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
+    const fallback = buildDefaultEscalationBackup({
+      currentHarness: lastDispatch?.harness || turn.routing?.harness || "demo",
+      currentModel: lastDispatch?.model || turn.routing?.model || "",
+      currentEffort: lastDispatch?.reasoningEffort || turn.routing?.reasoningEffort || "",
+      adapters: ctx.adapters || [],
+      modelsByHarness: ctx.models || {},
+      failureKind: lastDispatch?.status === "error" ? "runtime_error" : "reasoning_gap",
+      lang,
+    });
+
+    const targetHarness = safeTrim(overrides.harness) || suggested?.harness || fallback.harness;
+    const ws = resolveWorkspacePath(
+      safeTrim(overrides.projectCwd) ||
+        suggested?.projectCwd ||
+        lastDispatch?.cwd ||
+        turn.routing?.projectCwd ||
+        "",
+      ctx.workspaces || [],
+      turn.userPrompt
+    );
+    const targetModel = safeTrim(overrides.model) || suggested?.model || fallback.model;
+    const targetEffort =
+      overrides.reasoningEffort !== undefined
+        ? safeTrim(overrides.reasoningEffort)
+        : suggested?.reasoningEffort || fallback.reasoningEffort || "high";
+    const reason = safeTrim(overrides.reason) || suggested?.reason || fallback.reason;
+    const handoffPrompt =
+      safeTrim(overrides.promptToWorker) ||
+      suggested?.handoffPrompt ||
+      L(
+        lang,
+        "Previous attempt on " +
+          (lastDispatch?.harness || "worker") +
+          " did not fully solve the task" +
+          (lastDispatch?.sessionId
+            ? " (ref @session:" + lastDispatch.harness + ":" + lastDispatch.sessionId + ")"
+            : "") +
+          ". Solve the original request completely and verify:\n\n" +
+          turn.userPrompt,
+        "上一轮由 " +
+          (lastDispatch?.harness || "子会话") +
+          " 执行未达预期" +
+          (lastDispatch?.sessionId
+            ? "（参考 @session:" + lastDispatch.harness + ":" + lastDispatch.sessionId + "）"
+            : "") +
+          "。请彻底解决原始需求并验证结果：\n\n" +
+          turn.userPrompt
+      );
+
+    const dispatch = await executeDispatch(
+      th,
+      turn,
+      {
+        ...(turn.routing || {}),
+        action: "create_session",
+        harness: targetHarness,
+        projectCwd: ws.cwd,
+        projectName: ws.projectName,
+        model: targetModel,
+        reasoningEffort: targetEffort,
+        promptToWorker: handoffPrompt,
+        titleForNewSession:
+          L(lang, "Escalated: ", "升级重试 · ") + toPlainPreview(turn.userPrompt, 24),
+      },
+      {
+        actionOverride: "create_session",
+        escalatedFromAttempt: lastDispatch?.attempt || 1,
+        escalationReason: reason,
+      }
+    );
+    return { thread: th, turn, dispatch };
+  }
+
+  async function reverifyTurn(threadId, turnId) {
+    const th = getThread(threadId);
+    if (!th) {
+      const err = new Error("Assistant thread not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const turn = (th.turns || []).find((t) => t.id === turnId);
+    const lastDispatch = (turn?.dispatches || [])[turn.dispatches.length - 1];
+    if (!turn || !lastDispatch) {
+      const err = new Error("No dispatch found to re-verify");
+      err.statusCode = 404;
+      throw err;
+    }
+    let reply = lastDispatch.replyPreview || "";
+    let toolSummary = "";
+    if (lastDispatch.sessionId && typeof getSessionDetail === "function") {
+      const detail = await getSessionDetail(lastDispatch.harness, lastDispatch.sessionId, {
+        limit: 30,
+      }).catch(() => null);
+      const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
+      const lastAsst = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
+      if (lastAsst?.text) reply = String(lastAsst.text);
+      toolSummary = msgs
+        .filter((m) => m.role === "tool")
+        .slice(-6)
+        .map((m) => toPlainPreview(m.title || m.text || "tool", 60))
+        .join("; ");
+      if (detail?.session?.status === "idle" && lastDispatch.status === "running") {
+        lastDispatch.status = "completed";
+        lastDispatch.finishedAtMs = nowMs();
+      }
+    }
+    lastDispatch.replyPreview = reply.slice(0, 1800);
+    await finalizeAndVerifyDispatch(th, turn, lastDispatch, reply, toolSummary);
+    return { thread: th, turn };
+  }
+
+  async function stopTurnDispatch(threadId, turnId) {
+    const th = getThread(threadId);
+    if (!th) {
+      const err = new Error("Assistant thread not found");
+      err.statusCode = 404;
+      throw err;
+    }
+    const turn = (th.turns || []).find((t) => t.id === turnId);
+    const running = [...(turn?.dispatches || [])]
+      .reverse()
+      .find((d) => d.status === "running" || d.status === "waiting_input");
+    if (!running || !running.runId) {
+      const err = new Error("No active worker run to stop");
+      err.statusCode = 409;
+      throw err;
+    }
+    const result = await interruptRun(running.runId);
+    return { ok: true, result, thread: th, turn };
+  }
+
+  return {
+    getStateSnapshot,
+    getThread,
+    createThread,
+    renameThread,
+    deleteThread,
+    updatePreferences,
+    submitUserMessage,
+    confirmTurnDispatch,
+    escalateTurn,
+    reverifyTurn,
+    stopTurnDispatch,
+    handleWorkerBroadcastEvent,
+  };
+}
+

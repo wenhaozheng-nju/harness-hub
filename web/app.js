@@ -34,6 +34,7 @@ import { createDiffDrawerController } from "./diff-drawer.js";
 import { createDiscoveryViewController } from "./discovery-view.js";
 import { createSkillsViewController } from "./skills-view.js";
 import { createMemoryViewController } from "./memory-view.js";
+import { createAssistantViewController } from "./assistant-view.js";
 import {
   createAttentionController,
   createFollowupQueueController,
@@ -687,6 +688,20 @@ const skillsView = createSkillsViewController({
   }
 });
 
+const assistantView = createAssistantViewController({
+  containerEl: $("viewAssistant"),
+  apiFetch,
+  showToast,
+  getAdapters: () => state.adapters,
+  getModels: () => state.models,
+  getWorkspaces: () => state.workspaces,
+  onOpenSession: (harness, sessionId) => {
+    selectSession(harness, sessionId);
+  },
+  onOpenDiscovery: () => switchView("discovery"),
+  syncBrowserHash: (route) => syncBrowserHash(route)
+});
+
 /* Composer Autocomplete */
 async function fetchAssistCatalog(harness, opts = {}) {
   const qs = new URLSearchParams({ harness: harness || "" });
@@ -893,15 +908,18 @@ function syncBrowserHash(route) {
 
 function switchView(viewName, { syncHash = true } = {}) {
   state.view = viewName;
+  document.body?.classList?.toggle("view-assistant-active", viewName === "assistant");
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
     const active = btn.getAttribute("data-view-tab") === viewName;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-selected", active ? "true" : "false");
   }
+  const astEl = $("viewAssistant");
   const ws = $("viewWorkspace");
   const disc = $("viewDiscovery");
   const skills = $("viewSkills");
   const mem = $("viewMemory");
+  if (astEl) astEl.hidden = viewName !== "assistant";
   if (ws) ws.hidden = viewName !== "workspace";
   if (disc) disc.hidden = viewName !== "discovery";
   if (skills) skills.hidden = viewName !== "skills";
@@ -915,7 +933,9 @@ function switchView(viewName, { syncHash = true } = {}) {
     }
   }
 
-  if (viewName === "discovery") {
+  if (viewName === "assistant") {
+    assistantView.activate({ force: false, probe: true });
+  } else if (viewName === "discovery") {
     discoveryView.render();
     if (!state.resources) discoveryView.refreshOverview();
   } else if (viewName === "skills") {
@@ -937,6 +957,11 @@ async function applyHashRoute(hashStr) {
         await selectSession(parsed.harness, parsed.sessionId, { syncHash: false });
       } else {
         switchView("workspace", { syncHash: false });
+      }
+    } else if (parsed.view === "assistant") {
+      switchView("assistant", { syncHash: false });
+      if (parsed.threadId || parsed.id) {
+        await assistantView.openThread(parsed.threadId || parsed.id, { syncHash: false });
       }
     } else if (parsed.view) {
       switchView(parsed.view, { syncHash: false });
@@ -2110,6 +2135,7 @@ function openCommandPalette() {
   function buildItems() {
     const q = query.trim().toLowerCase();
     const actions = [
+      { section: t("palette.section.actions"), title: t("palette.action.assistant"), sub: "", run: () => switchView("assistant") },
       { section: t("palette.section.actions"), title: t("palette.action.newChat"), sub: "", run: () => { state.activeSession = null; switchView("workspace"); } },
       { section: t("palette.section.actions"), title: t("palette.action.discovery"), sub: "", run: () => switchView("discovery") },
       { section: t("palette.section.actions"), title: t("palette.action.skills"), sub: "", run: () => switchView("skills") },
@@ -2263,6 +2289,11 @@ function handleSsePayload(evt) {
         reportFocus(state.activeSession.harness, state.activeSession.id);
       }
     }
+    return;
+  }
+
+  if (type.startsWith("assistant.")) {
+    assistantView.handleSseEvent(evt);
     return;
   }
 
@@ -2547,7 +2578,13 @@ async function bootApp() {
 /* Event Wiring */
 function bindEvents() {
   // Topbar & navigation
-  $("btnToggleDrawer")?.addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+  $("btnToggleDrawer")?.addEventListener("click", () => {
+    if (state.view === "assistant") {
+      assistantView.toggleDrawer();
+      return;
+    }
+    setDrawerOpen(!state.drawerOpen);
+  });
   $("btnCloseDrawer")?.addEventListener("click", () => setDrawerOpen(false));
   $("railBackdrop")?.addEventListener("click", () => setDrawerOpen(false));
   $("btnBrandHome")?.addEventListener("click", () => {
@@ -3003,6 +3040,7 @@ function bindEvents() {
     if (state.view === "discovery") discoveryView.render();
     if (state.view === "skills") skillsView.render();
     if (state.view === "memory") memoryView.render();
+    if (state.view === "assistant") assistantView.render();
     if (diffDrawer.isOpen()) diffDrawer.render();
     if (lpAssist.isOpen()) lpAssist.render();
     if (chatAssist.isOpen()) chatAssist.render();

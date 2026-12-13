@@ -201,6 +201,7 @@ Codex、Claude Code 与官方 GitHub Copilot CLI 适配器均与各自本机原�
 | **交互与组织管理** | `GET /api/interactions`、`POST /api/interactions/:requestId/respond`、`POST /api/sessions/:harness/:id/interactions/:requestId/respond`、`GET/POST /api/groups`、`PATCH/DELETE /api/groups/:id`、`GET/POST /api/quick-commands`、`DELETE /api/quick-commands/:id` |
 | **工作区与跨代理协作** | `GET /api/workspace/diff?cwd=...&file=...`、`GET /api/assist/catalog?harness=...`、`GET /api/assist/mentions?q=&cwd=`、`GET /api/cross-harness/links`、`GET /api/cross-harness/snippet`、`GET /api/cross-harness/sessions`、`POST /api/cross-harness/handoff/preview`、`POST /api/cross-harness/handoff`、`POST /api/cross-harness/relay`、`GET /api/cross-harness/relay(s)/:id?wait=1` |
 | **统一记忆与 Skill 治理** | `GET /api/kb`、`GET /api/kb/current`、`GET /api/kb/doc/:name`、`GET /api/kb/query`（`stateFilter`、`includeNative`、`offset`、`limit`、`skill`、`catalog`）、`POST /api/kb/attempts`、`POST /api/kb/attempts/:id/verify`、`POST /api/kb/aliases`、`POST /api/kb/refresh`、`POST /api/kb/scan`（`dryRun`）、`GET /api/skills`、`GET /api/skills/:folder`、`POST /api/skills/:folder/link` |
+| **统一助手调度与验收** | `GET /api/assistant/state`、`PATCH /api/assistant/preferences`、`POST /api/assistant/threads`、`GET/PATCH/DELETE /api/assistant/threads/:id`、`POST /api/assistant/threads/:id/messages`、`POST /api/assistant/threads/:id/turns/:turnId/(confirm\|escalate\|reverify\|stop)` |
 
 ### 局域网节点接口（`--mode node`）
 

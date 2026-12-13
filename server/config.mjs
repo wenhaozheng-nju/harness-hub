@@ -240,6 +240,57 @@ export function loadConfig(overrides = {}) {
 
   const webDir = path.resolve(overrides.webDir || path.join(REPO_ROOT, "web"));
 
+  const parseAssistantProviders = (raw) => {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
+  const assistantCfg = {
+    baseUrl: String(
+      overrides.assistantBaseUrl ??
+        env.HARNESS_HUB_ASSISTANT_BASE_URL ??
+        fileCfg.assistant?.baseUrl ??
+        env.OPENAI_BASE_URL ??
+        ""
+    )
+      .trim()
+      .replace(/\/+$/, ""),
+    apiKey: String(
+      overrides.assistantApiKey ??
+        env.HARNESS_HUB_ASSISTANT_API_KEY ??
+        fileCfg.assistant?.apiKey ??
+        env.OPENAI_API_KEY ??
+        ""
+    ).trim(),
+    model: String(
+      overrides.assistantModel ??
+        env.HARNESS_HUB_ASSISTANT_MODEL ??
+        fileCfg.assistant?.model ??
+        ""
+    ).trim(),
+    ollamaHost: String(
+      overrides.ollamaHost ??
+        env.OLLAMA_HOST ??
+        fileCfg.assistant?.ollamaHost ??
+        "http://127.0.0.1:11434"
+    )
+      .trim()
+      .replace(/\/+$/, ""),
+    providers: parseAssistantProviders(
+      overrides.assistantProviders ??
+        env.HARNESS_HUB_ASSISTANT_PROVIDERS ??
+        fileCfg.assistant?.providers
+    ),
+  };
+
   const cfg = {
     version: APP_VERSION,
     repoRoot: REPO_ROOT,
@@ -256,6 +307,8 @@ export function loadConfig(overrides = {}) {
     lanNodesFile: path.join(dataDir, "lan-nodes.json"),
     customAppsFile: path.join(dataDir, "custom-apps.json"),
     nodeIdentityFile: path.join(dataDir, "node-identity.json"),
+    assistantFile: path.join(dataDir, "assistant-threads.json"),
+    assistant: assistantCfg,
     host,
     port,
     lan,

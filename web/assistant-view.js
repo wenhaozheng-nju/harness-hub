@@ -1,0 +1,1436 @@
+import { formatRelativeTime, getLang, t } from "./i18n.js";
+import { escapeHtml, hydrateMermaidBlocks, renderMarkdown } from "./rich-render.js";
+
+function fmtElapsed(startMs, endMs) {
+  const s = Number(startMs || 0);
+  if (!s) return "";
+  const e = Number(endMs || 0) || Date.now();
+  const sec = Math.max(0, Math.round((e - s) / 1000));
+  if (sec < 60) return sec + "s";
+  const m = Math.floor(sec / 60);
+  return m + "m " + (sec % 60) + "s";
+}
+
+function fmtCompactTokens(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(1) + "M";
+  if (num >= 1_000) return (num / 1_000).toFixed(1) + "k";
+  return String(Math.round(num));
+}
+
+function isNearBottom(el, threshold = 110) {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
+}
+
+function scrollToBottom(el) {
+  if (!el) return;
+  requestAnimationFrame(() => {
+    el.scrollTop = el.scrollHeight;
+  });
+}
+
+export function createAssistantViewController({
+  containerEl,
+  apiFetch,
+  showToast,
+  getAdapters,
+  getModels,
+  getWorkspaces,
+  onOpenSession,
+  onOpenDiscovery,
+  syncBrowserHash,
+}) {
+  const ast = {
+    mounted: false,
+    loaded: false,
+    loading: false,
+    sending: false,
+    drawerOpen: false,
+    preferences: {
+      masterModel: "auto",
+      dispatchMode: "auto",
+      autoEscalate: false,
+      autoFallbackMaster: true,
+    },
+    effectiveMasterModel: "builtin:heuristic",
+    masterModels: [],
+    masterHealth: null,
+    telemetry: null,
+    adapters: [],
+    threads: [],
+    activeThreadId: "",
+    activeThread: null,
+    expandedCustomEscalate: new Set(),
+  };
+
+  function getEl(id) {
+    return containerEl?.querySelector("#" + id) || document.getElementById(id);
+  }
+
+  function updateTopbarBadge() {
+    const badge = document.getElementById("navAssistantBadge");
+    if (!badge) return;
+    const activeCount = (ast.threads || []).filter(
+      (th) =>
+        th.status === "running" ||
+        th.status === "awaiting_confirm" ||
+        th.status === "needs_escalation"
+    ).length;
+    if (activeCount > 0) {
+      badge.textContent = String(activeCount);
+      badge.hidden = false;
+    } else {
+      badge.textContent = "";
+      badge.hidden = true;
+    }
+  }
+
+  function setDrawerOpen(open) {
+    ast.drawerOpen = Boolean(open);
+    getEl("astSidebar")?.classList.toggle("is-open", ast.drawerOpen);
+    getEl("astDrawerBackdrop")?.classList.toggle("is-open", ast.drawerOpen);
+  }
+
+  function toggleDrawer(force) {
+    if (typeof force === "boolean") setDrawerOpen(force);
+    else setDrawerOpen(!ast.drawerOpen);
+  }
+
+  function modelDisplayName(spec) {
+    if (!spec) return t("assistant.masterAuto");
+    if (getLang() === "zh" && spec.labelZh) return spec.labelZh;
+    return spec.label || spec.id;
+  }
+
+  function modelBadgeText(spec) {
+    if (!spec) return "";
+    return getLang() === "zh" ? spec.badgeZh || spec.badgeEn || "" : spec.badgeEn || spec.badgeZh || "";
+  }
+
+  function findMasterSpec(id) {
+    return (ast.masterModels || []).find((m) => m.id === id) || null;
+  }
+
+  function upsertThreadSummary(th) {
+    if (!th?.id) return;
+    const turns = Array.isArray(th.turns) ? th.turns : [];
+    const lastTurn = turns[turns.length - 1] || null;
+    const summary =
+      th.turnCount != null
+        ? th
+        : {
+            id: th.id,
+            title: th.title || t("assistant.newThread"),
+            createdAtMs: th.createdAtMs,
+            updatedAtMs: th.updatedAtMs,
+            turnCount: turns.length,
+            linkedSessionCount: (th.linkedSessions || []).length,
+            preview: lastTurn ? String(lastTurn.userPrompt || "").slice(0, 80) : "",
+            status: turns.some(
+              (tr) =>
+                tr.status === "routing" ||
+                tr.status === "dispatching" ||
+                tr.status === "worker_running" ||
+                tr.status === "verifying"
+            )
+              ? "running"
+              : turns.some((tr) => tr.status === "awaiting_confirm")
+              ? "awaiting_confirm"
+              : turns.some((tr) => tr.status === "needs_escalation")
+              ? "needs_escalation"
+              : "idle",
+          };
+    const idx = ast.threads.findIndex((x) => x.id === summary.id);
+    if (idx >= 0) ast.threads[idx] = { ...ast.threads[idx], ...summary };
+    else ast.threads.unshift(summary);
+    ast.threads.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
+    updateTopbarBadge();
+  }
+
+  function mountScaffold() {
+    if (ast.mounted || !containerEl) return;
+    containerEl.innerHTML = [
+      '<div class="ast-drawer-backdrop" id="astDrawerBackdrop"></div>',
+      '<aside class="ast-sidebar" id="astSidebar">',
+      '  <div class="ast-sidebar-top">',
+      '    <button type="button" class="ast-new-btn" id="astBtnNewThread">',
+      '      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>',
+      '      <span id="astNewThreadLabel"></span>',
+      "    </button>",
+      '    <div class="ast-pulse-grid" id="astPulseGrid"></div>',
+      "  </div>",
+      '  <div class="ast-sidebar-head">',
+      '    <span id="astThreadsHeading"></span>',
+      '    <span id="astThreadCount">0</span>',
+      "  </div>",
+      '  <div class="ast-thread-list" id="astThreadList"></div>',
+      "</aside>",
+      '<div class="ast-main">',
+      '  <div class="ast-header">',
+      '    <div class="ast-header-left">',
+      '      <button type="button" class="ast-mobile-drawer-btn" id="astBtnMobileDrawer"></button>',
+      '      <h2 class="ast-header-title" id="astHeaderTitle"></h2>',
+      '      <span class="ast-master-health" id="astMasterHealth"><span class="ast-dot"></span><span></span></span>',
+      "    </div>",
+      '    <div class="ast-header-controls">',
+      '      <select class="ast-control-select" id="astMasterModelSelect"></select>',
+      '      <div class="ast-seg" role="group">',
+      '        <button type="button" class="ast-seg-btn is-active" data-dispatch-mode="auto" id="astModeAutoBtn"></button>',
+      '        <button type="button" class="ast-seg-btn" data-dispatch-mode="plan" id="astModePlanBtn"></button>',
+      "      </div>",
+      '      <button type="button" class="ast-toggle-chip" id="astBtnAutoEscalate"></button>',
+      '      <button type="button" class="ast-icon-action" id="astBtnRefresh"></button>',
+      "    </div>",
+      "  </div>",
+      '  <div class="ast-viewport" id="astViewport">',
+      '    <div class="ast-stream" id="astStream"></div>',
+      "  </div>",
+      '  <div class="ast-composer-wrap">',
+      '    <form class="ast-composer-form" id="astComposerForm">',
+      '      <div class="ast-composer-box">',
+      '        <textarea class="ast-composer-input" id="astComposerInput" rows="1" enterkeyhint="send"></textarea>',
+      '        <button type="submit" class="ast-send-btn" id="astBtnSend"></button>',
+      "      </div>",
+      '      <div class="ast-composer-foot">',
+      '        <span id="astComposerHint"></span>',
+      '        <span id="astComposerKeys"></span>',
+      "      </div>",
+      "    </form>",
+      "  </div>",
+      "</div>",
+    ].join("\n");
+
+    bindStaticEvents();
+    ast.mounted = true;
+  }
+
+  function bindStaticEvents() {
+    getEl("astDrawerBackdrop")?.addEventListener("click", () => setDrawerOpen(false));
+    getEl("astBtnMobileDrawer")?.addEventListener("click", () => toggleDrawer());
+
+    getEl("astBtnNewThread")?.addEventListener("click", async () => {
+      setDrawerOpen(false);
+      try {
+        const res = await apiFetch("/api/assistant/threads", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res?.thread) {
+          ast.activeThreadId = res.thread.id;
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ scrollBottom: true });
+          syncBrowserHash?.({ view: "assistant", id: res.thread.id });
+          getEl("astComposerInput")?.focus();
+        }
+      } catch (err) {
+        showToast?.(err?.message || String(err), "error");
+      }
+    });
+
+    getEl("astMasterModelSelect")?.addEventListener("change", async (e) => {
+      const val = e.target.value;
+      ast.preferences.masterModel = val;
+      renderHeaderControls();
+      try {
+        await apiFetch("/api/assistant/preferences", {
+          method: "PATCH",
+          body: JSON.stringify({ masterModel: val }),
+        });
+      } catch (err) {
+        showToast?.(err?.message || String(err), "error");
+      }
+    });
+
+    containerEl.querySelectorAll("[data-dispatch-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.getAttribute("data-dispatch-mode");
+        if (!mode || mode === ast.preferences.dispatchMode) return;
+        ast.preferences.dispatchMode = mode;
+        renderHeaderControls();
+        try {
+          await apiFetch("/api/assistant/preferences", {
+            method: "PATCH",
+            body: JSON.stringify({ dispatchMode: mode }),
+          });
+        } catch (err) {
+          showToast?.(err?.message || String(err), "error");
+        }
+      });
+    });
+
+    getEl("astBtnAutoEscalate")?.addEventListener("click", async () => {
+      const next = !ast.preferences.autoEscalate;
+      ast.preferences.autoEscalate = next;
+      renderHeaderControls();
+      try {
+        await apiFetch("/api/assistant/preferences", {
+          method: "PATCH",
+          body: JSON.stringify({ autoEscalate: next }),
+        });
+        showToast?.(
+          next ? t("assistant.autoEscalateEnabledToast") : t("assistant.autoEscalateDisabledToast")
+        );
+      } catch (err) {
+        showToast?.(err?.message || String(err), "error");
+      }
+    });
+
+    getEl("astBtnRefresh")?.addEventListener("click", async () => {
+      await activate({ force: true, probe: true });
+      showToast?.(t("assistant.refreshed"));
+    });
+
+    const ta = getEl("astComposerInput");
+    const form = getEl("astComposerForm");
+    ta?.addEventListener("input", () => {
+      ta.style.height = "auto";
+      ta.style.height = Math.min(160, Math.max(28, ta.scrollHeight)) + "px";
+    });
+    ta?.addEventListener("keydown", (e) => {
+      if (e.isComposing) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        form?.requestSubmit?.();
+      }
+    });
+    form?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await submitPrompt();
+    });
+
+    const stream = getEl("astStream");
+    stream?.addEventListener("click", onStreamClick);
+    stream?.addEventListener("change", onStreamChange);
+  }
+
+  async function submitPrompt(overrideText = "") {
+    const ta = getEl("astComposerInput");
+    const prompt = String(overrideText || ta?.value || "").trim();
+    if (!prompt || ast.sending) return;
+    ast.sending = true;
+    const sendBtn = getEl("astBtnSend");
+    if (sendBtn) sendBtn.disabled = true;
+    if (ta && !overrideText) {
+      ta.value = "";
+      ta.style.height = "auto";
+    }
+    try {
+      const targetId = ast.activeThreadId || "new";
+      const res = await apiFetch("/api/assistant/threads/" + encodeURIComponent(targetId) + "/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          prompt,
+          masterModel: ast.preferences.masterModel,
+          dispatchMode: ast.preferences.dispatchMode,
+          autoEscalate: ast.preferences.autoEscalate,
+          lang: getLang(),
+        }),
+      });
+      if (res?.thread) {
+        ast.activeThreadId = res.thread.id;
+        ast.activeThread = res.thread;
+        upsertThreadSummary(res.thread);
+        syncBrowserHash?.({ view: "assistant", id: res.thread.id });
+        renderAll({ scrollBottom: true });
+      }
+    } catch (err) {
+      showToast?.(err?.message || String(err), "error");
+      if (ta && !overrideText) ta.value = prompt;
+    } finally {
+      ast.sending = false;
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
+  function getKnownAdapters() {
+    const live = getAdapters?.() || [];
+    return live.length ? live : ast.adapters || [];
+  }
+
+  function buildHarnessOptionsHtml(selected) {
+    const list = getKnownAdapters();
+    if (!list.length) {
+      return '<option value="' + escapeHtml(selected || "demo") + '">' + escapeHtml(selected || "demo") + "</option>";
+    }
+    return list
+      .map(
+        (a) =>
+          '<option value="' +
+          escapeHtml(a.id) +
+          '"' +
+          (a.id === selected ? " selected" : "") +
+          ">" +
+          escapeHtml(a.name || a.id) +
+          "</option>"
+      )
+      .join("");
+  }
+
+  function buildWorkspaceOptionsHtml(selectedCwd) {
+    const list = getWorkspaces?.() || [];
+    const opts = [];
+    if (selectedCwd && !list.includes(selectedCwd)) {
+      opts.push('<option value="' + escapeHtml(selectedCwd) + '" selected>' + escapeHtml(selectedCwd) + "</option>");
+    }
+    if (!list.length && !selectedCwd) {
+      opts.push('<option value="">' + escapeHtml(t("rail.noProject")) + "</option>");
+    }
+    for (const w of list) {
+      opts.push(
+        '<option value="' +
+          escapeHtml(w) +
+          '"' +
+          (w === selectedCwd ? " selected" : "") +
+          ">" +
+          escapeHtml(w) +
+          "</option>"
+      );
+    }
+    return opts.join("");
+  }
+
+  function buildModelOptionsHtml(harness, selectedModel) {
+    const modelsMap = getModels?.() || {};
+    const list = Array.isArray(modelsMap[harness]) ? modelsMap[harness] : [];
+    const opts = [];
+    const normalized = list
+      .map((m) => (typeof m === "string" ? { id: m, name: m } : m))
+      .filter((m) => m && m.id);
+    if (selectedModel && !normalized.some((m) => m.id === selectedModel)) {
+      opts.push('<option value="' + escapeHtml(selectedModel) + '" selected>' + escapeHtml(selectedModel) + "</option>");
+    }
+    if (!normalized.length && !selectedModel) {
+      opts.push('<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>");
+    }
+    for (const m of normalized.slice(0, 32)) {
+      opts.push(
+        '<option value="' +
+          escapeHtml(m.id) +
+          '"' +
+          (m.id === selectedModel ? " selected" : "") +
+          ">" +
+          escapeHtml(m.displayName || m.name || m.id) +
+          "</option>"
+      );
+    }
+    return opts.join("");
+  }
+
+  function buildEffortOptionsHtml(harness, selectedEffort) {
+    if (harness === "ollama") {
+      return '<option value="">' + escapeHtml(t("assistant.effortAuto")) + "</option>";
+    }
+    const levels = ["", "low", "medium", "high", "max"];
+    return levels
+      .map(
+        (lv) =>
+          '<option value="' +
+          escapeHtml(lv) +
+          '"' +
+          (lv === (selectedEffort || "") ? " selected" : "") +
+          ">" +
+          escapeHtml(lv || t("assistant.effortAuto")) +
+          "</option>"
+      )
+      .join("");
+  }
+
+  function onStreamChange(e) {
+    const sel = e.target;
+    if (!(sel instanceof HTMLSelectElement)) return;
+    const formBox = sel.closest(".ast-override-form");
+    if (!formBox) return;
+    if (sel.dataset.overrideField === "harness") {
+      const nextHarness = sel.value;
+      const modelSel = formBox.querySelector('[data-override-field="model"]');
+      const effSel = formBox.querySelector('[data-override-field="effort"]');
+      if (modelSel) modelSel.innerHTML = buildModelOptionsHtml(nextHarness, "");
+      if (effSel) effSel.innerHTML = buildEffortOptionsHtml(nextHarness, "high");
+    }
+  }
+
+  async function onStreamClick(e) {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+
+    const starterText = btn.dataset.starterPrompt;
+    if (starterText) {
+      await submitPrompt(starterText);
+      return;
+    }
+
+    const openHarness = btn.dataset.openHarness;
+    const openSessionId = btn.dataset.openSessionId;
+    if (openHarness && openSessionId) {
+      onOpenSession?.(openHarness, openSessionId);
+      return;
+    }
+
+    const turnId = btn.dataset.turnId;
+    const threadId = ast.activeThreadId;
+    const action = btn.dataset.astAction;
+    if (!turnId || !threadId || !action) return;
+
+    if (action === "toggle-custom-escalate") {
+      if (ast.expandedCustomEscalate.has(turnId)) ast.expandedCustomEscalate.delete(turnId);
+      else ast.expandedCustomEscalate.add(turnId);
+      renderConversation({ preserveScroll: true });
+      return;
+    }
+
+    btn.disabled = true;
+    try {
+      const readOverrides = () => {
+        const formBox = btn.closest(".ast-override-form");
+        if (!formBox) return {};
+        const payload = {};
+        const h = formBox.querySelector('[data-override-field="harness"]')?.value;
+        const w = formBox.querySelector('[data-override-field="workspace"]')?.value;
+        const m = formBox.querySelector('[data-override-field="model"]')?.value;
+        const ef = formBox.querySelector('[data-override-field="effort"]')?.value;
+        if (h) payload.harness = h;
+        if (w !== undefined) payload.projectCwd = w;
+        if (m) payload.model = m;
+        if (ef !== undefined) payload.reasoningEffort = ef;
+        return payload;
+      };
+
+      const base =
+        "/api/assistant/threads/" +
+        encodeURIComponent(threadId) +
+        "/turns/" +
+        encodeURIComponent(turnId);
+
+      if (action === "confirm-dispatch") {
+        const res = await apiFetch(base + "/confirm", {
+          method: "POST",
+          body: JSON.stringify(readOverrides()),
+        });
+        if (res?.thread) {
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ preserveScroll: true });
+        }
+        showToast?.(t("assistant.confirmedToast"));
+      } else if (action === "escalate-suggested") {
+        const res = await apiFetch(base + "/escalate", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res?.thread) {
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ scrollBottom: true });
+        }
+        showToast?.(t("assistant.escalatedToast"));
+      } else if (action === "escalate-custom") {
+        ast.expandedCustomEscalate.delete(turnId);
+        const res = await apiFetch(base + "/escalate", {
+          method: "POST",
+          body: JSON.stringify(readOverrides()),
+        });
+        if (res?.thread) {
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ scrollBottom: true });
+        }
+        showToast?.(t("assistant.escalatedToast"));
+      } else if (action === "reverify") {
+        const res = await apiFetch(base + "/reverify", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res?.thread) {
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ preserveScroll: true });
+        }
+        showToast?.(t("assistant.reverifiedToast"));
+      } else if (action === "stop-worker") {
+        const res = await apiFetch(base + "/stop", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        if (res?.thread) {
+          ast.activeThread = res.thread;
+          upsertThreadSummary(res.thread);
+          renderAll({ preserveScroll: true });
+        }
+        showToast?.(t("assistant.stoppedToast"));
+      }
+    } catch (err) {
+      showToast?.(err?.message || String(err), "error");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderPulseGrid() {
+    const el = getEl("astPulseGrid");
+    if (!el) return;
+    const tel = ast.telemetry || {};
+    const ready = tel.readyHarnesses ?? getKnownAdapters().filter((a) => a.available).length;
+    const total = tel.totalHarnesses ?? getKnownAdapters().length;
+    const memPct = tel.memUsedPct != null ? Math.round(tel.memUsedPct) + "%" : "--";
+    const effSpec = findMasterSpec(ast.effectiveMasterModel);
+    const items = [
+      {
+        label: t("assistant.pulseHarnesses"),
+        val: ready + "/" + total,
+        cls: ready > 0 ? "tone-good" : "tone-warn",
+      },
+      {
+        label: t("assistant.pulseTokens24h"),
+        val: fmtCompactTokens(tel.totalTokens24h || 0),
+        cls: "",
+      },
+      {
+        label: t("assistant.pulseMemory"),
+        val: memPct,
+        cls: tel.memUsedPct >= 88 ? "tone-warn" : "tone-good",
+      },
+      {
+        label: t("assistant.pulseMaster"),
+        val: effSpec?.provider === "builtin" ? t("assistant.healthBuiltin") : t("assistant.healthReady"),
+        cls: "tone-good",
+      },
+    ];
+    el.innerHTML = items
+      .map(
+        (it) =>
+          '<button type="button" class="ast-pulse-card" data-jump-discovery="1">' +
+          '<span class="ast-pulse-label">' +
+          escapeHtml(it.label) +
+          "</span>" +
+          '<span class="ast-pulse-val ' +
+          it.cls +
+          '">' +
+          escapeHtml(it.val) +
+          "</span>" +
+          "</button>"
+      )
+      .join("");
+    el.querySelectorAll("[data-jump-discovery]").forEach((b) => {
+      b.addEventListener("click", () => {
+        setDrawerOpen(false);
+        onOpenDiscovery?.();
+      });
+    });
+  }
+
+  function renderThreadList() {
+    const lbl = getEl("astNewThreadLabel");
+    if (lbl) lbl.textContent = t("assistant.newThread");
+    const head = getEl("astThreadsHeading");
+    if (head) head.textContent = t("assistant.threadsTitle");
+    const countEl = getEl("astThreadCount");
+    if (countEl) countEl.textContent = String(ast.threads.length);
+
+    const listEl = getEl("astThreadList");
+    if (!listEl) return;
+
+    if (!ast.threads.length) {
+      listEl.innerHTML =
+        '<div style="padding:18px 10px;text-align:center;font-size:12px;color:var(--text-muted)">' +
+        escapeHtml(t("assistant.threadsEmpty")) +
+        "</div>";
+      return;
+    }
+
+    const statusMeta = (st) => {
+      if (st === "running") return { cls: "is-running", label: t("assistant.status.running") };
+      if (st === "awaiting_confirm") return { cls: "is-waiting", label: t("assistant.status.awaitingConfirm") };
+      if (st === "needs_escalation") return { cls: "is-danger", label: t("assistant.status.needsEscalation") };
+      return { cls: "is-muted", label: t("assistant.status.idle") };
+    };
+
+    listEl.innerHTML = ast.threads
+      .map((th) => {
+        const active = th.id === ast.activeThreadId;
+        const sm = statusMeta(th.status);
+        return (
+          '<div class="ast-thread-item' +
+          (active ? " is-active" : "") +
+          '" data-thread-id="' +
+          escapeHtml(th.id) +
+          '" role="button" tabindex="0">' +
+          '  <div class="ast-thread-row">' +
+          '    <span class="ast-thread-title">' +
+          escapeHtml(th.title || t("assistant.newThread")) +
+          "</span>" +
+          '    <button type="button" class="ast-thread-del" data-del-thread="' +
+          escapeHtml(th.id) +
+          '" title="' +
+          escapeHtml(t("assistant.deleteThread")) +
+          '">✕</button>' +
+          "  </div>" +
+          (th.preview ? '<div class="ast-thread-preview">' + escapeHtml(th.preview) + "</div>" : "") +
+          '  <div class="ast-thread-meta">' +
+          '    <span class="ast-status-chip ' +
+          sm.cls +
+          '">' +
+          escapeHtml(sm.label) +
+          "</span>" +
+          "    <span>" +
+          escapeHtml(formatRelativeTime(th.updatedAtMs)) +
+          "</span>" +
+          "  </div>" +
+          "</div>"
+        );
+      })
+      .join("");
+
+    listEl.querySelectorAll(".ast-thread-item").forEach((item) => {
+      item.addEventListener("click", async (ev) => {
+        const delBtn = ev.target.closest("[data-del-thread]");
+        if (delBtn) {
+          ev.stopPropagation();
+          const delId = delBtn.getAttribute("data-del-thread");
+          try {
+            await apiFetch("/api/assistant/threads/" + encodeURIComponent(delId), {
+              method: "DELETE",
+            });
+            ast.threads = ast.threads.filter((x) => x.id !== delId);
+            if (ast.activeThreadId === delId) {
+              ast.activeThreadId = ast.threads[0]?.id || "";
+              ast.activeThread = null;
+              if (ast.activeThreadId) await openThread(ast.activeThreadId, { syncHash: true });
+              else renderAll();
+            } else {
+              renderThreadList();
+            }
+            updateTopbarBadge();
+          } catch (err) {
+            showToast?.(err?.message || String(err), "error");
+          }
+          return;
+        }
+        const tid = item.getAttribute("data-thread-id");
+        if (tid) {
+          setDrawerOpen(false);
+          await openThread(tid, { syncHash: true });
+        }
+      });
+    });
+  }
+
+  function renderHeaderControls() {
+    const mobileBtn = getEl("astBtnMobileDrawer");
+    if (mobileBtn) mobileBtn.textContent = "☰ " + t("assistant.mobileThreads");
+    const titleEl = getEl("astHeaderTitle");
+    if (titleEl) titleEl.textContent = ast.activeThread?.title || t("assistant.title");
+
+    const sel = getEl("astMasterModelSelect");
+    if (sel) {
+      sel.setAttribute("aria-label", t("assistant.masterModelAria"));
+      const opts = [
+        '<option value="auto"' +
+          (ast.preferences.masterModel === "auto" ? " selected" : "") +
+          ">" +
+          escapeHtml(t("assistant.masterAuto")) +
+          "</option>",
+      ];
+      for (const m of ast.masterModels || []) {
+        opts.push(
+          '<option value="' +
+            escapeHtml(m.id) +
+            '"' +
+            (m.id === ast.preferences.masterModel ? " selected" : "") +
+            ">" +
+            escapeHtml(modelDisplayName(m)) +
+            "</option>"
+        );
+      }
+      const nextHtml = opts.join("");
+      if (sel.innerHTML !== nextHtml) sel.innerHTML = nextHtml;
+      sel.value = ast.preferences.masterModel;
+    }
+
+    const autoBtn = getEl("astModeAutoBtn");
+    const planBtn = getEl("astModePlanBtn");
+    if (autoBtn) {
+      autoBtn.textContent = t("assistant.modeAuto");
+      autoBtn.classList.toggle("is-active", ast.preferences.dispatchMode === "auto");
+    }
+    if (planBtn) {
+      planBtn.textContent = t("assistant.modePlan");
+      planBtn.classList.toggle("is-active", ast.preferences.dispatchMode === "plan");
+    }
+
+    const escBtn = getEl("astBtnAutoEscalate");
+    if (escBtn) {
+      escBtn.title = t("assistant.autoEscalateHint");
+      escBtn.classList.toggle("is-on", Boolean(ast.preferences.autoEscalate));
+      escBtn.textContent =
+        "⚡ " + (ast.preferences.autoEscalate ? t("assistant.autoEscalateOn") : t("assistant.autoEscalateOff"));
+    }
+
+    const refBtn = getEl("astBtnRefresh");
+    if (refBtn) refBtn.textContent = t("assistant.refresh");
+
+    const healthEl = getEl("astMasterHealth");
+    if (healthEl) {
+      const effSpec = findMasterSpec(ast.effectiveMasterModel);
+      let dotCls = "good";
+      let label = t("assistant.healthBuiltin");
+      if (effSpec && effSpec.provider === "openai-compat") {
+        const ok = ast.masterHealth?.customEndpoint?.ok !== false;
+        dotCls = ok ? "good" : ast.preferences.autoFallbackMaster ? "warn" : "danger";
+        label = ok
+          ? t("assistant.healthReady")
+          : ast.preferences.autoFallbackMaster
+          ? t("assistant.healthFallback")
+          : t("assistant.healthOffline");
+      } else if (effSpec && effSpec.provider === "ollama") {
+        dotCls = ast.masterHealth?.ollama?.ok ? "good" : "warn";
+        label = ast.masterHealth?.ollama?.ok ? t("assistant.healthReady") : t("assistant.healthFallback");
+      }
+      healthEl.innerHTML = '<span class="ast-dot ' + dotCls + '"></span><span>' + escapeHtml(label) + "</span>";
+    }
+
+    const ta = getEl("astComposerInput");
+    if (ta) ta.placeholder = t("assistant.composerPlaceholder");
+    const sendBtn = getEl("astBtnSend");
+    if (sendBtn) sendBtn.textContent = t("assistant.composerSend") + " ↵";
+
+    const hintEl = getEl("astComposerHint");
+    if (hintEl) {
+      const effSpec = findMasterSpec(
+        ast.preferences.masterModel === "auto" ? ast.effectiveMasterModel : ast.preferences.masterModel
+      );
+      const badge = modelBadgeText(effSpec);
+      const mText = modelDisplayName(effSpec) + (badge ? " (" + badge + ")" : "");
+      hintEl.textContent = t("assistant.composerHint", {
+        model: mText,
+        mode: ast.preferences.dispatchMode === "auto" ? t("assistant.modeAuto") : t("assistant.modePlan"),
+      });
+    }
+    const keysEl = getEl("astComposerKeys");
+    if (keysEl) keysEl.textContent = t("assistant.composerKeys");
+  }
+
+  function renderOverrideFormHtml({ turnId, actionName, buttonLabel, harness, projectCwd, model, effort }) {
+    return (
+      '<div class="ast-override-form">' +
+      '  <div class="ast-override-grid">' +
+      '    <div class="ast-field"><label>' +
+      escapeHtml(t("assistant.fieldHarness")) +
+      '</label><select data-override-field="harness">' +
+      buildHarnessOptionsHtml(harness) +
+      "</select></div>" +
+      '    <div class="ast-field"><label>' +
+      escapeHtml(t("assistant.fieldWorkspace")) +
+      '</label><select data-override-field="workspace">' +
+      buildWorkspaceOptionsHtml(projectCwd) +
+      "</select></div>" +
+      '    <div class="ast-field"><label>' +
+      escapeHtml(t("assistant.fieldModel")) +
+      '</label><select data-override-field="model">' +
+      buildModelOptionsHtml(harness, model) +
+      "</select></div>" +
+      '    <div class="ast-field"><label>' +
+      escapeHtml(t("assistant.fieldEffort")) +
+      '</label><select data-override-field="effort">' +
+      buildEffortOptionsHtml(harness, effort) +
+      "</select></div>" +
+      "  </div>" +
+      '  <div class="ast-override-actions">' +
+      '    <button type="button" class="ast-btn-sm primary" data-ast-action="' +
+      escapeHtml(actionName) +
+      '" data-turn-id="' +
+      escapeHtml(turnId) +
+      '">' +
+      escapeHtml(buttonLabel) +
+      "</button>" +
+      "  </div>" +
+      "</div>"
+    );
+  }
+
+  function renderTurnHtml(turn) {
+    const spec = findMasterSpec(turn.masterModelUsed || turn.masterModelRequested);
+    const masterLabel = spec ? modelDisplayName(spec) : turn.masterModelUsed || t("assistant.title");
+    const parts = [];
+
+    if (turn.status === "routing") {
+      parts.push(
+        '<div class="ast-routing-busy"><span class="ast-dot pulse"></span><span>' +
+          escapeHtml(t("assistant.routingBusy", { model: masterLabel })) +
+          "</span></div>"
+      );
+    }
+
+    if (turn.errorText) {
+      parts.push(
+        '<div class="ast-error-box">' +
+          escapeHtml(t("assistant.dispatchError", { error: turn.errorText })) +
+          "</div>"
+      );
+    }
+
+    if (turn.assistantReply) {
+      parts.push('<div class="ast-master-reply markdown-body">' + renderMarkdown(turn.assistantReply) + "</div>");
+    }
+
+    const r = turn.routing;
+    if (r) {
+      const actionBadge =
+        r.action === "continue_session"
+          ? { cls: "action-cont", text: t("assistant.action.continue") }
+          : r.action === "direct_reply"
+          ? { cls: "action-direct", text: t("assistant.action.direct") }
+          : { cls: "action-new", text: t("assistant.action.create") };
+      const diffKey = ["simple", "medium", "hard", "expert"].includes(r.difficulty) ? r.difficulty : "medium";
+      const diffLabel = t("assistant.diff.label", { level: t("assistant.diff." + diffKey) });
+
+      const inner = [];
+      if (r.action === "continue_session" && r.targetSessionId) {
+        inner.push(
+          '<div class="ast-context-hit">' +
+            "<div><strong>" +
+            escapeHtml(t("assistant.contextHit")) +
+            "</strong> " +
+            escapeHtml(r.targetSessionTitle || r.targetSessionId) +
+            (r.contextMatchReason ? " · " + escapeHtml(r.contextMatchReason) : "") +
+            "</div>" +
+            '<button type="button" class="ast-btn-sm" data-open-harness="' +
+            escapeHtml(r.harness) +
+            '" data-open-session-id="' +
+            escapeHtml(r.targetSessionId) +
+            '">' +
+            escapeHtml(t("assistant.openSession")) +
+            " ↗</button></div>"
+        );
+      }
+
+      inner.push(
+        '<div class="ast-kv-grid">' +
+          '  <div class="ast-kv-box"><div class="ast-kv-label">' +
+          escapeHtml(t("assistant.rationaleTitle")) +
+          "</div><div>" +
+          escapeHtml(r.rationale) +
+          "</div></div>" +
+          '  <div class="ast-kv-box"><div class="ast-kv-label">' +
+          escapeHtml(t("assistant.quotaTitle")) +
+          "</div><div>" +
+          escapeHtml(r.quotaRationale) +
+          "</div></div>" +
+          "</div>"
+      );
+
+      if (Array.isArray(r.outcomeCriteria) && r.outcomeCriteria.length) {
+        inner.push(
+          '<div class="ast-kv-box"><div class="ast-kv-label">' +
+            escapeHtml(t("assistant.criteriaTitle")) +
+            '</div><ul class="ast-criteria-list">' +
+            r.outcomeCriteria.map((c) => "<li>" + escapeHtml(c) + "</li>").join("") +
+            "</ul></div>"
+        );
+      }
+
+      if (Array.isArray(r.guardrailAdjustments) && r.guardrailAdjustments.length) {
+        inner.push(
+          '<div class="ast-guardrail-box"><strong>' +
+            escapeHtml(t("assistant.guardrailTitle")) +
+            "</strong> " +
+            escapeHtml(r.guardrailAdjustments.join(" · ")) +
+            "</div>"
+        );
+      }
+
+      const confirmForm =
+        turn.status === "awaiting_confirm"
+          ? renderOverrideFormHtml({
+              turnId: turn.id,
+              actionName: "confirm-dispatch",
+              buttonLabel: t("assistant.confirmDispatch") + " ↵",
+              harness: r.harness || "demo",
+              projectCwd: r.projectCwd || "",
+              model: r.model || "",
+              effort: r.reasoningEffort || "",
+            })
+          : "";
+
+      parts.push(
+        '<div class="ast-route-card">' +
+          '  <div class="ast-route-head"><div class="ast-pill-group">' +
+          '    <span class="ast-pill ' +
+          actionBadge.cls +
+          '">' +
+          escapeHtml(actionBadge.text) +
+          "</span>" +
+          '    <span class="ast-pill diff-' +
+          diffKey +
+          '">' +
+          escapeHtml(diffLabel) +
+          "</span>" +
+          (r.harness ? '<span class="ast-pill">' + escapeHtml(r.harness) + "</span>" : "") +
+          (r.projectName ? '<span class="ast-pill">' + escapeHtml(r.projectName) + "</span>" : "") +
+          (r.model ? '<span class="ast-pill">' + escapeHtml(r.model) + "</span>" : "") +
+          (r.reasoningEffort
+            ? '<span class="ast-pill">' +
+              escapeHtml(t("assistant.effortLabel", { effort: r.reasoningEffort })) +
+              "</span>"
+            : "") +
+          "  </div></div>" +
+          '  <div class="ast-route-body">' +
+          inner.join("") +
+          "</div>" +
+          confirmForm +
+          "</div>"
+      );
+    }
+
+    for (const d of turn.dispatches || []) {
+      const isRunning = d.status === "running";
+      const isWaiting = d.status === "waiting_input";
+      const chip = isRunning
+        ? { cls: "is-running", text: t("assistant.workerStatus.running", { elapsed: fmtElapsed(d.startedAtMs) }) }
+        : isWaiting
+        ? { cls: "is-waiting", text: t("assistant.workerStatus.waiting") }
+        : d.status === "completed"
+        ? { cls: "is-good", text: t("assistant.workerStatus.completed", { elapsed: fmtElapsed(d.startedAtMs, d.finishedAtMs) }) }
+        : d.status === "interrupted"
+        ? { cls: "is-muted", text: t("assistant.workerStatus.interrupted") }
+        : { cls: "is-danger", text: t("assistant.workerStatus.error") };
+
+      const openBtn = d.sessionId
+        ? '<button type="button" class="ast-btn-sm ' +
+          (isWaiting ? "warn" : "") +
+          '" data-open-harness="' +
+          escapeHtml(d.harness) +
+          '" data-open-session-id="' +
+          escapeHtml(d.sessionId) +
+          '">' +
+          escapeHtml(isWaiting ? t("assistant.replyInput") : t("assistant.openSession")) +
+          " ↗</button>"
+        : "";
+
+      const stopBtn =
+        isRunning || isWaiting
+          ? '<button type="button" class="ast-btn-sm danger" data-ast-action="stop-worker" data-turn-id="' +
+            escapeHtml(turn.id) +
+            '">' +
+            escapeHtml(t("assistant.stopWorker")) +
+            "</button>"
+          : "";
+
+      const replyDetails = d.replyPreview
+        ? '<details class="ast-reply-details"' +
+          (!d.acceptance || d.acceptance.verdict !== "passed" ? " open" : "") +
+          "><summary>" +
+          escapeHtml(t("assistant.workerOutput")) +
+          "</summary>" +
+          '<div class="ast-reply-preview markdown-body">' +
+          renderMarkdown(d.replyPreview) +
+          "</div></details>"
+        : "";
+
+      let acceptHtml = "";
+      if (d.acceptance) {
+        const a = d.acceptance;
+        const vKey =
+          a.verdict === "passed"
+            ? "assistant.verdict.passed"
+            : a.verdict === "partial"
+            ? "assistant.verdict.partial"
+            : "assistant.verdict.failed";
+        const gapsHtml =
+          Array.isArray(a.unmetGaps) && a.unmetGaps.length
+            ? '<ul class="ast-gaps-list">' +
+              a.unmetGaps.map((g) => "<li>" + escapeHtml(g) + "</li>").join("") +
+              "</ul>"
+            : "";
+        const isLast = d === turn.dispatches[turn.dispatches.length - 1];
+        let escHtml = "";
+        if (isLast && a.verdict !== "passed") {
+          const plan = a.escalationPlan;
+          const planDesc = plan
+            ? "<strong>" +
+              escapeHtml(t("assistant.suggestedEscalation")) +
+              "</strong> " +
+              escapeHtml(plan.harness) +
+              (plan.projectName ? " · " + escapeHtml(plan.projectName) : "") +
+              (plan.model ? " · " + escapeHtml(plan.model) : "") +
+              (plan.reasoningEffort ? " (" + escapeHtml(plan.reasoningEffort) + ")" : "") +
+              "<br/><span>" +
+              escapeHtml(plan.reason) +
+              "</span>"
+            : "<strong>" + escapeHtml(t("assistant.fallbackEscalation")) + "</strong>";
+          escHtml =
+            '<div class="ast-escalate-box">' +
+            '  <div class="ast-escalate-info">' +
+            planDesc +
+            "</div>" +
+            '  <div class="ast-dispatch-actions">' +
+            (plan
+              ? '<button type="button" class="ast-btn-sm primary" data-ast-action="escalate-suggested" data-turn-id="' +
+                escapeHtml(turn.id) +
+                '">⚡ ' +
+                escapeHtml(t("assistant.btnEscalateSuggested")) +
+                "</button>"
+              : "") +
+            '    <button type="button" class="ast-btn-sm" data-ast-action="toggle-custom-escalate" data-turn-id="' +
+            escapeHtml(turn.id) +
+            '">' +
+            escapeHtml(t("assistant.btnCustomEscalate")) +
+            "</button>" +
+            '    <button type="button" class="ast-btn-sm" data-ast-action="reverify" data-turn-id="' +
+            escapeHtml(turn.id) +
+            '">' +
+            escapeHtml(t("assistant.btnReverify")) +
+            "</button>" +
+            "  </div>" +
+            "</div>";
+          if (ast.expandedCustomEscalate.has(turn.id)) {
+            escHtml += renderOverrideFormHtml({
+              turnId: turn.id,
+              actionName: "escalate-custom",
+              buttonLabel: t("assistant.btnDispatchCustom") + " ↵",
+              harness: plan?.harness || d.harness || "demo",
+              projectCwd: plan?.projectCwd || d.cwd || "",
+              model: plan?.model || d.model || "",
+              effort: plan?.reasoningEffort || "high",
+            });
+          }
+        } else if (isLast) {
+          escHtml =
+            '<div class="ast-dispatch-actions">' +
+            '  <button type="button" class="ast-btn-sm" data-ast-action="reverify" data-turn-id="' +
+            escapeHtml(turn.id) +
+            '">' +
+            escapeHtml(t("assistant.btnReverify")) +
+            "</button>" +
+            '  <button type="button" class="ast-btn-sm" data-ast-action="toggle-custom-escalate" data-turn-id="' +
+            escapeHtml(turn.id) +
+            '">' +
+            escapeHtml(t("assistant.btnRetryStronger")) +
+            "</button>" +
+            "</div>" +
+            (ast.expandedCustomEscalate.has(turn.id)
+              ? renderOverrideFormHtml({
+                  turnId: turn.id,
+                  actionName: "escalate-custom",
+                  buttonLabel: t("assistant.btnDispatchCustom") + " ↵",
+                  harness: d.harness || "demo",
+                  projectCwd: d.cwd || "",
+                  model: d.model || "",
+                  effort: "max",
+                })
+              : "");
+        }
+
+        acceptHtml =
+          '<div class="ast-accept-card verdict-' +
+          escapeHtml(a.verdict) +
+          '">' +
+          '  <div class="ast-accept-head">' +
+          '    <span class="ast-accept-verdict">' +
+          escapeHtml(t(vKey)) +
+          "</span>" +
+          '    <span class="ast-pill">' +
+          escapeHtml(t("assistant.verifierTag", { model: a.verifierModel || "master" })) +
+          "</span>" +
+          "  </div>" +
+          '  <div class="ast-accept-summary">' +
+          escapeHtml(a.summary) +
+          "</div>" +
+          gapsHtml +
+          escHtml +
+          "</div>";
+      } else if (turn.status === "verifying" && d === turn.dispatches[turn.dispatches.length - 1]) {
+        acceptHtml =
+          '<div class="ast-progress-line"><span class="ast-dot pulse"></span><span>' +
+          escapeHtml(t("assistant.verifyingBusy")) +
+          "</span></div>";
+      }
+
+      const tagLabel = d.escalatedFromAttempt
+        ? "⚡ " + t("assistant.escalatedTag", { n: d.attempt })
+        : t("assistant.attemptTag", { n: d.attempt });
+
+      parts.push(
+        '<div class="ast-dispatch-card">' +
+          '  <div class="ast-dispatch-head">' +
+          '    <div class="ast-dispatch-title-group">' +
+          '      <span class="ast-pill">' +
+          escapeHtml(tagLabel + " · " + d.harness) +
+          "</span>" +
+          '      <span class="ast-dispatch-title">' +
+          escapeHtml(d.sessionTitle || d.sessionId || d.harness) +
+          "</span>" +
+          '      <span class="ast-status-chip ' +
+          chip.cls +
+          '">' +
+          escapeHtml(chip.text) +
+          "</span>" +
+          "    </div>" +
+          '    <div class="ast-dispatch-actions">' +
+          openBtn +
+          stopBtn +
+          "</div>" +
+          "  </div>" +
+          '  <div class="ast-dispatch-body">' +
+          '    <div class="ast-pill-group">' +
+          (d.projectName ? '<span class="ast-pill">' + escapeHtml(d.projectName) + "</span>" : "") +
+          (d.model ? '<span class="ast-pill">' + escapeHtml(d.model) + "</span>" : "") +
+          (d.reasoningEffort
+            ? '<span class="ast-pill">' +
+              escapeHtml(t("assistant.effortLabel", { effort: d.reasoningEffort })) +
+              "</span>"
+            : "") +
+          (d.escalationReason
+            ? '<span class="ast-pill">' +
+              escapeHtml(t("assistant.escalationReason", { reason: d.escalationReason })) +
+              "</span>"
+            : "") +
+          "    </div>" +
+          '    <div class="ast-progress-line">' +
+          (isRunning ? '<span class="ast-dot pulse"></span>' : "") +
+          "<span>" +
+          escapeHtml(d.progressText || "") +
+          "</span></div>" +
+          replyDetails +
+          acceptHtml +
+          "  </div>" +
+          "</div>"
+      );
+    }
+
+    return (
+      '<article class="ast-turn" data-turn-id="' +
+      escapeHtml(turn.id) +
+      '">' +
+      '  <div class="ast-user-row"><div class="ast-user-bubble">' +
+      escapeHtml(turn.userPrompt) +
+      "</div></div>" +
+      '  <div class="ast-assistant-block">' +
+      '    <div class="ast-master-head">' +
+      '      <span class="ast-master-tag">' +
+      escapeHtml(t("assistant.masterTag", { model: masterLabel })) +
+      "</span>" +
+      (turn.masterFallbackUsed
+        ? '<span class="ast-fallback-note">' + escapeHtml(t("assistant.fallbackNote")) + "</span>"
+        : "") +
+      "      <span>" +
+      escapeHtml(formatRelativeTime(turn.createdAtMs)) +
+      "</span>" +
+      "    </div>" +
+      parts.join("") +
+      "  </div>" +
+      "</article>"
+    );
+  }
+
+  function renderWelcomeHtml() {
+    const adapters = getKnownAdapters();
+    const pills = adapters
+      .map(
+        (a) =>
+          '<span class="ast-engine-pill"><span class="ast-dot ' +
+          (a.available ? "good" : "danger") +
+          '"></span>' +
+          escapeHtml(a.name || a.id) +
+          "</span>"
+      )
+      .join("");
+
+    const starters = [
+      { tag: t("assistant.starter.codeTag"), prompt: t("assistant.starter.codePrompt") },
+      { tag: t("assistant.starter.continueTag"), prompt: t("assistant.starter.continuePrompt") },
+      { tag: t("assistant.starter.reviewTag"), prompt: t("assistant.starter.reviewPrompt") },
+      { tag: t("assistant.starter.quickTag"), prompt: t("assistant.starter.quickPrompt") },
+    ];
+
+    return (
+      '<div class="ast-welcome">' +
+      '  <div class="ast-welcome-hero">' +
+      "    <h2>" +
+      escapeHtml(t("assistant.welcomeTitle")) +
+      "</h2>" +
+      "    <p>" +
+      escapeHtml(t("assistant.welcomeBody")) +
+      "</p>" +
+      '    <div class="ast-engine-pills">' +
+      pills +
+      "</div>" +
+      "  </div>" +
+      '  <div class="ast-starters-grid">' +
+      starters
+        .map(
+          (s) =>
+            '<button type="button" class="ast-starter-card" data-starter-prompt="' +
+            escapeHtml(s.prompt) +
+            '">' +
+            '<span class="ast-starter-tag">' +
+            escapeHtml(s.tag) +
+            "</span>" +
+            '<span class="ast-starter-text">' +
+            escapeHtml(s.prompt) +
+            "</span>" +
+            "</button>"
+        )
+        .join("") +
+      "  </div>" +
+      "</div>"
+    );
+  }
+
+  function renderConversation({ scrollBottom = false, preserveScroll = false } = {}) {
+    const vp = getEl("astViewport");
+    const stream = getEl("astStream");
+    if (!stream) return;
+
+    const wasBottom = isNearBottom(vp);
+    const prevTop = vp ? vp.scrollTop : 0;
+
+    const turns = ast.activeThread?.turns || [];
+    if (!turns.length) {
+      stream.innerHTML = renderWelcomeHtml();
+      if (vp) vp.scrollTop = 0;
+      return;
+    } else {
+      stream.innerHTML = turns.map(renderTurnHtml).join("");
+      hydrateMermaidBlocks?.(stream);
+    }
+
+    if (scrollBottom || (wasBottom && !preserveScroll)) {
+      scrollToBottom(vp);
+    } else if (vp && preserveScroll) {
+      vp.scrollTop = prevTop;
+    }
+  }
+
+  function renderAll({ scrollBottom = false, preserveScroll = false } = {}) {
+    if (!ast.mounted) mountScaffold();
+    renderPulseGrid();
+    renderThreadList();
+    renderHeaderControls();
+    renderConversation({ scrollBottom, preserveScroll });
+    updateTopbarBadge();
+  }
+
+  async function openThread(threadId, { syncHash = false } = {}) {
+    if (!threadId) return;
+    mountScaffold();
+    ast.activeThreadId = threadId;
+    if (syncHash) syncBrowserHash?.({ view: "assistant", id: threadId });
+    try {
+      const res = await apiFetch("/api/assistant/threads/" + encodeURIComponent(threadId));
+      if (res?.thread) {
+        ast.activeThread = res.thread;
+        upsertThreadSummary(res.thread);
+        renderAll({ scrollBottom: true });
+      }
+    } catch (err) {
+      showToast?.(err?.message || String(err), "error");
+    }
+  }
+
+  async function activate({ force = false, probe = true, threadId = "" } = {}) {
+    mountScaffold();
+    if (ast.loading && !force) return;
+    if (ast.loaded && !force && !threadId) {
+      renderAll({ preserveScroll: true });
+      return;
+    }
+    ast.loading = true;
+    try {
+      const q = new URLSearchParams();
+      if (threadId || ast.activeThreadId) q.set("threadId", threadId || ast.activeThreadId);
+      q.set("probe", probe ? "1" : "0");
+      const res = await apiFetch("/api/assistant/state?" + q.toString());
+      if (res?.ok) {
+        if (res.preferences) ast.preferences = { ...ast.preferences, ...res.preferences };
+        if (res.effectiveMasterModel) ast.effectiveMasterModel = res.effectiveMasterModel;
+        if (Array.isArray(res.masterModels)) ast.masterModels = res.masterModels;
+        if (res.masterHealth) ast.masterHealth = res.masterHealth;
+        if (res.telemetry) ast.telemetry = res.telemetry;
+        if (Array.isArray(res.adapters)) ast.adapters = res.adapters;
+        if (Array.isArray(res.threads)) ast.threads = res.threads;
+        if (res.activeThread) {
+          ast.activeThread = res.activeThread;
+          ast.activeThreadId = res.activeThread.id;
+        } else if (!ast.activeThreadId && ast.threads[0]) {
+          ast.activeThreadId = ast.threads[0].id;
+        }
+        ast.loaded = true;
+        renderAll({ scrollBottom: !force });
+      }
+    } catch (err) {
+      showToast?.(err?.message || String(err), "error");
+    } finally {
+      ast.loading = false;
+    }
+  }
+
+  function handleSseEvent(evt) {
+    if (!evt || !String(evt.type || "").startsWith("assistant.")) return;
+    if (evt.type === "assistant.preferences.updated" && evt.preferences) {
+      ast.preferences = { ...ast.preferences, ...evt.preferences };
+      if (ast.mounted) renderHeaderControls();
+      return;
+    }
+    if (evt.type === "assistant.thread.updated" && evt.thread) {
+      upsertThreadSummary(evt.thread);
+      if (ast.mounted) {
+        renderThreadList();
+        if (ast.activeThread && ast.activeThread.id === evt.thread.id && evt.thread.title) {
+          ast.activeThread.title = evt.thread.title;
+          renderHeaderControls();
+        }
+      }
+      return;
+    }
+    if (evt.type === "assistant.thread.deleted" && evt.threadId) {
+      ast.threads = ast.threads.filter((x) => x.id !== evt.threadId);
+      updateTopbarBadge();
+      if (ast.mounted) {
+        if (ast.activeThreadId === evt.threadId) {
+          ast.activeThreadId = ast.threads[0]?.id || "";
+          ast.activeThread = null;
+        }
+        renderAll({ preserveScroll: true });
+      }
+      return;
+    }
+    if (
+      (evt.type === "assistant.turn.updated" || evt.type === "assistant.acceptance.updated") &&
+      evt.threadId &&
+      evt.turn
+    ) {
+      if (ast.activeThread && ast.activeThread.id === evt.threadId) {
+        const turns = ast.activeThread.turns || [];
+        const idx = turns.findIndex((x) => x.id === evt.turn.id);
+        if (idx >= 0) turns[idx] = evt.turn;
+        else turns.push(evt.turn);
+        ast.activeThread.turns = turns;
+        upsertThreadSummary(ast.activeThread);
+        if (ast.mounted) renderAll({ preserveScroll: false });
+      }
+      return;
+    }
+    if (evt.type === "assistant.dispatch.progress" && evt.threadId && evt.turnId && evt.dispatch) {
+      if (ast.activeThread && ast.activeThread.id === evt.threadId) {
+        const turn = (ast.activeThread.turns || []).find((x) => x.id === evt.turnId);
+        if (turn) {
+          const idx = (turn.dispatches || []).findIndex((d) => d.attempt === evt.attempt);
+          if (idx >= 0) turn.dispatches[idx] = evt.dispatch;
+          if (ast.mounted) renderConversation({ preserveScroll: true });
+        }
+      }
+    }
+  }
+
+  return {
+    activate,
+    openThread,
+    render: () => renderAll({ preserveScroll: true }),
+    handleSseEvent,
+    toggleDrawer,
+  };
+}
+

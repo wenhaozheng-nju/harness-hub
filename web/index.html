@@ -13,6 +13,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="stylesheet" href="/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/assistant-view.css">
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -33,6 +34,7 @@
       </div>
 
       <nav class="main-tabs" role="tablist" aria-label="Primary views" data-i18n-aria="nav.primaryViews">
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="assistant"><span data-i18n="nav.assistant">Assistant</span><span class="nav-pill" id="navAssistantBadge" hidden></span></button>
         <button type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-view-tab="workspace" data-i18n="nav.sessions">Workspace</button>
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="discovery"><span data-i18n="nav.discovery">Discovery &amp; Apps</span><span class="nav-pill" id="navHealthBadge" hidden></span></button>
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="skills" data-i18n="nav.skills">Skills &amp; Models</button>
@@ -117,6 +119,7 @@
       </aside>
 
       <main class="main-stage" id="mainStage">
+        <section class="view-pane" id="viewAssistant" hidden></section>
         <section class="view-pane" id="viewWorkspace">
           <div class="launchpad-stage" id="launchpadStage">
             <div class="launchpad-inner">

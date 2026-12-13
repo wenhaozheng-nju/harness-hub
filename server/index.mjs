@@ -44,6 +44,7 @@ import {
 } from "./lib/security.mjs";
 import { createSessionMetaStore, GROUP_COLORS } from "./lib/session-meta.mjs";
 import { getWorkspaceDiff } from "./lib/workspace-git.mjs";
+import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_EVENT_BUFFER = 500;
@@ -431,6 +432,12 @@ export async function createHubServer(opts = {}) {
         cleanupSseClient(cid);
       }
     }
+    const evtType = String(payload.type || "");
+    if (evtType && !evtType.startsWith("assistant.") && unifiedAssistant) {
+      try {
+        unifiedAssistant.handleWorkerBroadcastEvent(payload);
+      } catch {}
+    }
   }
 
   function cleanupSseClient(clientId) {
@@ -707,6 +714,63 @@ export async function createHubServer(opts = {}) {
     }
     return { started, turnPromise, runRecord };
   }
+
+  async function interruptActiveRunById(runId) {
+    const run = activeRuns.get(runId);
+    if (!run) return { ok: false, error: "Active run not found" };
+    const res = await adapters.interruptTurn(run.harness, {
+      runId,
+      sessionId: run.sessionId,
+      turnId: run.turnId,
+    });
+    run.status = "interrupted";
+    broadcastEvent({
+      type: "turn.interrupted",
+      runId,
+      harness: run.harness,
+      sessionId: run.sessionId,
+    });
+    return res || { ok: true };
+  }
+
+  const unifiedAssistant = createUnifiedAssistantManager({
+    stateFile: config.assistantFile,
+    assistantConfig: config.assistant || {},
+    getRuntimeContext: async () => {
+      const telemetryHomes = getTelemetryHomes();
+      const [discSnap, models, rawSessions, resources, localUsageRollups] = await Promise.all([
+        discovery.discoverAll({ fresh: false }).catch(() => ({ localHarnesses: [], lanPeers: [] })),
+        adapters.listModels().catch(() => ({})),
+        adapters.listSessions({ limit: 80 }).catch(() => []),
+        collectHostResources().catch(() => null),
+        readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
+      ]);
+      const adaptersList = adapters.listAdapters();
+      const usageSummary = buildUsageSummary({
+        rawSessions,
+        localHarnesses: discSnap.localHarnesses,
+        lanPeers: discSnap.lanPeers,
+        adapters: adaptersList,
+      });
+      return {
+        adapters: adaptersList,
+        models,
+        workspaces: config.workspaces,
+        usageSummary,
+        localUsageRollups,
+        resources,
+      };
+    },
+    listSessions: async (q) => decorateSessionList(await adapters.listSessions(q || { limit: 150 })),
+    getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
+    launchSessionTurn: async (harness, body) => runAdapterTurn(harness, body),
+    interruptRun: async (runId) => interruptActiveRunById(runId),
+    broadcastEvent: (evt) => broadcastEvent(evt),
+    ...(typeof opts.callMasterLlm === "function" ? { callMasterLlm: opts.callMasterLlm } : {}),
+    ...(typeof opts.discoverMasterProviders === "function"
+      ? { discoverProviders: opts.discoverMasterProviders }
+      : {}),
+  });
 
   function serveStaticAsset(req, res, pathname) {
     if (pathname.includes("\0") || pathname.includes("\\")) {
@@ -1274,20 +1338,8 @@ export async function createHubServer(opts = {}) {
       const runIntMatch = pathname.match(/^\/api\/runs\/([^/]+)\/interrupt$/);
       if (method === "POST" && runIntMatch) {
         const runId = safeSessionId(safeDecodeSegment(runIntMatch[1]));
-        const run = activeRuns.get(runId);
-        if (run) {
-          await adapters.interruptTurn(run.harness, {
-            runId,
-            sessionId: run.sessionId,
-            turnId: run.turnId,
-          });
-          run.status = "interrupted";
-          broadcastEvent({
-            type: "turn.interrupted",
-            runId,
-            harness: run.harness,
-            sessionId: run.sessionId,
-          });
+        if (activeRuns.has(runId)) {
+          await interruptActiveRunById(runId);
         }
         sendJson(res, 200, { ok: true });
         return;
@@ -1417,6 +1469,101 @@ export async function createHubServer(opts = {}) {
         const qcid = safeSessionId(safeDecodeSegment(qcMatch[1]));
         sendJson(res, 200, quickCommands.remove(qcid));
         return;
+      }
+
+      // Unified Assistant Master Orchestrator routes
+      if (method === "GET" && pathname === "/api/assistant/state") {
+        const threadId = url.searchParams.get("threadId") || "";
+        const probe = url.searchParams.get("probe") !== "0";
+        const snap = await unifiedAssistant.getStateSnapshot({ threadId, probe });
+        sendJson(res, 200, { ok: true, ...snap });
+        return;
+      }
+
+      if (method === "PATCH" && pathname === "/api/assistant/preferences") {
+        const body = await readJsonBody(req);
+        const preferences = unifiedAssistant.updatePreferences(body || {});
+        sendJson(res, 200, { ok: true, preferences });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/assistant/threads") {
+        const body = await readJsonBody(req);
+        const thread = unifiedAssistant.createThread({ title: body?.title || "" });
+        sendJson(res, 200, { ok: true, thread });
+        return;
+      }
+
+      const astMsgMatch = pathname.match(/^\/api\/assistant\/threads\/([^/]+)\/messages$/);
+      if (method === "POST" && astMsgMatch) {
+        const rawTid = safeDecodeSegment(astMsgMatch[1]);
+        const tid = rawTid === "new" ? "" : safeSessionId(rawTid);
+        const body = await readJsonBody(req);
+        const { thread, turn } = unifiedAssistant.submitUserMessage(tid, {
+          ...(body || {}),
+          lang: body?.lang || config.lang,
+        });
+        sendJson(res, 200, { ok: true, threadId: thread.id, thread, turn });
+        return;
+      }
+
+      const astTurnActionMatch = pathname.match(
+        /^\/api\/assistant\/threads\/([^/]+)\/turns\/([^/]+)\/(confirm|escalate|reverify|stop)$/
+      );
+      if (method === "POST" && astTurnActionMatch) {
+        const tid = safeSessionId(safeDecodeSegment(astTurnActionMatch[1]));
+        const turnId = safeSessionId(safeDecodeSegment(astTurnActionMatch[2]));
+        const action = astTurnActionMatch[3];
+        const body = await readJsonBody(req);
+        if (action === "confirm") {
+          const out = await unifiedAssistant.confirmTurnDispatch(tid, turnId, body || {});
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        if (action === "escalate") {
+          const out = await unifiedAssistant.escalateTurn(tid, turnId, body || {});
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        if (action === "reverify") {
+          const out = await unifiedAssistant.reverifyTurn(tid, turnId);
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        if (action === "stop") {
+          const out = await unifiedAssistant.stopTurnDispatch(tid, turnId);
+          sendJson(res, 200, out);
+          return;
+        }
+      }
+
+      const astThreadMatch = pathname.match(/^\/api\/assistant\/threads\/([^/]+)$/);
+      if (astThreadMatch) {
+        const tid = safeSessionId(safeDecodeSegment(astThreadMatch[1]));
+        if (method === "GET") {
+          const thread = unifiedAssistant.getThread(tid);
+          if (!thread) {
+            sendJson(res, 404, { ok: false, error: "Assistant thread not found" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, thread });
+          return;
+        }
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const thread = unifiedAssistant.renameThread(tid, body?.title || "");
+          if (!thread) {
+            sendJson(res, 404, { ok: false, error: "Assistant thread not found" });
+            return;
+          }
+          sendJson(res, 200, { ok: true, thread });
+          return;
+        }
+        if (method === "DELETE") {
+          const ok = unifiedAssistant.deleteThread(tid);
+          sendJson(res, ok ? 200 : 404, { ok, threadId: tid });
+          return;
+        }
       }
 
       // Workspace Git Diff
