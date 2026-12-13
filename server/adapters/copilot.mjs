@@ -405,7 +405,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeMode = resolveSafeMode(mode);
-    const resolvedModel = model ? String(model).trim() : "claude-sonnet-4.5";
+    const requestedModel = model ? String(model).trim() : "";
     const resolvedCwd = cwd ? String(cwd) : process.cwd();
     let sid = sessionId ? safeSessionId(sessionId) : `copilot_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
@@ -457,6 +457,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         }
       }
     }
+    const resolvedModel = requestedModel || record?.session?.model || "claude-sonnet-4.5";
     if (!record) {
       record = {
         session: {
@@ -499,7 +500,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
 
     const args = ["-p", cleanPrompt, "--output-format", "json", "--stream", "on"];
-    if (resolvedModel) args.push("--model", resolvedModel);
+    if (requestedModel || !record.cliSessionId) {
+      if (resolvedModel) args.push("--model", resolvedModel);
+    }
     if (record.cliSessionId) args.push(`--resume=${record.cliSessionId}`);
 
     let pendingSave = Promise.resolve();

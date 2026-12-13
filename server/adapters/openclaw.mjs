@@ -935,7 +935,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           },
           messages: messages.slice(-safeLimit),
           artifacts: [],
-          canReply: true,
+          canReply: !node.archived_at,
           activeTurnId: null,
         };
       } catch {
@@ -1012,7 +1012,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         session: sanitizeSessionSummary(rec.session),
         messages: sanitizeStoredMessages((rec.messages || []).slice(-safeLimit)),
         artifacts: [],
-        canReply: true,
+        canReply: !rec.session?.archived,
         activeTurnId: null
       };
     } catch {
@@ -1061,7 +1061,6 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
     const safeMode = resolveSafeMode(mode);
     const safeModel = model && String(model).trim() !== "default" ? normalizeSafeModelId(model) : "";
-    const resolvedModel = safeModel || "default";
     const safeThinking = normalizeSafeThinking(thinking ?? reasoningEffort ?? "");
     const resolvedCwd = cwd ? String(cwd) : process.cwd();
     const sid = sessionId ? safeSessionId(sessionId) : `openclaw_${crypto.randomBytes(6).toString("hex")}`;
@@ -1079,6 +1078,28 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     try {
       record = await loadSession(sid);
     } catch {
+      if (sessionId) {
+        const nativeDetail = await readNativeSqliteSessionDetail(sid, { limit: 1 }).catch(() => null);
+        if (nativeDetail?.session?.archived) {
+          const err = new Error("OpenClaw session " + sid + " is archived. Unarchive it before continuing.");
+          err.statusCode = 409;
+          throw err;
+        }
+        if (nativeDetail?.session) {
+          record = {
+            session: { ...nativeDetail.session, id: sid },
+            messages: [],
+          };
+        }
+      }
+    }
+    if (record?.session?.archived) {
+      const err = new Error("OpenClaw session " + sid + " is archived. Unarchive it before continuing.");
+      err.statusCode = 409;
+      throw err;
+    }
+    const resolvedModel = safeModel || record?.session?.model || "default";
+    if (!record) {
       record = {
         session: {
           id: sid,

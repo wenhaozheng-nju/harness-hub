@@ -538,7 +538,7 @@ function syncVisualViewport() {
   const wasOpen = root.classList.contains("kbd-open");
   root.classList.toggle("kbd-open", Boolean(keyboardOpen));
 
-  if (keyboardOpen && !wasOpen && state.activeSession) {
+  if (keyboardOpen && !wasOpen && state.activeSession && state.view === "workspace") {
     requestAnimationFrame(() => scrollChatToBottom(true));
   }
 }

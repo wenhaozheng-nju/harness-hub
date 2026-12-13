@@ -474,11 +474,35 @@ export async function createHubServer(opts = {}) {
     };
     res.write("event: message\nid: " + eventSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
 
+    const getReplayDedupeKey = (p) => {
+      const t = String(p?.type || "");
+      if (t === "assistant.turn.updated" && p?.threadId && p?.turn?.id) {
+        return "ast:turn:" + p.threadId + ":" + p.turn.id;
+      }
+      if (t === "assistant.dispatch.progress" && p?.threadId && p?.turnId && p?.attempt != null) {
+        return "ast:prog:" + p.threadId + ":" + p.turnId + ":" + p.attempt;
+      }
+      if (t === "session.snapshot" && p?.harness && p?.sessionId) {
+        return "snap:" + p.harness + ":" + p.sessionId;
+      }
+      return "";
+    };
+    const replayCandidates = [];
+    const lastIdxByKey = new Map();
     for (const item of eventBuffer) {
       if (item.seq <= afterSeq) continue;
       if (nodeScope && item.payload?.harness && String(item.payload.harness).startsWith("remote:")) {
         continue;
       }
+      const idx = replayCandidates.length;
+      replayCandidates.push(item);
+      const dk = getReplayDedupeKey(item.payload);
+      if (dk) lastIdxByKey.set(dk, idx);
+    }
+    for (let i = 0; i < replayCandidates.length; i += 1) {
+      const item = replayCandidates[i];
+      const dk = getReplayDedupeKey(item.payload);
+      if (dk && lastIdxByKey.get(dk) !== i) continue;
       res.write("event: message\nid: " + item.seq + "\ndata: " + JSON.stringify(item.payload) + "\n\n");
     }
 

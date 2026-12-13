@@ -449,7 +449,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeMode = resolveSafeMode(mode);
-    const resolvedModel = model ? String(model).trim() : "sonnet";
+    const requestedModel = model ? String(model).trim() : "";
     const resolvedCwd = cwd ? String(cwd) : process.cwd();
     let sid = sessionId ? safeSessionId(sessionId) : `claude_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
@@ -483,6 +483,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         }
       }
     }
+    const resolvedModel = requestedModel || record?.session?.model || "sonnet";
     if (!record) {
       record = {
         session: {
@@ -525,7 +526,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
 
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", safeMode];
-    if (resolvedModel) args.push("--model", resolvedModel);
+    if (requestedModel || !record.cliSessionId) {
+      if (resolvedModel) args.push("--model", resolvedModel);
+    }
     if (record.cliSessionId) args.push("--resume", record.cliSessionId);
     args.push("--", cleanPrompt);
 

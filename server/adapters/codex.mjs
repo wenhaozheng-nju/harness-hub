@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -47,6 +48,22 @@ const PUBLIC_CODEX_MODELS = Object.freeze([
 ]);
 
 async function readBoundedText(filePath, maxBytes = MAX_JSONL_BYTES) {
+  if (String(filePath || "").endsWith(".zst")) {
+    if (typeof zlib.zstdDecompressSync !== "function") return "";
+    try {
+      const compressed = await fs.readFile(filePath);
+      const raw = zlib.zstdDecompressSync(compressed);
+      const slice = raw.length > maxBytes ? raw.subarray(raw.length - maxBytes) : raw;
+      let text = slice.toString("utf8");
+      if (raw.length > maxBytes) {
+        const firstNl = text.indexOf("\n");
+        if (firstNl >= 0) text = text.slice(firstNl + 1);
+      }
+      return text;
+    } catch {
+      return "";
+    }
+  }
   const handle = await fs.open(filePath, "r");
   try {
     const stat = await handle.stat();
@@ -77,7 +94,7 @@ async function walkJsonlFiles(rootDir, out = [], depth = 0) {
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
       await walkJsonlFiles(full, out, depth + 1);
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+    } else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))) {
       try {
         const stat = await fs.stat(full);
         out.push({ path: full, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.mtimeMs });
@@ -103,7 +120,7 @@ function extractTextFromContent(content) {
 
 function parseCodexRollout(rawText, fileInfo) {
   const messages = [];
-  let sessionId = path.basename(fileInfo.path, ".jsonl").replace(/^rollout-/, "");
+  let sessionId = path.basename(fileInfo.path).replace(/\.jsonl(?:\.zst)?$/i, "").replace(/^rollout-/, "");
   let cwd = "";
   let model = "gpt-5-codex";
   let title = "";
@@ -725,6 +742,12 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
     let resolvedCwd = cwd ? String(cwd) : record?.session.cwd || config.workspaces?.[0] || process.cwd();
     if (config.allowedRoots?.length) resolvedCwd = assertPathUnderRoots(resolvedCwd, config.allowedRoots);
+    if (!sessionId && resolvedCwd) {
+      const cwdStat = await fs.stat(resolvedCwd).catch(() => null);
+      if (!cwdStat || !cwdStat.isDirectory()) {
+        throw makeHttpError("Codex working directory does not exist or is not a directory", 400);
+      }
+    }
     const resolvedModel = requestedModel || record?.session.model || (await listModels())[0].id;
     if (!record) {
       record = {

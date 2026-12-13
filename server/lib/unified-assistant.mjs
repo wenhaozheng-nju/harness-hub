@@ -2532,6 +2532,15 @@ export function createUnifiedAssistantManager({
           },
         ]
       : [];
+    if (candidates.length === 1 && typeof getSessionDetail === "function") {
+      const liveCheck = await getSessionDetail(candidates[0].harness, candidates[0].sessionId, { limit: 1 }).catch(() => null);
+      if (liveCheck?.session?.archived || liveCheck?.canReply === false) {
+        candidates.length = 0;
+        mergedRaw.action = "create_session";
+        mergedRaw.targetSessionId = "";
+        mergedRaw.targetSessionTitle = "";
+      }
+    }
     const normalized = validateAndNormalizeRoutingDecision({
       rawDecision: mergedRaw,
       prompt: turn.userPrompt,
