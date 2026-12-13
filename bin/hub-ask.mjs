@@ -29,6 +29,9 @@ const VALUE_FLAGS = new Set([
   "url",
   "token-file",
   "lang",
+  "agent",
+  "effort",
+  "thinking",
 ]);
 
 function parseArgs(argv) {
@@ -140,12 +143,58 @@ function assertOk(res) {
   return res.data;
 }
 
+function formatHelp(t) {
+  const base = t("ask.help");
+  const extra =
+    t.lang === "zh"
+      ? [
+          "",
+          "扩展选项:",
+          "  send / handoff 支持: [--context] [--agent <id>] [--effort <level>] [--thinking <level>]",
+          "  wait 支持: [--no-wait] [--timeout <ms>]",
+          "  read 优先调用 /api/cross-harness/snippet，不支持时自动回退至会话详情接口。",
+        ].join("\n")
+      : [
+          "",
+          "Extended Options:",
+          "  send / handoff: [--context] [--agent <id>] [--effort <level>] [--thinking <level>]",
+          "  wait:           [--no-wait] [--timeout <ms>]",
+          "  read:           prefers /api/cross-harness/snippet and falls back to session detail.",
+        ].join("\n");
+  return base + extra;
+}
+
+async function fetchRelayStatus({ baseUrl, token, relayId, shouldWait, timeoutMs, t }) {
+  const qs = new URLSearchParams({
+    wait: shouldWait ? "1" : "0",
+    timeoutMs: String(timeoutMs),
+  });
+  let res = await requestHubJson({
+    baseUrl,
+    token,
+    reqPath: "/api/cross-harness/relays/" + encodeURIComponent(relayId) + "?" + qs.toString(),
+    timeoutMs: shouldWait ? timeoutMs : 15_000,
+    t,
+  });
+  if (res.status === 404) {
+    res = await requestHubJson({
+      baseUrl,
+      token,
+      reqPath: "/api/cross-harness/relay/" + encodeURIComponent(relayId) + "?" + qs.toString(),
+      timeoutMs: shouldWait ? timeoutMs : 15_000,
+      t,
+    });
+  }
+  const data = assertOk(res);
+  return data.relay || data;
+}
+
 async function main() {
   const { flags, positionals } = parseArgs(process.argv.slice(2));
   const t = createCliTranslator(resolveLang({ flagLang: flags.lang }));
   const cmd = (positionals[0] || "").toLowerCase();
   if (flags.help || !cmd || cmd === "help") {
-    console.log(t("ask.help"));
+    console.log(formatHelp(t));
     return;
   }
 
@@ -175,7 +224,41 @@ async function main() {
     const harness = positionals[1];
     const sessionId = positionals[2];
     if (!harness || !sessionId) throw new Error(t("ask.err.usageRead"));
-    const limit = Math.max(2, (Number(flags.turns) || 6) * 2);
+    const turns = Math.max(1, Number(flags.turns) || 6);
+
+    // Prefer /api/cross-harness/snippet, falling back gracefully to /api/sessions/:harness/:id
+    const snippetQs = new URLSearchParams({
+      harness: String(harness),
+      sessionId: String(sessionId),
+      turns: String(turns),
+    });
+    if (flags.mode) snippetQs.set("mode", String(flags.mode));
+
+    const snippetRes = await requestHubJson({
+      baseUrl,
+      token,
+      reqPath: "/api/cross-harness/snippet?" + snippetQs.toString(),
+      t,
+    });
+
+    if (
+      snippetRes.status >= 200 &&
+      snippetRes.status < 300 &&
+      snippetRes.data?.ok !== false &&
+      typeof snippetRes.data?.snippet === "string"
+    ) {
+      const data = snippetRes.data;
+      if (asJson) {
+        console.log(JSON.stringify(data, null, 2));
+        return;
+      }
+      console.log("# " + (data.title || sessionId) + " (" + (data.harness || harness) + ":" + (data.sessionId || sessionId) + ")");
+      if (data.cwd) console.log("cwd: " + data.cwd);
+      console.log("\n" + (data.snippet || ""));
+      return;
+    }
+
+    const limit = Math.max(2, turns * 2);
     const data = assertOk(
       await requestHubJson({
         baseUrl,
@@ -210,13 +293,15 @@ async function main() {
     const from = flags.from ? parseSessionSpec(flags.from, t) : { harness: "", sessionId: "" };
     const wait = !flags["no-wait"];
     const timeoutMs = Number(flags.timeout) || 60_000;
+    const depth = Number(flags.depth ?? process.env.HARNESS_HUB_RELAY_DEPTH ?? 0);
+    const chain = String(flags.chain ?? process.env.HARNESS_HUB_RELAY_CHAIN ?? "");
     const data = assertOk(
       await requestHubJson({
         baseUrl,
         token,
         method: "POST",
         reqPath: "/api/cross-harness/relay",
-        timeoutMs,
+        timeoutMs: wait ? timeoutMs : 30_000,
         t,
         body: {
           fromHarness: from.harness,
@@ -227,10 +312,16 @@ async function main() {
           model: flags.model,
           cwd: flags.cwd,
           mode: flags.mode,
+          ...(flags.title ? { title: String(flags.title) } : {}),
+          ...(flags.context ? { includeSourceContext: true } : {}),
+          ...(flags.turns ? { recentTurns: Number(flags.turns) } : {}),
+          ...(flags.agent ? { agentId: String(flags.agent) } : {}),
+          ...(flags.effort ? { reasoningEffort: String(flags.effort) } : {}),
+          ...(flags.thinking ? { thinking: String(flags.thinking) } : {}),
           wait,
           timeoutMs,
-          depth: Number(flags.depth ?? process.env.HARNESS_HUB_RELAY_DEPTH ?? 0),
-          chain: String(flags.chain ?? process.env.HARNESS_HUB_RELAY_CHAIN ?? ""),
+          depth,
+          chain,
         },
       })
     );
@@ -255,20 +346,20 @@ async function main() {
   if (cmd === "wait") {
     const relayId = positionals[1];
     if (!relayId) throw new Error(t("ask.err.usageWait"));
-    const deadline = Date.now() + (Number(flags.timeout) || 60_000);
+    const shouldWait = !flags["no-wait"];
+    const timeoutMs = Number(flags.timeout) || 60_000;
+
     let latest = null;
-    while (Date.now() < deadline) {
-      const data = assertOk(
-        await requestHubJson({
-          baseUrl,
-          token,
-          reqPath: "/api/cross-harness/relays/" + encodeURIComponent(relayId),
-          t,
-        })
-      );
-      latest = data.relay;
-      if (!latest || latest.status !== "running") break;
-      await new Promise((r) => setTimeout(r, 400));
+    if (!shouldWait) {
+      latest = await fetchRelayStatus({ baseUrl, token, relayId, shouldWait: false, timeoutMs: 15_000, t });
+    } else {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const remaining = Math.max(500, deadline - Date.now());
+        latest = await fetchRelayStatus({ baseUrl, token, relayId, shouldWait: true, timeoutMs: remaining, t });
+        if (!latest || latest.status !== "running") break;
+        await new Promise((r) => setTimeout(r, 400));
+      }
     }
     if (asJson) {
       console.log(JSON.stringify(latest, null, 2));
@@ -304,6 +395,10 @@ async function main() {
           title: flags.title || "",
           cwd: flags.cwd,
           model: flags.model,
+          ...(flags.context ? { includeSourceContext: true } : {}),
+          ...(flags.agent ? { agentId: String(flags.agent) } : {}),
+          ...(flags.effort ? { reasoningEffort: String(flags.effort) } : {}),
+          ...(flags.thinking ? { thinking: String(flags.thinking) } : {}),
         },
       })
     );
@@ -339,7 +434,12 @@ async function main() {
       console.log(JSON.stringify(data, null, 2));
       return;
     }
-    for (const l of data.links || []) {
+    const items = Array.isArray(data.links)
+      ? data.links
+      : Array.isArray(data.recent)
+      ? data.recent
+      : [...(data.links?.incoming || []), ...(data.links?.outgoing || [])];
+    for (const l of items) {
       console.log(
         [l.kind, l.from.harness + ":" + l.from.sessionId, "->", l.to.harness + ":" + l.to.sessionId].join(" ")
       );

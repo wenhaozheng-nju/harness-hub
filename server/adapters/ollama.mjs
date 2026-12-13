@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertLoopbackUrl,
   assertPathUnderRoots,
@@ -10,6 +11,25 @@ import {
 } from "../lib/security.mjs";
 
 const SAFE_MODES = Object.freeze(["chat"]);
+
+function sanitizeSessionSummary(session) {
+  if (!session || typeof session !== "object") return session;
+  const cleanTitle = toPlainPreview(scrubSecrets(String(session.title || "")), 80) || String(session.id || "Ollama");
+  const cleanPreview = toPlainPreview(scrubSecrets(String(session.preview || "")), 140);
+  return { ...session, title: cleanTitle, preview: cleanPreview };
+}
+
+function sanitizeStoredMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((m) => {
+    const role = m?.role || "assistant";
+    const rawText = scrubSecrets(String(m?.text || ""));
+    return {
+      ...m,
+      text: m?.status === "error" ? rawText : sanitizeMessageText(rawText, { role })
+    };
+  });
+}
 
 export function createOllamaAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
@@ -137,7 +157,7 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
-          if (parsed?.session?.id) list.push(parsed.session);
+          if (parsed?.session?.id) list.push(sanitizeSessionSummary(parsed.session));
         } catch {
           // skip
         }
@@ -163,8 +183,8 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     try {
       const rec = await loadSession(cleanId);
       return {
-        session: rec.session,
-        messages: (rec.messages || []).slice(-Math.max(1, Number(limit) || 200)),
+        session: sanitizeSessionSummary(rec.session),
+        messages: sanitizeStoredMessages((rec.messages || []).slice(-Math.max(1, Number(limit) || 200))),
         artifacts: [],
         canReply: true,
         activeTurnId: null
@@ -211,8 +231,8 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
         session: {
           id: sid,
           harness: "ollama",
-          title: cleanPrompt.slice(0, 64),
-          preview: cleanPrompt.slice(0, 120),
+          title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
+          preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
           model: resolvedModel,
           status: "running",
@@ -316,10 +336,11 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
         }
       }
 
+      assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
       assistantMsg.status = "completed";
       record.session.status = "idle";
       record.session.updatedAtMs = Date.now();
-      record.session.preview = assistantMsg.text.replace(/\s+/g, " ").slice(0, 140);
+      record.session.preview = toPlainPreview(assistantMsg.text, 140);
       await saveSession(record).catch(() => {});
       emit({ type: "message.completed", runId: activeKey, harness: "ollama", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", harness: "ollama", sessionId: sid, session: record.session });
@@ -327,9 +348,11 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
       return { sessionId: sid, turnId, reply: assistantMsg.text };
     } catch (err) {
       if (controller.signal.aborted) {
+        assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
         assistantMsg.status = "completed";
         record.session.status = "idle";
         record.session.updatedAtMs = Date.now();
+        if (assistantMsg.text) record.session.preview = toPlainPreview(assistantMsg.text, 140);
         await saveSession(record).catch(() => {});
         emit({ type: "message.completed", runId: activeKey, harness: "ollama", sessionId: sid, message: { ...assistantMsg } });
         emit({ type: "turn.interrupted", runId: activeKey, harness: "ollama", sessionId: sid, turnId, timestampMs: Date.now() });

@@ -11,6 +11,7 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" href="/favicon.svg">
   <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -33,16 +34,27 @@
 
       <nav class="main-tabs" role="tablist" aria-label="Primary views" data-i18n-aria="nav.primaryViews">
         <button type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-view-tab="workspace" data-i18n="nav.sessions">Workspace</button>
-        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="discovery" data-i18n="nav.discovery">Discovery &amp; Apps</button>
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="discovery"><span data-i18n="nav.discovery">Discovery &amp; Apps</span><span class="nav-pill" id="navHealthBadge" hidden></span></button>
+        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="skills" data-i18n="nav.skills">Skills &amp; Models</button>
         <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="memory" data-i18n="nav.memory">Unified Memory</button>
       </nav>
 
       <div class="topbar-right">
-        <span class="sse-pill is-connecting" id="sseStatusPill" aria-live="polite">
+        <button type="button" class="sse-pill is-connecting" id="sseStatusPill" aria-live="polite" data-i18n-title="status.reconnectTitle">
           <span class="sse-dot" aria-hidden="true"></span>
           <span class="sse-label" id="sseStatusLabel" data-i18n="status.connecting">Connecting</span>
-        </span>
+        </button>
         <button type="button" class="topbar-alert-btn" id="btnInteractionsBanner" hidden></button>
+        <div class="activity-bell-wrap" id="activityBellWrap">
+          <button type="button" class="icon-btn activity-bell-btn" id="btnActivityPopover" aria-expanded="false" aria-controls="activityPopover" data-i18n-title="activity.title" data-i18n-aria="activity.title">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+            </svg>
+            <span class="activity-badge" id="activityBadge" hidden></span>
+          </button>
+          <div class="activity-popover" id="activityPopover" hidden></div>
+        </div>
         <button type="button" class="icon-btn" id="btnTopbarQr" data-i18n-title="nav.lanQr" data-i18n-aria="nav.lanQr">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="7" height="7" rx="1"></rect>
@@ -79,6 +91,8 @@
         <div class="rail-header">
           <h2 class="rail-title" data-i18n="rail.title">Sessions</h2>
           <div class="rail-header-actions">
+            <button type="button" class="icon-mini-btn" id="btnRefreshSessions" data-i18n-title="rail.refresh" data-i18n-aria="rail.refresh">↻</button>
+            <button type="button" class="icon-mini-btn" id="btnToggleFoldAll" aria-pressed="false" data-i18n-title="rail.foldAll" data-i18n-aria="rail.foldAll">⊟</button>
             <button type="button" class="btn btn-primary btn-sm" id="btnNewSession">+ <span data-i18n="nav.newChat">New session</span></button>
             <button type="button" class="icon-btn rail-close-btn" id="btnCloseDrawer" data-i18n-aria="common.close">✕</button>
           </div>
@@ -135,6 +149,20 @@
                     <span data-i18n="launchpad.mode">Policy</span>
                     <select class="field-select" id="lpModeSelect"></select>
                   </label>
+                  <label class="lp-field">
+                    <span data-i18n="launchpad.effort">Effort</span>
+                    <select class="field-select" id="lpEffortSelect">
+                      <option value="" data-i18n="launchpad.effortDefault">Default</option>
+                      <option value="low" data-i18n="launchpad.effortLow">Low</option>
+                      <option value="medium" data-i18n="launchpad.effortMedium">Medium</option>
+                      <option value="high" data-i18n="launchpad.effortHigh">High</option>
+                      <option value="max" data-i18n="launchpad.effortMax">Max</option>
+                    </select>
+                  </label>
+                  <label class="lp-field lp-field-wide">
+                    <span data-i18n="launchpad.customTitle">Session Title</span>
+                    <input type="text" class="field-input" id="lpTitleInput" maxlength="120" data-i18n-placeholder="launchpad.customTitlePlaceholder" placeholder="Optional custom title">
+                  </label>
                 </div>
 
                 <div class="composer-box-wrap">
@@ -144,6 +172,7 @@
                     <div class="composer-toolbar-left">
                       <button type="button" class="assist-trigger-btn" id="lpSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
                       <button type="button" class="assist-trigger-btn" id="lpAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
+                      <button type="button" class="assist-trigger-btn" id="lpSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>
                     </div>
                     <button type="submit" class="btn btn-primary" id="lpSendBtn" data-i18n="launchpad.send">Start Session</button>
                   </div>
@@ -201,10 +230,21 @@
             </header>
 
             <div class="chat-lineage-strip" id="chatLineageStrip" hidden></div>
+            <div class="live-progress-strip" id="liveProgressStrip" hidden></div>
+            <div class="plan-progress-strip" id="planProgressStrip" hidden></div>
 
-            <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
+            <div class="chat-messages-shell">
+              <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
+              <nav class="prompt-jump-rail" id="promptJumpRail" aria-label="Prompt navigation" hidden></nav>
+              <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden data-i18n-aria="chat.scrollBottom">
+                <span aria-hidden="true">↓</span>
+                <span data-i18n="chat.scrollBottom">Back to bottom</span>
+                <span class="scroll-bottom-badge" id="scrollBottomBadge" hidden></span>
+              </button>
+            </div>
 
             <div class="interaction-dock" id="interactionDock" hidden></div>
+            <div class="followup-queue-bar" id="followupQueueBar" hidden></div>
 
             <form class="composer-dock" id="chatComposerForm">
               <div class="composer-box-wrap">
@@ -212,6 +252,7 @@
                 <div class="composer-input-row">
                   <button type="button" class="assist-trigger-btn" id="chatSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
                   <button type="button" class="assist-trigger-btn" id="chatAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
+                  <button type="button" class="assist-trigger-btn" id="chatSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>
                   <textarea class="composer-textarea composer-inline" id="chatInput" rows="1" data-i18n-placeholder="chat.placeholder" placeholder="Send a message..."></textarea>
                   <button type="button" class="btn btn-danger composer-submit-btn" id="btnChatStop" hidden data-i18n="chat.stop">Stop</button>
                   <button type="submit" class="btn btn-primary composer-submit-btn" id="btnChatSend" data-i18n="chat.send">Send</button>
@@ -222,6 +263,7 @@
         </section>
 
         <section class="view-pane view-scroll" id="viewDiscovery" hidden></section>
+        <section class="view-pane view-scroll" id="viewSkills" hidden></section>
         <section class="view-pane view-scroll" id="viewMemory" hidden></section>
       </main>
     </div>
@@ -240,6 +282,30 @@
           <button type="button" class="icon-btn" id="btnModalClose" data-close-modal="1" data-i18n-aria="common.close">✕</button>
         </header>
         <div class="modal-body" id="modalBody"></div>
+      </div>
+    </div>
+
+    <div class="media-lightbox" id="mediaLightbox" role="dialog" aria-modal="true" aria-labelledby="mlbCaption" hidden>
+      <div class="mlb-topbar">
+        <div class="mlb-title-group">
+          <span class="mlb-counter" id="mlbCounter"></span>
+          <span class="mlb-caption" id="mlbCaption"></span>
+        </div>
+        <div class="mlb-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="mlbZoomBtn" data-i18n="lightbox.zoom">Zoom</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="mlbCopyPathBtn" hidden data-i18n="lightbox.copyPath">Copy path</button>
+          <a class="btn btn-ghost btn-sm" id="mlbOpenRawBtn" target="_blank" rel="noopener noreferrer" hidden data-i18n="lightbox.openRaw">Open raw</a>
+          <button type="button" class="btn btn-ghost btn-sm" id="mlbDownloadSvgBtn" hidden data-i18n="lightbox.downloadSvg">Download SVG</button>
+          <button type="button" class="icon-btn" id="mlbCloseBtn" data-i18n-aria="common.close">✕</button>
+        </div>
+      </div>
+      <div class="mlb-stage" id="mlbStage">
+        <button type="button" class="mlb-nav mlb-prev" id="mlbPrevBtn" hidden data-i18n-aria="lightbox.prev">‹</button>
+        <div class="mlb-viewport" id="mlbViewport">
+          <img class="mlb-img" id="mlbImg" alt="" hidden>
+          <div class="mlb-svg-stage" id="mlbSvgStage" hidden></div>
+        </div>
+        <button type="button" class="mlb-nav mlb-next" id="mlbNextBtn" hidden data-i18n-aria="lightbox.next">›</button>
       </div>
     </div>
 

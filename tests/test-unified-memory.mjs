@@ -257,6 +257,216 @@ await test("CLI bin/harness-memory.mjs supports init, build, and query in an iso
   }
 });
 
+await test("getOverview returns nativeDetailed, reflectionState, and bounded currentMd", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mem-overview-"));
+  const homeDir = path.join(tmpDir, "home");
+  const wsDir = path.join(tmpDir, "workspace");
+  const memoryDir = path.join(tmpDir, "memory");
+
+  fs.mkdirSync(path.join(wsDir), { recursive: true });
+  fs.writeFileSync(path.join(wsDir, "AGENTS.md"), "# Workspace Rules\nUse atomic writes.\n");
+
+  fs.mkdirSync(path.join(homeDir, ".codex", "memories_v2", "rollout_summaries"), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".codex", "memories_v2", "extensions", "ad_hoc", "notes"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, ".codex", "AGENTS.md"), "# Codex Instructions\n");
+  fs.writeFileSync(path.join(homeDir, ".codex", "memories_v2", "memory_summary.md"), "# Summary v2\n");
+  fs.writeFileSync(path.join(homeDir, ".codex", "memories_v2", "rollout_summaries", "2026-12-13-sample.md"), "# Rollout\n");
+  fs.writeFileSync(
+    path.join(homeDir, ".codex", "memories_v2", "extensions", "ad_hoc", "notes", "note-01.md"),
+    "Remember Bearer secretTokenValue99999999999 must be scrubbed.\n"
+  );
+  fs.mkdirSync(path.join(homeDir, ".openclaw", "agents", "helper", "agent"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, ".openclaw", "agents", "helper", "agent", "MEMORY.md"), "# Helper Agent Memory\n");
+
+  try {
+    const svc = createMemoryService({ memoryDir, homeDir, workspaces: [wsDir], skillRoots: [] });
+    await svc.ensureInitialized({ withExamples: false });
+
+    const overview = await svc.getOverview();
+    assert.ok(overview.nativeDetailed && typeof overview.nativeDetailed === "object", "Expected nativeDetailed object");
+    assert.ok(overview.nativeDetailed.detectedHarnesses.includes("codex"), "Expected codex detected in nativeDetailed");
+    assert.ok(overview.nativeDetailed.detectedHarnesses.includes("openclaw"), "Expected openclaw detected in nativeDetailed");
+    assert.equal(overview.nativeDetailed.codex.v2RolloutCount, 1);
+    assert.equal(overview.nativeDetailed.codex.notes.length, 1);
+    assert.ok(
+      !overview.nativeDetailed.codex.notes[0].excerpt.includes("secretTokenValue99999999999"),
+      "Codex ad-hoc notes must be secret-scrubbed"
+    );
+    assert.equal(overview.nativeDetailed.openclaw.agentMemories.length, 1);
+    assert.ok(
+      overview.nativeDetailed.workspaceInstructions.some((w) => w.relativePath === "AGENTS.md"),
+      "Expected workspace AGENTS.md in nativeDetailed.workspaceInstructions"
+    );
+
+    assert.ok(overview.reflectionState && typeof overview.reflectionState === "object", "Expected reflectionState object");
+    assert.equal(overview.reflectionState.lastRunAt, "");
+    assert.equal(overview.reflectionState.latestReportName, "");
+    assert.equal(typeof overview.currentMd, "string");
+    assert.ok(overview.currentMd.length > 0, "Expected non-empty currentMd");
+
+    // Verify currentMd is bounded to <= 40 KB
+    const bigContent = "# Oversized Current\n" + "x".repeat(55 * 1024);
+    fs.writeFileSync(path.join(memoryDir, "CURRENT.md"), bigContent, "utf8");
+    const boundedOverview = await svc.getOverview();
+    assert.ok(
+      Buffer.byteLength(boundedOverview.currentMd, "utf8") <= 40 * 1024,
+      "Expected overview.currentMd to be bounded to <= 40 KB"
+    );
+    assert.ok(boundedOverview.currentMd.includes("(truncated)"), "Expected truncation marker for oversized CURRENT.md");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("queryEntries supports stateFilter, pagination, includeNative, and skill/catalog", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mem-query-"));
+  const homeDir = path.join(tmpDir, "home");
+  const wsDir = path.join(tmpDir, "workspace");
+  const memoryDir = path.join(tmpDir, "memory");
+  const skillRoot = path.join(tmpDir, "skills-codex");
+
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(path.join(wsDir, "AGENTS.md"), "# Workspace AGENTS Guide\n");
+  fs.mkdirSync(path.join(skillRoot, "demo-skill"), { recursive: true });
+  fs.writeFileSync(path.join(skillRoot, "demo-skill", "SKILL.md"), "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\n");
+
+  try {
+    const svc = createMemoryService({
+      memoryDir,
+      homeDir,
+      workspaces: [wsDir],
+      skillRoots: [{ id: "codex", label: "Codex Skills", path: skillRoot, linkable: true }],
+    });
+    await svc.ensureInitialized({ withExamples: false });
+
+    await svc.appendAttempt({
+      entryId: "prob-resolved",
+      title: "Resolved problem",
+      domain: "testing",
+      kind: "problem",
+      harness: "codex",
+      observedStatus: "confirmed",
+      observedSummary: "Fixed and verified",
+    });
+    await svc.appendAttempt({
+      entryId: "prob-observing",
+      title: "Observing problem",
+      domain: "testing",
+      kind: "problem",
+      harness: "codex",
+      observedStatus: "partial",
+      observedSummary: "Fixed primary target, secondary pending",
+      missedTargets: ["secondary-target"],
+    });
+    await svc.appendAttempt({
+      entryId: "prob-action",
+      title: "Action needed problem",
+      domain: "testing",
+      kind: "problem",
+      harness: "codex",
+      observedStatus: "unmeasured",
+      observedSummary: "Awaiting live verification",
+    });
+    await svc.appendAttempt({
+      entryId: "guard-rule",
+      title: "Shared guardrail rule",
+      domain: "testing",
+      kind: "guardrail",
+      harness: "codex",
+      observedStatus: "confirmed",
+      observedSummary: "Always verify state before write",
+    });
+
+    const resResolved = await svc.queryEntries({ stateFilter: "resolved" });
+    assert.deepEqual(resResolved.results.map((r) => r.id), ["prob-resolved"]);
+
+    const resObserving = await svc.queryEntries({ stateFilter: "observing" });
+    assert.deepEqual(resObserving.results.map((r) => r.id), ["prob-observing"]);
+
+    const resAction = await svc.queryEntries({ stateFilter: "action_needed" });
+    assert.deepEqual(resAction.results.map((r) => r.id), ["prob-action"]);
+
+    const paged = await svc.queryEntries({ offset: 1, limit: 2 });
+    assert.equal(paged.total, 4);
+    assert.equal(paged.results.length, 2);
+    assert.equal(paged.offset, 1);
+    assert.equal(paged.limit, 2);
+    assert.equal(paged.truncated, true);
+
+    const withNative = await svc.queryEntries({ q: "AGENTS", includeNative: true });
+    assert.ok(Array.isArray(withNative.nativeMemories) && withNative.nativeMemories.length >= 1, "Expected nativeMemories in queryEntries");
+    assert.ok(withNative.nativeDetailed && typeof withNative.nativeDetailed === "object", "Expected nativeDetailed in queryEntries");
+
+    const withSkill = await svc.queryEntries({ skill: "demo" });
+    assert.ok(Array.isArray(withSkill.skills) && withSkill.skills.some((s) => s.folder === "demo-skill"));
+
+    const withCatalog = await svc.queryEntries({ catalog: true });
+    assert.ok(Array.isArray(withCatalog.skills) && withCatalog.skills.some((s) => s.folder === "demo-skill"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("runReflection honors dryRun without advancing watermark and updates reflectionState on real run", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mem-dryrun-"));
+  const homeDir = path.join(tmpDir, "home");
+  const wsDir = path.join(tmpDir, "workspace");
+  const memoryDir = path.join(tmpDir, "memory");
+
+  fs.mkdirSync(path.join(wsDir, ".learnings"), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, ".learnings", "friction.md"),
+    [
+      "## [LRN-20261213-001] cache-invalidation-miss",
+      "- **Priority**: high",
+      "- **Status**: pending",
+      "- **Area**: build",
+      "- **Logged**: 2026-12-13T08:00:00Z",
+      "### Summary",
+      "Stale cache persisted after branch switch.",
+      "### Suggested Fix",
+      "Invalidate cache key on HEAD change.",
+    ].join("\n")
+  );
+
+  try {
+    const svc = createMemoryService({ memoryDir, homeDir, workspaces: [wsDir], skillRoots: [] });
+    await svc.ensureInitialized({ withExamples: false });
+    const statePath = path.join(memoryDir, "state", "reflection-state.json");
+
+    // Dry-run before any real scan must not create reflection-state.json
+    const dryFirst = await svc.runReflection({ hours: 24, dryRun: true });
+    assert.equal(dryFirst.ok, true);
+    assert.equal(dryFirst.dryRun, true);
+    assert.ok(dryFirst.report && dryFirst.report.learning_promotions.length >= 1);
+    assert.equal(fs.existsSync(statePath), false, "dryRun must not create reflection-state.json");
+
+    // Real run advances watermark and writes archived report
+    const realRun = await svc.runReflection({ hours: 24, dryRun: false });
+    assert.equal(realRun.ok, true);
+    assert.equal(realRun.dryRun, false);
+    assert.equal(fs.existsSync(statePath), true, "Real reflection run must persist reflection-state.json");
+    const watermarkBefore = fs.readFileSync(statePath, "utf8");
+    const parsedBefore = JSON.parse(watermarkBefore);
+
+    // Overview immediately exposes updated reflectionState
+    const overview = await svc.getOverview();
+    assert.equal(overview.reflectionState.lastRunAt, parsedBefore.last_run_at);
+    assert.ok(overview.reflectionState.latestReportName.endsWith(".md"), "Expected archived report name");
+    assert.ok(overview.reflectionState.latestReportMd.includes("Reflection Scan"), "Expected archived report markdown");
+
+    // Subsequent dry-run must not advance or modify the watermark file
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const drySecond = await svc.runReflection({ hours: 24, dryRun: true });
+    assert.equal(drySecond.ok, true);
+    assert.equal(drySecond.dryRun, true);
+    const watermarkAfter = fs.readFileSync(statePath, "utf8");
+    assert.equal(watermarkAfter, watermarkBefore, "dryRun must not advance reflection-state.json watermark");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`Unified Memory suite: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length > 0) process.exit(1);

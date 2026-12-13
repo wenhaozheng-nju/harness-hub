@@ -12,6 +12,7 @@ import {
 } from "./lib/composer-assist.mjs";
 import {
   buildHandoffPrompt,
+  buildSessionSnippetDetail,
   createLineageStore,
   createRelayRegistry,
   ensureRelayToken,
@@ -20,8 +21,21 @@ import {
   verifyRelayBearer,
 } from "./lib/cross-harness.mjs";
 import { createInteractionStore } from "./lib/interactions.mjs";
+import { createMediaStore } from "./lib/media-store.mjs";
 import { generateQr } from "./lib/qr.mjs";
 import { createQuickCommandsStore } from "./lib/quick-commands.mjs";
+import {
+  collectHostResources,
+  getHubHealthMetrics,
+  readHarnessConfigSummaries,
+  readLocalSqliteUsageRollups,
+  readOpenClawCronJobs,
+} from "./lib/runtime-telemetry.mjs";
+import {
+  sanitizeMessageText,
+  sanitizeToolText,
+  toPlainPreview,
+} from "./lib/sanitize.mjs";
 import {
   applySecurityHeaders,
   assertPathUnderRoots,
@@ -141,6 +155,157 @@ function formatLocalBaseUrl(host, port) {
   return "http://" + bracketed + ":" + port;
 }
 
+const USAGE_WINDOW_DAYS = 7;
+const USAGE_WINDOW_MS = USAGE_WINDOW_DAYS * 86_400_000;
+
+function pickTopModel(modelCounts) {
+  let bestModel = "";
+  let bestCount = 0;
+  for (const [model, count] of modelCounts.entries()) {
+    if (count > bestCount || (count === bestCount && bestModel && model.localeCompare(bestModel) < 0)) {
+      bestModel = model;
+      bestCount = count;
+    }
+  }
+  return bestModel;
+}
+
+function buildUsageSummary({ rawSessions = [], localHarnesses = [], lanPeers = [], adapters = [] } = {}) {
+  const now = Date.now();
+  const cutoffMs = now - USAGE_WINDOW_MS;
+  const adapterById = new Map();
+  for (const a of Array.isArray(adapters) ? adapters : []) {
+    if (a?.id) adapterById.set(String(a.id), a);
+  }
+
+  const harnessMap = new Map();
+  const ensureBucket = (id, defaults = {}) => {
+    let rec = harnessMap.get(id);
+    if (!rec) {
+      const desc = adapterById.get(id);
+      rec = {
+        id,
+        name: String(defaults.name || desc?.name || id),
+        sessions: 0,
+        active7d: 0,
+        recordedTokensSum: 0,
+        hasRecordedTokens: false,
+        modelCounts: new Map(),
+        running: Boolean(defaults.running ?? desc?.running ?? false),
+        available: Boolean(defaults.available ?? desc?.available ?? false),
+      };
+      harnessMap.set(id, rec);
+    }
+    return rec;
+  };
+
+  let totalHarnesses = 0;
+  let readyHarnesses = 0;
+  const countedHarnessIds = new Set();
+
+  for (const h of Array.isArray(localHarnesses) ? localHarnesses : []) {
+    if (!h?.id) continue;
+    const id = String(h.id);
+    const rec = ensureBucket(id, {
+      name: h.name || id,
+      running: Boolean(h.running),
+      available: Boolean(h.available),
+    });
+    if (!countedHarnessIds.has(id)) {
+      countedHarnessIds.add(id);
+      totalHarnesses += 1;
+      if (rec.available || rec.running) readyHarnesses += 1;
+    }
+  }
+
+  for (const peer of Array.isArray(lanPeers) ? lanPeers : []) {
+    if (!peer?.nodeId || !Array.isArray(peer.harnesses)) continue;
+    const peerOnline = Boolean(peer.online);
+    for (const hid of peer.harnesses) {
+      const cleanHid = String(hid || "").trim();
+      if (!cleanHid) continue;
+      const remoteId = "remote:" + peer.nodeId + ":" + cleanHid;
+      const rec = ensureBucket(remoteId, {
+        name: (peer.name || peer.nodeId) + " · " + cleanHid,
+        running: peerOnline,
+        available: peerOnline,
+      });
+      if (!countedHarnessIds.has(remoteId)) {
+        countedHarnessIds.add(remoteId);
+        totalHarnesses += 1;
+        if (rec.available || rec.running) readyHarnesses += 1;
+      }
+    }
+  }
+
+  const sessionsList = Array.isArray(rawSessions) ? rawSessions : [];
+  const totalSessions = sessionsList.length;
+  let activeLast7d = 0;
+  let totalRecordedTokens = 0;
+  let anyRecordedTokens = false;
+
+  for (const s of sessionsList) {
+    if (!s || typeof s !== "object") continue;
+    const hid = String(s.harness || "").trim();
+    const rec = hid ? ensureBucket(hid) : null;
+    if (rec) rec.sessions += 1;
+
+    const updatedMs = Number(s.updatedAtMs);
+    if (Number.isFinite(updatedMs) && updatedMs >= cutoffMs) {
+      activeLast7d += 1;
+      if (rec) rec.active7d += 1;
+    }
+
+    const tok = Number(s.tokensUsed);
+    if (Number.isFinite(tok) && tok > 0) {
+      const intTok = Math.trunc(tok);
+      if (intTok > 0) {
+        totalRecordedTokens += intTok;
+        anyRecordedTokens = true;
+        if (rec) {
+          rec.recordedTokensSum += intTok;
+          rec.hasRecordedTokens = true;
+        }
+      }
+    }
+
+    const model = typeof s.model === "string" ? s.model.trim() : "";
+    if (rec && model) {
+      rec.modelCounts.set(model, (rec.modelCounts.get(model) || 0) + 1);
+    }
+  }
+
+  const byHarness = Array.from(harnessMap.values())
+    .map((rec) => ({
+      id: rec.id,
+      name: rec.name,
+      sessions: rec.sessions,
+      active7d: rec.active7d,
+      recordedTokens: rec.hasRecordedTokens && rec.recordedTokensSum > 0 ? rec.recordedTokensSum : null,
+      sharePct: totalSessions > 0 ? Math.round((rec.sessions / totalSessions) * 100) : 0,
+      topModel: pickTopModel(rec.modelCounts),
+      running: rec.running,
+      available: rec.available,
+    }))
+    .sort((a, b) => {
+      if (b.sessions !== a.sessions) return b.sessions - a.sessions;
+      const aReady = a.available || a.running ? 1 : 0;
+      const bReady = b.available || b.running ? 1 : 0;
+      if (bReady !== aReady) return bReady - aReady;
+      return a.id.localeCompare(b.id);
+    });
+
+  return {
+    windowDays: USAGE_WINDOW_DAYS,
+    totalSessions,
+    activeLast7d,
+    readyHarnesses,
+    totalHarnesses,
+    recordedTokens: anyRecordedTokens && totalRecordedTokens > 0 ? totalRecordedTokens : null,
+    byHarness,
+  };
+}
+
 async function loadDefaultServiceFactories() {
   const [discMod, adapterMod, memoryMod] = await Promise.all([
     import("./discovery/index.mjs"),
@@ -175,6 +340,42 @@ export async function createHubServer(opts = {}) {
   const lineage = createLineageStore(config.handoffFile);
   const relays = createRelayRegistry();
   const relayToken = ensureRelayToken(config.relayTokenFile);
+  const mediaStore = createMediaStore({
+    dataDir: config.dataDir,
+    allowedRoots: config.allowedRoots,
+  });
+
+  function getTelemetryHomes() {
+    return {
+      ...(opts.codexHome || config.codexHome ? { codexHome: opts.codexHome || config.codexHome } : {}),
+      ...(opts.copilotHome || config.copilotHome ? { copilotHome: opts.copilotHome || config.copilotHome } : {}),
+      ...(opts.openclawHome || config.openclawHome ? { openclawHome: opts.openclawHome || config.openclawHome } : {}),
+      ...(opts.geminiHome || config.geminiHome ? { geminiHome: opts.geminiHome || config.geminiHome } : {}),
+    };
+  }
+
+  function sanitizeMessagesForResponse(messages) {
+    if (!Array.isArray(messages)) return [];
+    return messages.map((m) => {
+      if (!m || typeof m !== "object") return m;
+      if (typeof m.text !== "string") return m;
+      const role = String(m.role || "assistant");
+      const cleanText =
+        role === "tool"
+          ? sanitizeToolText(m.text)
+          : role === "user" || role === "assistant"
+            ? sanitizeMessageText(m.text, { role })
+            : m.text;
+      return cleanText === m.text ? m : { ...m, text: cleanText };
+    });
+  }
+
+  function sanitizeSessionPreview(session) {
+    if (!session || typeof session !== "object") return session;
+    if (typeof session.preview !== "string" || !session.preview) return session;
+    const cleaned = toPlainPreview(session.preview, 140);
+    return cleaned === session.preview ? session : { ...session, preview: cleaned };
+  }
 
   // SSE event bus with bounded replay ring buffer
   let eventSeq = 0;
@@ -199,6 +400,20 @@ export async function createHubServer(opts = {}) {
       seq,
       timestampMs: Number(rawEvent.timestampMs) || Date.now(),
     };
+    if (typeof payload.reply === "string" && payload.reply) {
+      payload.reply = sanitizeMessageText(payload.reply, { role: "assistant" });
+    }
+    if (payload.message && typeof payload.message === "object" && typeof payload.message.text === "string") {
+      const msgRole = String(payload.message.role || "assistant");
+      if (msgRole === "tool") {
+        payload.message = { ...payload.message, text: sanitizeToolText(payload.message.text) };
+      } else if (msgRole === "user" || msgRole === "assistant") {
+        payload.message = { ...payload.message, text: sanitizeMessageText(payload.message.text, { role: msgRole }) };
+      }
+    }
+    if (payload.session && typeof payload.session === "object") {
+      payload.session = sanitizeSessionPreview(payload.session);
+    }
     eventBuffer.push({ seq, payload });
     if (eventBuffer.length > MAX_EVENT_BUFFER) {
       eventBuffer.splice(0, eventBuffer.length - MAX_EVENT_BUFFER);
@@ -278,12 +493,12 @@ export async function createHubServer(opts = {}) {
   }
 
   function decorateSessionList(list) {
-    return sessionMeta.decorateSessions(list).map((s) => interactions.decorateSession(s));
+    return sessionMeta.decorateSessions(list).map((s) => interactions.decorateSession(sanitizeSessionPreview(s)));
   }
 
   function decorateSingleSession(session) {
     if (!session) return session;
-    return interactions.decorateSession(sessionMeta.decorateSession(session));
+    return interactions.decorateSession(sanitizeSessionPreview(sessionMeta.decorateSession(session)));
   }
 
   async function runAdapterTurn(harness, body, { localOnly = false } = {}) {
@@ -299,6 +514,12 @@ export async function createHubServer(opts = {}) {
     let effectivePrompt = parsedDirectives.prompt;
     const effectiveModel = body.model || parsedDirectives.directives.model || undefined;
     const effectiveMode = body.mode || parsedDirectives.directives.mode || undefined;
+    const effectiveReasoningEffort =
+      body.reasoningEffort || parsedDirectives.directives.reasoningEffort || undefined;
+    const effectiveThinking = body.thinking || parsedDirectives.directives.thinking || undefined;
+    const effectiveCollaborationMode =
+      body.collaborationMode || parsedDirectives.directives.collaborationMode || undefined;
+    const effectiveAgentId = body.agentId || parsedDirectives.directives.agentId || undefined;
     const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
@@ -422,6 +643,10 @@ export async function createHubServer(opts = {}) {
         prompt: effectivePrompt,
         model: effectiveModel,
         mode: effectiveMode,
+        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
+        ...(effectiveThinking ? { thinking: effectiveThinking } : {}),
+        ...(effectiveCollaborationMode ? { collaborationMode: effectiveCollaborationMode } : {}),
+        ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
         onEvent,
       })
     );
@@ -475,6 +700,11 @@ export async function createHubServer(opts = {}) {
     );
 
     const started = await startedPromise;
+    if (typeof body.title === "string" && body.title.trim() && started?.sessionId) {
+      sessionMeta.setSessionOrg(cleanHarness, started.sessionId, {
+        title: body.title.trim().slice(0, 120),
+      });
+    }
     return { started, turnPromise, runRecord };
   }
 
@@ -634,6 +864,13 @@ export async function createHubServer(opts = {}) {
 
       // 3. Node-mode direct LAN endpoints (/api/node/*)
       if (pathname.startsWith("/api/node/")) {
+        if (config.mode !== "node") {
+          sendJson(res, 404, {
+            ok: false,
+            error: "Node endpoints are only enabled in --mode node",
+          });
+          return;
+        }
         const nodeAllowed = discovery.verifyNodeAccess ? discovery.verifyNodeAccess(req) : true;
         if (!nodeAllowed) {
           sendJson(res, 401, {
@@ -701,6 +938,7 @@ export async function createHubServer(opts = {}) {
           sendJson(res, 200, {
             ...detail,
             session: decorateSingleSession(detail.session),
+            messages: sanitizeMessagesForResponse(detail.messages),
           });
           return;
         }
@@ -741,7 +979,8 @@ export async function createHubServer(opts = {}) {
 
       // 5. Authenticated Hub Routes
       if (method === "GET" && pathname === "/api/bootstrap") {
-        const [discSnap, models, rawSessions, memOverview] = await Promise.all([
+        const telemetryHomes = getTelemetryHomes();
+        const [discSnap, models, rawSessions, memOverview, resources, cron, harnessConfigs] = await Promise.all([
           discovery.discoverAll({ fresh: false }),
           adapters.listModels(),
           adapters.listSessions({ limit: 80 }),
@@ -750,7 +989,17 @@ export async function createHubServer(opts = {}) {
             stats: { totalEntries: 0, problems: 0, guardrails: 0, unresolved: 0 },
             freshness: {},
           })),
+          collectHostResources().catch(() => null),
+          readOpenClawCronJobs(telemetryHomes).catch(() => null),
+          readHarnessConfigSummaries(telemetryHomes).catch(() => null),
         ]);
+        const adaptersList = adapters.listAdapters();
+        const usageSummary = buildUsageSummary({
+          rawSessions,
+          localHarnesses: discSnap.localHarnesses,
+          lanPeers: discSnap.lanPeers,
+          adapters: adaptersList,
+        });
         sendJson(res, 200, {
           host: {
             ...(discSnap.host || {}),
@@ -759,7 +1008,7 @@ export async function createHubServer(opts = {}) {
           defaultLang: config.explicitLang || config.lang,
           explicitLang: config.explicitLang,
           discovery: discSnap,
-          adapters: adapters.listAdapters(),
+          adapters: adaptersList,
           models,
           sessions: decorateSessionList(rawSessions),
           groups: sessionMeta.listGroups(),
@@ -770,6 +1019,10 @@ export async function createHubServer(opts = {}) {
             stats: memOverview.stats || {},
             freshness: memOverview.freshness || {},
           },
+          usageSummary,
+          resources,
+          cron,
+          harnessConfigs,
           workspaces: config.workspaces,
           config: {
             version: config.version,
@@ -782,6 +1035,76 @@ export async function createHubServer(opts = {}) {
             explicitLang: config.explicitLang,
           },
         });
+        return;
+      }
+
+      // Runtime Telemetry & Diagnostics routes
+      if (method === "GET" && pathname === "/api/overview") {
+        const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
+        const telemetryHomes = getTelemetryHomes();
+        const [discSnap, resources, cron, localUsageRollups, harnessConfigs] = await Promise.all([
+          discovery.discoverAll({ fresh }),
+          collectHostResources().catch(() => null),
+          readOpenClawCronJobs(telemetryHomes).catch(() => null),
+          readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
+          readHarnessConfigSummaries(telemetryHomes).catch(() => null),
+        ]);
+        sendJson(res, 200, {
+          ok: true,
+          host: {
+            ...(discSnap.host || {}),
+            lang: config.lang,
+          },
+          resources,
+          cron,
+          localUsageRollups,
+          harnessConfigs,
+          health: getHubHealthMetrics({
+            startedAtMs,
+            sseClients: sseClients.size,
+            activeRuns: activeRuns.size,
+          }),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/health-metrics") {
+        sendJson(res, 200, {
+          ok: true,
+          ...getHubHealthMetrics({
+            startedAtMs,
+            sseClients: sseClients.size,
+            activeRuns: activeRuns.size,
+          }),
+        });
+        return;
+      }
+
+      // Safe local media routes (strictly authenticated and confined to allowedRoots)
+      const mediaBlobMatch = pathname.match(/^\/api\/media\/blob\/([^/]+)$/);
+      if ((method === "GET" || method === "HEAD") && mediaBlobMatch) {
+        const filename = safeDecodeSegment(mediaBlobMatch[1]);
+        const blob = mediaStore.readBlob(filename);
+        if (!blob) {
+          sendJson(res, 404, { ok: false, error: "Media blob not found" });
+          return;
+        }
+        mediaStore.sendMediaResponse(req, res, blob);
+        return;
+      }
+
+      if ((method === "GET" || method === "HEAD") && pathname === "/api/media/file") {
+        const reqPath = url.searchParams.get("path") || "";
+        const reqCwd = url.searchParams.get("cwd") || "";
+        const mediaInfo = mediaStore.readAllowedMediaFile(reqPath, { cwd: reqCwd });
+        if (!mediaInfo || !mediaInfo.ok) {
+          sendJson(res, mediaInfo?.status || 403, {
+            ok: false,
+            error: mediaInfo?.error || "Forbidden media path",
+          });
+          return;
+        }
+        mediaStore.sendMediaResponse(req, res, mediaInfo);
         return;
       }
 
@@ -921,6 +1244,7 @@ export async function createHubServer(opts = {}) {
           sendJson(res, 200, {
             ...detail,
             session: decorateSingleSession(detail.session),
+            messages: sanitizeMessagesForResponse(detail.messages),
           });
           return;
         }
@@ -1001,6 +1325,36 @@ export async function createHubServer(opts = {}) {
       const interRespondMatch = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/);
       if (method === "POST" && interRespondMatch) {
         const requestId = safeSessionId(safeDecodeSegment(interRespondMatch[1]));
+        const body = await readJsonBody(req);
+        const resolved = await interactions.respond(requestId, body);
+        broadcastEvent({
+          type: "interaction.resolved",
+          requestId,
+          harness: resolved.harness,
+          sessionId: resolved.sessionId,
+          decision: resolved.decision,
+        });
+        sendJson(res, 200, { ok: true, interaction: resolved });
+        return;
+      }
+
+      const scopedInterRespondMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/interactions\/([^/]+)\/respond$/);
+      if (method === "POST" && scopedInterRespondMatch) {
+        const harness = safeHarnessId(safeDecodeSegment(scopedInterRespondMatch[1]));
+        const sid = safeSessionId(safeDecodeSegment(scopedInterRespondMatch[2]));
+        const requestId = safeSessionId(safeDecodeSegment(scopedInterRespondMatch[3]));
+        const existing = interactions.get(requestId);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, error: "Interaction not found" });
+          return;
+        }
+        if (
+          (existing.harness && existing.harness !== harness) ||
+          (existing.sessionId && existing.sessionId !== sid)
+        ) {
+          sendJson(res, 404, { ok: false, error: "Interaction does not belong to this session" });
+          return;
+        }
         const body = await readJsonBody(req);
         const resolved = await interactions.respond(requestId, body);
         broadcastEvent({
@@ -1120,6 +1474,50 @@ export async function createHubServer(opts = {}) {
       }
 
       // Cross-Harness routes
+      if (method === "GET" && pathname === "/api/cross-harness/snippet") {
+        const harnessParam = url.searchParams.get("harness") || "";
+        const sessionIdParam = url.searchParams.get("sessionId") || url.searchParams.get("id") || "";
+        if (!harnessParam || !sessionIdParam) {
+          sendJson(res, 400, { ok: false, error: "harness and sessionId query parameters are required" });
+          return;
+        }
+        const cleanHarness = safeHarnessId(harnessParam);
+        const cleanSid = safeSessionId(sessionIdParam);
+        const mode = url.searchParams.get("mode") || "recent";
+        const maxTurns = Number(url.searchParams.get("maxTurns")) || 6;
+        const maxChars = Number(url.searchParams.get("maxChars")) || 3200;
+        const detail = await adapters.getSessionDetail(cleanHarness, cleanSid, { limit: 60 });
+        const snippetDetail = buildSessionSnippetDetail({
+          detail,
+          harness: cleanHarness,
+          sessionId: cleanSid,
+          mode,
+          maxTurns,
+          maxChars,
+        });
+        sendJson(res, 200, { ok: true, ...snippetDetail });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/cross-harness/sessions") {
+        const harness = url.searchParams.get("harness") || "all";
+        const search = url.searchParams.get("search") || url.searchParams.get("q") || "";
+        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 50));
+        const raw = await adapters.listSessions({ harness, search, limit });
+        const decorated = decorateSessionList(raw).map((s) => ({
+          id: s.id,
+          harness: s.harness,
+          title: s.title || s.id,
+          preview: s.preview || "",
+          cwd: s.cwd || "",
+          model: s.model || "",
+          status: s.status || "idle",
+          updatedAtMs: s.updatedAtMs || 0,
+        }));
+        sendJson(res, 200, { ok: true, sessions: decorated });
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/cross-harness/links") {
         const harness = url.searchParams.get("harness") || "";
         const sessionId = url.searchParams.get("sessionId") || "";
@@ -1190,11 +1588,18 @@ export async function createHubServer(opts = {}) {
         const handoffExecMode =
           body.targetMode ||
           (body.mode && body.mode !== "summary" && body.mode !== "recent" ? body.mode : undefined);
+        const effectiveHandoffPrompt =
+          typeof body.promptOverride === "string" && body.promptOverride.trim()
+            ? body.promptOverride.trim()
+            : built.prompt;
         const { started } = await runAdapterTurn(targetHarness, {
-          prompt: built.prompt,
+          prompt: effectiveHandoffPrompt,
           cwd: targetCwd,
           model: body.model || body.targetModel || undefined,
           mode: handoffExecMode,
+          reasoningEffort: body.reasoningEffort || undefined,
+          thinking: body.thinking || undefined,
+          agentId: body.agentId || undefined,
         });
         if (built.suggestedTitle && started.sessionId) {
           sessionMeta.setSessionOrg(targetHarness, started.sessionId, {
@@ -1222,7 +1627,7 @@ export async function createHubServer(opts = {}) {
           runId: started.runId,
           sessionId: started.sessionId,
           harness: targetHarness,
-          prompt: built.prompt,
+          prompt: effectiveHandoffPrompt,
         });
         return;
       }
@@ -1249,6 +1654,9 @@ export async function createHubServer(opts = {}) {
           prompt: body.prompt,
           model: body.model || body.targetModel || undefined,
           mode: body.targetMode || body.mode || undefined,
+          reasoningEffort: body.reasoningEffort || undefined,
+          thinking: body.thinking || undefined,
+          agentId: body.agentId || undefined,
         });
 
         const relay = relays.register({
@@ -1312,13 +1720,19 @@ export async function createHubServer(opts = {}) {
         return;
       }
 
-      const relayStatusMatch = pathname.match(/^\/api\/cross-harness\/relays\/([^/]+)$/);
+      const relayStatusMatch = pathname.match(/^\/api\/cross-harness\/relays?\/([^/]+)$/);
       if (method === "GET" && relayStatusMatch) {
         const relayId = safeSessionId(safeDecodeSegment(relayStatusMatch[1]));
-        const rec = relays.get(relayId);
+        let rec = relays.get(relayId);
         if (!rec) {
           sendJson(res, 404, { ok: false, error: "Relay run not found" });
           return;
+        }
+        const waitFlag = url.searchParams.get("wait");
+        const shouldWait = waitFlag === "1" || waitFlag === "true";
+        if (shouldWait && rec.status === "running") {
+          const timeoutMs = Math.max(100, Math.min(180_000, Number(url.searchParams.get("timeoutMs")) || 30_000));
+          rec = (await relays.waitFor(rec.relayId || relayId, timeoutMs)) || rec;
         }
         sendJson(res, 200, { ok: true, relay: rec });
         return;
@@ -1326,16 +1740,28 @@ export async function createHubServer(opts = {}) {
 
       // Unified Memory (SIM v2) & Skills Matrix routes
       if (method === "GET" && pathname === "/api/kb") {
+        const includeNativeParam = url.searchParams.get("includeNative");
         const overview = await memory.getOverview({
           search: url.searchParams.get("search") || "",
           domain: url.searchParams.get("domain") || "",
           kind: url.searchParams.get("kind") || "",
           harness: url.searchParams.get("harness") || "",
+          stateFilter: url.searchParams.get("stateFilter") || "",
+          includeNative:
+            includeNativeParam === null
+              ? true
+              : includeNativeParam !== "0" && includeNativeParam !== "false",
           unresolvedOnly:
             url.searchParams.get("unresolvedOnly") === "1" ||
             url.searchParams.get("unresolvedOnly") === "true",
         });
         sendJson(res, 200, overview);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/kb/current") {
+        const doc = await memory.getDoc("CURRENT.md");
+        sendJson(res, 200, { ok: true, ...doc });
         return;
       }
 
@@ -1352,11 +1778,26 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "GET" && pathname === "/api/kb/query") {
-        const result = await memory.query({
+        const includeNativeParam = url.searchParams.get("includeNative");
+        const offsetParam = url.searchParams.get("offset");
+        const limitParam = url.searchParams.get("limit");
+        const queryFn = typeof memory.queryEntries === "function" ? memory.queryEntries : memory.query;
+        const result = await queryFn({
           q: url.searchParams.get("q") || "",
           domain: url.searchParams.get("domain") || "",
           kind: url.searchParams.get("kind") || "",
           harness: url.searchParams.get("harness") || "",
+          stateFilter: url.searchParams.get("stateFilter") || "",
+          skill: url.searchParams.get("skill") || "",
+          catalog:
+            url.searchParams.get("catalog") === "1" ||
+            url.searchParams.get("catalog") === "true",
+          includeNative:
+            includeNativeParam === null
+              ? undefined
+              : includeNativeParam !== "0" && includeNativeParam !== "false",
+          ...(offsetParam !== null && offsetParam !== "" ? { offset: Number(offsetParam) } : {}),
+          ...(limitParam !== null && limitParam !== "" ? { limit: Number(limitParam) } : {}),
           unresolvedOnly:
             url.searchParams.get("unresolvedOnly") === "1" ||
             url.searchParams.get("unresolvedOnly") === "true",
@@ -1402,8 +1843,11 @@ export async function createHubServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/kb/scan") {
         const body = await readJsonBody(req);
-        const result = await memory.runReflection({ hours: body.hours });
-        broadcastEvent({ type: "memory.updated", action: "scan" });
+        const dryRun = body.dryRun === true || body.dryRun === "1" || body.dryRun === "true";
+        const result = await memory.runReflection({ hours: body.hours, dryRun });
+        if (!dryRun) {
+          broadcastEvent({ type: "memory.updated", action: "scan" });
+        }
         sendJson(res, 200, result);
         return;
       }
@@ -1564,6 +2008,7 @@ export async function createHubServer(opts = {}) {
     lineage,
     relays,
     relayToken,
+    mediaStore,
     host: config.host,
     port: actualPort,
     url: localUrl,

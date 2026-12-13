@@ -292,6 +292,14 @@ await test("HTTP auth lifecycle: login cookie, 401 gate, CSRF rejection, logout 
     const unauthBootstrap = await fetch(`${base}/api/bootstrap`);
     assert.equal(unauthBootstrap.status, 401);
 
+    // Hub mode must NEVER expose /api/node/* direct endpoints without auth
+    const nodeInfoOnHub = await fetch(`${base}/api/node/info`);
+    assert.equal(nodeInfoOnHub.status, 404, "Hub mode must not expose /api/node/info");
+    const nodeSessionsOnHub = await fetch(`${base}/api/node/sessions`);
+    assert.equal(nodeSessionsOnHub.status, 404, "Hub mode must not expose /api/node/sessions");
+    const nodeSendOnHub = await fetch(`${base}/api/node/sessions/demo/send`, { method: "POST", body: "{}" });
+    assert.equal(nodeSendOnHub.status, 404, "Hub mode must not expose /api/node/sessions/:h/send");
+
     // Bad credentials must fail
     const badLogin = await fetch(`${base}/api/auth/login`, {
       method: "POST",

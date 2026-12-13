@@ -365,6 +365,19 @@ export function createAuthManager({
       } catch {
         return { ok: false, error: "Invalid Origin header" };
       }
+    } else {
+      const referer = String(req.headers.referer || "").trim();
+      if (referer) {
+        const hostHeader = String(req.headers.host || "").trim().toLowerCase();
+        try {
+          const parsedReferer = new URL(referer);
+          if (parsedReferer.host.toLowerCase() !== hostHeader) {
+            return { ok: false, error: "Referer mismatch" };
+          }
+        } catch {
+          return { ok: false, error: "Invalid Referer header" };
+        }
+      }
     }
     return { ok: true };
   }

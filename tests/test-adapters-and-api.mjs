@@ -4,6 +4,7 @@ import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -76,6 +77,172 @@ async function collectSseUntil(url, headers, predicate, timeoutMs = 10_000) {
 }
 
 const { createHubServer } = await import("../server/index.mjs");
+const { createAdapterRegistry } = await import("../server/adapters/registry.mjs");
+const { createCodexAdapter } = await import("../server/adapters/codex.mjs");
+const { createClaudeAdapter } = await import("../server/adapters/claude.mjs");
+const { createCopilotAdapter } = await import("../server/adapters/copilot.mjs");
+
+function createStubDiscovery(harnesses = ["codex", "claude", "copilot"]) {
+  const snapshot = {
+    host: { hostname: "test-host", platform: process.platform },
+    localHarnesses: harnesses.map((id) => ({
+      id,
+      name: id,
+      category: "cli",
+      available: true,
+      running: false,
+    })),
+    apps: [],
+    lanPeers: [],
+  };
+  return {
+    getSnapshot: () => snapshot,
+    discoverAll: async () => snapshot,
+    getConnectedNodes: () => [],
+    start: async () => {},
+    stop: async () => {},
+    onChange: () => () => {},
+  };
+}
+
+function writeMockCliScript(filePath, scriptBody) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const content = `#!${process.execPath}\n${scriptBody}\n`;
+  fs.writeFileSync(filePath, content, { mode: 0o755 });
+  fs.chmodSync(filePath, 0o755);
+  return filePath;
+}
+
+function readLoggedInvocations(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, "utf8")
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function writeCodexStateDb(dbPath, rows) {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS threads (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        first_user_message TEXT,
+        cwd TEXT,
+        model TEXT,
+        created_at_ms INTEGER,
+        updated_at_ms INTEGER,
+        rollout_path TEXT,
+        tokens_used INTEGER,
+        archived INTEGER DEFAULT 0
+      );
+    `);
+    const stmt = db.prepare(`
+      INSERT OR REPLACE INTO threads
+        (id, title, first_user_message, cwd, model, created_at_ms, updated_at_ms, rollout_path, tokens_used, archived)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of rows) {
+      stmt.run(
+        r.id,
+        r.title ?? null,
+        r.first_user_message ?? null,
+        r.cwd ?? null,
+        r.model ?? null,
+        r.created_at_ms ?? null,
+        r.updated_at_ms ?? null,
+        r.rollout_path ?? null,
+        r.tokens_used ?? null,
+        r.archived ?? 0
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function writeCodexRolloutFile(filePath, { sessionId, cwd, model = "gpt-5-codex", messages, mtimeMs }) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lines = [
+    JSON.stringify({
+      timestamp: new Date(messages[0]?.ts || mtimeMs || Date.now()).toISOString(),
+      type: "session_meta",
+      payload: { id: sessionId, cwd },
+    }),
+    JSON.stringify({
+      timestamp: new Date(messages[0]?.ts || mtimeMs || Date.now()).toISOString(),
+      type: "turn_context",
+      payload: { cwd, model },
+    }),
+  ];
+  for (const m of messages) {
+    lines.push(
+      JSON.stringify({
+        timestamp: new Date(m.ts || mtimeMs || Date.now()).toISOString(),
+        type: "response_item",
+        payload: {
+          type: "message",
+          id: m.id,
+          role: m.role,
+          content: [{ type: m.role === "user" ? "input_text" : "output_text", text: m.text }],
+        },
+      })
+    );
+  }
+  fs.writeFileSync(filePath, lines.join("\n") + "\n", "utf8");
+  if (mtimeMs) {
+    const sec = mtimeMs / 1000;
+    fs.utimesSync(filePath, sec, sec);
+  }
+}
+
+function writeClaudeJsonlFile(filePath, { sessionId, cwd, model = "sonnet", messages, mtimeMs }) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lines = messages.map((m) =>
+    JSON.stringify({
+      sessionId,
+      cwd,
+      uuid: m.id,
+      timestamp: new Date(m.ts || mtimeMs || Date.now()).toISOString(),
+      type: m.role,
+      message: {
+        role: m.role,
+        model,
+        content: [{ type: "text", text: m.text }],
+        ...(m.usage ? { usage: m.usage } : {}),
+      },
+    })
+  );
+  fs.writeFileSync(filePath, lines.join("\n") + "\n", "utf8");
+  if (mtimeMs) {
+    const sec = mtimeMs / 1000;
+    fs.utimesSync(filePath, sec, sec);
+  }
+}
+
+function writeCopilotEventsFile(filePath, { cwd, model = "claude-sonnet-4.5", messages, mtimeMs }) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lines = messages.map((m) =>
+    JSON.stringify({
+      id: m.id,
+      timestamp: new Date(m.ts || mtimeMs || Date.now()).toISOString(),
+      type: m.role === "user" ? "user.message" : "assistant.message",
+      data: {
+        cwd,
+        model,
+        content: m.text,
+      },
+    })
+  );
+  fs.writeFileSync(filePath, lines.join("\n") + "\n", "utf8");
+  if (mtimeMs) {
+    const sec = mtimeMs / 1000;
+    fs.utimesSync(filePath, sec, sec);
+  }
+}
 
 await test("Full Hub --demo HTTP + SSE E2E covers core routes, streaming, CRUD, git diff, cross-harness & KB", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-e2e-demo-"));
@@ -287,6 +454,7 @@ await test("Full Hub --demo HTTP + SSE E2E covers core routes, streaming, CRUD, 
         sourceSessionId: firstSess.id,
         targetHarness: "demo",
         targetModel: "demo-fast",
+        cwd: repoDir,
         note: "Handoff E2E check",
       }),
     });
@@ -587,6 +755,823 @@ await test("CLI bin/harness-hub.mjs supports --help, discover --json, init, and 
     const exitCode = await new Promise((resolve) => child.on("close", (code) => resolve(code)));
     assert.ok(exitCode === 0 || exitCode === null, `Expected clean SIGTERM exit, got ${exitCode}`);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("GET /api/bootstrap reports real local Codex SQLite and Claude JSONL tokensUsed with zero fabrication", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-usage-real-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const codexHome = path.join(tmpDir, "codex-home");
+  const claudeHome = path.join(tmpDir, "claude-home");
+  const copilotStateDir = path.join(tmpDir, "copilot-state");
+  const dataDir = path.join(tmpDir, "data");
+  const memoryDir = path.join(tmpDir, "memory");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const now = Date.now();
+  const rollout1Path = path.join(codexHome, "sessions", "2026", "12", "13", "rollout-codex-tok-1.jsonl");
+  writeCodexRolloutFile(rollout1Path, {
+    sessionId: "codex-tok-1",
+    cwd: workDir,
+    messages: [
+      { id: "c1", role: "user", text: "Audit SQLite tokens", ts: now - 5000 },
+      { id: "c2", role: "assistant", text: "Checked real tokens", ts: now - 4000 },
+    ],
+    mtimeMs: now - 4000,
+  });
+  writeCodexStateDb(path.join(codexHome, "state_5.sqlite"), [
+    {
+      id: "codex-tok-1",
+      title: "Codex token session 1",
+      first_user_message: "Audit SQLite tokens",
+      cwd: workDir,
+      model: "gpt-5-codex",
+      created_at_ms: now - 5000,
+      updated_at_ms: now - 4000,
+      rollout_path: rollout1Path,
+      tokens_used: 12500,
+    },
+    {
+      id: "codex-tok-2",
+      title: "Codex SQLite-only token session",
+      first_user_message: "Check db only row",
+      cwd: workDir,
+      model: "gpt-5-codex",
+      created_at_ms: now - 3000,
+      updated_at_ms: now - 2500,
+      rollout_path: "",
+      tokens_used: 7500,
+    },
+    {
+      id: "codex-notok-3",
+      title: "Codex zero token row",
+      first_user_message: "No recorded tokens yet",
+      cwd: workDir,
+      model: "gpt-5-codex",
+      created_at_ms: now - 2000,
+      updated_at_ms: now - 1500,
+      rollout_path: "",
+      tokens_used: 0,
+    },
+  ]);
+
+  writeClaudeJsonlFile(path.join(claudeHome, "projects", "sample-proj", "claude-tok-1.jsonl"), {
+    sessionId: "claude-tok-1",
+    cwd: workDir,
+    messages: [
+      { id: "cl1", role: "user", text: "Measure Claude usage", ts: now - 3500 },
+      {
+        id: "cl2",
+        role: "assistant",
+        text: "Turn 1 complete",
+        ts: now - 3200,
+        usage: {
+          input_tokens: 1000,
+          output_tokens: 250,
+          cache_read_input_tokens: 500,
+          cache_creation_input_tokens: 150,
+        },
+      },
+      {
+        id: "cl3",
+        role: "assistant",
+        text: "Turn 2 complete",
+        ts: now - 3000,
+        usage: {
+          input_tokens: 800,
+          output_tokens: 300,
+        },
+      },
+    ],
+    mtimeMs: now - 3000,
+  });
+  writeClaudeJsonlFile(path.join(claudeHome, "projects", "sample-proj", "claude-notok-2.jsonl"), {
+    sessionId: "claude-notok-2",
+    cwd: workDir,
+    messages: [
+      { id: "cln1", role: "user", text: "Session with no usage field", ts: now - 2800 },
+      { id: "cln2", role: "assistant", text: "No telemetry attached", ts: now - 2600 },
+    ],
+    mtimeMs: now - 2600,
+  });
+
+  writeCopilotEventsFile(path.join(copilotStateDir, "copilot-native-notok", "events.jsonl"), {
+    cwd: workDir,
+    messages: [
+      { id: "cp1", role: "user", text: "Copilot session without token telemetry", ts: now - 1800 },
+      { id: "cp2", role: "assistant", text: "Copilot answer", ts: now - 1700 },
+    ],
+    mtimeMs: now - 1700,
+  });
+
+  const discovery = createStubDiscovery(["codex", "claude", "copilot"]);
+  const emptyOpenclawHome = path.join(tmpDir, "empty-openclaw");
+  const adapters = createAdapterRegistry({
+    config: {
+      demo: false,
+      dataDir,
+      stateDir: dataDir,
+      codexHome,
+      claudeHome,
+      copilotStateDir,
+      openclawHome: emptyOpenclawHome,
+      workspaces: [workDir],
+    },
+    discovery,
+  });
+
+  const hub = await createHubServer({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 0,
+    demo: false,
+    mdns: false,
+    noMdns: true,
+    dataDir,
+    memoryDir,
+    codexHome,
+    openclawHome: emptyOpenclawHome,
+    workspaces: [workDir],
+    discovery,
+    adapters,
+  });
+
+  // Second isolated server containing ONLY sessions without token telemetry
+  const noTokDataDir = path.join(tmpDir, "notok-data");
+  const noTokCodexHome = path.join(tmpDir, "notok-codex");
+  const noTokClaudeHome = path.join(tmpDir, "notok-claude");
+  const noTokCopilotDir = path.join(tmpDir, "notok-copilot");
+  const noTokOpenclawHome = path.join(tmpDir, "notok-openclaw");
+  writeCopilotEventsFile(path.join(noTokCopilotDir, "copilot-only-notok", "events.jsonl"), {
+    cwd: workDir,
+    messages: [
+      { id: "nt1", role: "user", text: "No token source here", ts: now - 1000 },
+      { id: "nt2", role: "assistant", text: "Still no tokens", ts: now - 900 },
+    ],
+    mtimeMs: now - 900,
+  });
+  const noTokDiscovery = createStubDiscovery(["codex", "claude", "copilot"]);
+  const noTokAdapters = createAdapterRegistry({
+    config: {
+      demo: false,
+      dataDir: noTokDataDir,
+      stateDir: noTokDataDir,
+      codexHome: noTokCodexHome,
+      claudeHome: noTokClaudeHome,
+      copilotStateDir: noTokCopilotDir,
+      openclawHome: noTokOpenclawHome,
+      workspaces: [workDir],
+    },
+    discovery: noTokDiscovery,
+  });
+  const noTokHub = await createHubServer({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 0,
+    demo: false,
+    mdns: false,
+    noMdns: true,
+    dataDir: noTokDataDir,
+    memoryDir: path.join(tmpDir, "notok-memory"),
+    codexHome: noTokCodexHome,
+    openclawHome: noTokOpenclawHome,
+    workspaces: [workDir],
+    discovery: noTokDiscovery,
+    adapters: noTokAdapters,
+  });
+
+  try {
+    const boot = await (await fetch(`${hub.url}/api/bootstrap`)).json();
+    assert.ok(boot.usageSummary, "Bootstrap must include usageSummary");
+    assert.equal(boot.usageSummary.recordedTokens, 23000, "Total recordedTokens must sum exact Codex SQLite (20000) + Claude JSONL (3000)");
+
+    const byId = new Map(boot.usageSummary.byHarness.map((h) => [h.id, h]));
+    assert.equal(byId.get("codex")?.recordedTokens, 20000, "Codex harness recordedTokens must equal 12500 + 7500");
+    assert.equal(byId.get("claude")?.recordedTokens, 3000, "Claude harness recordedTokens must equal 1900 + 1100");
+    assert.equal(byId.get("copilot")?.recordedTokens, null, "Copilot without real telemetry must report recordedTokens: null");
+
+    const sessById = new Map(boot.sessions.map((s) => [s.id, s]));
+    assert.equal(sessById.get("codex-tok-1")?.tokensUsed, 12500);
+    assert.equal(sessById.get("codex-tok-2")?.tokensUsed, 7500);
+    assert.equal(sessById.get("codex-notok-3")?.tokensUsed, undefined);
+    assert.equal(sessById.get("claude-tok-1")?.tokensUsed, 3000);
+    assert.equal(sessById.get("claude-notok-2")?.tokensUsed, undefined);
+    assert.equal(sessById.get("copilot-native-notok")?.tokensUsed, undefined);
+
+    const noTokBoot = await (await fetch(`${noTokHub.url}/api/bootstrap`)).json();
+    assert.equal(noTokBoot.usageSummary.totalSessions, 1);
+    assert.equal(noTokBoot.usageSummary.recordedTokens, null, "When no session has real local token telemetry, recordedTokens must be null");
+  } finally {
+    if (hub?.close) await hub.close();
+    if (noTokHub?.close) await noTokHub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("Session continuation (resume) passes exact native CLI resume flags for Hub and native sessions across Codex, Claude, and Copilot", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-resume-cli-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const codexHome = path.join(tmpDir, "codex-home");
+  const claudeHome = path.join(tmpDir, "claude-home");
+  const copilotStateDir = path.join(tmpDir, "copilot-state");
+  const dataDir = path.join(tmpDir, "data");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const codexLog = path.join(tmpDir, "logs", "codex.jsonl");
+  const claudeLog = path.join(tmpDir, "logs", "claude.jsonl");
+  const copilotLog = path.join(tmpDir, "logs", "copilot.jsonl");
+  fs.mkdirSync(path.dirname(codexLog), { recursive: true });
+
+  const mockCodexBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-codex"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
+const sepIdx = argv.indexOf("--");
+const isResume = argv[0] === "exec" && argv[1] === "resume";
+const threadId = isResume && sepIdx >= 0 && argv[sepIdx + 1] ? argv[sepIdx + 1] : "codex-native-captured-01";
+const prompt = sepIdx >= 0 ? argv[argv.length - 1] : "";
+console.log(JSON.stringify({ type: "thread.started", thread_id: threadId }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Codex ack: " + prompt } }));
+`
+  );
+
+  const mockClaudeBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-claude"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
+const resumeIdx = argv.indexOf("--resume");
+const sid = resumeIdx >= 0 && argv[resumeIdx + 1] ? argv[resumeIdx + 1] : "claude-native-captured-01";
+const prompt = argv[argv.length - 1] || "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));
+console.log(JSON.stringify({ type: "assistant", session_id: sid, message: { role: "assistant", content: [{ type: "text", text: "Claude ack: " + prompt }] } }));
+`
+  );
+
+  const mockCopilotBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-copilot"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(copilotLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
+const resumeArg = argv.find((a) => a.startsWith("--resume="));
+const sid = resumeArg ? resumeArg.slice("--resume=".length) : "copilot-native-captured-01";
+const pIdx = argv.indexOf("-p");
+const prompt = pIdx >= 0 && argv[pIdx + 1] ? argv[pIdx + 1] : "";
+console.log(JSON.stringify({ type: "session.start", data: { sessionId: sid } }));
+console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, data: { deltaContent: "Copilot ack: " + prompt } }));
+`
+  );
+
+  const now = Date.now();
+  // Seed existing native sessions (not in hubStoreDir)
+  writeCodexRolloutFile(path.join(codexHome, "sessions", "2026", "12", "13", "rollout-native-existing.jsonl"), {
+    sessionId: "codex-native-rollout-99",
+    cwd: workDir,
+    messages: [
+      { id: "nr1", role: "user", text: "Existing native Codex question", ts: now - 5000 },
+      { id: "nr2", role: "assistant", text: "Existing native Codex answer", ts: now - 4500 },
+    ],
+    mtimeMs: now - 4500,
+  });
+  writeClaudeJsonlFile(path.join(claudeHome, "projects", "demo-proj", "claude-native-jsonl-99.jsonl"), {
+    sessionId: "claude-native-jsonl-99",
+    cwd: workDir,
+    messages: [
+      { id: "nc1", role: "user", text: "Existing native Claude question", ts: now - 5000 },
+      { id: "nc2", role: "assistant", text: "Existing native Claude answer", ts: now - 4500 },
+    ],
+    mtimeMs: now - 4500,
+  });
+  writeCopilotEventsFile(path.join(copilotStateDir, "copilot-native-events-99", "events.jsonl"), {
+    cwd: workDir,
+    messages: [
+      { id: "np1", role: "user", text: "Existing native Copilot question", ts: now - 5000 },
+      { id: "np2", role: "assistant", text: "Existing native Copilot answer", ts: now - 4500 },
+    ],
+    mtimeMs: now - 4500,
+  });
+
+  const discovery = createStubDiscovery(["codex", "claude", "copilot"]);
+  const codex = createCodexAdapter({
+    config: { stateDir: dataDir, codexHome, codexBin: mockCodexBin },
+    discovery,
+  });
+  const claude = createClaudeAdapter({
+    config: { stateDir: dataDir, claudeHome, claudeBin: mockClaudeBin },
+    discovery,
+  });
+  const copilot = createCopilotAdapter({
+    config: { stateDir: dataDir, copilotStateDir, copilotBin: mockCopilotBin },
+    discovery,
+  });
+
+  try {
+    // 1. Codex: brand-new Hub turn -> follow-up Hub turn -> native rollout continuation
+    const cxTurn1 = await codex.startTurn({ cwd: workDir, prompt: "First Codex turn", model: "gpt-5-codex", mode: "read-only" });
+    const cxTurn2 = await codex.startTurn({ sessionId: cxTurn1.sessionId, cwd: workDir, prompt: "Second Codex turn", model: "gpt-5-codex", mode: "read-only" });
+    assert.equal(cxTurn2.sessionId, cxTurn1.sessionId);
+    const cxNativeTurn = await codex.startTurn({ sessionId: "codex-native-rollout-99", cwd: workDir, prompt: "Continue native rollout", model: "o3", mode: "workspace-write" });
+    assert.equal(cxNativeTurn.sessionId, "codex-native-rollout-99");
+
+    const cxCalls = readLoggedInvocations(codexLog);
+    assert.equal(cxCalls.length, 3);
+    assert.deepEqual(cxCalls[0].argv, ["exec", "--json", "-s", "read-only", "--cd", workDir, "-m", "gpt-5-codex", "--", "First Codex turn"]);
+    assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-m", "gpt-5-codex", "--", "codex-native-captured-01", "Second Codex turn"]);
+    assert.deepEqual(cxCalls[2].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="workspace-write"', "-m", "o3", "--", "codex-native-rollout-99", "Continue native rollout"]);
+    const cxNativeDetail = await codex.getSessionDetail("codex-native-rollout-99");
+    assert.equal(cxNativeDetail.messages.length, 4, "Resuming native Codex rollout must preserve prior 2 messages and append 2 new messages");
+    assert.equal(cxNativeDetail.messages[0].text, "Existing native Codex question");
+    assert.equal(cxNativeDetail.messages[3].text, "Codex ack: Continue native rollout");
+
+    // 2. Claude: brand-new Hub turn -> follow-up Hub turn -> native JSONL continuation
+    const clTurn1 = await claude.startTurn({ cwd: workDir, prompt: "First Claude turn", model: "sonnet", mode: "plan" });
+    const clTurn2 = await claude.startTurn({ sessionId: clTurn1.sessionId, cwd: workDir, prompt: "Second Claude turn", model: "sonnet", mode: "plan" });
+    assert.equal(clTurn2.sessionId, clTurn1.sessionId);
+    const clNativeTurn = await claude.startTurn({ sessionId: "claude-native-jsonl-99", cwd: workDir, prompt: "Continue native claude", model: "opus", mode: "default" });
+    assert.equal(clNativeTurn.sessionId, "claude-native-jsonl-99");
+
+    const clCalls = readLoggedInvocations(claudeLog);
+    assert.equal(clCalls.length, 3);
+    assert.equal(clCalls[0].argv.includes("--resume"), false, "Brand-new Claude turn must not pass --resume");
+    assert.deepEqual(clCalls[1].argv, ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--model", "sonnet", "--resume", "claude-native-captured-01", "--", "Second Claude turn"]);
+    assert.deepEqual(clCalls[2].argv, ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "default", "--model", "opus", "--resume", "claude-native-jsonl-99", "--", "Continue native claude"]);
+    const clNativeDetail = await claude.getSessionDetail("claude-native-jsonl-99");
+    assert.equal(clNativeDetail.messages.length, 4, "Resuming native Claude JSONL must preserve prior 2 messages and append 2 new messages");
+    assert.equal(clNativeDetail.messages[0].text, "Existing native Claude question");
+    assert.equal(clNativeDetail.messages[3].text, "Claude ack: Continue native claude");
+
+    // 3. Copilot: brand-new Hub turn -> follow-up Hub turn -> native events.jsonl continuation
+    const cpTurn1 = await copilot.startTurn({ cwd: workDir, prompt: "First Copilot turn", model: "claude-sonnet-4.5" });
+    const cpTurn2 = await copilot.startTurn({ sessionId: cpTurn1.sessionId, cwd: workDir, prompt: "Second Copilot turn", model: "claude-sonnet-4.5" });
+    assert.equal(cpTurn2.sessionId, cpTurn1.sessionId);
+    const cpNativeTurn = await copilot.startTurn({ sessionId: "copilot-native-events-99", cwd: workDir, prompt: "Continue native copilot", model: "gpt-5" });
+    assert.equal(cpNativeTurn.sessionId, "copilot-native-events-99");
+
+    const cpCalls = readLoggedInvocations(copilotLog);
+    assert.equal(cpCalls.length, 3);
+    assert.equal(cpCalls[0].argv.some((a) => a.startsWith("--resume")), false, "Brand-new Copilot turn must not pass --resume");
+    assert.deepEqual(cpCalls[1].argv, ["-p", "Second Copilot turn", "--output-format", "json", "--stream", "on", "--model", "claude-sonnet-4.5", "--resume=copilot-native-captured-01"]);
+    assert.deepEqual(cpCalls[2].argv, ["-p", "Continue native copilot", "--output-format", "json", "--stream", "on", "--model", "gpt-5", "--resume=copilot-native-events-99"]);
+    const cpNativeDetail = await copilot.getSessionDetail("copilot-native-events-99");
+    assert.equal(cpNativeDetail.messages.length, 4, "Resuming native Copilot events.jsonl must preserve prior 2 messages and append 2 new messages");
+    assert.equal(cpNativeDetail.messages[0].text, "Existing native Copilot question");
+    assert.equal(cpNativeDetail.messages[3].text, "Copilot ack: Continue native copilot");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("Bidirectional session sync deduplicates Hub + native sessions and syncs newer native updates across Codex, Claude, and Copilot", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-bidir-sync-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const codexHome = path.join(tmpDir, "codex-home");
+  const claudeHome = path.join(tmpDir, "claude-home");
+  const copilotStateDir = path.join(tmpDir, "copilot-state");
+  const dataDir = path.join(tmpDir, "data");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const codexLog = path.join(tmpDir, "logs", "codex.jsonl");
+  const claudeLog = path.join(tmpDir, "logs", "claude.jsonl");
+  const copilotLog = path.join(tmpDir, "logs", "copilot.jsonl");
+  fs.mkdirSync(path.dirname(codexLog), { recursive: true });
+
+  const mockCodexBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-codex"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(codexLog)}, JSON.stringify({ argv }) + "\\n");
+const sepIdx = argv.indexOf("--");
+const isResume = argv[0] === "exec" && argv[1] === "resume";
+const threadId = isResume && sepIdx >= 0 && argv[sepIdx + 1] ? argv[sepIdx + 1] : "codex-bidir-nat-1";
+const prompt = sepIdx >= 0 ? argv[argv.length - 1] : "";
+console.log(JSON.stringify({ type: "thread.started", thread_id: threadId }));
+console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Codex Hub reply: " + prompt } }));
+`
+  );
+  const mockClaudeBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-claude"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv }) + "\\n");
+const resumeIdx = argv.indexOf("--resume");
+const sid = resumeIdx >= 0 && argv[resumeIdx + 1] ? argv[resumeIdx + 1] : "claude-bidir-nat-1";
+const prompt = argv[argv.length - 1] || "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));
+console.log(JSON.stringify({ type: "assistant", session_id: sid, message: { role: "assistant", content: [{ type: "text", text: "Claude Hub reply: " + prompt }] } }));
+`
+  );
+  const mockCopilotBin = writeMockCliScript(
+    path.join(tmpDir, "bin", "mock-copilot"),
+    `
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(copilotLog)}, JSON.stringify({ argv }) + "\\n");
+const resumeArg = argv.find((a) => a.startsWith("--resume="));
+const sid = resumeArg ? resumeArg.slice("--resume=".length) : "copilot-bidir-nat-1";
+const pIdx = argv.indexOf("-p");
+const prompt = pIdx >= 0 && argv[pIdx + 1] ? argv[pIdx + 1] : "";
+console.log(JSON.stringify({ type: "session.start", data: { sessionId: sid } }));
+console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, data: { deltaContent: "Copilot Hub reply: " + prompt } }));
+`
+  );
+
+  const discovery = createStubDiscovery(["codex", "claude", "copilot"]);
+  const codex = createCodexAdapter({ config: { stateDir: dataDir, codexHome, codexBin: mockCodexBin }, discovery });
+  const claude = createClaudeAdapter({ config: { stateDir: dataDir, claudeHome, claudeBin: mockClaudeBin }, discovery });
+  const copilot = createCopilotAdapter({ config: { stateDir: dataDir, copilotStateDir, copilotBin: mockCopilotBin }, discovery });
+
+  try {
+    // Step 1: Start a fresh Hub turn in each harness (Hub -> Native captures cliSessionId)
+    const cxT1 = await codex.startTurn({ cwd: workDir, prompt: "Turn 1 from Hub (Codex)" });
+    const clT1 = await claude.startTurn({ cwd: workDir, prompt: "Turn 1 from Hub (Claude)" });
+    const cpT1 = await copilot.startTurn({ cwd: workDir, prompt: "Turn 1 from Hub (Copilot)" });
+
+    // Step 2: Simulate native CLI continuing each session on disk AFTER Hub Turn 1
+    const newerMs = Date.now() + 5000;
+    const cxRolloutPath = path.join(codexHome, "sessions", "2026", "12", "13", "rollout-bidir-nat-1.jsonl");
+    writeCodexRolloutFile(cxRolloutPath, {
+      sessionId: "codex-bidir-nat-1",
+      cwd: workDir,
+      messages: [
+        { id: "m1", role: "user", text: "Turn 1 from Hub (Codex)", ts: newerMs - 4000 },
+        { id: "m2", role: "assistant", text: "Codex Hub reply: Turn 1 from Hub (Codex)", ts: newerMs - 3000 },
+        { id: "m3", role: "user", text: "Turn 2 added natively in Codex CLI", ts: newerMs - 1000 },
+        { id: "m4", role: "assistant", text: "Native Codex Turn 2 response", ts: newerMs },
+      ],
+      mtimeMs: newerMs,
+    });
+    writeCodexStateDb(path.join(codexHome, "state_5.sqlite"), [
+      {
+        id: "codex-bidir-nat-1",
+        title: "Codex Native Title",
+        first_user_message: "Turn 1 from Hub (Codex)",
+        cwd: workDir,
+        model: "gpt-5-codex",
+        created_at_ms: newerMs - 4000,
+        updated_at_ms: newerMs,
+        rollout_path: cxRolloutPath,
+        tokens_used: 4321,
+      },
+    ]);
+
+    writeClaudeJsonlFile(path.join(claudeHome, "projects", "bidir-proj", "claude-bidir-nat-1.jsonl"), {
+      sessionId: "claude-bidir-nat-1",
+      cwd: workDir,
+      messages: [
+        { id: "m1", role: "user", text: "Turn 1 from Hub (Claude)", ts: newerMs - 4000 },
+        { id: "m2", role: "assistant", text: "Claude Hub reply: Turn 1 from Hub (Claude)", ts: newerMs - 3000, usage: { input_tokens: 500, output_tokens: 200 } },
+        { id: "m3", role: "user", text: "Turn 2 added natively in Claude CLI", ts: newerMs - 1000 },
+        { id: "m4", role: "assistant", text: "Native Claude Turn 2 response", ts: newerMs, usage: { input_tokens: 1000, output_tokens: 400 } },
+      ],
+      mtimeMs: newerMs,
+    });
+
+    writeCopilotEventsFile(path.join(copilotStateDir, "copilot-bidir-nat-1", "events.jsonl"), {
+      cwd: workDir,
+      messages: [
+        { id: "m1", role: "user", text: "Turn 1 from Hub (Copilot)", ts: newerMs - 4000 },
+        { id: "m2", role: "assistant", text: "Copilot Hub reply: Turn 1 from Hub (Copilot)", ts: newerMs - 3000 },
+        { id: "m3", role: "user", text: "Turn 2 added natively in Copilot CLI", ts: newerMs - 1000 },
+        { id: "m4", role: "assistant", text: "Native Copilot Turn 2 response", ts: newerMs },
+      ],
+      mtimeMs: newerMs,
+    });
+
+    // Step 3: listSessions() MUST return ONE deduplicated session with updated metadata & real tokensUsed
+    const cxList = await codex.listSessions();
+    assert.equal(cxList.length, 1, "Codex listSessions must deduplicate Hub + native rollout into 1 session");
+    assert.equal(cxList[0].id, cxT1.sessionId, "Codex canonical session id must remain Hub session id");
+    assert.equal(cxList[0].updatedAtMs, newerMs);
+    assert.equal(cxList[0].preview, "Native Codex Turn 2 response");
+    assert.equal(cxList[0].tokensUsed, 4321);
+
+    const clList = await claude.listSessions();
+    assert.equal(clList.length, 1, "Claude listSessions must deduplicate Hub + native JSONL into 1 session");
+    assert.equal(clList[0].id, clT1.sessionId, "Claude canonical session id must remain Hub session id");
+    assert.equal(clList[0].updatedAtMs, newerMs);
+    assert.equal(clList[0].preview, "Native Claude Turn 2 response");
+    assert.equal(clList[0].tokensUsed, 2100);
+
+    const cpList = await copilot.listSessions();
+    assert.equal(cpList.length, 1, "Copilot listSessions must deduplicate Hub + native events.jsonl into 1 session");
+    assert.equal(cpList[0].id, cpT1.sessionId, "Copilot canonical session id must remain Hub session id");
+    assert.equal(cpList[0].updatedAtMs, newerMs);
+    assert.equal(cpList[0].preview, "Native Copilot Turn 2 response");
+    assert.equal(cpList[0].tokensUsed, undefined);
+
+    // Step 4: getSessionDetail() returns all 4 messages seamlessly (via Hub ID and via native alias)
+    const cxDetail = await codex.getSessionDetail(cxT1.sessionId);
+    assert.equal(cxDetail.messages.length, 4);
+    assert.equal(cxDetail.messages[2].text, "Turn 2 added natively in Codex CLI");
+    assert.equal(cxDetail.messages[3].text, "Native Codex Turn 2 response");
+    const cxAliasDetail = await codex.getSessionDetail("codex-bidir-nat-1");
+    assert.equal(cxAliasDetail.session.id, cxT1.sessionId);
+    assert.equal(cxAliasDetail.messages.length, 4);
+
+    const clDetail = await claude.getSessionDetail(clT1.sessionId);
+    assert.equal(clDetail.messages.length, 4);
+    assert.equal(clDetail.messages[3].text, "Native Claude Turn 2 response");
+    const clAliasDetail = await claude.getSessionDetail("claude-bidir-nat-1");
+    assert.equal(clAliasDetail.session.id, clT1.sessionId);
+    assert.equal(clAliasDetail.messages.length, 4);
+
+    const cpDetail = await copilot.getSessionDetail(cpT1.sessionId);
+    assert.equal(cpDetail.messages.length, 4);
+    assert.equal(cpDetail.messages[3].text, "Native Copilot Turn 2 response");
+    const cpAliasDetail = await copilot.getSessionDetail("copilot-bidir-nat-1");
+    assert.equal(cpAliasDetail.session.id, cpT1.sessionId);
+    assert.equal(cpAliasDetail.messages.length, 4);
+
+    // Step 5: Hub Turn 3 resumes native CLI and preserves native Turn 2 (6 messages total, still 1 deduplicated entry)
+    await codex.startTurn({ sessionId: cxT1.sessionId, cwd: workDir, prompt: "Turn 3 from Hub (Codex)" });
+    await claude.startTurn({ sessionId: clT1.sessionId, cwd: workDir, prompt: "Turn 3 from Hub (Claude)" });
+    await copilot.startTurn({ sessionId: cpT1.sessionId, cwd: workDir, prompt: "Turn 3 from Hub (Copilot)" });
+
+    assert.equal((await codex.listSessions()).length, 1);
+    assert.equal((await claude.listSessions()).length, 1);
+    assert.equal((await copilot.listSessions()).length, 1);
+
+    const cxAfterT3 = await codex.getSessionDetail(cxT1.sessionId);
+    assert.equal(cxAfterT3.messages.length, 6, "Codex Turn 3 must retain native Turn 2 messages");
+    assert.equal(cxAfterT3.messages[5].text, "Codex Hub reply: Turn 3 from Hub (Codex)");
+    const cxInv = readLoggedInvocations(codexLog);
+    assert.equal(cxInv[1].argv[0], "exec");
+    assert.equal(cxInv[1].argv[1], "resume");
+    assert.ok(cxInv[1].argv.includes("codex-bidir-nat-1"));
+
+    const clAfterT3 = await claude.getSessionDetail(clT1.sessionId);
+    assert.equal(clAfterT3.messages.length, 6, "Claude Turn 3 must retain native Turn 2 messages");
+    assert.equal(clAfterT3.messages[5].text, "Claude Hub reply: Turn 3 from Hub (Claude)");
+    const clInv = readLoggedInvocations(claudeLog);
+    assert.ok(clInv[1].argv.includes("--resume") && clInv[1].argv.includes("claude-bidir-nat-1"));
+
+    const cpAfterT3 = await copilot.getSessionDetail(cpT1.sessionId);
+    assert.equal(cpAfterT3.messages.length, 6, "Copilot Turn 3 must retain native Turn 2 messages");
+    assert.equal(cpAfterT3.messages[5].text, "Copilot Hub reply: Turn 3 from Hub (Copilot)");
+    const cpInv = readLoggedInvocations(copilotLog);
+    assert.ok(cpInv[1].argv.includes("--resume=copilot-bidir-nat-1"));
+
+    // Step 6: Active running Hub session must NOT be overwritten by a newer native file
+    const runningHubId = "codex_running_guard";
+    const runningHubFile = path.join(dataDir, "sessions", "codex", `${runningHubId}.json`);
+    fs.mkdirSync(path.dirname(runningHubFile), { recursive: true });
+    fs.writeFileSync(
+      runningHubFile,
+      JSON.stringify({
+        session: {
+          id: runningHubId,
+          harness: "codex",
+          title: "Streaming session",
+          preview: "In-flight Hub preview",
+          cwd: workDir,
+          model: "gpt-5-codex",
+          status: "running",
+          createdAtMs: newerMs,
+          updatedAtMs: newerMs,
+        },
+        messages: [
+          { id: "r1", role: "user", text: "Live prompt", status: "completed", createdAtMs: newerMs },
+          { id: "r2", role: "assistant", text: "Streaming partial...", status: "running", createdAtMs: newerMs },
+        ],
+        cliSessionId: "codex-running-nat-1",
+      }),
+      "utf8"
+    );
+    writeCodexRolloutFile(path.join(codexHome, "sessions", "2026", "12", "13", "rollout-running-nat-1.jsonl"), {
+      sessionId: "codex-running-nat-1",
+      cwd: workDir,
+      messages: [
+        { id: "rn1", role: "user", text: "Live prompt", ts: newerMs + 1000 },
+        { id: "rn2", role: "assistant", text: "Older partial on disk", ts: newerMs + 2000 },
+        { id: "rn3", role: "assistant", text: "Extra disk event", ts: newerMs + 3000 },
+      ],
+      mtimeMs: newerMs + 3000,
+    });
+    const runningDetail = await codex.getSessionDetail(runningHubId);
+    assert.equal(runningDetail.session.status, "running");
+    assert.equal(runningDetail.messages.length, 2, "Active running Hub session must keep its in-flight transcript");
+    assert.equal(runningDetail.messages[1].text, "Streaming partial...");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("Server parity routes: /api/overview, /api/health-metrics, /api/media/* confinement, /api/cross-harness/snippet, scoped interactions, and /api/kb/* params", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-parity-routes-"));
+  const workDir = path.join(tmpDir, "workspace");
+  const outsideDir = path.join(tmpDir, "outside");
+  const dataDir = path.join(tmpDir, "data");
+  const memDir = path.join(tmpDir, "memory");
+  const openclawHome = path.join(tmpDir, "openclaw");
+  const codexHome = path.join(tmpDir, "codex");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(path.join(openclawHome, "cron"), { recursive: true });
+
+  const pngBuf = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64"
+  );
+  const insidePng = path.join(workDir, "preview.png");
+  const outsidePng = path.join(outsideDir, "secret.png");
+  fs.writeFileSync(insidePng, pngBuf);
+  fs.writeFileSync(outsidePng, pngBuf);
+
+  fs.writeFileSync(
+    path.join(openclawHome, "cron", "jobs.json"),
+    JSON.stringify({
+      jobs: [
+        {
+          id: "job-check",
+          name: "Health Sweep",
+          agentId: "main",
+          enabled: true,
+          schedule: "*/15 * * * *",
+          lastStatus: "ok",
+        },
+      ],
+    }),
+    "utf8"
+  );
+
+  const hub = await createHubServer({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 0,
+    demo: true,
+    mdns: false,
+    noMdns: true,
+    dataDir,
+    memoryDir: memDir,
+    openclawHome,
+    codexHome,
+    workspaces: [workDir],
+  });
+  const base = hub.url;
+
+  try {
+    const boot = await (await fetch(base + "/api/bootstrap")).json();
+    assert.ok(boot.resources && typeof boot.resources.cpu?.cores === "number" && boot.resources.cpu.cores > 0);
+    assert.ok(boot.cron && Array.isArray(boot.cron.jobs));
+    assert.ok(boot.cron.jobs.some((j) => j.name === "Health Sweep"));
+
+    const overviewRes = await fetch(base + "/api/overview");
+    assert.equal(overviewRes.status, 200);
+    const overview = await overviewRes.json();
+    assert.equal(overview.ok, true);
+    assert.ok(overview.resources && overview.health && overview.cron);
+    assert.equal(overview.cron.jobs.length, 1);
+
+    const healthRes = await fetch(base + "/api/health-metrics");
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.ok(typeof health.uptimeSeconds === "number" && health.rss > 0);
+
+    const reg = hub.mediaStore.registerInlineImageBuffer(pngBuf, "image/png");
+    assert.ok(reg && typeof reg.url === "string" && reg.url.startsWith("/api/media/blob/"));
+    const blobRes = await fetch(base + reg.url);
+    assert.equal(blobRes.status, 200);
+    assert.equal(blobRes.headers.get("content-type"), "image/png");
+    assert.equal(blobRes.headers.get("x-content-type-options"), "nosniff");
+    const etag = blobRes.headers.get("etag");
+    assert.ok(etag, "Blob response must include ETag");
+
+    const blob304 = await fetch(base + reg.url, { headers: { "if-none-match": etag } });
+    assert.equal(blob304.status, 304);
+
+    const blobHead = await fetch(base + reg.url, { method: "HEAD" });
+    assert.equal(blobHead.status, 200);
+
+    const allowedFileRes = await fetch(base + "/api/media/file?path=" + encodeURIComponent(insidePng));
+    assert.equal(allowedFileRes.status, 200);
+    assert.equal(allowedFileRes.headers.get("content-type"), "image/png");
+
+    const outsideFileRes = await fetch(base + "/api/media/file?path=" + encodeURIComponent(outsidePng));
+    assert.equal(outsideFileRes.status, 403, "Media file outside explicit workspace must be rejected");
+
+    const traversalRes = await fetch(base + "/api/media/file?path=" + encodeURIComponent("../outside/secret.png") + "&cwd=" + encodeURIComponent(workDir));
+    assert.equal(traversalRes.status, 403, "Path traversal in /api/media/file must be rejected");
+
+    const sendRes = await fetch(base + "/api/sessions/demo/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        prompt: "/readonly Summarize architecture status",
+        cwd: workDir,
+        title: "Custom Parity Title",
+      }),
+    });
+    assert.equal(sendRes.status, 200);
+    const sent = await sendRes.json();
+    assert.ok(sent.sessionId);
+
+    await new Promise((r) => setTimeout(r, 350));
+
+    const snippetRes = await fetch(base + "/api/cross-harness/snippet?harness=demo&sessionId=" + encodeURIComponent(sent.sessionId) + "&mode=recent&maxTurns=4");
+    assert.equal(snippetRes.status, 200);
+    const snippet = await snippetRes.json();
+    assert.equal(snippet.ok, true);
+    assert.ok(typeof snippet.snippet === "string" && snippet.snippet.includes(sent.sessionId));
+
+    const chSessionsRes = await fetch(base + "/api/cross-harness/sessions?limit=20");
+    assert.equal(chSessionsRes.status, 200);
+    const chSessions = await chSessionsRes.json();
+    assert.equal(chSessions.ok, true);
+    assert.ok(chSessions.sessions.some((s) => s.id === sent.sessionId && s.title === "Custom Parity Title"));
+
+    const customOverride = "Custom edited handoff prompt override for target harness.";
+    const handoffRes = await fetch(base + "/api/cross-harness/handoff", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        sourceHarness: "demo",
+        sourceSessionId: sent.sessionId,
+        targetHarness: "demo",
+        cwd: workDir,
+        promptOverride: customOverride,
+      }),
+    });
+    assert.equal(handoffRes.status, 200);
+    const handoffData = await handoffRes.json();
+    assert.equal(handoffData.prompt, customOverride);
+
+    const relayStartRes = await fetch(base + "/api/cross-harness/relay", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        fromHarness: "demo",
+        fromSessionId: sent.sessionId,
+        toHarness: "demo",
+        cwd: workDir,
+        prompt: "Quick relay ping",
+        wait: false,
+      }),
+    });
+    assert.equal(relayStartRes.status, 200);
+    const relayStart = await relayStartRes.json();
+    assert.ok(relayStart.relayId);
+
+    const relayWaitRes = await fetch(base + "/api/cross-harness/relay/" + encodeURIComponent(relayStart.relayId) + "?wait=1&timeoutMs=5000");
+    assert.equal(relayWaitRes.status, 200);
+    const relayWaited = await relayWaitRes.json();
+    assert.equal(relayWaited.ok, true);
+    assert.equal(relayWaited.relay.status, "completed");
+
+    hub.interactions.upsert({
+      requestId: "req_scoped_1",
+      harness: "demo",
+      sessionId: sent.sessionId,
+      kind: "approval",
+      title: "Approve read-only scan",
+      details: { command: "git status", cwd: workDir },
+    });
+    const wrongScopeRes = await fetch(base + "/api/sessions/demo/other_session/interactions/req_scoped_1/respond", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    assert.equal(wrongScopeRes.status, 404, "Mismatched session scope must reject interaction response");
+
+    const rightScopeRes = await fetch(base + "/api/sessions/demo/" + encodeURIComponent(sent.sessionId) + "/interactions/req_scoped_1/respond", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ decision: "approve" }),
+    });
+    assert.equal(rightScopeRes.status, 200);
+    const rightScope = await rightScopeRes.json();
+    assert.equal(rightScope.ok, true);
+
+    const curRes = await fetch(base + "/api/kb/current");
+    assert.equal(curRes.status, 200);
+    const curDoc = await curRes.json();
+    assert.equal(curDoc.ok, true);
+    assert.equal(curDoc.name, "CURRENT.md");
+    assert.ok(typeof curDoc.content === "string");
+
+    const kbQueryRes = await fetch(base + "/api/kb/query?stateFilter=resolved&offset=0&limit=5&includeNative=0");
+    assert.equal(kbQueryRes.status, 200);
+    const kbQuery = await kbQueryRes.json();
+    assert.ok(Array.isArray(kbQuery.results));
+
+    const scanDryRes = await fetch(base + "/api/kb/scan", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({ hours: 24, dryRun: true }),
+    });
+    assert.equal(scanDryRes.status, 200);
+    const scanDry = await scanDryRes.json();
+    assert.equal(scanDry.ok, true);
+    assert.equal(scanDry.dryRun, true);
+  } finally {
+    await hub.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

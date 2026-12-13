@@ -9,11 +9,31 @@ import {
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
+import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
+const MAX_SCANNED_THREADS = 200;
+
+function parsePositiveTokenInt(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "string") {
+    return undefined;
+  }
+  const num = typeof raw === "bigint" ? Number(raw) : Number(raw);
+  return Number.isFinite(num) && Number.isSafeInteger(num) && num > 0 ? num : undefined;
+}
+
+function normalizeSqliteTimestampMs(msVal, secVal, fallbackMs) {
+  const ms = Number(msVal);
+  if (Number.isFinite(ms) && ms > 0) return Math.floor(ms);
+  const sec = Number(secVal);
+  if (Number.isFinite(sec) && sec > 0) {
+    return sec < 1e12 ? Math.floor(sec * 1000) : Math.floor(sec);
+  }
+  return fallbackMs;
+}
 
 const PUBLIC_CODEX_MODELS = Object.freeze([
   { id: "gpt-5-codex", label: "GPT-5 Codex", provider: "openai", default: true },
@@ -109,7 +129,7 @@ function parseCodexRollout(rawText, fileInfo) {
     } else if (obj.type === "response_item" && obj.payload) {
       const p = obj.payload;
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
-        const text = extractTextFromContent(p.content).trim();
+        const text = sanitizeMessageText(extractTextFromContent(p.content), { role: p.role }).trim();
         if (text) {
           if (p.role === "user" && !title) title = text.slice(0, 72);
           messages.push({
@@ -156,7 +176,7 @@ function parseCodexRollout(rawText, fileInfo) {
       id: safeId,
       harness: "codex",
       title: title || `Codex ${safeId.slice(0, 12)}`,
-      preview: (lastMsg?.text || "").replace(/\s+/g, " ").slice(0, 140),
+      preview: toPlainPreview(lastMsg?.text || "", 140),
       cwd: cwd || process.cwd(),
       model,
       status: "idle",
@@ -167,16 +187,105 @@ function parseCodexRollout(rawText, fileInfo) {
   };
 }
 
+function isGenericSessionTitle(title, prefix, ids = []) {
+  const clean = String(title || "").trim();
+  if (!clean) return true;
+  for (const id of ids) {
+    if (id && clean === `${prefix} ${String(id).slice(0, 12)}`) return true;
+  }
+  return false;
+}
+
+function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = false } = {}) {
+  const hubSession = hubRecord?.session || {};
+  const nativeSession = nativeRecord?.session || {};
+  const hubMsgs = Array.isArray(hubRecord?.messages) ? hubRecord.messages : [];
+  const nativeMsgs = Array.isArray(nativeRecord?.messages) ? nativeRecord.messages : [];
+
+  const hubUpdated = Number(hubSession.updatedAtMs) || 0;
+  const nativeUpdated = Number(nativeSession.updatedAtMs) || 0;
+  const hubCreated = Number(hubSession.createdAtMs) || 0;
+  const nativeCreated = Number(nativeSession.createdAtMs) || 0;
+
+  const nativeHasMoreMsgs = nativeMsgs.length > hubMsgs.length;
+  const nativeIsFresher = !isRunning && (nativeUpdated > hubUpdated || nativeHasMoreMsgs);
+  const useNativeMessages = nativeIsFresher && nativeMsgs.length > 0;
+
+  const resolvedNativeId = String(nativeId || nativeSession.id || "").trim();
+  const cliSessionId =
+    (typeof hubRecord?.cliSessionId === "string" && hubRecord.cliSessionId.trim()) ||
+    resolvedNativeId ||
+    undefined;
+
+  const createdAtMs =
+    hubCreated > 0 && nativeCreated > 0
+      ? Math.min(hubCreated, nativeCreated)
+      : (hubCreated || nativeCreated || Date.now());
+  const updatedAtMs = Math.max(hubUpdated, nativeUpdated) || Date.now();
+
+  const genericHubTitle = isGenericSessionTitle(hubSession.title, "Codex", [hubSession.id, resolvedNativeId]);
+  const title =
+    genericHubTitle && nativeSession.title
+      ? nativeSession.title
+      : (hubSession.title || nativeSession.title || `Codex ${String(hubSession.id || resolvedNativeId).slice(0, 12)}`);
+
+  const preview =
+    nativeIsFresher && nativeSession.preview
+      ? nativeSession.preview
+      : (hubSession.preview || nativeSession.preview || "");
+
+  const tokensUsed =
+    nativeSession.tokensUsed !== undefined ? nativeSession.tokensUsed : hubSession.tokensUsed;
+
+  const mergedSession = {
+    ...hubSession,
+    id: hubSession.id,
+    title,
+    preview,
+    cwd: nativeIsFresher && nativeSession.cwd ? nativeSession.cwd : (hubSession.cwd || nativeSession.cwd || process.cwd()),
+    model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "gpt-5-codex"),
+    status: isRunning
+      ? "running"
+      : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
+    createdAtMs,
+    updatedAtMs,
+    ...((hubSession.pinned || nativeSession.pinned) ? { pinned: true } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed } : {})
+  };
+  if (tokensUsed === undefined) delete mergedSession.tokensUsed;
+
+  const mergedRecord = {
+    ...hubRecord,
+    session: mergedSession,
+    messages: useNativeMessages ? nativeMsgs.slice() : hubMsgs.slice(),
+    ...(cliSessionId ? { cliSessionId } : {})
+  };
+
+  return {
+    record: mergedRecord,
+    syncedFromNative: Boolean(useNativeMessages || (nativeIsFresher && nativeUpdated > hubUpdated))
+  };
+}
+
 export function createCodexAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
   const codexHome = config.codexHome || process.env.CODEX_HOME || path.join(home, ".codex");
   const codexSessionsDir = path.join(codexHome, "sessions");
   const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "codex");
-  const allowedRoots = [codexSessionsDir, hubStoreDir];
+  const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "workspace-write");
+
+  const hasActiveProcForSession = (sessionId) => {
+    for (const entry of activeProcs.values()) {
+      if (entry.sessionId === sessionId) return true;
+    }
+    return false;
+  };
+  const isHubRecordRunning = (hubRecord) =>
+    hubRecord?.session?.status === "running" || hasActiveProcForSession(hubRecord?.session?.id);
 
   const getDiscovered = () =>
     discovery?.getSnapshot?.()?.localHarnesses?.find((h) => h.id === "codex") || null;
@@ -215,24 +324,144 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     return list;
   };
 
-  const loadHubSession = async (sessionId) => {
-    const cleanId = safeSessionId(sessionId);
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const raw = await fs.readFile(filePath, "utf8");
-    return JSON.parse(raw);
-  };
-
   const saveHubSession = async (record) => {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.tmp`;
+    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
     await fs.rename(tmp, filePath);
   };
 
+  const readCodexStateThreads = async () => {
+    const dbMap = new Map();
+    const dbPath = path.join(codexHome, "state_5.sqlite");
+    let confinedDbPath;
+    try {
+      confinedDbPath = assertPathUnderRoots(dbPath, [codexHome]);
+      await fs.access(confinedDbPath);
+    } catch {
+      return dbMap;
+    }
+
+    let db = null;
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(confinedDbPath, { readOnly: true });
+      const tableInfo = db.prepare("PRAGMA table_info(threads)").all();
+      if (!Array.isArray(tableInfo) || tableInfo.length === 0) {
+        return dbMap;
+      }
+      const colSet = new Set(tableInfo.map((c) => String(c?.name || "").toLowerCase()));
+      if (!colSet.has("id")) {
+        return dbMap;
+      }
+
+      const hasTokensUsed = colSet.has("tokens_used");
+      const selectCols = ["id"];
+      for (const col of [
+        "title",
+        "preview",
+        "first_user_message",
+        "cwd",
+        "model",
+        "created_at",
+        "created_at_ms",
+        "updated_at",
+        "updated_at_ms",
+        "rollout_path",
+        "is_pinned"
+      ]) {
+        if (colSet.has(col)) selectCols.push(col);
+      }
+      if (hasTokensUsed) selectCols.push("tokens_used");
+
+      const whereClause = colSet.has("archived") ? "WHERE (archived IS NULL OR archived = 0)" : "";
+      const orderExpr = colSet.has("updated_at_ms")
+        ? "COALESCE(updated_at_ms, 0) DESC"
+        : colSet.has("updated_at")
+          ? "COALESCE(updated_at, 0) DESC"
+          : "rowid DESC";
+
+      const sql = `SELECT ${selectCols.join(", ")} FROM threads ${whereClause} ORDER BY ${orderExpr} LIMIT ?`;
+      const rows = db.prepare(sql).all(MAX_SCANNED_THREADS);
+      const now = Date.now();
+
+      for (const row of rows) {
+        const rawId = String(row?.id || "").trim();
+        if (!rawId) continue;
+        const safeId = rawId.replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 160);
+        if (!safeId) continue;
+
+        const updatedAtMs = normalizeSqliteTimestampMs(row.updated_at_ms, row.updated_at, now);
+        const createdAtMs = normalizeSqliteTimestampMs(row.created_at_ms, row.created_at, updatedAtMs);
+        const title = String(row.title || row.first_user_message || "").trim().slice(0, 72) || `Codex ${safeId.slice(0, 12)}`;
+        const preview = toPlainPreview(String(row.preview || row.first_user_message || row.title || ""), 140);
+        const tokensUsed = hasTokensUsed ? parsePositiveTokenInt(row.tokens_used) : undefined;
+
+        const session = {
+          id: safeId,
+          harness: "codex",
+          title,
+          preview,
+          cwd: String(row.cwd || "").trim() || process.cwd(),
+          model: String(row.model || "").trim() || "gpt-5-codex",
+          status: "idle",
+          createdAtMs,
+          updatedAtMs,
+          ...(row.is_pinned ? { pinned: true } : {}),
+          ...(tokensUsed !== undefined ? { tokensUsed } : {})
+        };
+
+        dbMap.set(safeId, {
+          kind: "sqlite",
+          rolloutPath: typeof row.rollout_path === "string" ? row.rollout_path : "",
+          data: { session, messages: [] }
+        });
+      }
+    } catch {
+      // Graceful fallback if sqlite DB is unreadable or schema differs
+    } finally {
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+    return dbMap;
+  };
+
+  const readRolloutFromPath = async (rolloutPath, dbSession = null) => {
+    if (!rolloutPath || !rolloutPath.endsWith(".jsonl")) return null;
+    try {
+      const confinedRollout = assertPathUnderRoots(rolloutPath, [codexSessionsDir, codexHome]);
+      const stat = await fs.stat(confinedRollout);
+      const text = await readBoundedText(confinedRollout, MAX_JSONL_BYTES);
+      const parsed = parseCodexRollout(text, {
+        path: confinedRollout,
+        mtimeMs: stat.mtimeMs,
+        birthtimeMs: stat.birthtimeMs || stat.mtimeMs
+      });
+      if (dbSession?.tokensUsed !== undefined) {
+        parsed.session.tokensUsed = dbSession.tokensUsed;
+      }
+      if (dbSession?.pinned) {
+        parsed.session.pinned = true;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  };
+
   const scanLocalRollouts = async () => {
     const map = new Map();
+    const aliasToCanonical = new Map();
+    const seenNativeIds = new Set();
+    const dbThreads = await readCodexStateThreads();
+
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
@@ -241,7 +470,19 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
           if (parsed?.session?.id) {
-            map.set(parsed.session.id, { kind: "hub", filePath: full, data: parsed });
+            const canonicalId = parsed.session.id;
+            map.set(canonicalId, {
+              kind: "hub",
+              filePath: full,
+              rawHubData: parsed,
+              data: parsed,
+              nativeSynced: false,
+              rolloutHydrated: false,
+              sqliteRolloutPath: ""
+            });
+            if (typeof parsed.cliSessionId === "string" && parsed.cliSessionId.trim()) {
+              aliasToCanonical.set(parsed.cliSessionId.trim(), canonicalId);
+            }
           }
         } catch {
           // ignore malformed file
@@ -258,18 +499,59 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         const confined = assertPathUnderRoots(fileInfo.path, allowedRoots);
         const text = await readBoundedText(confined, MAX_JSONL_BYTES);
         const parsed = parseCodexRollout(text, fileInfo);
-        if (!map.has(parsed.session.id)) {
-          map.set(parsed.session.id, { kind: "rollout", filePath: confined, data: parsed });
+        const nativeId = parsed.session.id;
+        if (seenNativeIds.has(nativeId)) continue;
+        const dbMatch = dbThreads.get(nativeId);
+        if (dbMatch?.data?.session?.tokensUsed !== undefined) {
+          parsed.session.tokensUsed = dbMatch.data.session.tokensUsed;
+        }
+        if (dbMatch?.data?.session?.pinned) {
+          parsed.session.pinned = true;
+        }
+        seenNativeIds.add(nativeId);
+
+        const canonicalId = map.has(nativeId) ? nativeId : aliasToCanonical.get(nativeId);
+        const existing = canonicalId ? map.get(canonicalId) : null;
+        if (existing?.kind === "hub") {
+          const merged = mergeHubWithNative(existing.rawHubData, parsed, {
+            nativeId,
+            isRunning: isHubRecordRunning(existing.rawHubData)
+          });
+          existing.data = merged.record;
+          existing.nativeSynced = merged.syncedFromNative;
+          existing.rolloutHydrated = true;
+          aliasToCanonical.set(nativeId, canonicalId);
+        } else if (!map.has(nativeId)) {
+          map.set(nativeId, { kind: "rollout", filePath: confined, data: parsed });
         }
       } catch {
         // skip unreadable rollout
       }
     }
-    return map;
+
+    for (const [id, entry] of dbThreads.entries()) {
+      if (seenNativeIds.has(id)) continue;
+      const canonicalId = map.has(id) ? id : aliasToCanonical.get(id);
+      const existing = canonicalId ? map.get(canonicalId) : null;
+      if (existing?.kind === "hub") {
+        const merged = mergeHubWithNative(existing.rawHubData, entry.data, {
+          nativeId: id,
+          isRunning: isHubRecordRunning(existing.rawHubData)
+        });
+        existing.data = merged.record;
+        existing.nativeSynced = existing.nativeSynced || merged.syncedFromNative;
+        existing.sqliteRolloutPath = entry.rolloutPath || "";
+        existing.sqliteSession = entry.data.session;
+        aliasToCanonical.set(id, canonicalId);
+      } else if (!map.has(id)) {
+        map.set(id, entry);
+      }
+    }
+    return { map, aliasToCanonical };
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
-    const map = await scanLocalRollouts();
+    const { map } = await scanLocalRollouts();
     const q = String(search || "").trim().toLowerCase();
     let list = Array.from(map.values()).map((entry) => entry.data.session);
     if (q) {
@@ -284,30 +566,51 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     return list.slice(0, Math.max(1, Number(limit) || 80));
   };
 
+  const hydrateEntryIfNeeded = async (found) => {
+    if (!found) return null;
+    if (found.kind === "hub" && !found.rolloutHydrated && found.sqliteRolloutPath) {
+      const parsed = await readRolloutFromPath(found.sqliteRolloutPath, found.sqliteSession);
+      if (parsed) {
+        const merged = mergeHubWithNative(found.rawHubData, parsed, {
+          nativeId: parsed.session.id,
+          isRunning: isHubRecordRunning(found.rawHubData)
+        });
+        found.data = merged.record;
+        found.nativeSynced = merged.syncedFromNative;
+        found.rolloutHydrated = true;
+      }
+    } else if (found.kind === "sqlite" && found.rolloutPath) {
+      const parsed = await readRolloutFromPath(found.rolloutPath, found.data.session);
+      if (parsed) {
+        found.data = parsed;
+      }
+    }
+    return found;
+  };
+
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
-    try {
-      const hub = await loadHubSession(cleanId);
-      return {
-        session: hub.session,
-        messages: (hub.messages || []).slice(-Math.max(1, Number(limit) || 200)),
-        artifacts: [],
-        canReply: true,
-        activeTurnId: null
-      };
-    } catch {
-      // fall back to rollout scan
-    }
-    const map = await scanLocalRollouts();
-    const found = map.get(cleanId);
+    const maxLimit = Math.max(1, Number(limit) || 200);
+    const { map, aliasToCanonical } = await scanLocalRollouts();
+    const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
+    const found = canonicalId ? map.get(canonicalId) : null;
     if (!found) {
       const err = new Error(`Codex session not found: ${cleanId}`);
       err.statusCode = 404;
       throw err;
     }
+    await hydrateEntryIfNeeded(found);
+    if (
+      found.kind === "hub" &&
+      found.nativeSynced &&
+      !isHubRecordRunning(found.rawHubData) &&
+      !hasActiveProcForSession(found.data.session.id)
+    ) {
+      await saveHubSession(found.data).catch(() => {});
+    }
     return {
       session: found.data.session,
-      messages: found.data.messages.slice(-Math.max(1, Number(limit) || 200)),
+      messages: (found.data.messages || []).slice(-maxLimit),
       artifacts: [],
       canReply: true,
       activeTurnId: null
@@ -335,15 +638,40 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     const safeMode = resolveSafeMode(mode);
     const resolvedModel = model ? String(model).trim() : "gpt-5-codex";
     const resolvedCwd = cwd ? String(cwd) : process.cwd();
-    const sid = sessionId ? safeSessionId(sessionId) : `codex_${crypto.randomBytes(6).toString("hex")}`;
+    let sid = sessionId ? safeSessionId(sessionId) : `codex_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();
 
     let record;
-    try {
-      record = await loadHubSession(sid);
-    } catch {
+    if (sessionId) {
+      const { map, aliasToCanonical } = await scanLocalRollouts();
+      const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
+      const found = canonicalId ? map.get(canonicalId) : null;
+      if (found) {
+        await hydrateEntryIfNeeded(found);
+        if (found.kind === "hub") {
+          sid = found.data.session.id;
+          record = {
+            ...found.data,
+            session: { ...found.data.session },
+            messages: Array.isArray(found.data.messages) ? found.data.messages.slice() : []
+          };
+        } else {
+          record = {
+            session: {
+              ...found.data.session,
+              id: sid,
+              status: "running",
+              updatedAtMs: now
+            },
+            messages: Array.isArray(found.data.messages) ? found.data.messages.slice() : [],
+            cliSessionId: sid
+          };
+        }
+      }
+    }
+    if (!record) {
       record = {
         session: {
           id: sid,
@@ -360,6 +688,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       };
     }
 
+    const turnStartMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
     const userMsg = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
       role: "user",
@@ -377,16 +706,32 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
-    record.session.updatedAtMs = now;
+    record.session.updatedAtMs = turnStartMs;
 
     emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
     emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...userMsg } });
     emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
 
-    const args = ["exec", "--json", "-s", safeMode];
-    if (resolvedCwd) args.push("--cd", resolvedCwd);
-    if (resolvedModel) args.push("-m", resolvedModel);
-    args.push("--", cleanPrompt);
+    let args;
+    if (record.cliSessionId) {
+      args = ["exec", "resume", "--json", "-c", `sandbox_mode="${safeMode}"`];
+      if (resolvedModel) args.push("-m", resolvedModel);
+      args.push("--", record.cliSessionId, cleanPrompt);
+    } else {
+      args = ["exec", "--json", "-s", safeMode];
+      if (resolvedCwd) args.push("--cd", resolvedCwd);
+      if (resolvedModel) args.push("-m", resolvedModel);
+      args.push("--", cleanPrompt);
+    }
+
+    let pendingSave = Promise.resolve();
+    const persistRecord = () => {
+      const snapshot = structuredClone(record);
+      pendingSave = pendingSave
+        .catch(() => {})
+        .then(() => saveHubSession(snapshot));
+      return pendingSave;
+    };
 
     return new Promise((resolve, reject) => {
       const child = spawn(binPath, args, {
@@ -409,6 +754,14 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           assistantMsg.text += (assistantMsg.text ? "\n" : "") + line;
           emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
           return;
+        }
+        const capturedId =
+          (typeof evt?.thread_id === "string" && evt.thread_id.trim()) ||
+          (typeof evt?.session_id === "string" && evt.session_id.trim()) ||
+          "";
+        if (capturedId && record.cliSessionId !== capturedId) {
+          record.cliSessionId = capturedId;
+          persistRecord().catch(() => {});
         }
         const deltaText =
           evt?.delta ||
@@ -440,7 +793,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
         assistantMsg.status = "error";
         record.session.status = "error";
-        await saveHubSession(record).catch(() => {});
+        await persistRecord().catch(() => {});
         emit({ type: "turn.error", runId: activeKey, harness: "codex", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
         reject(new Error(safeErr));
       });
@@ -453,8 +806,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         if (entry?.interrupted) {
           assistantMsg.status = "completed";
           record.session.status = "idle";
-          record.session.updatedAtMs = Date.now();
-          await saveHubSession(record).catch(() => {});
+          record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
+          await persistRecord().catch(() => {});
           emit({ type: "message.completed", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
           emit({ type: "turn.interrupted", runId: activeKey, harness: "codex", sessionId: sid, turnId, timestampMs: Date.now() });
           resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
@@ -466,7 +819,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
           record.session.status = "error";
-          await saveHubSession(record).catch(() => {});
+          await persistRecord().catch(() => {});
           emit({ type: "turn.error", runId: activeKey, harness: "codex", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
           reject(new Error(safeErr));
           return;
@@ -474,9 +827,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
         assistantMsg.status = "completed";
         record.session.status = "idle";
-        record.session.updatedAtMs = Date.now();
-        record.session.preview = assistantMsg.text.replace(/\s+/g, " ").slice(0, 140);
-        await saveHubSession(record).catch(() => {});
+        record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
+        record.session.preview = toPlainPreview(assistantMsg.text, 140);
+        await persistRecord().catch(() => {});
         emit({ type: "message.completed", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
         emit({ type: "session.updated", harness: "codex", sessionId: sid, session: record.session });
         emit({ type: "turn.completed", runId: activeKey, harness: "codex", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });

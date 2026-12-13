@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
+import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -12,13 +14,275 @@ import {
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "standard"]);
+const SAFE_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+const URL_LIKE_RE = /(?:https?|wss?|socks5?):\/\//i;
+
+let sqliteModulePromise = null;
+
+async function loadDatabaseSync() {
+  if (!sqliteModulePromise) {
+    sqliteModulePromise = import("node:sqlite")
+      .then((mod) => mod?.DatabaseSync || null)
+      .catch(() => null);
+  }
+  return sqliteModulePromise;
+}
+
+function isSafeAgentId(agentId) {
+  const s = String(agentId || "").trim();
+  if (!s || s === "." || s === ".." || s.includes("..") || s.includes("/") || s.includes("\\")) {
+    return false;
+  }
+  return SAFE_AGENT_ID_RE.test(s);
+}
+
+function normalizeSafeThinking(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "default" || s === "adaptive") return "";
+  if (s === "ultra") return "max";
+  return SAFE_THINKING_LEVELS.has(s) ? s : "";
+}
+
+function normalizeSafeModelId(rawModel) {
+  if (!rawModel) return "";
+  let raw = "";
+  if (typeof rawModel === "string") {
+    raw = rawModel;
+  } else if (typeof rawModel === "object" && typeof rawModel.primary === "string") {
+    raw = rawModel.primary;
+  } else if (typeof rawModel === "object" && typeof rawModel.id === "string") {
+    raw = rawModel.id;
+  }
+  const trimmed = raw.split("@")[0].trim();
+  if (!trimmed || URL_LIKE_RE.test(trimmed)) return "";
+  const scrubbed = scrubSecrets(trimmed);
+  if (!scrubbed || scrubbed.includes("[REDACTED") || !SAFE_MODEL_ID_RE.test(scrubbed)) return "";
+  return scrubbed;
+}
+
+function normalizeTimestampMs(val, fallbackMs = Date.now()) {
+  if (val === null || val === undefined || typeof val === "boolean") return fallbackMs;
+  if (typeof val === "string") {
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+    const asNum = Number(val);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e12 ? Math.floor(asNum * 1000) : Math.floor(asNum);
+    }
+    return fallbackMs;
+  }
+  const num = typeof val === "bigint" ? Number(val) : Number(val);
+  if (!Number.isFinite(num) || num <= 0) return fallbackMs;
+  return num < 1e12 ? Math.floor(num * 1000) : Math.floor(num);
+}
+
+function decodeEventRow(row) {
+  if (!row) return null;
+  let raw = row.event_json;
+  if (!raw && row.event_zstd && typeof zlib.zstdDecompressSync === "function") {
+    try {
+      raw = zlib.zstdDecompressSync(row.event_zstd).toString("utf8");
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function extractTextFromOpenClawContent(content) {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (!block) continue;
+    if (typeof block === "string") {
+      parts.push(block);
+    } else if (
+      (block.type === "text" || block.type === "input_text" || block.type === "output_text") &&
+      typeof block.text === "string" &&
+      block.text.trim()
+    ) {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function isAutomatedSessionKey(sessionKey, createdVia) {
+  if (createdVia === "cron") return true;
+  const k = String(sessionKey || "");
+  return (
+    k.includes(":cron:") ||
+    k.includes(":maintenance-") ||
+    k.includes(":heartbeat") ||
+    k.includes(":explicit:") ||
+    k.includes(":subagent:") ||
+    k.includes("internal-session-effects")
+  );
+}
+
+function parseEntryMeta(entryJson) {
+  if (!entryJson) return { thinking: "", model: "", modelProvider: "" };
+  let obj = null;
+  if (typeof entryJson === "object") {
+    obj = entryJson;
+  } else {
+    try {
+      obj = JSON.parse(String(entryJson));
+    } catch {
+      return { thinking: "", model: "", modelProvider: "" };
+    }
+  }
+  if (!obj || typeof obj !== "object") return { thinking: "", model: "", modelProvider: "" };
+  return {
+    thinking: normalizeSafeThinking(obj.thinkingLevel || obj.thinking || ""),
+    model: normalizeSafeModelId(obj.model || ""),
+    modelProvider: String(obj.modelProvider || obj.model_provider || "").trim(),
+  };
+}
+
+function formatCanonicalModel(model, provider = "") {
+  const m = normalizeSafeModelId(model);
+  if (!m) return "";
+  if (m.includes("/")) return m;
+  const p = String(provider || "").trim();
+  if (p && SAFE_AGENT_ID_RE.test(p)) {
+    return normalizeSafeModelId(`${p}/${m}`) || m;
+  }
+  return m;
+}
+
+function parseCompositeSessionId(sessionId) {
+  const raw = String(sessionId || "").trim();
+  const sepIdx = raw.indexOf("__");
+  if (sepIdx > 0 && sepIdx < raw.length - 2) {
+    const agentId = raw.slice(0, sepIdx);
+    const targetId = raw.slice(sepIdx + 2);
+    if (isSafeAgentId(agentId) && targetId) {
+      return { agentId, targetId, isComposite: true };
+    }
+  }
+  return { agentId: "", targetId: raw, isComposite: false };
+}
+
+function buildCompositeSafeId(agentId, rawSessionId) {
+  const raw = `${agentId}__${String(rawSessionId || "").trim()}`;
+  const cleaned = raw.replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 179);
+  if (!cleaned) return "";
+  try {
+    return safeSessionId(cleaned);
+  } catch {
+    return "";
+  }
+}
+
+function parseOpenClawAgentJsonOutput(stdoutText) {
+  const trimmed = String(stdoutText || "").trim();
+  if (!trimmed) {
+    return { replyText: "", errorText: "", failed: false };
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        parsed = JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        // Treat stdout as plain text
+      }
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object") {
+    return { replyText: trimmed, errorText: "", failed: false };
+  }
+
+  let replyText = "";
+  const payloads = Array.isArray(parsed?.result?.payloads) ? parsed.result.payloads : [];
+  if (payloads.length > 0) {
+    const parts = payloads
+      .map((p) => (p && typeof p.text === "string" ? p.text.trim() : ""))
+      .filter(Boolean);
+    replyText = parts.join("\n\n");
+  }
+  if (!replyText) {
+    replyText =
+      parsed?.result?.meta?.finalAssistantVisibleText ||
+      parsed?.result?.meta?.terminalReply?.text ||
+      parsed?.reply ||
+      parsed?.message ||
+      parsed?.result?.text ||
+      parsed?.output ||
+      parsed?.text ||
+      extractTextFromOpenClawContent(parsed?.content) ||
+      "";
+  }
+
+  const status = String(parsed?.status || "").toLowerCase();
+  const failed = status === "error" || status === "timeout" || status === "failed" || Boolean(parsed?.error);
+  const errorText = failed
+    ? String(parsed?.error?.message || parsed?.error || parsed?.summary || `OpenClaw status: ${status}`)
+    : "";
+
+  return {
+    replyText: String(replyText || ""),
+    errorText,
+    failed,
+  };
+}
+
+function sanitizeStoredMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((m) => {
+    const role = m?.role || "assistant";
+    const rawText = scrubSecrets(String(m?.text || ""));
+    const cleanText =
+      m?.status === "error"
+        ? rawText
+        : sanitizeMessageText(rawText, { role });
+    return {
+      ...m,
+      text: cleanText,
+    };
+  });
+}
+
+function sanitizeSessionSummary(session) {
+  if (!session || typeof session !== "object") return session;
+  const cleanTitle = toPlainPreview(scrubSecrets(String(session.title || "")), 80) || String(session.id || "OpenClaw");
+  const cleanPreview = toPlainPreview(scrubSecrets(String(session.preview || "")), 140);
+  return {
+    ...session,
+    title: cleanTitle,
+    preview: cleanPreview,
+  };
+}
 
 export function createOpenClawAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
+  const openclawHome = config.openclawHome || process.env.OPENCLAW_HOME || path.join(home, ".openclaw");
+  const openclawConfigPath = path.join(openclawHome, "openclaw.json");
+  const openclawAgentsDir = path.join(openclawHome, "agents");
+  const openclawStateDbPath = path.join(openclawHome, "state", "openclaw.sqlite");
+
   const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "openclaw");
   const allowedRoots = [hubStoreDir];
+  const openclawAllowedRoots = [openclawHome];
   const activeProcs = new Map();
+
+  let configCache = { sig: "", data: null };
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "standard");
 
@@ -42,9 +306,271 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const listModels = async () => [
-    { id: "default", label: "OpenClaw Default Agent", provider: "openclaw", default: true }
-  ];
+  // Strictly READ-ONLY config loader; never reads or exports tokens/keys/proxy URLs.
+  const readNativeConfig = async () => {
+    try {
+      const confined = assertPathUnderRoots(openclawConfigPath, openclawAllowedRoots);
+      const stat = await fs.stat(confined);
+      const sig = `${stat.size}:${Math.floor(stat.mtimeMs)}`;
+      if (configCache.sig === sig && configCache.data) {
+        return configCache.data;
+      }
+      const parsed = JSON.parse(await fs.readFile(confined, "utf8"));
+      configCache = { sig, data: parsed && typeof parsed === "object" ? parsed : null };
+      return configCache.data;
+    } catch {
+      return null;
+    }
+  };
+
+  const listModels = async () => {
+    const cfg = await readNativeConfig();
+    if (!cfg) {
+      return [{ id: "default", label: "OpenClaw Default Agent", provider: "openclaw", default: true }];
+    }
+
+    const defaultModel = normalizeSafeModelId(cfg?.agents?.defaults?.model);
+    const allowList = Array.isArray(cfg?.agents?.defaults?.modelPolicy?.allow)
+      ? cfg.agents.defaults.modelPolicy.allow.map((m) => normalizeSafeModelId(m)).filter(Boolean)
+      : [];
+    const allowSet = new Set(allowList);
+
+    const models = [];
+    const seen = new Set();
+
+    const addModel = (entry) => {
+      if (!entry?.id || seen.has(entry.id)) return;
+      if (allowSet.size > 0 && !allowSet.has(entry.id)) return;
+      seen.add(entry.id);
+      models.push(entry);
+    };
+
+    const providers = cfg?.models?.providers && typeof cfg.models.providers === "object"
+      ? cfg.models.providers
+      : {};
+    for (const [providerId, pv] of Object.entries(providers)) {
+      if (!isSafeAgentId(providerId)) continue;
+      const list = Array.isArray(pv?.models) ? pv.models : [];
+      for (const m of list) {
+        const rawId = typeof m === "string" ? m : m?.id;
+        const fullId = formatCanonicalModel(rawId, providerId);
+        if (!fullId) continue;
+        const shortName =
+          typeof m === "object" && typeof m?.name === "string" && m.name.trim()
+            ? scrubSecrets(m.name.trim()).slice(0, 120)
+            : fullId.split("/").slice(1).join("/") || fullId;
+        const reasoning = typeof m === "object" ? m?.reasoning !== false : true;
+        let efforts;
+        if (!reasoning) {
+          efforts = ["off"];
+        } else if (Array.isArray(m?.compat?.supportedReasoningEfforts) && m.compat.supportedReasoningEfforts.length > 0) {
+          const mapped = m.compat.supportedReasoningEfforts
+            .map((lvl) => normalizeSafeThinking(lvl))
+            .filter(Boolean);
+          efforts = ["off", ...new Set(mapped)];
+        } else {
+          efforts = ["off", "low", "medium", "high"];
+        }
+        const ctxWin = typeof m === "object" ? Number(m?.contextWindow || 0) : 0;
+        addModel({
+          id: fullId,
+          label: `${shortName} (${providerId})`,
+          provider: providerId,
+          default: Boolean(defaultModel && fullId === defaultModel),
+          reasoning,
+          ...(Number.isFinite(ctxWin) && ctxWin > 0 ? { contextWindow: Math.floor(ctxWin) } : {}),
+          efforts,
+        });
+      }
+    }
+
+    // Also include primary + fallback model IDs if not already in providers
+    const fallbacks = Array.isArray(cfg?.agents?.defaults?.model?.fallbacks)
+      ? cfg.agents.defaults.model.fallbacks
+      : [];
+    for (const rawId of [defaultModel, ...fallbacks]) {
+      const fullId = normalizeSafeModelId(rawId);
+      if (!fullId) continue;
+      const provider = fullId.includes("/") ? fullId.split("/")[0] : "openclaw";
+      const shortName = fullId.includes("/") ? fullId.split("/").slice(1).join("/") : fullId;
+      addModel({
+        id: fullId,
+        label: provider !== "openclaw" ? `${shortName} (${provider})` : shortName,
+        provider,
+        default: Boolean(defaultModel && fullId === defaultModel),
+      });
+    }
+
+    if (models.length === 0) {
+      return [{ id: "default", label: "OpenClaw Default Agent", provider: "openclaw", default: true }];
+    }
+
+    if (!models.some((m) => m.default)) {
+      models[0].default = true;
+    }
+    return models;
+  };
+
+  const listAgents = async () => {
+    const cfg = await readNativeConfig();
+    const defaultModel = normalizeSafeModelId(cfg?.agents?.defaults?.model) || "default";
+    const defaultThinking = normalizeSafeThinking(cfg?.agents?.defaults?.thinkingDefault || "");
+
+    const agentDirIds = new Set();
+    const dbExistsMap = new Map();
+    try {
+      const confinedAgentsDir = assertPathUnderRoots(openclawAgentsDir, openclawAllowedRoots);
+      const ents = await fs.readdir(confinedAgentsDir, { withFileTypes: true });
+      for (const ent of ents) {
+        if (!ent.isDirectory() || !isSafeAgentId(ent.name)) continue;
+        agentDirIds.add(ent.name);
+        const dbPath = path.join(confinedAgentsDir, ent.name, "agent", "openclaw-agent.sqlite");
+        try {
+          await fs.access(dbPath);
+          dbExistsMap.set(ent.name, true);
+        } catch {
+          dbExistsMap.set(ent.name, false);
+        }
+      }
+    } catch {
+      // No native agents directory
+    }
+
+    // Optional read-only lastSeenAt metadata from state/openclaw.sqlite
+    const dbMetaMap = new Map();
+    try {
+      const confinedStateDb = assertPathUnderRoots(openclawStateDbPath, openclawAllowedRoots);
+      await fs.access(confinedStateDb);
+      const DatabaseSync = await loadDatabaseSync();
+      if (DatabaseSync) {
+        const db = new DatabaseSync(confinedStateDb, { readOnly: true });
+        try {
+          const colsRaw = db.prepare("PRAGMA table_info(agent_databases)").all();
+          if (Array.isArray(colsRaw) && colsRaw.length > 0) {
+            const rows = db.prepare("SELECT agent_id, last_seen_at, size_bytes FROM agent_databases").all();
+            for (const r of rows) {
+              const aid = String(r?.agent_id || "").trim();
+              if (isSafeAgentId(aid)) {
+                dbMetaMap.set(aid, {
+                  lastSeenAtMs: Number(r.last_seen_at || 0),
+                  dbSizeBytes: Number(r.size_bytes || 0),
+                });
+              }
+            }
+          }
+        } catch {
+          // Ignore schema differences
+        } finally {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // Optional state db absent
+    }
+
+    const entriesObj =
+      cfg?.agents?.entries && typeof cfg.agents.entries === "object" ? cfg.agents.entries : null;
+    const entriesList = Array.isArray(cfg?.agents?.list) ? cfg.agents.list : null;
+
+    const agents = [];
+    const seen = new Set();
+
+    if (entriesObj && Object.keys(entriesObj).length > 0) {
+      for (const [id, entry] of Object.entries(entriesObj)) {
+        if (!isSafeAgentId(id) || seen.has(id)) continue;
+        seen.add(id);
+        const e = entry && typeof entry === "object" ? entry : {};
+        const emoji = typeof e?.identity?.emoji === "string"
+          ? e.identity.emoji.slice(0, 8)
+          : typeof e?.emoji === "string"
+            ? e.emoji.slice(0, 8)
+            : "";
+        const rawName = String(e?.identity?.name || e?.name || id).trim();
+        const name = scrubSecrets(rawName).slice(0, 100) || id;
+        const denyList = Array.isArray(e?.tools?.deny) ? e.tools.deny : [];
+        const interactive = !denyList.includes("*");
+        const meta = dbMetaMap.get(id);
+        agents.push({
+          id,
+          name,
+          ...(emoji ? { emoji } : {}),
+          model: normalizeSafeModelId(e?.model) || defaultModel,
+          thinkingDefault: normalizeSafeThinking(e?.thinkingDefault) || defaultThinking,
+          interactive,
+          hasDatabase: Boolean(dbExistsMap.get(id) || (meta && meta.dbSizeBytes > 0)),
+          ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
+        });
+      }
+    } else if (entriesList && entriesList.length > 0) {
+      for (const e of entriesList) {
+        const id = String(e?.id || "").trim();
+        if (!isSafeAgentId(id) || seen.has(id)) continue;
+        seen.add(id);
+        const rawName = String(e?.identity?.name || e?.name || id).trim();
+        const name = scrubSecrets(rawName).slice(0, 100) || id;
+        const denyList = Array.isArray(e?.tools?.deny) ? e.tools.deny : [];
+        const meta = dbMetaMap.get(id);
+        agents.push({
+          id,
+          name,
+          model: normalizeSafeModelId(e?.model) || defaultModel,
+          thinkingDefault: normalizeSafeThinking(e?.thinkingDefault) || defaultThinking,
+          interactive: !denyList.includes("*"),
+          hasDatabase: Boolean(dbExistsMap.get(id) || (meta && meta.dbSizeBytes > 0)),
+          ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
+        });
+      }
+    } else if (agentDirIds.size > 0) {
+      for (const id of agentDirIds) {
+        seen.add(id);
+        const meta = dbMetaMap.get(id);
+        agents.push({
+          id,
+          name: id,
+          model: defaultModel,
+          thinkingDefault: defaultThinking,
+          interactive: true,
+          hasDatabase: Boolean(dbExistsMap.get(id)),
+          ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
+        });
+      }
+    }
+
+    if (agents.length === 0) {
+      return [
+        {
+          id: "main",
+          name: "main",
+          model: defaultModel,
+          thinkingDefault: defaultThinking,
+          interactive: true,
+          hasDatabase: false,
+        },
+      ];
+    }
+
+    agents.sort((a, b) => {
+      if (a.id === "main") return -1;
+      if (b.id === "main") return 1;
+      if (a.interactive !== b.interactive) return a.interactive ? -1 : 1;
+      return (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0);
+    });
+    return agents;
+  };
+
+  const getAgentDbPath = (agentId) => {
+    if (!isSafeAgentId(agentId)) return null;
+    const candidate = path.join(openclawAgentsDir, agentId, "agent", "openclaw-agent.sqlite");
+    try {
+      return assertPathUnderRoots(candidate, openclawAllowedRoots);
+    } catch {
+      return null;
+    }
+  };
 
   const loadSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
@@ -61,8 +587,375 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     await fs.rename(tmp, filePath);
   };
 
-  const listSessions = async ({ search = "", limit = 80 } = {}) => {
-    const list = [];
+  const scanNativeSqliteSessions = async ({ limit = 80, agentId = "", includeAutomated = false } = {}) => {
+    const DatabaseSync = await loadDatabaseSync();
+    if (!DatabaseSync) return [];
+
+    const agents = await listAgents();
+    const agentMeta = new Map(agents.map((a) => [a.id, a]));
+    const targetAgentIds = agentId && isSafeAgentId(agentId)
+      ? [agentId]
+      : agents
+          .filter((a) => a.hasDatabase && (includeAutomated || a.interactive !== false))
+          .map((a) => a.id);
+
+    const collected = [];
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 80));
+
+    for (const aid of targetAgentIds) {
+      const dbPath = getAgentDbPath(aid);
+      if (!dbPath) continue;
+      try {
+        await fs.access(dbPath);
+      } catch {
+        continue;
+      }
+
+      const meta = agentMeta.get(aid) || { id: aid, name: aid, model: "default" };
+      let db = null;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
+        if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
+        const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
+        if (!nodeCols.has("session_key") || !nodeCols.has("current_session_id")) continue;
+
+        const winColsRaw = db.prepare("PRAGMA table_info(session_windows)").all();
+        const winCols = new Set(
+          Array.isArray(winColsRaw)
+            ? winColsRaw.map((c) => String(c?.name || "").toLowerCase())
+            : []
+        );
+        const hasWinJoin = winCols.has("session_id");
+
+        const selectCols = ["n.session_key", "n.current_session_id"];
+        for (const col of [
+          "display_name",
+          "label",
+          "created_via",
+          "status",
+          "updated_at",
+          "created_at",
+          "last_activity_at",
+          "pinned_at",
+          "archived_at",
+          "entry_json",
+        ]) {
+          if (nodeCols.has(col)) selectCols.push(`n.${col}`);
+        }
+        if (hasWinJoin) {
+          for (const col of ["model", "model_provider", "row_transcript_json"]) {
+            if (winCols.has(col)) selectCols.push(`w.${col}`);
+          }
+        }
+
+        const joinClause = hasWinJoin
+          ? " LEFT JOIN session_windows w ON w.session_id = n.current_session_id"
+          : "";
+        const orderExpr = nodeCols.has("last_activity_at") && nodeCols.has("updated_at")
+          ? "COALESCE(n.last_activity_at, n.updated_at, 0) DESC"
+          : nodeCols.has("updated_at")
+            ? "COALESCE(n.updated_at, 0) DESC"
+            : "n.rowid DESC";
+
+        const perAgentCap = agentId ? safeLimit : Math.min(25, safeLimit);
+        const nodes = db
+          .prepare(`SELECT ${selectCols.join(", ")} FROM session_nodes n${joinClause} ORDER BY ${orderExpr} LIMIT ?`)
+          .all(perAgentCap * 2);
+
+        const hasTranscript = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='transcript_events'")
+          .get();
+        let previewStmt = null;
+        if (hasTranscript) {
+          const evColsRaw = db.prepare("PRAGMA table_info(transcript_events)").all();
+          const evCols = new Set(evColsRaw.map((c) => String(c?.name || "").toLowerCase()));
+          if (evCols.has("session_id") && evCols.has("seq") && evCols.has("event_json")) {
+            const extra = evCols.has("event_zstd") ? ", event_zstd" : "";
+            const roleWhere = evCols.has("message_role")
+              ? " AND message_role IN ('user', 'assistant')"
+              : "";
+            previewStmt = db.prepare(
+              `SELECT event_json${extra} FROM transcript_events WHERE session_id = ?${roleWhere} ORDER BY seq DESC LIMIT 2`
+            );
+          }
+        }
+
+        let agentCount = 0;
+        let fallbackQueries = 0;
+        for (const n of nodes) {
+          if (!includeAutomated && isAutomatedSessionKey(n.session_key, n.created_via)) continue;
+          const compositeId = buildCompositeSafeId(aid, n.current_session_id);
+          if (!compositeId) continue;
+
+          let preview = "";
+          if (typeof n.row_transcript_json === "string" && n.row_transcript_json) {
+            try {
+              const rt = JSON.parse(n.row_transcript_json);
+              const candidate =
+                rt?.lastAssistantMessage?.text ||
+                rt?.lastMessagePreview ||
+                rt?.lastUserMessage?.text ||
+                "";
+              if (candidate) preview = toPlainPreview(scrubSecrets(String(candidate)), 140);
+            } catch {
+              // ignore
+            }
+          }
+          if (!preview && previewStmt && fallbackQueries < 6) {
+            fallbackQueries += 1;
+            try {
+              const evRows = previewStmt.all(n.current_session_id);
+              for (const er of evRows) {
+                const parsed = decodeEventRow(er);
+                const txt = extractTextFromOpenClawContent(parsed?.message?.content);
+                if (txt) {
+                  preview = toPlainPreview(scrubSecrets(txt), 140);
+                  if (preview) break;
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          if (!preview && !n.display_name && !n.label && !includeAutomated) continue;
+
+          const entryMeta = parseEntryMeta(n.entry_json);
+          const title =
+            toPlainPreview(scrubSecrets(String(n.display_name || n.label || "")), 80) ||
+            toPlainPreview(preview, 80) ||
+            `${meta.name} · ${String(n.current_session_id).slice(0, 8)}`;
+
+          const canonicalModel =
+            formatCanonicalModel(n.model || entryMeta.model || meta.model, n.model_provider || entryMeta.modelProvider) ||
+            "default";
+
+          const updatedAtMs = normalizeTimestampMs(n.last_activity_at ?? n.updated_at);
+          const createdAtMs = normalizeTimestampMs(n.created_at ?? n.updated_at, updatedAtMs);
+
+          collected.push({
+            id: compositeId,
+            rawSessionId: String(n.current_session_id),
+            sessionKey: String(n.session_key),
+            agentId: aid,
+            agentName: meta.name,
+            harness: "openclaw",
+            source: "native",
+            title,
+            preview,
+            cwd: openclawHome,
+            model: canonicalModel,
+            ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
+            status: n.status === "running" ? "running" : n.archived_at ? "archived" : n.status === "failed" ? "error" : "idle",
+            updatedAtMs,
+            createdAtMs,
+            ...(n.pinned_at ? { pinned: true } : {}),
+            ...(n.archived_at ? { archived: true } : {}),
+          });
+
+          agentCount += 1;
+          if (agentCount >= perAgentCap) break;
+        }
+      } catch {
+        // Gracefully skip unreadable SQLite DB
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    return collected;
+  };
+
+  const readNativeSqliteSessionDetail = async (cleanId, { limit = 200 } = {}) => {
+    const DatabaseSync = await loadDatabaseSync();
+    if (!DatabaseSync) return null;
+
+    const parsedId = parseCompositeSessionId(cleanId);
+    const agents = await listAgents();
+    const agentMeta = new Map(agents.map((a) => [a.id, a]));
+    const candidateAgents = parsedId.isComposite
+      ? [parsedId.agentId]
+      : agents.filter((a) => a.hasDatabase).map((a) => a.id);
+
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
+
+    for (const aid of candidateAgents) {
+      const dbPath = getAgentDbPath(aid);
+      if (!dbPath) continue;
+      try {
+        await fs.access(dbPath);
+      } catch {
+        continue;
+      }
+
+      let db = null;
+      try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
+        if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
+        const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
+        if (!nodeCols.has("session_key") || !nodeCols.has("current_session_id")) continue;
+
+        const winColsRaw = db.prepare("PRAGMA table_info(session_windows)").all();
+        const winCols = new Set(
+          Array.isArray(winColsRaw)
+            ? winColsRaw.map((c) => String(c?.name || "").toLowerCase())
+            : []
+        );
+        const hasWinJoin = winCols.has("session_id");
+
+        const selectCols = ["n.session_key", "n.current_session_id"];
+        for (const col of [
+          "display_name",
+          "label",
+          "status",
+          "updated_at",
+          "created_at",
+          "last_activity_at",
+          "pinned_at",
+          "archived_at",
+          "entry_json",
+        ]) {
+          if (nodeCols.has(col)) selectCols.push(`n.${col}`);
+        }
+        if (hasWinJoin) {
+          for (const col of ["model", "model_provider"]) {
+            if (winCols.has(col)) selectCols.push(`w.${col}`);
+          }
+        }
+
+        const joinClause = hasWinJoin
+          ? " LEFT JOIN session_windows w ON w.session_id = n.current_session_id"
+          : "";
+        const dashboardKey = `agent:${aid}:dashboard:${parsedId.targetId}`;
+        const node = db
+          .prepare(
+            `SELECT ${selectCols.join(", ")} FROM session_nodes n${joinClause}
+             WHERE n.current_session_id = ? OR n.session_key = ? OR n.session_key = ?
+             LIMIT 1`
+          )
+          .get(parsedId.targetId, parsedId.targetId, dashboardKey);
+
+        if (!node) continue;
+
+        const messages = [];
+        const hasTranscript = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='transcript_events'")
+          .get();
+        if (hasTranscript) {
+          const evColsRaw = db.prepare("PRAGMA table_info(transcript_events)").all();
+          const evCols = new Set(evColsRaw.map((c) => String(c?.name || "").toLowerCase()));
+          if (evCols.has("session_id") && evCols.has("seq") && evCols.has("event_json")) {
+            const sel = ["seq", "event_json"];
+            if (evCols.has("event_zstd")) sel.push("event_zstd");
+            if (evCols.has("created_at")) sel.push("created_at");
+            const rows = db
+              .prepare(
+                `SELECT ${sel.join(", ")} FROM transcript_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?`
+              )
+              .all(node.current_session_id, safeLimit * 2);
+
+            for (const row of rows.reverse()) {
+              const parsed = decodeEventRow(row);
+              const msg = parsed?.message;
+              if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
+              const tsMs = normalizeTimestampMs(parsed?.timestamp ?? row.created_at);
+              if (msg.role === "assistant" && Array.isArray(msg.content)) {
+                for (let idx = 0; idx < msg.content.length; idx++) {
+                  const block = msg.content[idx];
+                  if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.trim()) {
+                    const cleanThink = sanitizeMessageText(scrubSecrets(block.thinking), { role: "reasoning" });
+                    if (cleanThink) {
+                      messages.push({
+                        id: `${parsed.id || row.seq}-think-${idx}`,
+                        role: "reasoning",
+                        text: cleanThink,
+                        status: "completed",
+                        createdAtMs: tsMs,
+                      });
+                    }
+                  }
+                }
+              }
+              const rawText = extractTextFromOpenClawContent(msg.content);
+              const cleanText = sanitizeMessageText(scrubSecrets(rawText), { role: msg.role });
+              if (!cleanText) continue;
+              messages.push({
+                id: String(parsed?.id || `oc-${msg.role[0]}-${row.seq}`),
+                role: msg.role,
+                text: cleanText,
+                status: "completed",
+                createdAtMs: tsMs,
+              });
+            }
+          }
+        }
+
+        const meta = agentMeta.get(aid) || { id: aid, name: aid, model: "default" };
+        const entryMeta = parseEntryMeta(node.entry_json);
+        const lastVisible = [...messages].reverse().find((m) => m.role === "assistant" || m.role === "user");
+        const preview = lastVisible ? toPlainPreview(lastVisible.text, 140) : "";
+        const title =
+          toPlainPreview(scrubSecrets(String(node.display_name || node.label || "")), 80) ||
+          toPlainPreview(preview, 80) ||
+          `${meta.name} · ${String(node.current_session_id).slice(0, 8)}`;
+        const canonicalModel =
+          formatCanonicalModel(node.model || entryMeta.model || meta.model, node.model_provider || entryMeta.modelProvider) ||
+          "default";
+        const updatedAtMs = normalizeTimestampMs(node.last_activity_at ?? node.updated_at);
+        const createdAtMs = normalizeTimestampMs(node.created_at ?? node.updated_at, updatedAtMs);
+        const returnedId = buildCompositeSafeId(aid, node.current_session_id) || cleanId;
+
+        return {
+          session: {
+            id: returnedId,
+            rawSessionId: String(node.current_session_id),
+            sessionKey: String(node.session_key),
+            agentId: aid,
+            agentName: meta.name,
+            harness: "openclaw",
+            source: "native",
+            title,
+            preview,
+            cwd: openclawHome,
+            model: canonicalModel,
+            ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
+            status: node.status === "running" ? "running" : node.archived_at ? "archived" : node.status === "failed" ? "error" : "idle",
+            updatedAtMs,
+            createdAtMs,
+            ...(node.pinned_at ? { pinned: true } : {}),
+            ...(node.archived_at ? { archived: true } : {}),
+          },
+          messages: messages.slice(-safeLimit),
+          artifacts: [],
+          canReply: true,
+          activeTurnId: null,
+        };
+      } catch {
+        // Ignore unreadable DB
+      } finally {
+        if (db) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const listSessions = async ({ search = "", limit = 80, agentId = "", includeAutomated = false } = {}) => {
+    const byId = new Map();
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
@@ -70,46 +963,84 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
-          if (parsed?.session?.id) list.push(parsed.session);
+          if (parsed?.session?.id) {
+            const clean = sanitizeSessionSummary(parsed.session);
+            if (!agentId || clean.agentId === agentId) {
+              byId.set(clean.id, clean);
+            }
+          }
         } catch {
           // skip
         }
       }
     } catch {
-      // empty store
+      // empty hub store
     }
+
+    const nativeSessions = await scanNativeSqliteSessions({ limit, agentId, includeAutomated }).catch(() => []);
+    for (const s of nativeSessions) {
+      const existing = byId.get(s.id);
+      if (!existing || (s.updatedAtMs || 0) > (existing.updatedAtMs || 0)) {
+        byId.set(s.id, s);
+      }
+    }
+
+    const list = Array.from(byId.values());
     const q = String(search || "").trim().toLowerCase();
     const filtered = q
       ? list.filter(
           (s) =>
-            s.title.toLowerCase().includes(q) ||
-            s.preview.toLowerCase().includes(q) ||
-            s.cwd.toLowerCase().includes(q)
+            String(s.title || "").toLowerCase().includes(q) ||
+            String(s.preview || "").toLowerCase().includes(q) ||
+            String(s.cwd || "").toLowerCase().includes(q) ||
+            String(s.agentId || "").toLowerCase().includes(q) ||
+            String(s.sessionKey || "").toLowerCase().includes(q)
         )
       : list;
-    filtered.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    filtered.sort(
+      (a, b) => (Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))) || ((b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+    );
     return filtered.slice(0, Math.max(1, Number(limit) || 80));
   };
 
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
+    const safeLimit = Math.max(1, Number(limit) || 200);
     try {
       const rec = await loadSession(cleanId);
       return {
-        session: rec.session,
-        messages: (rec.messages || []).slice(-Math.max(1, Number(limit) || 200)),
+        session: sanitizeSessionSummary(rec.session),
+        messages: sanitizeStoredMessages((rec.messages || []).slice(-safeLimit)),
         artifacts: [],
         canReply: true,
         activeTurnId: null
       };
     } catch {
-      const err = new Error(`OpenClaw session not found: ${cleanId}`);
-      err.statusCode = 404;
-      throw err;
+      // Fall back to strictly read-only native OpenClaw SQLite lookup
     }
+
+    const nativeDetail = await readNativeSqliteSessionDetail(cleanId, { limit: safeLimit });
+    if (nativeDetail) {
+      return nativeDetail;
+    }
+
+    const err = new Error(`OpenClaw session not found: ${cleanId}`);
+    err.statusCode = 404;
+    throw err;
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({
+    runId,
+    sessionId,
+    cwd,
+    prompt,
+    model,
+    mode,
+    thinking,
+    reasoningEffort,
+    agentId,
+    onEvent
+  } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {
@@ -129,9 +1060,17 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeMode = resolveSafeMode(mode);
-    const resolvedModel = model ? String(model).trim() : "default";
+    const safeModel = model && String(model).trim() !== "default" ? normalizeSafeModelId(model) : "";
+    const resolvedModel = safeModel || "default";
+    const safeThinking = normalizeSafeThinking(thinking ?? reasoningEffort ?? "");
     const resolvedCwd = cwd ? String(cwd) : process.cwd();
     const sid = sessionId ? safeSessionId(sessionId) : `openclaw_${crypto.randomBytes(6).toString("hex")}`;
+    const parsedComposite = parseCompositeSessionId(sid);
+    const resolvedAgentId =
+      (agentId && isSafeAgentId(agentId) ? String(agentId).trim() : "") ||
+      (parsedComposite.isComposite ? parsedComposite.agentId : "");
+    const cliSessionId = parsedComposite.isComposite ? parsedComposite.targetId : sid;
+
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();
@@ -144,10 +1083,12 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         session: {
           id: sid,
           harness: "openclaw",
-          title: cleanPrompt.slice(0, 64),
-          preview: cleanPrompt.slice(0, 120),
+          ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+          title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
+          preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
           model: resolvedModel,
+          ...(safeThinking ? { thinking: safeThinking, reasoningEffort: safeThinking } : {}),
           status: "running",
           createdAtMs: now,
           updatedAtMs: now
@@ -172,13 +1113,34 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     };
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
+    record.session.model = resolvedModel;
+    if (safeThinking) {
+      record.session.thinking = safeThinking;
+      record.session.reasoningEffort = safeThinking;
+    }
     record.session.updatedAtMs = now;
 
-    emit({ type: "turn.started", runId: activeKey, harness: "openclaw", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
+    emit({
+      type: "turn.started",
+      runId: activeKey,
+      harness: "openclaw",
+      sessionId: sid,
+      turnId,
+      model: resolvedModel,
+      ...(safeThinking ? { thinking: safeThinking } : {}),
+      ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+      mode: safeMode,
+      timestampMs: now
+    });
     emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...userMsg } });
     emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...assistantMsg } });
 
-    const args = ["agent", "--session-id", sid, "--message", cleanPrompt, "--json"];
+    const args = ["agent"];
+    if (resolvedAgentId) args.push("--agent", resolvedAgentId);
+    args.push("--session-id", cliSessionId);
+    if (safeModel) args.push("--model", safeModel);
+    if (safeThinking) args.push("--thinking", safeThinking);
+    args.push("--message", cleanPrompt, "--json");
 
     return new Promise((resolve, reject) => {
       const child = spawn(binPath, args, {
@@ -224,21 +1186,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
-        let replyText = rawStdout.trim();
-        try {
-          const parsed = JSON.parse(replyText);
-          replyText =
-            parsed?.reply ||
-            parsed?.message ||
-            parsed?.result?.text ||
-            parsed?.output ||
-            replyText;
-        } catch {
-          // treat stdout as plain text
-        }
+        const parsedOut = parseOpenClawAgentJsonOutput(rawStdout);
+        const replyText = parsedOut.replyText;
 
-        if (code !== 0 && !replyText) {
-          const safeErr = scrubSecrets(stderrBuf.trim() || `openclaw exited with code ${code}`);
+        if ((code !== 0 || parsedOut.failed) && !replyText) {
+          const safeErr = scrubSecrets(parsedOut.errorText || stderrBuf.trim() || `openclaw exited with code ${code}`);
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
           record.session.status = "error";
@@ -248,11 +1200,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
-        assistantMsg.text = scrubSecrets(String(replyText || ""));
+        assistantMsg.text = sanitizeMessageText(scrubSecrets(String(replyText || "")), { role: "assistant" });
         assistantMsg.status = "completed";
         record.session.status = "idle";
         record.session.updatedAtMs = Date.now();
-        record.session.preview = assistantMsg.text.replace(/\s+/g, " ").slice(0, 140);
+        record.session.preview = toPlainPreview(assistantMsg.text, 140);
         await saveSession(record).catch(() => {});
 
         emit({ type: "message.delta", runId: activeKey, harness: "openclaw", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: assistantMsg.text, text: assistantMsg.text });
@@ -294,6 +1246,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     id: "openclaw",
     getDescriptor,
     listModels,
+    listAgents,
     listSessions,
     getSessionDetail,
     startTurn,

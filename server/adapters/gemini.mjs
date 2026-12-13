@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -19,6 +20,25 @@ const OFFICIAL_GEMINI_MODELS = Object.freeze([
   { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "google" },
   { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash", provider: "google" }
 ]);
+
+function sanitizeSessionSummary(session) {
+  if (!session || typeof session !== "object") return session;
+  const cleanTitle = toPlainPreview(scrubSecrets(String(session.title || "")), 80) || String(session.id || "Gemini");
+  const cleanPreview = toPlainPreview(scrubSecrets(String(session.preview || "")), 140);
+  return { ...session, title: cleanTitle, preview: cleanPreview };
+}
+
+function sanitizeStoredMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((m) => {
+    const role = m?.role || "assistant";
+    const rawText = scrubSecrets(String(m?.text || ""));
+    return {
+      ...m,
+      text: m?.status === "error" ? rawText : sanitizeMessageText(rawText, { role })
+    };
+  });
+}
 
 export function createGeminiAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
@@ -77,7 +97,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
-          if (parsed?.session?.id) list.push(parsed.session);
+          if (parsed?.session?.id) list.push(sanitizeSessionSummary(parsed.session));
         } catch {
           // skip
         }
@@ -103,8 +123,8 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     try {
       const rec = await loadSession(cleanId);
       return {
-        session: rec.session,
-        messages: (rec.messages || []).slice(-Math.max(1, Number(limit) || 200)),
+        session: sanitizeSessionSummary(rec.session),
+        messages: sanitizeStoredMessages((rec.messages || []).slice(-Math.max(1, Number(limit) || 200))),
         artifacts: [],
         canReply: true,
         activeTurnId: null
@@ -186,10 +206,11 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         }
       }
 
+      assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
       assistantMsg.status = "completed";
       record.session.status = "idle";
       record.session.updatedAtMs = Date.now();
-      record.session.preview = assistantMsg.text.replace(/\s+/g, " ").slice(0, 140);
+      record.session.preview = toPlainPreview(assistantMsg.text, 140);
       await saveSession(record).catch(() => {});
       emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", harness: "gemini", sessionId: sid, session: record.session });
@@ -197,9 +218,11 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
       return { sessionId: sid, turnId, reply: assistantMsg.text };
     } catch (err) {
       if (controller.signal.aborted) {
+        assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
         assistantMsg.status = "completed";
         record.session.status = "idle";
         record.session.updatedAtMs = Date.now();
+        if (assistantMsg.text) record.session.preview = toPlainPreview(assistantMsg.text, 140);
         await saveSession(record).catch(() => {});
         emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
         emit({ type: "turn.interrupted", runId: activeKey, harness: "gemini", sessionId: sid, turnId, timestampMs: Date.now() });
@@ -266,9 +289,11 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         activeRuns.delete(activeKey);
 
         if (entry?.interrupted) {
+          assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
           assistantMsg.status = "completed";
           record.session.status = "idle";
           record.session.updatedAtMs = Date.now();
+          if (assistantMsg.text) record.session.preview = toPlainPreview(assistantMsg.text, 140);
           await saveSession(record).catch(() => {});
           emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
           emit({ type: "turn.interrupted", runId: activeKey, harness: "gemini", sessionId: sid, turnId, timestampMs: Date.now() });
@@ -287,10 +312,11 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
+        assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
         assistantMsg.status = "completed";
         record.session.status = "idle";
         record.session.updatedAtMs = Date.now();
-        record.session.preview = assistantMsg.text.replace(/\s+/g, " ").slice(0, 140);
+        record.session.preview = toPlainPreview(assistantMsg.text, 140);
         await saveSession(record).catch(() => {});
         emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
         emit({ type: "session.updated", harness: "gemini", sessionId: sid, session: record.session });
@@ -336,8 +362,8 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         session: {
           id: sid,
           harness: "gemini",
-          title: cleanPrompt.slice(0, 64),
-          preview: cleanPrompt.slice(0, 120),
+          title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
+          preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
           model: resolvedModel,
           status: "running",

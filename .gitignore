@@ -15,6 +15,10 @@ auth.json
 lan-nodes.json
 relay-token
 node-identity.json
+session-meta.json
+quick-commands.json
+cross-harness-links.json
+custom-apps.json
 
 # Runtime state & locks
 .harness-hub/
@@ -28,6 +32,7 @@ npm-debug.log*
 Thumbs.db
 Desktop.ini
 *.tmp
+*.tmp.*
 *.bak
 *.swp
 *~

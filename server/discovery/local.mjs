@@ -85,16 +85,20 @@ async function readBinaryVersion(binPath, args = ["--version"]) {
   }
 }
 
-export function probeTcpPort(host = "127.0.0.1", port = 0, timeoutMs = 250) {
-  if (!port || port < 1 || port > 65535) return Promise.resolve(false);
+export function probeTcpPortDetailed(host = "127.0.0.1", port = 0, timeoutMs = 250) {
+  if (!port || port < 1 || port > 65535) {
+    return Promise.resolve({ online: false, latencyMs: null });
+  }
   return new Promise((resolve) => {
+    const startedAt = performance.now();
     const socket = net.createConnection({ host, port });
     let done = false;
     const finish = (ok) => {
       if (done) return;
       done = true;
       socket.destroy();
-      resolve(ok);
+      const latencyMs = ok ? Math.max(0, Math.round(performance.now() - startedAt)) : null;
+      resolve({ online: ok, latencyMs });
     };
     socket.setTimeout(timeoutMs, () => finish(false));
     socket.once("connect", () => finish(true));
@@ -102,19 +106,26 @@ export function probeTcpPort(host = "127.0.0.1", port = 0, timeoutMs = 250) {
   });
 }
 
+export function probeTcpPort(host = "127.0.0.1", port = 0, timeoutMs = 250) {
+  return probeTcpPortDetailed(host, port, timeoutMs).then((res) => res.online);
+}
+
 async function fetchJsonSafe(urlStr, { timeoutMs = 700, requireLoopback = true, headers = {} } = {}) {
   try {
     const parsed = requireLoopback ? assertLoopbackUrl(urlStr) : new URL(urlStr);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { data: null, latencyMs: null };
+    const startedAt = performance.now();
     const res = await fetch(parsed.toString(), {
       method: "GET",
       headers,
       signal: AbortSignal.timeout(timeoutMs)
     });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) return { data: null, latencyMs: null };
+    const data = await res.json();
+    const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+    return { data, latencyMs };
   } catch {
-    return null;
+    return { data: null, latencyMs: null };
   }
 }
 
@@ -151,11 +162,13 @@ async function probeCodex(config = {}) {
     endpoint = undefined;
   }
 
-  const [running, version, configuredModel] = await Promise.all([
-    probeTcpPort(wsHost, wsPort, 250),
+  const [tcpProbe, version, configuredModel] = await Promise.all([
+    probeTcpPortDetailed(wsHost, wsPort, 250),
     binPath ? readBinaryVersion(binPath) : Promise.resolve(undefined),
     hasHome ? readCodexConfigModel(codexHome) : Promise.resolve(null)
   ]);
+  const running = tcpProbe.online;
+  const latencyMs = running ? tcpProbe.latencyMs : undefined;
 
   const models = [];
   if (configuredModel) models.push(configuredModel);
@@ -185,6 +198,7 @@ async function probeCodex(config = {}) {
     available: Boolean(binPath || running),
     running,
     version,
+    ...(running && Number.isInteger(latencyMs) ? { latencyMs } : {}),
     command: binPath ? path.basename(binPath) : undefined,
     endpoint: running ? endpoint : undefined,
     source: "local",
@@ -326,11 +340,13 @@ async function probeOpenClaw(config = {}) {
   ) || 18789;
   const extraDirs = [path.join(home, ".local", "bin")];
 
-  const [binPath, hasHome, running] = await Promise.all([
+  const [binPath, hasHome, tcpProbe] = await Promise.all([
     findBinaryOnPath(config.openclawBin || process.env.HARNESS_HUB_OPENCLAW_BIN || "openclaw", extraDirs),
     pathExists(openclawHome),
-    probeTcpPort("127.0.0.1", gatewayPort, 250)
+    probeTcpPortDetailed("127.0.0.1", gatewayPort, 250)
   ]);
+  const running = tcpProbe.online;
+  const latencyMs = running ? tcpProbe.latencyMs : undefined;
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
   const noteI18n = running
@@ -355,6 +371,7 @@ async function probeOpenClaw(config = {}) {
     available: Boolean(binPath || running),
     running,
     version,
+    ...(running && Number.isInteger(latencyMs) ? { latencyMs } : {}),
     command: binPath ? path.basename(binPath) : undefined,
     endpoint: running ? `http://127.0.0.1:${gatewayPort}` : undefined,
     source: "local",
@@ -373,7 +390,7 @@ async function probeOllama(config = {}) {
     : "http://127.0.0.1:11434";
   const openaiBaseUrl = (config.openaiBaseUrl || process.env.OPENAI_BASE_URL || "").replace(/\/+$/, "");
 
-  const [binPath, tagsPayload] = await Promise.all([
+  const [binPath, tagsRes] = await Promise.all([
     findBinaryOnPath(config.ollamaBin || "ollama", [path.join(home, ".local", "bin")]),
     fetchJsonSafe(`${ollamaUrl}/api/tags`, {
       timeoutMs: 650,
@@ -381,10 +398,12 @@ async function probeOllama(config = {}) {
     })
   ]);
 
+  const tagsPayload = tagsRes.data;
   let models = Array.isArray(tagsPayload?.models)
     ? tagsPayload.models.map((m) => String(m?.name || m?.model || "")).filter(Boolean)
     : [];
   let running = Boolean(tagsPayload && Array.isArray(tagsPayload.models));
+  let latencyMs = running ? tagsRes.latencyMs : undefined;
   let endpoint = running ? ollamaUrl : undefined;
 
   // Optional user-configured OpenAI-compatible local/LAN endpoint
@@ -392,14 +411,16 @@ async function probeOllama(config = {}) {
     const headers = {};
     const apiKey = config.openaiApiKey || process.env.OPENAI_API_KEY;
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    const list = await fetchJsonSafe(`${openaiBaseUrl}/models`, {
+    const listRes = await fetchJsonSafe(`${openaiBaseUrl}/models`, {
       timeoutMs: 650,
       requireLoopback: false,
       headers
     });
+    const list = listRes.data;
     if (Array.isArray(list?.data)) {
       models = list.data.map((m) => String(m?.id || "")).filter(Boolean).slice(0, 40);
       running = true;
+      latencyMs = listRes.latencyMs;
       endpoint = openaiBaseUrl;
     }
   }
@@ -428,6 +449,7 @@ async function probeOllama(config = {}) {
     available: Boolean(running || binPath),
     running,
     version,
+    ...(running && Number.isInteger(latencyMs) ? { latencyMs } : {}),
     command: binPath ? path.basename(binPath) : undefined,
     endpoint,
     source: "local",
@@ -461,8 +483,8 @@ async function probeOptionalAntigravityDaemon() {
       const pid = Number.parseInt(String(parsed?.pid || 0), 10);
       const port = Number.parseInt(String(parsed?.httpPort || parsed?.port || 0), 10);
       if (isPidAlive(pid) && port > 0 && port <= 65535) {
-        const reachable = await probeTcpPort("127.0.0.1", port, 250);
-        if (reachable) {
+        const tcpProbe = await probeTcpPortDetailed("127.0.0.1", port, 250);
+        if (tcpProbe.online) {
           const noteI18n = {
             en: "Local daemon detected (read-only status)",
             zh: "已检测到本地守护进程（只读状态）"
@@ -473,6 +495,7 @@ async function probeOptionalAntigravityDaemon() {
             category: "daemon",
             available: true,
             running: true,
+            ...(Number.isInteger(tcpProbe.latencyMs) ? { latencyMs: tcpProbe.latencyMs } : {}),
             endpoint: `http://127.0.0.1:${port}`,
             source: "local",
             safeDefaultMode: "review",

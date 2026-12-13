@@ -222,6 +222,10 @@ export function loadConfig(overrides = {}) {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  const hasExplicitWorkspaces =
+    (Array.isArray(overrides.workspaces) && overrides.workspaces.length > 0) ||
+    envWorkspaces.length > 0 ||
+    (Array.isArray(fileCfg.workspaces) && fileCfg.workspaces.length > 0);
   const rawWorkspaces = Array.isArray(overrides.workspaces)
     ? overrides.workspaces
     : envWorkspaces.length > 0
@@ -230,13 +234,9 @@ export function loadConfig(overrides = {}) {
     ? fileCfg.workspaces
     : [process.cwd()];
   const workspaces = uniqueResolvedPaths(rawWorkspaces);
-  const allowedRoots = uniqueResolvedPaths([
-    ...workspaces,
-    os.homedir(),
-    os.tmpdir(),
-    dataDir,
-    memoryDir,
-  ]);
+  const allowedRoots = hasExplicitWorkspaces
+    ? uniqueResolvedPaths([...workspaces])
+    : uniqueResolvedPaths([...workspaces, os.homedir(), os.tmpdir(), dataDir, memoryDir]);
 
   const webDir = path.resolve(overrides.webDir || path.join(REPO_ROOT, "web"));
 

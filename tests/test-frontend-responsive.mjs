@@ -53,6 +53,65 @@ await test("index.html, manifest.json, and favicon.svg meet PWA, asset-link, and
 
   const favicon = fs.readFileSync(path.join(WEB_DIR, "favicon.svg"), "utf8");
   assert.match(favicon, /<svg\b/i);
+
+  // Verify 4 top-level primary navigation tabs and dedicated Skills & Models view pane
+  const viewTabs = [...html.matchAll(/data-view-tab=["']([^"']+)["']/g)].map((m) => m[1]);
+  assert.deepEqual(
+    viewTabs,
+    ["workspace", "discovery", "skills", "memory"],
+    `Expected 4 top-level data-view-tab entries in order, got: ${viewTabs.join(", ")}`
+  );
+  assert.match(html, /id=["']viewSkills["']/, "index.html must include #viewSkills view pane");
+  const discIdx = html.indexOf('id="viewDiscovery"');
+  const skillsIdx = html.indexOf('id="viewSkills"');
+  const memIdx = html.indexOf('id="viewMemory"');
+  assert.ok(discIdx > 0 && skillsIdx > discIdx && memIdx > skillsIdx, "#viewSkills must sit between #viewDiscovery and #viewMemory");
+
+  // Verify local KaTeX stylesheet, Media Lightbox, Activity Bell, and Orca UX hooks
+  assert.match(html, /href=["']\/vendor\/katex\/katex\.min\.css["']/, "index.html must load local KaTeX CSS");
+  assert.match(html, /id=["']mediaLightbox["']/, "index.html must include #mediaLightbox");
+  assert.match(html, /id=["']btnActivityPopover["']/, "index.html must include #btnActivityPopover");
+  assert.match(html, /id=["']followupQueueBar["']/, "index.html must include #followupQueueBar");
+  assert.match(html, /id=["']promptJumpRail["']/, "index.html must include #promptJumpRail");
+  assert.match(html, /id=["']navHealthBadge["']/, "index.html must include #navHealthBadge");
+});
+
+await test("skills-view.js exports createSkillsViewController and wires cleanly with app.js and memory-view.js", async () => {
+  const skillsPath = path.join(WEB_DIR, "skills-view.js");
+  assert.ok(fs.existsSync(skillsPath), "web/skills-view.js must exist");
+  const syntaxRes = spawnSync(process.execPath, ["--check", skillsPath], { encoding: "utf8" });
+  assert.equal(syntaxRes.status, 0, `Syntax error in web/skills-view.js: ${syntaxRes.stderr}`);
+
+  const skillsMod = await import("../web/skills-view.js");
+  assert.equal(typeof skillsMod.createSkillsViewController, "function", "skills-view.js must export createSkillsViewController");
+
+  const skillsSrc = fs.readFileSync(skillsPath, "utf8");
+  assert.ok(!skillsSrc.includes(":4141"), "skills-view.js must never reference any :4141 reverse proxy");
+  assert.ok(skillsSrc.includes("skills-card-grid"), "skills-view.js must render skills-card-grid");
+  assert.ok(skillsSrc.includes("models-card-grid"), "skills-view.js must render models-card-grid");
+
+  const appJs = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  assert.ok(appJs.includes("createSkillsViewController"), "app.js must wire createSkillsViewController");
+  assert.ok(appJs.includes('viewName === "skills"'), "app.js switchView must handle skills view");
+  assert.ok(appJs.includes("palette.action.skills"), "app.js command palette must include skills view action");
+
+  const memJs = fs.readFileSync(path.join(WEB_DIR, "memory-view.js"), "utf8");
+  assert.ok(memJs.includes("data-open-skills-view"), "memory-view.js must provide clickable skills KPI shortcuts");
+  assert.ok(!memJs.includes('{ id: "skills"'), "memory-view.js must not duplicate the embedded skills sub-tab");
+
+  // Verify Orca UX, Cross-Harness Sheet, Discovery runtime telemetry & Lightbox wiring
+  for (const modName of ["orca-ux.js", "cross-harness-sheet.js"]) {
+    assert.ok(fs.existsSync(path.join(WEB_DIR, modName)), "web/" + modName + " must exist");
+  }
+  assert.ok(appJs.includes("createAttentionController"), "app.js must wire createAttentionController");
+  assert.ok(appJs.includes("createFollowupQueueController"), "app.js must wire createFollowupQueueController");
+  assert.ok(appJs.includes("openCrossHarnessSheet"), "app.js must wire openCrossHarnessSheet");
+  assert.ok(appJs.includes("rehydrateMermaidForTheme"), "app.js must wire Mermaid theme rehydration");
+  assert.ok(appJs.includes("openImageLightbox"), "app.js must wire Media Lightbox");
+  const discJs = fs.readFileSync(path.join(WEB_DIR, "discovery-view.js"), "utf8");
+  assert.ok(discJs.includes("renderResourcesSection"), "discovery-view.js must render Host System Resources");
+  assert.ok(discJs.includes("renderCronSection"), "discovery-view.js must render OpenClaw Cron Jobs table");
+  assert.ok(!discJs.includes("Apple M4") && !discJs.includes(":4141"), "discovery-view.js must not contain hardcoded hardware or reverse proxy refs");
 });
 
 await test("styles.css meets iPhone/iPad/Desktop responsive, safe-area, 44px touch, 16px input, and theme rules", () => {
@@ -94,6 +153,9 @@ await test("i18n.js provides EN and ZH dictionaries with key parity and clean lo
   const missingInEn = zhKeys.filter((k) => !(k in en));
   assert.deepEqual(missingInZh, [], `Missing ZH keys: ${missingInZh.slice(0, 10).join(", ")}`);
   assert.deepEqual(missingInEn, [], `Missing EN keys: ${missingInEn.slice(0, 10).join(", ")}`);
+  for (const requiredKey of ["nav.skills", "palette.action.skills", "skills.title", "skills.section.matrix", "skills.section.models", "skills.startSession"]) {
+    assert.ok(requiredKey in en && requiredKey in zh, `Missing required bilingual key: ${requiredKey}`);
+  }
 
   if (typeof i18n.t === "function") {
     if (typeof i18n.setLocale === "function") i18n.setLocale("en");

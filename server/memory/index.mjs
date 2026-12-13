@@ -25,7 +25,7 @@ import {
   withMemoryLock,
 } from "./lock-io.mjs";
 import { collectNativeMemories, collectNativeMemoriesDetailed } from "./native-probes.mjs";
-import { queryMemory } from "./query.mjs";
+import { matchesKeywords, queryMemory } from "./query.mjs";
 import { runReflectionScan } from "./reflection.mjs";
 import {
   renderCurrentMd,
@@ -62,6 +62,31 @@ export {
   resolveMemoryDir,
   scrubSecrets,
 };
+
+const MAX_OVERVIEW_CURRENT_MD_BYTES = 40 * 1024;
+
+function boundUtf8Text(raw, maxBytes = MAX_OVERVIEW_CURRENT_MD_BYTES) {
+  const str = String(raw || "");
+  if (!str || maxBytes <= 0 || Buffer.byteLength(str, "utf8") <= maxBytes) {
+    return str;
+  }
+  const suffix = "\n... (truncated)";
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let lo = 0;
+  let hi = str.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(str.slice(0, mid), "utf8") <= budget) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo > 0 && str.charCodeAt(lo - 1) >= 0xd800 && str.charCodeAt(lo - 1) <= 0xdbff) {
+    lo -= 1;
+  }
+  return str.slice(0, lo) + suffix;
+}
 
 function probeLoopbackPort(port, timeoutMs = 400) {
   return new Promise((resolve) => {
@@ -245,26 +270,57 @@ export function createMemoryService(opts = {}) {
     };
   }
 
-  async function getNativeMemoriesCached({ force = false, config = null } = {}) {
+  async function readReflectionStateDirect(extraSecretPatterns = []) {
+    const statePath = path.join(stateDir, "reflection-state.json");
+    const reportsDir = path.join(stateDir, "reports");
+    const state = (await readJsonIfExists(statePath, {})) || {};
+    let latestReportName = "";
+    let latestReportMd = "";
+    try {
+      if (fs.existsSync(reportsDir)) {
+        const reports = (await fsp.readdir(reportsDir)).filter((f) => f.endsWith(".md")).sort().reverse();
+        if (reports.length > 0) {
+          latestReportName = reports[0];
+          const raw = await readTextIfExists(path.join(reportsDir, reports[0]), 16 * 1024);
+          const scrubbed = scrubSecrets(raw, extraSecretPatterns);
+          latestReportMd = scrubbed.length > 4000 ? scrubbed.slice(0, 4000) + "\n... (truncated)" : scrubbed;
+        }
+      }
+    } catch {
+      // Ignore unreadable reports directory
+    }
+    return {
+      lastRunAt: String(state.last_run_at || ""),
+      lastWatermarkMs: Number(state.last_watermark_ms || 0),
+      latestReportName,
+      latestReportMd,
+    };
+  }
+
+  async function getNativeBundleCached({ force = false, config = null } = {}) {
     const now = Date.now();
-    if (!force && nativeCache.items && now - nativeCache.at < 15_000) {
-      return nativeCache.items;
+    if (!force && nativeCache.items && nativeCache.detailed && now - nativeCache.at < 15_000) {
+      return { items: nativeCache.items, detailed: nativeCache.detailed };
     }
     if (nativeCache.inFlight) return nativeCache.inFlight;
     const cfg = config || (await loadMemoryConfig(memoryDir));
-    nativeCache.inFlight = collectNativeMemories({
+    const probeOpts = {
       memoryDir,
       homeDir,
       workspaces,
       extraSecretPatterns: cfg.customSecretPatterns || [],
-    })
-      .then((items) => {
-        nativeCache = { at: Date.now(), items, detailed: null, inFlight: null };
-        return items;
+    };
+    nativeCache.inFlight = Promise.all([
+      collectNativeMemories(probeOpts),
+      collectNativeMemoriesDetailed(probeOpts),
+    ])
+      .then(([items, detailed]) => {
+        nativeCache = { at: Date.now(), items, detailed, inFlight: null };
+        return { items, detailed };
       })
       .catch(() => {
         nativeCache.inFlight = null;
-        return [];
+        return { items: [], detailed: null };
       });
     return nativeCache.inFlight;
   }
@@ -281,7 +337,7 @@ export function createMemoryService(opts = {}) {
 
   async function getOverview(overviewOpts = {}) {
     await ensureInitialized();
-    const [config, mem, catalog, freshness, currentMd, indexMd, simMd, robustMd, transferMd, staleMd, skillsMd] =
+    const [config, mem, catalog, freshness, currentMdRaw, indexMd, simMd, robustMd, transferMd, staleMd, skillsMd] =
       await Promise.all([
         loadMemoryConfig(memoryDir),
         readJsonIfExists(memoryJsonPath, { entries: [], aliases: {} }),
@@ -297,8 +353,24 @@ export function createMemoryService(opts = {}) {
       ]);
 
     const queried = queryMemory(mem || { entries: [], aliases: {} }, overviewOpts, catalog || []);
-    const includeNative = overviewOpts.includeNative !== false;
-    const nativeMemories = includeNative ? await getNativeMemoriesCached({ config }) : [];
+    const includeNative =
+      overviewOpts.includeNative !== false &&
+      overviewOpts.includeNative !== "0" &&
+      overviewOpts.includeNative !== "false";
+    const nativeBundle = includeNative
+      ? await getNativeBundleCached({ config })
+      : { items: [], detailed: null };
+    const nativeMemories = nativeBundle.items || [];
+    const nativeDetailed = nativeBundle.detailed || null;
+    const rawReflection =
+      nativeDetailed?.reflection || (await readReflectionStateDirect(config?.customSecretPatterns || []));
+    const reflectionState = {
+      lastRunAt: String(rawReflection?.lastRunAt || ""),
+      lastWatermarkMs: Number(rawReflection?.lastWatermarkMs || 0),
+      latestReportName: String(rawReflection?.latestReportName || ""),
+      latestReportMd: String(rawReflection?.latestReportMd || ""),
+    };
+    const currentMd = boundUtf8Text(currentMdRaw, MAX_OVERVIEW_CURRENT_MD_BYTES);
     const guardrails = queried.results.filter((e) => e.entry_kind === "guardrail");
 
     return {
@@ -325,6 +397,8 @@ export function createMemoryService(opts = {}) {
       divergedSkills: mem?.diverged_skills || [],
       unlinkedDuplicateSkills: mem?.unlinked_duplicate_skills || [],
       nativeMemories,
+      nativeDetailed,
+      reflectionState,
       config,
     };
   }
@@ -367,13 +441,63 @@ export function createMemoryService(opts = {}) {
     };
   }
 
-  async function query(queryOpts = {}) {
+  async function queryEntries(queryOpts = {}) {
     await ensureInitialized();
-    const [mem, catalog] = await Promise.all([
+    const [config, mem, catalog] = await Promise.all([
+      loadMemoryConfig(memoryDir),
       readJsonIfExists(memoryJsonPath, { entries: [], aliases: {} }),
       readJsonIfExists(skillCatalogPath, []),
     ]);
-    return queryMemory(mem || { entries: [], aliases: {} }, queryOpts, catalog || []);
+
+    const normalizedOpts = {
+      ...queryOpts,
+      stateFilter: queryOpts.stateFilter ?? queryOpts.state ?? "",
+      catalog:
+        queryOpts.catalog === true ||
+        queryOpts.catalog === "1" ||
+        queryOpts.catalog === "true",
+    };
+
+    const base = queryMemory(mem || { entries: [], aliases: {} }, normalizedOpts, catalog || []);
+    const allResults = Array.isArray(base.results) ? base.results : [];
+    const offsetRaw = Number(queryOpts.offset);
+    const limitRaw = Number(queryOpts.limit);
+    const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 0;
+
+    let results = allResults;
+    let truncated = false;
+    if (offset > 0 || limit > 0) {
+      results = limit > 0 ? allResults.slice(offset, offset + limit) : allResults.slice(offset);
+      truncated = offset + results.length < allResults.length;
+    }
+
+    const out = {
+      ...base,
+      results,
+      total: allResults.length,
+      ...(offset > 0 || limit > 0 ? { offset, limit, truncated } : {}),
+    };
+
+    const wantNative =
+      queryOpts.includeNative === true ||
+      queryOpts.includeNative === "1" ||
+      queryOpts.includeNative === "true";
+    if (wantNative) {
+      const nativeBundle = await getNativeBundleCached({ config });
+      const searchQ = String(queryOpts.q ?? queryOpts.problem ?? queryOpts.search ?? "").trim();
+      out.nativeMemories = searchQ
+        ? (nativeBundle.items || []).filter((item) => {
+            const blob = [item.label, item.name, item.harness, item.path, item.preview, item.content]
+              .filter(Boolean)
+              .join(" ");
+            return matchesKeywords(blob, searchQ);
+          })
+        : (nativeBundle.items || []);
+      out.nativeDetailed = nativeBundle.detailed;
+    }
+
+    return out;
   }
 
   async function appendAttempt(payload) {
@@ -480,6 +604,7 @@ export function createMemoryService(opts = {}) {
     await ensureInitialized();
     const config = await loadMemoryConfig(memoryDir);
     const skillRoots = await getResolvedSkillRoots(config);
+    const isDryRun = dryRun === true || dryRun === "1" || dryRun === "true";
     const report = await runReflectionScan({
       memoryDir,
       homeDir,
@@ -487,9 +612,12 @@ export function createMemoryService(opts = {}) {
       skillRoots,
       config,
       hours,
-      dryRun,
+      dryRun: isDryRun,
     });
-    return { ok: true, report };
+    if (!isDryRun) {
+      nativeCache = { at: 0, items: null, detailed: null, inFlight: null };
+    }
+    return { ok: true, dryRun: isDryRun, report };
   }
 
   async function getSkillsMatrix() {
@@ -521,15 +649,8 @@ export function createMemoryService(opts = {}) {
 
   async function getNativeMemories({ detailed = false } = {}) {
     const config = await loadMemoryConfig(memoryDir);
-    if (detailed) {
-      return collectNativeMemoriesDetailed({
-        memoryDir,
-        homeDir,
-        workspaces,
-        extraSecretPatterns: config.customSecretPatterns || [],
-      });
-    }
-    return getNativeMemoriesCached({ force: true, config });
+    const bundle = await getNativeBundleCached({ force: true, config });
+    return detailed ? bundle.detailed : bundle.items;
   }
 
   return {
@@ -537,7 +658,8 @@ export function createMemoryService(opts = {}) {
     ensureInitialized,
     getOverview,
     getDoc,
-    query,
+    query: queryEntries,
+    queryEntries,
     appendAttempt,
     verifyAttempt,
     addAlias,
