@@ -31,18 +31,15 @@ Harness Hub brings your already-authenticated local AI coding agents, LAN workst
 
 > **Privacy Note:** Every screenshot and video frame in this public repository was rendered in an isolated sandbox using 100% synthetic showcase data (`studio-hub`, `dev-workstation`, `ml-worker-01`, `10.0.0.x`). When you self-host Harness Hub, the workbench reads only your own local sessions, real recorded token telemetry, and discovered LAN peers.
 
-| Workspace (Live SSE, KaTeX, Mermaid & Lineage) | Discovery, Host Resources & Local Recorded Usage |
+| Unified Assistant (Outcome-First Routing, Context Reuse & Acceptance) | Workspace (Live SSE, KaTeX, Mermaid & Lineage) |
 | :---: | :---: |
-| ![Workspace Chat](docs/assets/01-workspace-chat.png) | ![Discovery and Recorded Usage](docs/assets/02-discovery-usage.png) |
-| **Zero-Config mDNS LAN Nodes & Desktop/Web AI Apps** | **Dedicated Skills & Models Governance Tab** |
-| ![LAN Nodes and Desktop/Web Apps](docs/assets/03-lan-nodes-apps.png) | ![Skills and Models Catalog](docs/assets/04-skills-models.png) |
-| **Unified Cross-Harness Memory (SIM v2, Light Theme)** | **iPad Split-Pane Chinese UI (Live EN / 中文)** |
-| ![Unified Memory SIM v2](docs/assets/05-unified-memory.png) | ![iPad Chinese Interface](docs/assets/06-ipad-zh.png) |
-
-<div align="center">
-  <p><strong>iPhone Mobile PWA &amp; LAN QR Onboarding</strong></p>
-  <img src="docs/assets/07-iphone-mobile.png" alt="iPhone Mobile PWA View" width="340">
-</div>
+| ![Unified Assistant Orchestrator](docs/assets/00-unified-assistant.png) | ![Workspace Chat](docs/assets/01-workspace-chat.png) |
+| **Discovery, Host Resources & Local Recorded Usage** | **Zero-Config mDNS LAN Nodes & Desktop/Web AI Apps** |
+| ![Discovery and Recorded Usage](docs/assets/02-discovery-usage.png) | ![LAN Nodes and Desktop/Web Apps](docs/assets/03-lan-nodes-apps.png) |
+| **Dedicated Skills & Models Governance Tab** | **Unified Cross-Harness Memory (SIM v2, Light Theme)** |
+| ![Skills and Models Catalog](docs/assets/04-skills-models.png) | ![Unified Memory SIM v2](docs/assets/05-unified-memory.png) |
+| **iPad Chinese UI · Unified Assistant (Live EN / 中文)** | **iPhone Mobile PWA · 5-Tab Navigation** |
+| ![iPad Chinese Interface](docs/assets/06-ipad-zh.png) | <img src="docs/assets/07-iphone-mobile.png" alt="iPhone Mobile PWA View" width="300"> |
 
 ## Key Capabilities
 

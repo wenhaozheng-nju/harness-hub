@@ -31,18 +31,15 @@ Harness Hub 将本机已登录运行的 AI 编程代理、局域网内的其他�
 
 > **隐私说明：** 公开仓库中的全部演示视频与截图均在隔离沙盒中使用 100% 合成脱敏数据渲染（`studio-hub`、`dev-workstation`、`ml-worker-01`、`10.0.0.x`），不含任何个人真实会话、主机名或私有局域网 IP。自部署运行时，界面仅读取你本机与受信任局域网节点的真实会话和本地统计记录。
 
-| 工作台（实时 SSE、KaTeX 公式、Mermaid 图表与血缘链条） | 自动发现、主机资源水位与真实本地用量 |
+| 统一助手（智能派活、已有上下文复用与验收升级） | 工作台（实时 SSE、KaTeX 公式、Mermaid 图表与血缘链条） |
 | :---: | :---: |
-| ![工作台对话](docs/assets/01-workspace-chat.png) | ![自动发现与本地用量](docs/assets/02-discovery-usage.png) |
-| **零仪式 mDNS 局域网节点与桌面/网页 AI 应用** | **独立技能与模型治理页签（零反代）** |
-| ![局域网节点与应用启动台](docs/assets/03-lan-nodes-apps.png) | ![技能与模型目录](docs/assets/04-skills-models.png) |
-| **跨 Harness 统一记忆（SIM v2，浅色主题）** | **iPad 分栏中文界面（实时 EN / 中文切换）** |
-| ![统一记忆 SIM v2](docs/assets/05-unified-memory.png) | ![iPad 中文界面](docs/assets/06-ipad-zh.png) |
-
-<div align="center">
-  <p><strong>iPhone 移动端 PWA 与局域网扫码接入</strong></p>
-  <img src="docs/assets/07-iphone-mobile.png" alt="iPhone 移动端界面" width="340">
-</div>
+| ![统一助手主界面](docs/assets/00-unified-assistant.png) | ![工作台对话](docs/assets/01-workspace-chat.png) |
+| **自动发现、主机资源水位与真实本地用量** | **零仪式 mDNS 局域网节点与桌面/网页 AI 应用** |
+| ![自动发现与本地用量](docs/assets/02-discovery-usage.png) | ![局域网节点与应用启动台](docs/assets/03-lan-nodes-apps.png) |
+| **独立技能与模型治理页签（零反代）** | **跨 Harness 统一记忆（SIM v2，浅色主题）** |
+| ![技能与模型目录](docs/assets/04-skills-models.png) | ![统一记忆 SIM v2](docs/assets/05-unified-memory.png) |
+| **iPad 中文界面 · 统一助手（实时 EN / 中文切换）** | **iPhone 移动端 PWA · 五页签自适应** |
+| ![iPad 中文界面](docs/assets/06-ipad-zh.png) | <img src="docs/assets/07-iphone-mobile.png" alt="iPhone 移动端界面" width="300"> |
 
 ## 核心亮点
 
