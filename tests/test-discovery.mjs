@@ -1,0 +1,296 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const results = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`  [ok] ${name}`);
+  } catch (err) {
+    results.push({ name, ok: false, err });
+    console.error(`  [FAIL] ${name}`);
+    console.error(`         ${err?.stack || err}`);
+  }
+}
+
+// 1. Pure-Node mDNS packet encode / decode tests
+const mdns = await import("../server/discovery/mdns.mjs");
+
+await test("mDNS encode/decode roundtrips _harness-hub._tcp.local PTR/SRV/TXT/A records", () => {
+  assert.equal(typeof mdns.encodeQueryPacket, "function");
+  assert.equal(typeof mdns.encodeAnnouncementPacket, "function");
+  assert.equal(typeof mdns.decodeDnsPacket, "function");
+  assert.equal(typeof mdns.extractPeerFromPacket, "function");
+
+  // Query packet roundtrip
+  const queryBuf = mdns.encodeQueryPacket(mdns.SERVICE_TYPE);
+  const decodedQuery = mdns.decodeDnsPacket(queryBuf);
+  assert.ok(decodedQuery && !decodedQuery.isResponse);
+  assert.equal(decodedQuery.questions.length, 1);
+  assert.equal(decodedQuery.questions[0].name.toLowerCase(), "_harness-hub._tcp.local");
+
+  // TXT encode/decode roundtrip
+  const txtBuf = mdns.encodeTxtRecords({ nodeId: "node_abc123", name: "Dev Box", proto: "1" });
+  const txtMap = mdns.decodeTxtRecords(txtBuf);
+  assert.equal(txtMap.nodeId, "node_abc123");
+  assert.equal(txtMap.name, "Dev Box");
+  assert.equal(txtMap.proto, "1");
+
+  // Announcement packet encode -> decode -> extractPeer roundtrip (zero PIN fields)
+  const annBuf = mdns.encodeAnnouncementPacket({
+    nodeId: "node_peer01",
+    name: "Studio Workstation",
+    mode: "node",
+    os: "linux",
+    port: 19444,
+    proto: 1,
+    host: "198.51.100.25",
+    harnesses: ["codex", "claude", "ollama"],
+    apps: ["muse", "gemini", "cursor"],
+  });
+  const decodedAnn = mdns.decodeDnsPacket(annBuf);
+  assert.ok(decodedAnn && decodedAnn.isResponse);
+  const peer = mdns.extractPeerFromPacket(decodedAnn, { address: "198.51.100.25" });
+  assert.ok(peer, "extractPeerFromPacket must reconstruct LAN peer");
+  assert.equal(peer.nodeId, "node_peer01");
+  assert.equal(peer.name, "Studio Workstation");
+  assert.equal(peer.mode, "node");
+  assert.equal(peer.port, 19444);
+  assert.equal(peer.host, "198.51.100.25");
+  assert.deepEqual(peer.harnesses, ["codex", "claude", "ollama"]);
+  assert.deepEqual(peer.apps, ["muse", "gemini", "cursor"]);
+  assert.equal(peer.goodbye, false);
+  assert.equal(Object.hasOwn(peer, "pin"), false, "mDNS peer should carry no pairing PIN metadata");
+
+  // Goodbye packet (ttl: 0)
+  const byeBuf = mdns.encodeAnnouncementPacket({ nodeId: "node_peer01", host: "198.51.100.25", port: 19444 }, { ttl: 0 });
+  const byePeer = mdns.extractPeerFromPacket(mdns.decodeDnsPacket(byeBuf), { address: "198.51.100.25" });
+  assert.ok(byePeer && byePeer.goodbye === true, "TTL=0 mDNS packet must signal goodbye");
+
+  // Test decode resilience on malformed/truncated buffers
+  assert.doesNotThrow(() => {
+    mdns.decodeDnsPacket(Buffer.alloc(0));
+    mdns.decodeDnsPacket(Buffer.from([0x00, 0x01, 0xff]));
+    mdns.decodeDnsPacket(Buffer.from("not-a-dns-packet"));
+  });
+});
+
+// 2. Desktop & Web Apps discovery + custom app connectors
+const appsMod = await import("../server/discovery/apps.mjs");
+
+await test("apps discovery includes Muse, Gemini, Claude Desktop, ChatGPT, Cursor, Ollama", async () => {
+  const detectApps = appsMod.discoverApps || appsMod.detectApps || appsMod.listBuiltInApps;
+  assert.equal(typeof detectApps, "function", "apps.mjs must export app discovery function");
+  const apps = await detectApps({});
+  assert.ok(Array.isArray(apps), "Apps list must be an array");
+  const ids = new Set(apps.map((a) => String(a.id || a.name || "").toLowerCase()));
+  for (const expected of ["muse", "gemini", "claude", "chatgpt", "cursor", "ollama"]) {
+    const found = [...ids].some((id) => id.includes(expected));
+    assert.ok(found, `Expected app catalog to cover "${expected}", got: ${[...ids].join(", ")}`);
+  }
+  for (const app of apps) {
+    assert.ok(typeof app.id === "string" && app.id.length > 0);
+    assert.ok(typeof app.name === "string" && app.name.length > 0);
+    assert.ok(["desktop", "web", "hybrid"].includes(app.kind), `Unexpected app.kind: ${app.kind}`);
+    assert.ok(app.description && typeof app.description.en === "string" && typeof app.description.zh === "string");
+  }
+
+  // Validate URL and deep-link guards reject unsafe javascript:/data: schemes
+  if (typeof appsMod.validateWebUrl === "function") {
+    assert.throws(() => appsMod.validateWebUrl("javascript:alert(1)"));
+    assert.throws(() => appsMod.validateWebUrl("file:///etc/passwd"));
+    assert.equal(appsMod.validateWebUrl("https://example.org/app"), "https://example.org/app");
+  }
+  if (typeof appsMod.buildContextHandoff === "function") {
+    const museApp = apps.find((a) => a.id.toLowerCase().includes("muse")) || apps[0];
+    const handoff = appsMod.buildContextHandoff(museApp, {
+      title: "Architecture review",
+      summary: "Compare LAN discovery options",
+    });
+    assert.ok(handoff && typeof handoff === "object");
+  }
+});
+
+// 3. Discovery service contract (zero-PIN direct LAN discovery + custom apps + optional node token)
+const { createDiscoveryService } = await import("../server/discovery/index.mjs");
+
+await test("createDiscoveryService produces DiscoverySnapshot with zero PIN fields", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-disc-"));
+  const svc = createDiscoveryService({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 18788,
+    instanceName: "Test Hub",
+    mdns: false,
+    noMdns: true,
+    dataDir: tmpDir,
+    demo: true,
+  });
+
+  try {
+    assert.equal(svc.getNodePairingPin, undefined, "getNodePairingPin must be removed");
+    assert.equal(svc.verifyPairingPin, undefined, "verifyPairingPin must be removed");
+    assert.equal(typeof svc.connectLanNode, "function", "connectLanNode must be exported");
+    assert.equal(typeof svc.connectLanNode, "function");
+    assert.equal(typeof svc.removeLanNode, "function");
+    assert.equal(typeof svc.addManualNode, "function");
+    assert.equal(typeof svc.verifyNodeAccess, "function");
+
+    let notified = 0;
+    const unsub = svc.onChange(() => { notified += 1; });
+
+    await svc.start();
+    const snap = await svc.discoverAll({ fresh: true });
+    assert.ok(typeof snap.scannedAt === "string");
+    assert.ok(snap.host && typeof snap.host.nodeId === "string");
+    assert.equal(snap.host.mode, "hub");
+    assert.ok(Array.isArray(snap.localHarnesses));
+    assert.ok(Array.isArray(snap.apps));
+    assert.ok(Array.isArray(snap.lanPeers));
+    for (const peer of snap.lanPeers) {
+      assert.equal(typeof peer.online, "boolean", "LAN peer must expose online state");
+    }
+
+    // Custom app CRUD
+    const saved = await svc.saveCustomApp({
+      name: "Team Docs",
+      kind: "web",
+      webUrl: "https://docs.example.org",
+      connectorType: "launcher",
+      description: { en: "Internal docs launcher", zh: "文档启动器" },
+    });
+    assert.ok(saved.id && saved.custom === true);
+    assert.ok(svc.getCustomApps().some((a) => a.id === saved.id));
+
+    const del = await svc.deleteCustomApp(saved.id);
+    assert.equal(del.ok, true);
+    assert.ok(!svc.getCustomApps().some((a) => a.id === saved.id));
+
+    unsub();
+    assert.ok(notified >= 0);
+  } finally {
+    await svc.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("verifyNodeAccess allows open trusted-LAN by default and enforces optional HARNESS_HUB_NODE_TOKEN", async () => {
+  const tmpOpen = fs.mkdtempSync(path.join(os.tmpdir(), "hh-disc-open-"));
+  const openSvc = createDiscoveryService({
+    mode: "node",
+    host: "127.0.0.1",
+    port: 18789,
+    mdns: false,
+    noMdns: true,
+    dataDir: tmpOpen,
+  });
+  try {
+    assert.equal(openSvc.verifyNodeAccess({ headers: {} }), true, "Open node mode must allow requests with no token");
+  } finally {
+    await openSvc.stop();
+    fs.rmSync(tmpOpen, { recursive: true, force: true });
+  }
+
+  const tmpTok = fs.mkdtempSync(path.join(os.tmpdir(), "hh-disc-tok-"));
+  const tokSvc = createDiscoveryService({
+    mode: "node",
+    host: "127.0.0.1",
+    port: 18790,
+    mdns: false,
+    noMdns: true,
+    dataDir: tmpTok,
+    nodeToken: "trusted-lan-secret-token-xyz",
+  });
+  try {
+    assert.equal(tokSvc.verifyNodeAccess({ headers: {} }), false, "Token-protected node must reject missing Bearer");
+    assert.equal(
+      tokSvc.verifyNodeAccess({ headers: { authorization: "Bearer wrong-token" } }),
+      false,
+      "Token-protected node must reject wrong Bearer"
+    );
+    assert.equal(
+      tokSvc.verifyNodeAccess({ headers: { authorization: "Bearer trusted-lan-secret-token-xyz" } }),
+      true,
+      "Token-protected node must accept matching Bearer"
+    );
+  } finally {
+    await tokSvc.stop();
+    fs.rmSync(tmpTok, { recursive: true, force: true });
+  }
+});
+
+// 4. Direct zero-PIN LAN Node connection (both open trusted-LAN and optional token mode)
+const { createHubServer } = await import("../server/index.mjs");
+
+await test("Direct LAN node connection works with zero PIN (open LAN + optional token)", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-lan-direct-"));
+  const openNode = await createHubServer({
+    mode: "node",
+    host: "127.0.0.1",
+    port: 0,
+    demo: true,
+    mdns: false,
+    noMdns: true,
+    instanceName: "Open LAN Node",
+    dataDir: path.join(tmpDir, "node-open"),
+    memoryDir: path.join(tmpDir, "mem-open"),
+  });
+  const tokenNode = await createHubServer({
+    mode: "node",
+    host: "127.0.0.1",
+    port: 0,
+    demo: true,
+    mdns: false,
+    noMdns: true,
+    instanceName: "Token LAN Node",
+    nodeToken: "lan-shared-secret-99",
+    dataDir: path.join(tmpDir, "node-tok"),
+    memoryDir: path.join(tmpDir, "mem-tok"),
+  });
+  const hubSvc = createDiscoveryService({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 18788,
+    mdns: false,
+    noMdns: true,
+    dataDir: path.join(tmpDir, "hub-data"),
+  });
+
+  try {
+    await hubSvc.start();
+
+    // Direct connect without any PIN or token to open LAN node
+    const conn1 = await hubSvc.addManualNode({ url: openNode.url, name: "Lab Linux Box" });
+    assert.equal(conn1.ok, true, `Expected direct open LAN node connect to succeed: ${conn1.error}`);
+    assert.ok(conn1.node && conn1.node.nodeId);
+    assert.equal(conn1.node.online, true);
+
+    // Token-protected node fails without token, succeeds with matching token
+    const connBad = await hubSvc.addManualNode({ url: tokenNode.url, name: "Strict Box" });
+    assert.equal(connBad.ok, false, "Token-protected node must reject missing token");
+
+    const conn2 = await hubSvc.addManualNode({
+      url: tokenNode.url,
+      name: "Strict Box",
+      token: "lan-shared-secret-99",
+    });
+    assert.equal(conn2.ok, true, `Expected token LAN node connect to succeed: ${conn2.error}`);
+
+    // Remove node cleanly
+    const rem = await hubSvc.removeLanNode(conn1.node.nodeId);
+    assert.equal(rem.ok, true);
+  } finally {
+    await hubSvc.stop();
+    if (openNode?.close) await openNode.close();
+    if (tokenNode?.close) await tokenNode.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+const failed = results.filter((r) => !r.ok);
+console.log(`Discovery suite: ${results.length - failed.length}/${results.length} passed`);
+if (failed.length > 0) process.exit(1);

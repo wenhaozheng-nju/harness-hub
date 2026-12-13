@@ -1,0 +1,98 @@
+# Harness Hub — Nginx Reverse Proxy Template (SSE-Ready)
+#
+# Compatible with nginxinc/nginx-unprivileged:stable-alpine (and nginx:stable-alpine)
+# when mounted at /etc/nginx/templates/default.conf.template
+# (envsubst replaces ${HARNESS_HUB_UPSTREAM} and ${SERVER_NAME} automatically).
+#
+# Standalone usage example:
+#   HARNESS_HUB_UPSTREAM=127.0.0.1:18788 SERVER_NAME=hub.example.internal \
+#     envsubst '${HARNESS_HUB_UPSTREAM} ${SERVER_NAME}' \
+#     < deploy/nginx.conf.template > /etc/nginx/conf.d/harness-hub.conf
+#
+# Remember to set HARNESS_HUB_TRUST_PROXY=1 (and HARNESS_HUB_COOKIE_SECURE=1 under HTTPS)
+# on Harness Hub when running behind this proxy.
+
+upstream harness_hub_backend {
+    server ${HARNESS_HUB_UPSTREAM};
+    keepalive 32;
+}
+
+server {
+    listen 8080;
+    server_name ${SERVER_NAME};
+
+    # For HTTPS termination outside your LAN, uncomment and configure certificates:
+    # listen 443 ssl http2;
+    # ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    # ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    # ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 16m;
+
+    # Security headers
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
+    add_header X-Frame-Options "DENY" always;
+
+    # Compression for static & JSON responses (SSE endpoints explicitly disable buffering)
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+
+    # Lightweight health check
+    location = /healthz {
+        access_log off;
+        proxy_pass http://harness_hub_backend/healthz;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
+
+    # Server-Sent Events (Hub live stream & Node live stream) — must remain unbuffered
+    location = /api/events {
+        proxy_pass http://harness_hub_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding off;
+        gzip off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        add_header X-Accel-Buffering "no" always;
+    }
+
+    location = /api/node/events {
+        proxy_pass http://harness_hub_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding off;
+        gzip off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        add_header X-Accel-Buffering "no" always;
+    }
+
+    # API & Web UI static assets
+    location / {
+        proxy_pass http://harness_hub_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}

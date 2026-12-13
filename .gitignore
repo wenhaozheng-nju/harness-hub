@@ -1,0 +1,40 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+coverage/
+.nyc_output/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+auth.json
+lan-nodes.json
+relay-token
+node-identity.json
+
+# Runtime state & locks
+.harness-hub/
+*.lock
+.kb.lock
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
+*.swp
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Python artifacts (if any)
+__pycache__/
+*.pyc

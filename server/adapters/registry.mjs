@@ -1,0 +1,285 @@
+import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
+import { createClaudeAdapter } from "./claude.mjs";
+import { createCodexAdapter } from "./codex.mjs";
+import { createCopilotAdapter } from "./copilot.mjs";
+import { createDemoAdapter } from "./demo.mjs";
+import { createGeminiAdapter } from "./gemini.mjs";
+import { createOllamaAdapter } from "./ollama.mjs";
+import { createOpenClawAdapter } from "./openclaw.mjs";
+import {
+  createRemoteNodeAdapter,
+  formatRemoteHarnessId,
+  parseRemoteHarnessId
+} from "./remote-node.mjs";
+
+export { formatRemoteHarnessId, parseRemoteHarnessId };
+
+export function createAdapterRegistry({ config = {}, discovery, interactions } = {}) {
+  const localAdapters = new Map();
+
+  const demoAdapter = createDemoAdapter({ config, enabled: Boolean(config.demo) });
+  const codexAdapter = createCodexAdapter({ config, discovery, interactions });
+  const claudeAdapter = createClaudeAdapter({ config, discovery, interactions });
+  const copilotAdapter = createCopilotAdapter({ config, discovery, interactions });
+  const geminiAdapter = createGeminiAdapter({ config, discovery, interactions });
+  const openclawAdapter = createOpenClawAdapter({ config, discovery, interactions });
+  const ollamaAdapter = createOllamaAdapter({ config, discovery, interactions });
+
+  if (config.demo) {
+    localAdapters.set("demo", demoAdapter);
+  }
+  localAdapters.set("codex", codexAdapter);
+  localAdapters.set("claude", claudeAdapter);
+  localAdapters.set("copilot", copilotAdapter);
+  localAdapters.set("gemini", geminiAdapter);
+  localAdapters.set("openclaw", openclawAdapter);
+  localAdapters.set("ollama", ollamaAdapter);
+  if (!config.demo) {
+    localAdapters.set("demo", demoAdapter);
+  }
+
+  const remoteAdapterCache = new Map();
+  const activeRuns = new Map();
+
+  const syncRemoteAdapters = () => {
+    const peers = discovery?.getConnectedNodes?.() || [];
+    const activeIds = new Set();
+
+    for (const peer of peers) {
+      if (!peer || !peer.nodeId) continue;
+      const harnesses = Array.isArray(peer.harnesses) && peer.harnesses.length > 0
+        ? peer.harnesses
+        : [];
+      for (const remoteHarness of harnesses) {
+        const id = formatRemoteHarnessId(peer.nodeId, remoteHarness);
+        activeIds.add(id);
+        if (!remoteAdapterCache.has(id)) {
+          remoteAdapterCache.set(
+            id,
+            createRemoteNodeAdapter({ node: peer, remoteHarness, discovery })
+          );
+        }
+      }
+    }
+
+    for (const id of remoteAdapterCache.keys()) {
+      if (!activeIds.has(id)) {
+        remoteAdapterCache.delete(id);
+      }
+    }
+    return remoteAdapterCache;
+  };
+
+  const getAdapter = (harnessId) => {
+    if (!harnessId || typeof harnessId !== "string") return null;
+    const key = harnessId.trim().toLowerCase();
+    if (localAdapters.has(key)) {
+      return localAdapters.get(key);
+    }
+    syncRemoteAdapters();
+    if (remoteAdapterCache.has(key)) {
+      return remoteAdapterCache.get(key);
+    }
+    const parsed = parseRemoteHarnessId(key);
+    if (parsed) {
+      const canonical = formatRemoteHarnessId(parsed.nodeId, parsed.remoteHarness);
+      if (remoteAdapterCache.has(canonical)) {
+        return remoteAdapterCache.get(canonical);
+      }
+      const peer = discovery?.getConnectedNodes?.()?.find(
+        (p) => p.nodeId.toLowerCase() === parsed.nodeId.toLowerCase()
+      );
+      if (peer) {
+        const adapter = createRemoteNodeAdapter({
+          node: peer,
+          remoteHarness: parsed.remoteHarness,
+          discovery
+        });
+        remoteAdapterCache.set(adapter.id, adapter);
+        return adapter;
+      }
+    }
+    return null;
+  };
+
+  const listAdapters = () => {
+    syncRemoteAdapters();
+    const descriptors = [];
+    for (const adapter of localAdapters.values()) {
+      const desc = adapter.getDescriptor();
+      if (desc.id === "demo" && !config.demo) continue;
+      descriptors.push(desc);
+    }
+    for (const remote of remoteAdapterCache.values()) {
+      descriptors.push(remote.getDescriptor());
+    }
+    return descriptors;
+  };
+
+  const listModels = async (harnessId) => {
+    if (harnessId) {
+      const adapter = getAdapter(harnessId);
+      if (!adapter) return {};
+      const models = await adapter.listModels().catch(() => []);
+      return { [adapter.id]: models };
+    }
+
+    syncRemoteAdapters();
+    const targets = [];
+    for (const adapter of localAdapters.values()) {
+      if (adapter.id === "demo" && !config.demo) continue;
+      targets.push(adapter);
+    }
+    for (const remote of remoteAdapterCache.values()) {
+      if (remote.getDescriptor().available) {
+        targets.push(remote);
+      }
+    }
+
+    const settled = await Promise.allSettled(
+      targets.map(async (adapter) => [adapter.id, await adapter.listModels()])
+    );
+    const result = {};
+    for (const item of settled) {
+      if (item.status === "fulfilled") {
+        const [id, models] = item.value;
+        result[id] = Array.isArray(models) ? models : [];
+      }
+    }
+    return result;
+  };
+
+  const listSessions = async ({ harness = "all", search = "", limit = 80 } = {}) => {
+    const maxLimit = Math.max(1, Math.min(500, Number(limit) || 80));
+    if (harness && harness !== "all") {
+      const adapter = getAdapter(harness);
+      if (!adapter) return [];
+      const sessions = await adapter.listSessions({ search, limit: maxLimit }).catch(() => []);
+      return sessions.slice(0, maxLimit);
+    }
+
+    syncRemoteAdapters();
+    const targets = [];
+    for (const adapter of localAdapters.values()) {
+      if (adapter.id === "demo" && !config.demo) continue;
+      targets.push(adapter);
+    }
+    for (const remote of remoteAdapterCache.values()) {
+      if (remote.getDescriptor().available) {
+        targets.push(remote);
+      }
+    }
+
+    const settled = await Promise.allSettled(
+      targets.map((adapter) => adapter.listSessions({ search, limit: maxLimit }))
+    );
+
+    const merged = [];
+    for (const item of settled) {
+      if (item.status === "fulfilled" && Array.isArray(item.value)) {
+        merged.push(...item.value);
+      }
+    }
+    merged.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+    return merged.slice(0, maxLimit);
+  };
+
+  const getSessionDetail = async (harness, sessionId, opts = {}) => {
+    const adapter = getAdapter(harness);
+    if (!adapter) {
+      const err = new Error(`Unknown harness adapter: ${harness}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const cleanId = safeSessionId(sessionId);
+    const detail = await adapter.getSessionDetail(cleanId, opts);
+    return {
+      session: detail.session,
+      messages: Array.isArray(detail.messages) ? detail.messages : [],
+      artifacts: Array.isArray(detail.artifacts) ? detail.artifacts : [],
+      canReply: Boolean(detail.canReply ?? true),
+      activeTurnId: detail.activeTurnId || null
+    };
+  };
+
+  const startTurn = async (harness, params = {}) => {
+    const adapter = getAdapter(harness);
+    if (!adapter) {
+      const err = new Error(`Unknown harness adapter: ${harness}`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    let safeCwd = params.cwd;
+    if (
+      safeCwd &&
+      !adapter.getDescriptor().remote &&
+      adapter.id !== "demo" &&
+      Array.isArray(config.workspaces) &&
+      config.workspaces.length > 0
+    ) {
+      safeCwd = assertPathUnderRoots(safeCwd, config.workspaces);
+    }
+
+    const runId = params.runId || `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    activeRuns.set(runId, { adapter, harness: adapter.id, sessionId: params.sessionId || null });
+
+    try {
+      const res = await adapter.startTurn({
+        ...params,
+        runId,
+        cwd: safeCwd
+      });
+      return res;
+    } finally {
+      activeRuns.delete(runId);
+    }
+  };
+
+  const interruptTurn = async (harnessOrRunId, params = {}) => {
+    let harness = harnessOrRunId;
+    let payload = params;
+    if (harnessOrRunId && typeof harnessOrRunId === "object") {
+      payload = harnessOrRunId;
+      harness = payload.harness;
+    }
+    const runId = payload?.runId;
+    if (runId && activeRuns.has(runId)) {
+      const entry = activeRuns.get(runId);
+      return entry.adapter.interruptTurn({ ...payload, runId });
+    }
+    if (harness) {
+      const adapter = getAdapter(harness);
+      if (adapter) {
+        return adapter.interruptTurn(payload);
+      }
+      // Also allow passing runId as first argument if caller omits harness
+      if (activeRuns.has(harness)) {
+        const entry = activeRuns.get(harness);
+        return entry.adapter.interruptTurn({ ...payload, runId: harness });
+      }
+    }
+    return { ok: false };
+  };
+
+  const deleteSession = async (harness, sessionId) => {
+    const adapter = getAdapter(harness);
+    if (!adapter) {
+      return { ok: false };
+    }
+    const cleanId = safeSessionId(sessionId);
+    return adapter.deleteSession(cleanId);
+  };
+
+  return {
+    listAdapters,
+    getAdapter,
+    listModels,
+    listSessions,
+    getSessionDetail,
+    startTurn,
+    interruptTurn,
+    deleteSession
+  };
+}
+

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="hh-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#17223a"/>
+      <stop offset="100%" stop-color="#0b101b"/>
+    </linearGradient>
+    <linearGradient id="hh-accent" x1="14" y1="14" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="55%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#hh-bg)" stroke="url(#hh-accent)" stroke-width="2.5"/>
+  <path d="M20 20L32 32M44 20L32 32M20 44L32 32M44 44L32 32" stroke="url(#hh-accent)" stroke-width="3.2" stroke-linecap="round"/>
+  <circle cx="32" cy="32" r="7" fill="#0b101b" stroke="url(#hh-accent)" stroke-width="3"/>
+  <circle cx="32" cy="32" r="2.8" fill="#60a5fa"/>
+  <circle cx="20" cy="20" r="4.5" fill="#60a5fa"/>
+  <circle cx="44" cy="20" r="4.5" fill="#818cf8"/>
+  <circle cx="20" cy="44" r="4.5" fill="#38bdf8"/>
+  <circle cx="44" cy="44" r="4.5" fill="#2dd4bf"/>
+</svg>

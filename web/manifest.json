@@ -1,0 +1,19 @@
+{
+  "name": "Harness Hub",
+  "short_name": "Harness Hub",
+  "description": "Unified local & LAN AI coding harness studio with cross-harness memory and responsive web UI.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

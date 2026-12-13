@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const SUITES = [
+  { name: "security-auth", file: "test-security-auth.mjs" },
+  { name: "discovery", file: "test-discovery.mjs" },
+  { name: "unified-memory", file: "test-unified-memory.mjs" },
+  { name: "adapters-and-api", file: "test-adapters-and-api.mjs" },
+  { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
+];
+
+const SUITE_TIMEOUT_MS = Number(process.env.HARNESS_HUB_TEST_TIMEOUT_MS || 90_000);
+
+function runSuite(suite) {
+  return new Promise((resolve) => {
+    const filePath = path.join(__dirname, suite.file);
+    if (!fs.existsSync(filePath)) {
+      resolve({
+        ...suite,
+        ok: false,
+        code: 1,
+        ms: 0,
+        reason: `missing file: ${suite.file}`,
+      });
+      return;
+    }
+
+    const startedAt = Date.now();
+    console.log(`\n=== Running suite: ${suite.name} (${suite.file}) ===`);
+
+    const child = spawn(process.execPath, [filePath], {
+      cwd: path.resolve(__dirname, ".."),
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        HARNESS_HUB_NO_MDNS: "1",
+        HARNESS_HUB_MDNS: "0",
+      },
+    });
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      setTimeout(() => child.kill("SIGKILL"), 3_000).unref();
+    }, SUITE_TIMEOUT_MS);
+    timer.unref();
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        ...suite,
+        ok: false,
+        code: 1,
+        ms: Date.now() - startedAt,
+        reason: err.message,
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      const ms = Date.now() - startedAt;
+      if (timedOut) {
+        resolve({
+          ...suite,
+          ok: false,
+          code: 124,
+          ms,
+          reason: `timed out after ${SUITE_TIMEOUT_MS}ms`,
+        });
+        return;
+      }
+      resolve({
+        ...suite,
+        ok: code === 0,
+        code: code ?? (signal ? 1 : 0),
+        ms,
+        reason: signal ? `signal ${signal}` : "",
+      });
+    });
+  });
+}
+
+async function main() {
+  const filters = process.argv.slice(2).map((arg) => arg.toLowerCase());
+  const selected = filters.length === 0
+    ? SUITES
+    : SUITES.filter((s) => filters.some((f) => s.name.includes(f) || s.file.toLowerCase().includes(f)));
+
+  if (selected.length === 0) {
+    console.error(`No test suites matched filters: ${filters.join(", ")}`);
+    process.exit(1);
+  }
+
+  const totalStart = Date.now();
+  const results = [];
+
+  for (const suite of selected) {
+    const res = await runSuite(suite);
+    results.push(res);
+  }
+
+  const totalMs = Date.now() - totalStart;
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.length - passed;
+
+  console.log("\n=== Harness Hub Test Summary ===");
+  for (const r of results) {
+    const status = r.ok ? "PASS" : "FAIL";
+    const suffix = r.reason ? ` (${r.reason})` : "";
+    console.log(`  [${status}] ${r.name.padEnd(22)} ${String(r.ms).padStart(6)}ms${suffix}`);
+  }
+  console.log(`Total: ${passed}/${results.length} passed in ${totalMs}ms`);
+
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+await main();

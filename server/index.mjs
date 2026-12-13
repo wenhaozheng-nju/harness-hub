@@ -1,0 +1,1583 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadConfig } from "./config.mjs";
+import { createAuthManager } from "./lib/auth.mjs";
+import {
+  getSlashCatalog,
+  parseInlineSlashDirectives,
+  searchMentionsAsync,
+} from "./lib/composer-assist.mjs";
+import {
+  buildHandoffPrompt,
+  createLineageStore,
+  createRelayRegistry,
+  ensureRelayToken,
+  expandSessionMentions,
+  validateRelayRequest,
+  verifyRelayBearer,
+} from "./lib/cross-harness.mjs";
+import { createInteractionStore } from "./lib/interactions.mjs";
+import { generateQr } from "./lib/qr.mjs";
+import { createQuickCommandsStore } from "./lib/quick-commands.mjs";
+import {
+  applySecurityHeaders,
+  assertPathUnderRoots,
+  safeHarnessId,
+  safeSessionId,
+} from "./lib/security.mjs";
+import { createSessionMetaStore, GROUP_COLORS } from "./lib/session-meta.mjs";
+import { getWorkspaceDiff } from "./lib/workspace-git.mjs";
+
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_EVENT_BUFFER = 500;
+const SSE_HEARTBEAT_MS = 20_000;
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+};
+
+function makeHttpError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function sendJson(res, status, data) {
+  if (res.writableEnded) return;
+  applySecurityHeaders(res);
+  const body = Buffer.from(JSON.stringify(data), "utf8");
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(body.length),
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+
+    req.on("data", (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        aborted = true;
+        reject(makeHttpError("Request body exceeds 2 MB limit", 413));
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("end", () => {
+      if (aborted) return;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          resolve(parsed);
+        } else {
+          resolve({ value: parsed });
+        }
+      } catch {
+        reject(makeHttpError("Invalid JSON request body", 400));
+      }
+    });
+
+    req.on("error", (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+function safeDecodeSegment(seg) {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    throw makeHttpError("Malformed URI component", 400);
+  }
+}
+
+function isSafeSimpleName(name) {
+  return (
+    typeof name === "string" &&
+    name.length > 0 &&
+    name.length <= 128 &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("..") &&
+    !name.includes("\0") &&
+    /^[A-Za-z0-9._-]+$/.test(name)
+  );
+}
+
+function formatLocalBaseUrl(host, port) {
+  const h = !host || host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const bracketed = h.includes(":") && !h.startsWith("[") ? "[" + h + "]" : h;
+  return "http://" + bracketed + ":" + port;
+}
+
+async function loadDefaultServiceFactories() {
+  const [discMod, adapterMod, memoryMod] = await Promise.all([
+    import("./discovery/index.mjs"),
+    import("./adapters/registry.mjs"),
+    import("./memory/index.mjs"),
+  ]);
+  return {
+    createDiscoveryService: discMod.createDiscoveryService,
+    createAdapterRegistry: adapterMod.createAdapterRegistry,
+    createMemoryService: memoryMod.createMemoryService,
+  };
+}
+
+export async function createHubServer(opts = {}) {
+  const config = loadConfig(opts);
+  const startedAtMs = Date.now();
+
+  const auth = createAuthManager({
+    authFile: config.authFile,
+    username: config.username,
+    password: config.password,
+    authRequired: config.authRequired,
+    lanMode: config.lan,
+    mode: config.mode,
+    cookieSecure: config.cookieSecure,
+    trustProxy: config.trustProxy,
+  });
+
+  const interactions = opts.interactions || createInteractionStore();
+  const sessionMeta = createSessionMetaStore(config.metaFile);
+  const quickCommands = createQuickCommandsStore(config.quickCommandsFile);
+  const lineage = createLineageStore(config.handoffFile);
+  const relays = createRelayRegistry();
+  const relayToken = ensureRelayToken(config.relayTokenFile);
+
+  // SSE event bus with bounded replay ring buffer
+  let eventSeq = 0;
+  const eventBuffer = [];
+  const sseClients = new Map(); // clientId -> { res, nodeScope, focus, heartbeat }
+  const activeRuns = new Map(); // runId -> { runId, harness, sessionId, turnId, status, startedAtMs }
+  const openSockets = new Set();
+
+  let discovery = opts.discovery || null;
+  let adapters = opts.adapters || null;
+  let memory = opts.memory || null;
+  let unsubscribeDiscovery = null;
+  let actualPort = config.port;
+  let localUrl = formatLocalBaseUrl(config.host, actualPort);
+  let closed = false;
+
+  function broadcastEvent(rawEvent) {
+    if (!rawEvent || typeof rawEvent !== "object") return;
+    const seq = ++eventSeq;
+    const payload = {
+      ...rawEvent,
+      seq,
+      timestampMs: Number(rawEvent.timestampMs) || Date.now(),
+    };
+    eventBuffer.push({ seq, payload });
+    if (eventBuffer.length > MAX_EVENT_BUFFER) {
+      eventBuffer.splice(0, eventBuffer.length - MAX_EVENT_BUFFER);
+    }
+    const frame = "event: message\nid: " + seq + "\ndata: " + JSON.stringify(payload) + "\n\n";
+    for (const [cid, client] of sseClients.entries()) {
+      if (client.nodeScope && payload.harness && String(payload.harness).startsWith("remote:")) {
+        continue;
+      }
+      try {
+        if (!client.res.writableEnded) {
+          client.res.write(frame);
+        }
+      } catch {
+        cleanupSseClient(cid);
+      }
+    }
+  }
+
+  function cleanupSseClient(clientId) {
+    const client = sseClients.get(clientId);
+    if (!client) return;
+    sseClients.delete(clientId);
+    if (client.heartbeat) clearInterval(client.heartbeat);
+    try {
+      if (!client.res.writableEnded) client.res.end();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+
+  function openSseStream(req, res, url, { nodeScope = false } = {}) {
+    const afterSeqParam = url.searchParams.get("afterSeq") || req.headers["last-event-id"] || "0";
+    const afterSeq = Math.max(0, Number.parseInt(String(afterSeqParam), 10) || 0);
+    const clientId = "sse_" + crypto.randomBytes(6).toString("hex");
+
+    applySecurityHeaders(res);
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const helloPayload = {
+      type: "hello",
+      seq: eventSeq,
+      clientId,
+      mode: config.mode,
+      serverTimeMs: Date.now(),
+    };
+    res.write("event: message\nid: " + eventSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
+
+    for (const item of eventBuffer) {
+      if (item.seq <= afterSeq) continue;
+      if (nodeScope && item.payload?.harness && String(item.payload.harness).startsWith("remote:")) {
+        continue;
+      }
+      res.write("event: message\nid: " + item.seq + "\ndata: " + JSON.stringify(item.payload) + "\n\n");
+    }
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded) {
+        cleanupSseClient(clientId);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        cleanupSseClient(clientId);
+      }
+    }, SSE_HEARTBEAT_MS);
+    heartbeat.unref?.();
+
+    sseClients.set(clientId, { res, nodeScope, focus: null, heartbeat });
+    req.on("close", () => cleanupSseClient(clientId));
+  }
+
+  function decorateSessionList(list) {
+    return sessionMeta.decorateSessions(list).map((s) => interactions.decorateSession(s));
+  }
+
+  function decorateSingleSession(session) {
+    if (!session) return session;
+    return interactions.decorateSession(sessionMeta.decorateSession(session));
+  }
+
+  async function runAdapterTurn(harness, body, { localOnly = false } = {}) {
+    const cleanHarness = safeHarnessId(harness);
+    if (localOnly && cleanHarness.startsWith("remote:")) {
+      throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
+    }
+
+    const rawPrompt = String(body.prompt || "").trim();
+    if (!rawPrompt) throw makeHttpError("Prompt is required", 400);
+
+    const parsedDirectives = parseInlineSlashDirectives(cleanHarness, rawPrompt);
+    let effectivePrompt = parsedDirectives.prompt;
+    const effectiveModel = body.model || parsedDirectives.directives.model || undefined;
+    const effectiveMode = body.mode || parsedDirectives.directives.mode || undefined;
+    const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
+
+    let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
+    if (effectiveCwd) {
+      assertPathUnderRoots(effectiveCwd, config.allowedRoots);
+    } else if (config.workspaces.length > 0) {
+      effectiveCwd = config.workspaces[0];
+    }
+
+    // Expand @session:<harness>:<id> inline references if present
+    const expanded = await expandSessionMentions(effectivePrompt, {
+      fetchSessionDetail: async (refHarness, refId) =>
+        adapters.getSessionDetail(safeHarnessId(refHarness), safeSessionId(refId), { limit: 30 }),
+    });
+    effectivePrompt = expanded.prompt;
+
+    const runId = "run_" + crypto.randomBytes(6).toString("hex");
+    const runRecord = {
+      runId,
+      harness: cleanHarness,
+      sessionId: cleanSessionId || "",
+      turnId: "",
+      status: "running",
+      startedAtMs: Date.now(),
+      reply: "",
+      terminalEmitted: false,
+    };
+    activeRuns.set(runId, runRecord);
+    if (activeRuns.size > 200) {
+      for (const [k, rec] of activeRuns.entries()) {
+        if (rec.status !== "running") {
+          activeRuns.delete(k);
+          if (activeRuns.size <= 150) break;
+        }
+      }
+    }
+
+    let resolveStarted;
+    let rejectStarted;
+    let startedSettled = false;
+    const startedPromise = new Promise((resolve, reject) => {
+      resolveStarted = (val) => {
+        if (startedSettled) return;
+        startedSettled = true;
+        resolve(val);
+      };
+      rejectStarted = (err) => {
+        if (startedSettled) return;
+        startedSettled = true;
+        reject(err);
+      };
+    });
+
+    const onEvent = (evt) => {
+      if (!evt || typeof evt !== "object") return;
+      if (evt.sessionId && !runRecord.sessionId) {
+        runRecord.sessionId = String(evt.sessionId);
+      }
+      if (evt.turnId && !runRecord.turnId) {
+        runRecord.turnId = String(evt.turnId);
+      }
+      if (typeof evt.reply === "string" && evt.reply) {
+        runRecord.reply = evt.reply;
+      } else if (evt.type === "message.delta" && typeof evt.text === "string") {
+        runRecord.reply = evt.text;
+      } else if (evt.type === "message.completed" && evt.message?.role === "assistant" && evt.message?.text) {
+        runRecord.reply = evt.message.text;
+      }
+
+      const evtType = String(evt.type || "");
+      if (
+        evtType === "turn.completed" ||
+        evtType === "turn.interrupted" ||
+        evtType === "turn.error" ||
+        evtType === "turn_completed" ||
+        evtType === "turn_error"
+      ) {
+        runRecord.terminalEmitted = true;
+      }
+
+      if (evtType === "interaction.request" || evtType === "interaction_request") {
+        const upserted = interactions.upsert({
+          ...evt,
+          harness: cleanHarness,
+          sessionId: evt.sessionId || runRecord.sessionId,
+          runId,
+        });
+        if (upserted) {
+          broadcastEvent({
+            type: "interaction.created",
+            interaction: upserted.item,
+            harness: cleanHarness,
+            sessionId: upserted.item.sessionId,
+            runId,
+          });
+        }
+      }
+
+      broadcastEvent({
+        ...evt,
+        runId,
+        harness: cleanHarness,
+        sessionId: evt.sessionId || runRecord.sessionId,
+      });
+
+      if (runRecord.sessionId) {
+        resolveStarted({
+          runId,
+          harness: cleanHarness,
+          sessionId: runRecord.sessionId,
+          turnId: runRecord.turnId || null,
+        });
+      }
+    };
+
+    const turnPromise = Promise.resolve().then(() =>
+      adapters.startTurn(cleanHarness, {
+        runId,
+        sessionId: cleanSessionId,
+        cwd: effectiveCwd,
+        prompt: effectivePrompt,
+        model: effectiveModel,
+        mode: effectiveMode,
+        onEvent,
+      })
+    );
+
+    turnPromise.then(
+      (result) => {
+        const finalSessionId = String(result?.sessionId || runRecord.sessionId || cleanSessionId || "");
+        const finalTurnId = String(result?.turnId || runRecord.turnId || "");
+        const finalReply = typeof result?.reply === "string" ? result.reply : runRecord.reply;
+        runRecord.sessionId = finalSessionId;
+        runRecord.turnId = finalTurnId;
+        runRecord.reply = finalReply;
+        runRecord.status = "completed";
+        runRecord.completedAtMs = Date.now();
+
+        resolveStarted({
+          runId,
+          harness: cleanHarness,
+          sessionId: finalSessionId,
+          turnId: finalTurnId || null,
+        });
+
+        if (!runRecord.terminalEmitted) {
+          runRecord.terminalEmitted = true;
+          broadcastEvent({
+            type: "turn.completed",
+            runId,
+            harness: cleanHarness,
+            sessionId: finalSessionId,
+            turnId: finalTurnId || null,
+            reply: finalReply,
+          });
+        }
+      },
+      (err) => {
+        runRecord.status = "error";
+        runRecord.error = err?.message || "Turn execution failed";
+        runRecord.completedAtMs = Date.now();
+        rejectStarted(err);
+        if (!runRecord.terminalEmitted) {
+          runRecord.terminalEmitted = true;
+          broadcastEvent({
+            type: "turn.error",
+            runId,
+            harness: cleanHarness,
+            sessionId: runRecord.sessionId,
+            error: runRecord.error,
+          });
+        }
+      }
+    );
+
+    const started = await startedPromise;
+    return { started, turnPromise, runRecord };
+  }
+
+  function serveStaticAsset(req, res, pathname) {
+    if (pathname.includes("\0") || pathname.includes("\\")) {
+      sendJson(res, 403, { ok: false, error: "Forbidden path" });
+      return;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(pathname);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Malformed request path" });
+      return;
+    }
+    if (decoded.includes("\0") || decoded.includes("\\")) {
+      sendJson(res, 403, { ok: false, error: "Forbidden path" });
+      return;
+    }
+
+    const rawRel = decoded === "/" ? "index.html" : decoded.replace(/^\/+/, "");
+    const segments = rawRel.split("/").filter(Boolean);
+    if (
+      segments.length === 0 ||
+      segments.some((seg) => seg === "." || seg === ".." || seg.startsWith("."))
+    ) {
+      sendJson(res, 403, { ok: false, error: "Forbidden path" });
+      return;
+    }
+
+    let resolved;
+    try {
+      resolved = assertPathUnderRoots(path.join(config.webDir, ...segments), [config.webDir]);
+    } catch {
+      sendJson(res, 403, { ok: false, error: "Forbidden path" });
+      return;
+    }
+
+    let stat;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      sendJson(res, 404, { ok: false, error: "Not found" });
+      return;
+    }
+    if (!stat.isFile()) {
+      sendJson(res, 404, { ok: false, error: "Not found" });
+      return;
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType = MIME_TYPES[ext] || "application/octet-stream";
+    const isHtml = ext === ".html";
+    applySecurityHeaders(res, { isHtml });
+
+    const content = fs.readFileSync(resolved);
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": String(content.length),
+      "Cache-Control": isHtml ? "no-store" : "no-cache",
+    });
+    if (req.method === "HEAD") {
+      res.end();
+    } else {
+      res.end(content);
+    }
+  }
+
+  async function handleRequest(req, res) {
+    try {
+      const method = String(req.method || "GET").toUpperCase();
+      const hostHeader = req.headers.host || "127.0.0.1:" + actualPort;
+      let url;
+      try {
+        url = new URL(req.url || "/", "http://" + hostHeader);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Malformed request URL" });
+        return;
+      }
+      const pathname = url.pathname;
+
+      // 1. Public API routes
+      if (method === "GET" && pathname === "/healthz") {
+        sendJson(res, 200, {
+          ok: true,
+          mode: config.mode,
+          version: config.version,
+          demo: config.demo,
+          lanMode: config.lan,
+          uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/discovery/beacon") {
+        const beacon = discovery.getBeacon
+          ? discovery.getBeacon()
+          : (() => {
+              const snap = discovery.getSnapshot();
+              return {
+                nodeId: snap.host.nodeId,
+                name: snap.host.instanceName,
+                mode: snap.host.mode,
+                os: snap.host.platform,
+                proto: 1,
+                harnesses: (snap.localHarnesses || []).filter((h) => h.available).map((h) => h.id),
+                apps: (snap.apps || []).filter((a) => a.installed || a.running).map((a) => a.id),
+              };
+            })();
+        sendJson(res, 200, beacon);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/auth/status") {
+        sendJson(res, 200, auth.getStatus(req));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/login") {
+        const originCheck = auth.verifySameOrigin(req);
+        if (!originCheck.ok) {
+          sendJson(res, 403, { ok: false, error: originCheck.error });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = auth.login(req, res, body);
+        if (result.retryAfterSec) {
+          res.setHeader("Retry-After", String(result.retryAfterSec));
+        }
+        sendJson(res, result.status, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/logout") {
+        const originCheck = auth.verifySameOrigin(req);
+        if (!originCheck.ok) {
+          sendJson(res, 403, { ok: false, error: originCheck.error });
+          return;
+        }
+        sendJson(res, 200, auth.logout(req, res));
+        return;
+      }
+
+      // 2. Static web UI assets (non-/api routes)
+      if (!pathname.startsWith("/api/")) {
+        if (method === "GET" || method === "HEAD") {
+          serveStaticAsset(req, res, pathname);
+          return;
+        }
+        sendJson(res, 405, { ok: false, error: "Method not allowed" });
+        return;
+      }
+
+      // 3. Node-mode direct LAN endpoints (/api/node/*)
+      if (pathname.startsWith("/api/node/")) {
+        const nodeAllowed = discovery.verifyNodeAccess ? discovery.verifyNodeAccess(req) : true;
+        if (!nodeAllowed) {
+          sendJson(res, 401, {
+            ok: false,
+            error: "Unauthorized: valid HARNESS_HUB_NODE_TOKEN Bearer token required",
+          });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/node/info") {
+          const snap = discovery.getSnapshot();
+          sendJson(res, 200, {
+            ok: true,
+            nodeId: snap.host.nodeId,
+            name: snap.host.instanceName,
+            mode: config.mode,
+            os: snap.host.platform,
+            host: snap.host,
+            localHarnesses: snap.localHarnesses,
+            harnesses: (snap.localHarnesses || []).filter((h) => h.available).map((h) => h.id),
+            apps: snap.apps,
+          });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/node/sessions") {
+          const harness = url.searchParams.get("harness") || "all";
+          const search = url.searchParams.get("search") || "";
+          const limit = Number(url.searchParams.get("limit")) || 80;
+          const all = await adapters.listSessions({ harness, search, limit });
+          const localOnly = all.filter((s) => !String(s.harness || "").startsWith("remote:"));
+          sendJson(res, 200, { sessions: decorateSessionList(localOnly) });
+          return;
+        }
+
+        if (method === "GET" && pathname === "/api/node/events") {
+          openSseStream(req, res, url, { nodeScope: true });
+          return;
+        }
+
+        const nodeSendMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/send$/);
+        if (method === "POST" && nodeSendMatch) {
+          const harness = safeDecodeSegment(nodeSendMatch[1]);
+          const body = await readJsonBody(req);
+          const { started } = await runAdapterTurn(harness, body, { localOnly: true });
+          sendJson(res, 200, {
+            ok: true,
+            runId: started.runId,
+            sessionId: started.sessionId,
+            harness: started.harness,
+          });
+          return;
+        }
+
+        const nodeSessMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/([^/]+)$/);
+        if (method === "GET" && nodeSessMatch) {
+          const harness = safeHarnessId(safeDecodeSegment(nodeSessMatch[1]));
+          if (harness.startsWith("remote:")) {
+            sendJson(res, 403, { ok: false, error: "Remote proxy chaining is disabled" });
+            return;
+          }
+          const sid = safeSessionId(safeDecodeSegment(nodeSessMatch[2]));
+          const limit = Number(url.searchParams.get("limit")) || 200;
+          const detail = await adapters.getSessionDetail(harness, sid, { limit });
+          sendJson(res, 200, {
+            ...detail,
+            session: decorateSingleSession(detail.session),
+          });
+          return;
+        }
+
+        const nodeIntMatch = pathname.match(/^\/api\/node\/runs\/([^/]+)\/interrupt$/);
+        if (method === "POST" && nodeIntMatch) {
+          const runId = safeSessionId(safeDecodeSegment(nodeIntMatch[1]));
+          const run = activeRuns.get(runId);
+          if (run) {
+            await adapters.interruptTurn(run.harness, {
+              runId,
+              sessionId: run.sessionId,
+              turnId: run.turnId,
+            });
+            run.status = "interrupted";
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
+        sendJson(res, 404, { ok: false, error: "Node endpoint not found" });
+        return;
+      }
+
+      // 4. Hub API Authentication & Same-Origin CSRF Guard
+      const isRelayCli = verifyRelayBearer(req, relayToken);
+      if (!isRelayCli) {
+        if (config.authRequired && !auth.getCookieSession(req)) {
+          sendJson(res, 401, { ok: false, error: "Authentication required" });
+          return;
+        }
+        const originCheck = auth.verifySameOrigin(req);
+        if (!originCheck.ok) {
+          sendJson(res, 403, { ok: false, error: originCheck.error });
+          return;
+        }
+      }
+
+      // 5. Authenticated Hub Routes
+      if (method === "GET" && pathname === "/api/bootstrap") {
+        const [discSnap, models, rawSessions, memOverview] = await Promise.all([
+          discovery.discoverAll({ fresh: false }),
+          adapters.listModels(),
+          adapters.listSessions({ limit: 80 }),
+          memory.getOverview().catch(() => ({
+            memoryDir: config.memoryDir,
+            stats: { totalEntries: 0, problems: 0, guardrails: 0, unresolved: 0 },
+            freshness: {},
+          })),
+        ]);
+        sendJson(res, 200, {
+          host: discSnap.host,
+          discovery: discSnap,
+          adapters: adapters.listAdapters(),
+          models,
+          sessions: decorateSessionList(rawSessions),
+          groups: sessionMeta.listGroups(),
+          quickCommands: quickCommands.list(),
+          pendingInteractions: interactions.list(),
+          memorySummary: {
+            memoryDir: memOverview.memoryDir || config.memoryDir,
+            stats: memOverview.stats || {},
+            freshness: memOverview.freshness || {},
+          },
+          workspaces: config.workspaces,
+          config: {
+            version: config.version,
+            mode: config.mode,
+            demo: config.demo,
+            lanMode: config.lan,
+            authRequired: config.authRequired,
+            instanceName: config.instanceName,
+          },
+        });
+        return;
+      }
+
+      // Discovery routes
+      if (method === "GET" && pathname === "/api/discovery") {
+        const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
+        const snapshot = await discovery.discoverAll({ fresh });
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/discovery/qr") {
+        const lanUrls = config.getLanUrls(actualPort);
+        const allowedUrls = Array.from(new Set([...lanUrls, localUrl]));
+        const requestedUrl = url.searchParams.get("url") || "";
+        const targetUrl = requestedUrl && allowedUrls.includes(requestedUrl)
+          ? requestedUrl
+          : lanUrls[0] || localUrl;
+        const qr = generateQr(targetUrl);
+        sendJson(res, 200, {
+          url: targetUrl,
+          urls: allowedUrls,
+          svg: qr.svg,
+          ascii: qr.ascii,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/discovery/nodes/manual") {
+        const body = await readJsonBody(req);
+        const result = await discovery.addManualNode({
+          url: body.url,
+          name: body.name,
+          token: body.token,
+        });
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        broadcastEvent({ type: "discovery.updated", discovery: discovery.getSnapshot() });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/discovery/nodes/connect") {
+        const body = await readJsonBody(req);
+        const result = await discovery.connectLanNode({
+          host: body.host,
+          port: body.port,
+          scheme: body.scheme,
+          name: body.name,
+          token: body.token,
+        });
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        broadcastEvent({ type: "discovery.updated", discovery: discovery.getSnapshot() });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const delNodeMatch = pathname.match(/^\/api\/discovery\/nodes\/([^/]+)$/);
+      if (method === "DELETE" && delNodeMatch) {
+        const nodeId = safeSessionId(safeDecodeSegment(delNodeMatch[1]));
+        const result = await discovery.removeLanNode(nodeId);
+        broadcastEvent({ type: "discovery.updated", discovery: discovery.getSnapshot() });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/discovery/apps") {
+        sendJson(res, 200, { apps: discovery.getSnapshot().apps || [] });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/discovery/apps") {
+        const body = await readJsonBody(req);
+        const saved = await discovery.saveCustomApp(body);
+        broadcastEvent({ type: "discovery.updated", discovery: discovery.getSnapshot() });
+        sendJson(res, 200, { ok: true, app: saved, apps: discovery.getSnapshot().apps || [] });
+        return;
+      }
+
+      const appHandoffMatch = pathname.match(/^\/api\/discovery\/apps\/([^/]+)\/handoff$/);
+      if (method === "POST" && appHandoffMatch) {
+        const appId = safeSessionId(safeDecodeSegment(appHandoffMatch[1]));
+        const body = await readJsonBody(req);
+        const handoff = discovery.buildAppHandoff
+          ? discovery.buildAppHandoff(appId, body)
+          : { ok: false, error: "App handoff unavailable" };
+        sendJson(res, handoff?.ok === false ? 404 : 200, handoff);
+        return;
+      }
+
+      const delAppMatch = pathname.match(/^\/api\/discovery\/apps\/([^/]+)$/);
+      if (method === "DELETE" && delAppMatch) {
+        const appId = safeSessionId(safeDecodeSegment(delAppMatch[1]));
+        const result = await discovery.deleteCustomApp(appId);
+        broadcastEvent({ type: "discovery.updated", discovery: discovery.getSnapshot() });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Sessions routes
+      if (method === "GET" && pathname === "/api/sessions") {
+        const harness = url.searchParams.get("harness") || "all";
+        const search = url.searchParams.get("search") || "";
+        const limit = Number(url.searchParams.get("limit")) || 80;
+        const raw = await adapters.listSessions({ harness, search, limit });
+        sendJson(res, 200, { sessions: decorateSessionList(raw) });
+        return;
+      }
+
+      const sendMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/send$/);
+      if (method === "POST" && sendMatch) {
+        const harness = safeDecodeSegment(sendMatch[1]);
+        const body = await readJsonBody(req);
+        const { started } = await runAdapterTurn(harness, body);
+        sendJson(res, 200, {
+          ok: true,
+          runId: started.runId,
+          sessionId: started.sessionId,
+          harness: started.harness,
+        });
+        return;
+      }
+
+      const sessMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
+      if (sessMatch) {
+        const harness = safeHarnessId(safeDecodeSegment(sessMatch[1]));
+        const sid = safeSessionId(safeDecodeSegment(sessMatch[2]));
+
+        if (method === "GET") {
+          const limit = Number(url.searchParams.get("limit")) || 200;
+          const detail = await adapters.getSessionDetail(harness, sid, { limit });
+          sendJson(res, 200, {
+            ...detail,
+            session: decorateSingleSession(detail.session),
+          });
+          return;
+        }
+
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const meta = sessionMeta.setSessionOrg(harness, sid, {
+            title: body.title,
+            pinned: body.pinned,
+            groupId: body.groupId,
+          });
+          broadcastEvent({ type: "session.updated", harness, sessionId: sid, meta });
+          sendJson(res, 200, { ok: true, meta });
+          return;
+        }
+
+        if (method === "DELETE") {
+          const result = await adapters.deleteSession(harness, sid);
+          sessionMeta.removeSessionOrg(harness, sid);
+          interactions.resolveBySession(harness, sid, { reason: "session_deleted" });
+          broadcastEvent({ type: "session.deleted", harness, sessionId: sid });
+          sendJson(res, 200, { ok: Boolean(result?.ok ?? true) });
+          return;
+        }
+      }
+
+      const runIntMatch = pathname.match(/^\/api\/runs\/([^/]+)\/interrupt$/);
+      if (method === "POST" && runIntMatch) {
+        const runId = safeSessionId(safeDecodeSegment(runIntMatch[1]));
+        const run = activeRuns.get(runId);
+        if (run) {
+          await adapters.interruptTurn(run.harness, {
+            runId,
+            sessionId: run.sessionId,
+            turnId: run.turnId,
+          });
+          run.status = "interrupted";
+          broadcastEvent({
+            type: "turn.interrupted",
+            runId,
+            harness: run.harness,
+            sessionId: run.sessionId,
+          });
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // SSE & Focus routes
+      if (method === "GET" && pathname === "/api/events") {
+        openSseStream(req, res, url, { nodeScope: false });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/events/focus") {
+        const body = await readJsonBody(req);
+        const clientId = String(body.clientId || "").trim();
+        const client = clientId ? sseClients.get(clientId) : null;
+        if (client) {
+          client.focus = {
+            harness: String(body.harness || ""),
+            sessionId: String(body.sessionId || ""),
+            updatedAtMs: Date.now(),
+          };
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // Interactions routes
+      if (method === "GET" && pathname === "/api/interactions") {
+        const harness = url.searchParams.get("harness") || "";
+        const sessionId = url.searchParams.get("sessionId") || "";
+        sendJson(res, 200, { interactions: interactions.list({ harness, sessionId }) });
+        return;
+      }
+
+      const interRespondMatch = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/);
+      if (method === "POST" && interRespondMatch) {
+        const requestId = safeSessionId(safeDecodeSegment(interRespondMatch[1]));
+        const body = await readJsonBody(req);
+        const resolved = await interactions.respond(requestId, body);
+        broadcastEvent({
+          type: "interaction.resolved",
+          requestId,
+          harness: resolved.harness,
+          sessionId: resolved.sessionId,
+          decision: resolved.decision,
+        });
+        sendJson(res, 200, { ok: true, interaction: resolved });
+        return;
+      }
+
+      // Groups CRUD
+      if (method === "GET" && pathname === "/api/groups") {
+        sendJson(res, 200, { groups: sessionMeta.listGroups(), colors: GROUP_COLORS });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/groups") {
+        const body = await readJsonBody(req);
+        const group = sessionMeta.createGroup(body);
+        sendJson(res, 200, { ok: true, group, groups: sessionMeta.listGroups() });
+        return;
+      }
+
+      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
+      if (groupMatch) {
+        const gid = safeSessionId(safeDecodeSegment(groupMatch[1]));
+        if (method === "PATCH") {
+          const body = await readJsonBody(req);
+          const group = sessionMeta.updateGroup(gid, body);
+          sendJson(res, 200, { ok: true, group, groups: sessionMeta.listGroups() });
+          return;
+        }
+        if (method === "DELETE") {
+          const result = sessionMeta.deleteGroup(gid);
+          sendJson(res, 200, { ...result, groups: sessionMeta.listGroups() });
+          return;
+        }
+      }
+
+      // Quick Commands CRUD
+      if (method === "GET" && pathname === "/api/quick-commands") {
+        const cwd = url.searchParams.get("cwd") || "";
+        const harness = url.searchParams.get("harness") || "";
+        sendJson(res, 200, { commands: quickCommands.list({ cwd, harness }) });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/quick-commands") {
+        const body = await readJsonBody(req);
+        const result = quickCommands.upsert(body);
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+
+      const qcMatch = pathname.match(/^\/api\/quick-commands\/([^/]+)$/);
+      if (method === "DELETE" && qcMatch) {
+        const qcid = safeSessionId(safeDecodeSegment(qcMatch[1]));
+        sendJson(res, 200, quickCommands.remove(qcid));
+        return;
+      }
+
+      // Workspace Git Diff
+      if (method === "GET" && pathname === "/api/workspace/diff") {
+        const cwd = url.searchParams.get("cwd") || config.workspaces[0] || process.cwd();
+        const file = url.searchParams.get("file") || "";
+        const result = await getWorkspaceDiff({
+          cwd,
+          file,
+          allowedRoots: config.allowedRoots,
+        });
+        sendJson(res, result.ok ? 200 : result.status || 400, result);
+        return;
+      }
+
+      // Composer Assist routes
+      if (method === "GET" && pathname === "/api/assist/catalog") {
+        const harness = url.searchParams.get("harness") || "all";
+        const isChat = url.searchParams.get("isChat") === "1";
+        const isRunning = url.searchParams.get("isRunning") === "1";
+        const skillsData = await memory.getSkillsMatrix().catch(() => ({ skills: [] }));
+        sendJson(
+          res,
+          200,
+          getSlashCatalog({
+            harness,
+            skills: skillsData.skills || [],
+            quickCommands: quickCommands.list({ harness }),
+            isChat,
+            isRunning,
+          })
+        );
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/assist/mentions") {
+        const q = url.searchParams.get("q") || "";
+        const cwd = url.searchParams.get("cwd") || config.workspaces[0] || "";
+        const limit = Number(url.searchParams.get("limit")) || 25;
+        const [sessions, skillsData] = await Promise.all([
+          adapters.listSessions({ limit: 50 }).catch(() => []),
+          memory.getSkillsMatrix().catch(() => ({ skills: [] })),
+        ]);
+        const result = await searchMentionsAsync({
+          q,
+          cwd,
+          allowedRoots: config.allowedRoots,
+          sessions: decorateSessionList(sessions),
+          skills: skillsData.skills || [],
+          workspaces: config.workspaces,
+          limit,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // Cross-Harness routes
+      if (method === "GET" && pathname === "/api/cross-harness/links") {
+        const harness = url.searchParams.get("harness") || "";
+        const sessionId = url.searchParams.get("sessionId") || "";
+        const limit = Number(url.searchParams.get("limit")) || 30;
+        const links =
+          harness && sessionId
+            ? lineage.getSessionLinks(safeHarnessId(harness), safeSessionId(sessionId))
+            : lineage.getRecentLinks(limit);
+        sendJson(res, 200, { links });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/cross-harness/handoff/preview") {
+        const body = await readJsonBody(req);
+        const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
+        const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
+        const targetHarness = safeHarnessId(String(body.targetHarness || "demo"));
+        const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
+        let diffResult = null;
+        if (body.includeDiff && (body.cwd || sourceDetail?.session?.cwd)) {
+          diffResult = await getWorkspaceDiff({
+            cwd: body.cwd || sourceDetail.session.cwd,
+            allowedRoots: config.allowedRoots,
+          });
+        }
+        const preview = buildHandoffPrompt({
+          sourceHarness,
+          sourceSessionId,
+          sourceDetail,
+          targetHarness,
+          mode: body.mode || "summary",
+          maxTurns: body.maxTurns || 6,
+          includeDiff: Boolean(body.includeDiff),
+          diffResult,
+          note: body.note || "",
+          customTitle: body.title || "",
+        });
+        sendJson(res, 200, { ok: true, ...preview });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/cross-harness/handoff") {
+        const body = await readJsonBody(req);
+        const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
+        const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
+        const targetHarness = safeHarnessId(String(body.targetHarness || ""));
+        const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
+        let diffResult = null;
+        const targetCwd = body.cwd || sourceDetail?.session?.cwd || config.workspaces[0];
+        if (body.includeDiff && targetCwd) {
+          diffResult = await getWorkspaceDiff({
+            cwd: targetCwd,
+            allowedRoots: config.allowedRoots,
+          });
+        }
+        const built = buildHandoffPrompt({
+          sourceHarness,
+          sourceSessionId,
+          sourceDetail,
+          targetHarness,
+          mode: body.mode || "summary",
+          maxTurns: body.maxTurns || 6,
+          includeDiff: Boolean(body.includeDiff),
+          diffResult,
+          note: body.note || "",
+          customTitle: body.title || "",
+        });
+        const handoffExecMode =
+          body.targetMode ||
+          (body.mode && body.mode !== "summary" && body.mode !== "recent" ? body.mode : undefined);
+        const { started } = await runAdapterTurn(targetHarness, {
+          prompt: built.prompt,
+          cwd: targetCwd,
+          model: body.model || body.targetModel || undefined,
+          mode: handoffExecMode,
+        });
+        if (built.suggestedTitle && started.sessionId) {
+          sessionMeta.setSessionOrg(targetHarness, started.sessionId, {
+            title: built.suggestedTitle,
+          });
+        }
+        const link = lineage.addLink({
+          kind: "handoff",
+          from: {
+            harness: sourceHarness,
+            sessionId: sourceSessionId,
+            title: sourceDetail?.session?.title || sourceSessionId,
+          },
+          to: {
+            harness: targetHarness,
+            sessionId: started.sessionId,
+            title: built.suggestedTitle,
+          },
+          mode: body.mode || "summary",
+          preview: String(body.note || built.suggestedTitle).slice(0, 200),
+        });
+        sendJson(res, 200, {
+          ok: true,
+          link,
+          runId: started.runId,
+          sessionId: started.sessionId,
+          harness: targetHarness,
+          prompt: built.prompt,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/cross-harness/relay") {
+        const body = await readJsonBody(req);
+        const check = validateRelayRequest({
+          fromHarness: body.fromHarness,
+          fromSessionId: body.fromSessionId,
+          toHarness: body.toHarness,
+          toSessionId: body.toSessionId,
+          depth: body.depth,
+          chain: body.chain,
+          activeRelays: relays.activeCount(),
+        });
+        if (!check.ok) {
+          sendJson(res, check.status || 400, check);
+          return;
+        }
+        const targetHarness = safeHarnessId(String(body.toHarness));
+        const { started, turnPromise } = await runAdapterTurn(targetHarness, {
+          sessionId: body.toSessionId,
+          cwd: body.cwd,
+          prompt: body.prompt,
+          model: body.model || body.targetModel || undefined,
+          mode: body.targetMode || body.mode || undefined,
+        });
+
+        const relay = relays.register({
+          runId: started.runId,
+          fromHarness: body.fromHarness || "",
+          fromSessionId: body.fromSessionId || "",
+          toHarness: targetHarness,
+          toSessionId: started.sessionId,
+        });
+
+        if (body.fromHarness) {
+          lineage.addLink({
+            kind: "relay",
+            from: { harness: body.fromHarness, sessionId: body.fromSessionId || "" },
+            to: { harness: targetHarness, sessionId: started.sessionId },
+            mode: "relay",
+            preview: String(body.prompt || "").slice(0, 200),
+          });
+        }
+
+        turnPromise.then(
+          (result) => {
+            relays.update(relay.relayId, {
+              status: "completed",
+              toSessionId: result?.sessionId || started.sessionId,
+              reply: typeof result?.reply === "string" ? result.reply : "",
+            });
+          },
+          (err) => {
+            relays.update(relay.relayId, {
+              status: "error",
+              error: err?.message || "Relay turn failed",
+            });
+          }
+        );
+
+        if (body.wait !== false) {
+          const timeoutMs = Math.max(100, Math.min(180_000, Number(body.timeoutMs) || 60_000));
+          const finalRec = await relays.waitFor(relay.relayId, timeoutMs);
+          sendJson(res, 200, {
+            ok: finalRec?.status !== "error",
+            relayId: relay.relayId,
+            runId: started.runId,
+            sessionId: finalRec?.toSessionId || started.sessionId,
+            harness: targetHarness,
+            status: finalRec?.status || "running",
+            reply: finalRec?.reply || "",
+            ...(finalRec?.error ? { error: finalRec.error } : {}),
+          });
+          return;
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          relayId: relay.relayId,
+          runId: started.runId,
+          sessionId: started.sessionId,
+          harness: targetHarness,
+          status: "running",
+        });
+        return;
+      }
+
+      const relayStatusMatch = pathname.match(/^\/api\/cross-harness\/relays\/([^/]+)$/);
+      if (method === "GET" && relayStatusMatch) {
+        const relayId = safeSessionId(safeDecodeSegment(relayStatusMatch[1]));
+        const rec = relays.get(relayId);
+        if (!rec) {
+          sendJson(res, 404, { ok: false, error: "Relay run not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, relay: rec });
+        return;
+      }
+
+      // Unified Memory (SIM v2) & Skills Matrix routes
+      if (method === "GET" && pathname === "/api/kb") {
+        const overview = await memory.getOverview({
+          search: url.searchParams.get("search") || "",
+          domain: url.searchParams.get("domain") || "",
+          kind: url.searchParams.get("kind") || "",
+          harness: url.searchParams.get("harness") || "",
+          unresolvedOnly:
+            url.searchParams.get("unresolvedOnly") === "1" ||
+            url.searchParams.get("unresolvedOnly") === "true",
+        });
+        sendJson(res, 200, overview);
+        return;
+      }
+
+      const kbDocMatch = pathname.match(/^\/api\/kb\/doc\/([^/]+)$/);
+      if (method === "GET" && kbDocMatch) {
+        const docName = safeDecodeSegment(kbDocMatch[1]);
+        if (!isSafeSimpleName(docName)) {
+          sendJson(res, 400, { ok: false, error: "Invalid document name" });
+          return;
+        }
+        const doc = await memory.getDoc(docName);
+        sendJson(res, 200, doc);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/kb/query") {
+        const result = await memory.query({
+          q: url.searchParams.get("q") || "",
+          domain: url.searchParams.get("domain") || "",
+          kind: url.searchParams.get("kind") || "",
+          harness: url.searchParams.get("harness") || "",
+          unresolvedOnly:
+            url.searchParams.get("unresolvedOnly") === "1" ||
+            url.searchParams.get("unresolvedOnly") === "true",
+          forHarness: url.searchParams.get("forHarness") || "",
+          forModel: url.searchParams.get("forModel") || "",
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/kb/attempts") {
+        const body = await readJsonBody(req);
+        const result = await memory.appendAttempt(body);
+        broadcastEvent({ type: "memory.updated", action: "attempt", entryId: result.entryId });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const kbVerifyMatch = pathname.match(/^\/api\/kb\/attempts\/([^/]+)\/verify$/);
+      if (method === "POST" && kbVerifyMatch) {
+        const attemptId = safeSessionId(safeDecodeSegment(kbVerifyMatch[1]));
+        const body = await readJsonBody(req);
+        const result = await memory.verifyAttempt(attemptId, body);
+        broadcastEvent({ type: "memory.updated", action: "verify", attemptId });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/kb/aliases") {
+        const body = await readJsonBody(req);
+        const result = await memory.addAlias(body.fromId, body.toId);
+        broadcastEvent({ type: "memory.updated", action: "alias" });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/kb/refresh") {
+        const result = await memory.rebuild();
+        broadcastEvent({ type: "memory.updated", action: "refresh" });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/kb/scan") {
+        const body = await readJsonBody(req);
+        const result = await memory.runReflection({ hours: body.hours });
+        broadcastEvent({ type: "memory.updated", action: "scan" });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/skills") {
+        const matrix = await memory.getSkillsMatrix();
+        sendJson(res, 200, matrix);
+        return;
+      }
+
+      const skillLinkMatch = pathname.match(/^\/api\/skills\/([^/]+)\/link$/);
+      if (method === "POST" && skillLinkMatch) {
+        const folder = safeDecodeSegment(skillLinkMatch[1]);
+        if (!isSafeSimpleName(folder)) {
+          sendJson(res, 400, { ok: false, error: "Invalid skill folder name" });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (body.confirm !== true) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "Explicit confirm: true is required before creating a skill symlink",
+          });
+          return;
+        }
+        const result = await memory.linkSkill({
+          folder,
+          targetRoot: body.targetRoot,
+          confirm: true,
+        });
+        sendJson(res, result?.ok ? 200 : 400, result);
+        return;
+      }
+
+      const skillDetailMatch = pathname.match(/^\/api\/skills\/([^/]+)$/);
+      if (method === "GET" && skillDetailMatch) {
+        const folder = safeDecodeSegment(skillDetailMatch[1]);
+        if (!isSafeSimpleName(folder)) {
+          sendJson(res, 400, { ok: false, error: "Invalid skill folder name" });
+          return;
+        }
+        const detail = await memory.getSkillDetail(folder);
+        sendJson(res, 200, detail);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: "API route not found" });
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      sendJson(res, status, {
+        ok: false,
+        error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
+      });
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      if (!res.writableEnded) {
+        sendJson(res, 500, { ok: false, error: err?.message || "Internal server error" });
+      }
+    });
+  });
+
+  server.on("connection", (socket) => {
+    openSockets.add(socket);
+    socket.on("close", () => openSockets.delete(socket));
+  });
+
+  async function stop() {
+    if (closed) return;
+    closed = true;
+    for (const cid of Array.from(sseClients.keys())) {
+      cleanupSseClient(cid);
+    }
+    if (typeof unsubscribeDiscovery === "function") {
+      try {
+        unsubscribeDiscovery();
+      } catch {
+        // Ignore unsubscribe error.
+      }
+      unsubscribeDiscovery = null;
+    }
+    if (discovery?.stop) {
+      await discovery.stop().catch(() => {});
+    }
+    await new Promise((resolve) => {
+      try {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+        for (const sock of openSockets) {
+          try {
+            sock.destroy();
+          } catch {
+            // Ignore socket teardown error.
+          }
+        }
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  // Bind HTTP socket first so ephemeral port 0 resolves before discovery/mDNS announce
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  actualPort = typeof addr === "object" && addr ? addr.port : config.port;
+  config.port = actualPort;
+  localUrl = formatLocalBaseUrl(config.host, actualPort);
+
+  if (!discovery || !adapters || !memory) {
+    const factories = await loadDefaultServiceFactories();
+    if (!discovery) discovery = factories.createDiscoveryService(config);
+    if (!adapters) adapters = factories.createAdapterRegistry({ config, discovery, interactions });
+    if (!memory) {
+      memory = factories.createMemoryService({
+        memoryDir: config.memoryDir,
+        workspaces: config.workspaces,
+      });
+    }
+  }
+
+  try {
+    await Promise.all([
+      discovery.start ? discovery.start() : Promise.resolve(),
+      memory.ensureInitialized ? memory.ensureInitialized() : Promise.resolve(),
+    ]);
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+
+  if (typeof discovery.onChange === "function") {
+    unsubscribeDiscovery = discovery.onChange((snapshot) => {
+      broadcastEvent({ type: "discovery.updated", discovery: snapshot });
+    });
+  }
+
+  const lanUrls = config.getLanUrls(actualPort);
+
+  return {
+    server,
+    config,
+    auth,
+    discovery,
+    adapters,
+    memory,
+    interactions,
+    sessionMeta,
+    quickCommands,
+    lineage,
+    relays,
+    relayToken,
+    host: config.host,
+    port: actualPort,
+    url: localUrl,
+    lanUrls,
+    generatedPassword: auth.generatedPassword,
+    broadcastEvent,
+    stop,
+    close: stop,
+  };
+}
+
+export const startHubServer = createHubServer;
+
+const isDirectRun =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectRun) {
+  const hub = await createHubServer();
+  console.log("Harness Hub listening on " + hub.url + " (mode=" + hub.config.mode + ")");
+  const shutdown = async () => {
+    await hub.stop();
+    process.exit(0);
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+}

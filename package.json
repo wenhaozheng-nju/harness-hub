@@ -1,0 +1,54 @@
+{
+  "name": "harness-hub",
+  "version": "1.0.0",
+  "description": "Zero-dependency cross-harness AI coding console with LAN auto-discovery, desktop/web app connectors, and Unified Cross-Harness Memory (SIM v2).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Harness Hub Contributors",
+  "homepage": "https://github.com/wenhaozheng-nju/harness-hub#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wenhaozheng-nju/harness-hub.git"
+  },
+  "engines": {
+    "node": ">=22.16.0"
+  },
+  "bin": {
+    "harness-hub": "./bin/harness-hub.mjs",
+    "harness-memory": "./bin/harness-memory.mjs",
+    "hub-ask": "./bin/hub-ask.mjs"
+  },
+  "exports": {
+    ".": "./server/index.mjs",
+    "./config": "./server/config.mjs",
+    "./security": "./server/lib/security.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/harness-hub.mjs start",
+    "demo": "node ./bin/harness-hub.mjs start --demo",
+    "lan": "node ./bin/harness-hub.mjs start --lan",
+    "node-agent": "node ./bin/harness-hub.mjs start --mode node",
+    "discover": "node ./bin/harness-hub.mjs discover",
+    "init": "node ./bin/harness-hub.mjs init",
+    "memory:init": "node ./bin/harness-memory.mjs init",
+    "memory:build": "node ./bin/harness-memory.mjs build",
+    "test": "node ./tests/run-all.mjs"
+  },
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "harness",
+    "codex",
+    "claude-code",
+    "copilot",
+    "gemini",
+    "openclaw",
+    "ollama",
+    "unified-memory",
+    "mdns",
+    "lan",
+    "pwa",
+    "self-hosted",
+    "zero-dependency"
+  ]
+}

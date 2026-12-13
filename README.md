@@ -1,0 +1,248 @@
+<div align="center">
+
+# Harness Hub
+
+**Zero-dependency unified workbench for local & LAN AI coding harnesses, desktop/web AI apps, and cross-harness memory (SIM v2).**
+
+**[English](README.md)** | **[简体中文](README.zh-CN.md)**
+
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.16.0%20%7C%2024%20LTS-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0f766e)](#architecture)
+[![Module Format](https://img.shields.io/badge/ESM-pure%20Node-2563eb)](#architecture)
+[![Responsive PWA](https://img.shields.io/badge/UI-iPhone%20%7C%20iPad%20%7C%20Desktop-7c3aed)](#iphone-ipad-and-desktop-experience)
+[![License: MIT](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
+
+</div>
+
+---
+
+Harness Hub brings your already-authenticated local AI coding agents, LAN workstations, desktop/web AI apps, and shared engineering memory into one fast, self-hosted web workbench. Built with pure Node.js ESM and zero third-party runtime dependencies, it discovers installed harnesses and LAN peers automatically at startup, streams live turns over Server-Sent Events (SSE), and adapts seamlessly across iPhone, iPad, and Desktop browsers.
+
+## Key Capabilities
+
+- **30-Second Out-of-the-Box Start** — Run locally on `127.0.0.1:18788`, launch an interactive bilingual `--demo` sandbox with zero CLI prerequisites, expose over `--lan` with salted `scrypt` login and QR onboarding, or start `--mode node` on Windows, macOS, and Linux machines to join your Hub automatically on a trusted LAN.
+- **Zero-Ceremony Local, LAN & App Auto-Discovery** — Automatically detects installed local harnesses (Codex, Claude Code, Official GitHub Copilot CLI, Gemini CLI/API, OpenClaw, Ollama) and running local/LAN endpoints (such as Ollama `:11434`, OpenClaw gateway, Codex app-server, and Antigravity daemon), discovers desktop and web AI apps (Muse, Gemini, Claude Desktop, ChatGPT, Cursor, Ollama, plus custom connectors), and connects directly to LAN peer nodes announced over pure-Node UDP multicast mDNS (`_harness-hub._tcp.local`). An optional `HARNESS_HUB_NODE_TOKEN` supports stricter shared-token environments.
+- **Unified Cross-Harness Memory (SIM v2)** — Pure-Node layered memory (`CURRENT.md`, `INDEX.md`, `SIM.md`, `ROBUST.md`, `TRANSFER.md`, `STALE.md`, `SKILLS.md`) backed by an append-only event log, Latin + CJK bigram search, cross-harness migration checks, SHA-256 Skill Governance Matrix with inline LCS diffs and opt-in symlinking, strictly local read-only native memory probes, and an incremental reflection scanner. Initializes cleanly with zero personal data.
+- **Cross-Harness Collaboration & Workspace Tools** — Live SSE streaming with collapsible reasoning and tool steps, Cross-Harness Handoff and Ask-and-Return Relay, Pending Interaction approval dock, on-demand Git Diff Drawer, `/` and `@` composer autocomplete, session groups and pinning, and a `Cmd/Ctrl+K` command palette.
+- **iPhone, iPad & Desktop PWA Ergonomics** — Safe-area layout (`viewport-fit=cover` and `env(safe-area-inset-*)`), `visualViewport` soft-keyboard adaptation in portrait and landscape on phones and iPads (`<=1024px`), `>=44px` touch targets, `16px` mobile inputs to prevent iOS Safari zoom, slide-over session drawer (`max-width: 85vw`), bottom sheets on phones, split-pane layout on iPad and Desktop, dark/light themes, and live EN/ZH switching.
+- **Safe Defaults & Strict Boundaries** — Loopback-only binding by default, mandatory salted `scrypt` authentication and CSRF/Origin protection in `--lan` mode, realpath workspace confinement, child-process environment sanitization, automatic secret scrubbing, safe adapter sandboxing, and zero unofficial API reverse proxies.
+
+## Prerequisites & Dependencies
+
+- **Runtime (Required)** — **Node.js `>=22.16.0`** (recommended **Node.js 24 LTS** for warning-free `node:sqlite`, with `.nvmrc` pinned to `24`).
+  - macOS — `brew install node@24`
+  - Linux — `nvm use` via [nvm](https://github.com/nvm-sh/nvm) or [NodeSource Node 24 LTS](https://github.com/nodesource/distributions)
+  - Windows — `winget install OpenJS.NodeJS.LTS`
+  - Zero-Node option — Run with Docker via [deploy/Dockerfile](deploy/Dockerfile) or [deploy/docker-compose.yaml](deploy/docker-compose.yaml) without installing Node.js on the host.
+- **Zero npm Dependencies** — Pure Node.js ESM with no third-party packages and no `npm install` step. Run `npm link` optionally to install `harness-hub`, `harness-memory`, and `hub-ask` globally.
+- **Optional System Tools** — `git` enables the on-demand Git Diff Drawer, and `rg` (ripgrep) speeds up `@` file mention indexing with an automatic pure-JS fallback when absent.
+- **Optional AI Harnesses & Apps** — Local harnesses (Codex, Claude Code, Official GitHub Copilot CLI, Gemini CLI/API, OpenClaw, Ollama) and desktop/web apps (Muse, Gemini, Claude Desktop, ChatGPT, Cursor, Ollama) are auto-detected if installed. None are required for `--demo`.
+
+Quick cross-platform environment check:
+
+```bash
+node -v
+node bin/harness-hub.mjs discover
+```
+
+## 30-Second Quickstart
+
+### 1. Instant Interactive Demo (Zero CLI Setup)
+
+Explore live streaming chat, LAN & app discovery, Git Diff Drawer, Cross-Harness Handoff, and the Unified Memory Console immediately.
+
+```bash
+git clone https://github.com/wenhaozheng-nju/harness-hub.git
+cd harness-hub
+node bin/harness-hub.mjs --demo
+# or: npm run demo
+```
+
+Open `http://127.0.0.1:18788` in your browser.
+
+### 2. Local Workbench (Default Safe Loopback)
+
+Initialize configuration, optional credentials, and a clean Unified Memory directory, then launch the Hub.
+
+```bash
+node bin/harness-hub.mjs init --with-examples
+node bin/harness-hub.mjs start
+# or: npm start
+```
+
+Harness Hub binds to `127.0.0.1:18788` and immediately auto-discovers your already-authenticated local harnesses, running daemons, and desktop/web apps.
+
+### 3. Access from iPhone, iPad, or LAN Devices (`--lan` + QR Code)
+
+```bash
+node bin/harness-hub.mjs start --lan
+# or: npm run lan
+```
+
+- Binds `0.0.0.0:18788` and automatically enforces salted `scrypt` authentication with `HttpOnly` `SameSite=Lax` session cookies.
+- Prints reachable LAN URLs and an **ASCII QR code** in the terminal (also served as SVG and ASCII via `GET /api/discovery/qr`).
+- Scan from iPhone or iPad Safari, sign in, and tap **Add to Home Screen** for a full-screen PWA experience.
+
+### 4. Auto-Discover Windows, macOS & Linux LAN Workstations (`--mode node`)
+
+On any other machine on your trusted LAN where your harnesses are already signed in and running, start Harness Hub in node mode.
+
+```bash
+node bin/harness-hub.mjs start --mode node --name "dev-workstation"
+# or: npm run node-agent
+```
+
+- Immediately announces non-sensitive node metadata over UDP multicast mDNS (`_harness-hub._tcp.local`).
+- Your primary Hub discovers the node automatically and marks its remote harnesses and apps ready to use with zero interactive setup ceremony.
+- On networks where multicast mDNS is blocked, click **+ Add LAN Node URL** in the Discovery view (or call `POST /api/discovery/nodes/manual`).
+- In stricter LAN environments, set `HARNESS_HUB_NODE_TOKEN=<shared-secret>` on the node and provide the same token in the Hub config or manual node dialog.
+
+### 5. Inspect Discovered Harnesses, Apps & LAN Nodes from CLI
+
+```bash
+node bin/harness-hub.mjs discover --timeout 3000
+node bin/harness-hub.mjs discover --json
+```
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph Clients["Clients (Responsive Web UI / PWA)"]
+    Phone["iPhone / Mobile Browser<br/>85vw Drawer + Bottom Sheets"]
+    Tablet["iPad / Tablet<br/>Split Pane + Touch Ergonomics"]
+    Desktop["Desktop Browser & CLI<br/>Cmd/Ctrl+K + Git Diff Drawer"]
+  end
+
+  subgraph Hub["Harness Hub Server (Node.js >=22.16 ESM, Zero Dependencies)"]
+    HTTP["HTTP & SSE Gateway<br/>server/index.mjs (:18788)<br/>Auth + CSRF + Security Guards"]
+    Disc["Discovery Service<br/>server/discovery/*<br/>Local CLIs + Apps + UDP mDNS"]
+    Adapters["Adapter Registry<br/>server/adapters/*<br/>Safe Sandbox Defaults"]
+    Memory["Unified Memory Engine (SIM v2)<br/>server/memory/*<br/>Layered Docs + Skills + Reflection"]
+    Collab["Workspace & Collaboration<br/>Git Diff + Handoff/Relay + Approvals"]
+  end
+
+  subgraph Local["Local Harnesses & Apps"]
+    CLIs["Codex / Claude Code / Official Copilot CLI<br/>Gemini CLI or API / OpenClaw / Ollama"]
+    Apps["Desktop & Web App Connectors<br/>Muse / Gemini / Claude Desktop / ChatGPT / Cursor"]
+  end
+
+  subgraph LAN["Auto-Discovered LAN Nodes (--mode node)"]
+    PeerWin["Windows LAN Node<br/>Direct Trusted-LAN Connection"]
+    PeerUnix["macOS / Linux LAN Node<br/>/api/node/* + SSE Stream<br/>(Optional HARNESS_HUB_NODE_TOKEN)"]
+  end
+
+  Phone & Tablet & Desktop -->|"HTTP + SSE (/api/events)"| HTTP
+  HTTP --> Disc
+  HTTP --> Adapters
+  HTTP --> Memory
+  HTTP --> Collab
+  Disc -->|"PATH / Config / Loopback"| CLIs
+  Disc -->|"App Presence / Connectors"| Apps
+  Disc <-->|"UDP Multicast mDNS<br/>_harness-hub._tcp.local"| PeerWin & PeerUnix
+  Adapters -->|"Official CLI / API / Loopback"| CLIs
+  Adapters -->|"Direct Node HTTP + SSE"| PeerWin & PeerUnix
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module contracts, full HTTP/SSE API routes, and data structures.
+
+## Auto-Discovery for Harnesses, LAN Peers & Apps
+
+Harness Hub probes local tools, desktop/web apps, and LAN nodes in parallel so your launchpad reflects what is actually installed and running.
+
+| Category | Built-In Targets | Discovery Mechanism | Integration Mode |
+| --- | --- | --- | --- |
+| **Local Coding Harnesses** | Codex, Claude Code, Official GitHub Copilot CLI, Gemini CLI / API, OpenClaw, Ollama, Demo | Sanitized `PATH` executable scan, standard user config directories, loopback probes (`:11434`, app-server, daemons) | Official CLIs, official APIs, safe sandbox defaults |
+| **Desktop & Web AI Apps** | Muse, Gemini, Claude Desktop, ChatGPT, Cursor, Ollama, plus Custom Connectors | Cross-platform install and running-process check plus editable connector catalog | One-tap launchers, deep links, curated context handoff, official API / MCP / webhook connectors |
+| **LAN Peer Nodes** | Any Windows, macOS, or Linux machine running `--mode node` | Pure-Node UDP multicast mDNS (`224.0.0.251:5353`, `_harness-hub._tcp.local`) plus manual LAN URL entry | Direct trusted-LAN connection with optional `HARNESS_HUB_NODE_TOKEN` |
+
+See [docs/LAN-AND-APPS.md](docs/LAN-AND-APPS.md) for step-by-step LAN setup, Muse/Gemini/custom app connectors, mDNS fallback, and firewall notes.
+
+## Unified Cross-Harness Memory (SIM v2)
+
+Working across Codex, Claude Code, Official Copilot CLI, Gemini, and OpenClaw typically fragments lessons learned and causes skill folders to diverge. Harness Hub ships a pure-Node **Unified Cross-Harness Memory** engine with zero Python dependency and zero preloaded personal data.
+
+- **Layered Read Path** — Routine tasks read lightweight `CURRENT.md`; targeted lookups route through `INDEX.md`; complete empirical evolution lives in `SIM.md`, `ROBUST.md`, `TRANSFER.md`, `STALE.md`, and `SKILLS.md`.
+- **Append-Only Event Log & Secret Scrubbing** — Every `attempt`, `verify`, and `alias` mutation appends to `data/attempts.jsonl` under a cross-platform exclusive lockfile, scrubs sensitive patterns automatically, and atomically rebuilds materialized JSON and Markdown files.
+- **Weighted Latin + CJK Search & CRSI Migration Review** — Full-text bigram scoring (`GET /api/kb/query`) plus cross-harness/model migration review (`forHarness`, `forModel`) highlighting rules that should be re-verified when switching tools or models.
+- **Multi-Root Skill Governance Matrix** — Dual SHA-256 hashing (`SKILL.md` and full directory tree) across skill roots, inline LCS unified diff inspection, and path-confined opt-in symlinking (`confirm: true`).
+- **Strictly Local Read-Only Native Probes & Reflection** — Inspects local `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and Copilot instruction files read-only, and runs bilingual EN/ZH incremental reflection scans over local `.learnings` and generic friction patterns.
+
+See [docs/UNIFIED-MEMORY.md](docs/UNIFIED-MEMORY.md) for the full data model, CLI reference (`bin/harness-memory.mjs`), and HTTP endpoints.
+
+## iPhone, iPad, and Desktop Experience
+
+The Web UI (`web/`) is built with pure browser ESM and CSS with zero external CDN dependencies so LAN and mobile sessions load quickly and remain responsive.
+
+- **iPhone & Mobile** — `viewport-fit=cover` and full `env(safe-area-inset-*)` support across topbar, drawer, sheets, and composer. `visualViewport` soft-keyboard adaptation handles both portrait and landscape orientations. `16px` inputs prevent iOS Safari auto-zoom, touch controls meet `>=44px` ergonomics, the session list slides in as an `85vw` drawer, and pickers/handoffs open as bottom sheets.
+- **iPad & Tablets** — Split-pane layout with coarse-pointer touch targets and `visualViewport` soft-keyboard handling up to `1024px`.
+- **Desktop** — Multi-pane workbench featuring `Cmd/Ctrl+K` Command Palette, on-demand Git Diff Drawer, `/` and `@` composer autocomplete, collapsible reasoning and tool blocks, XSS-safe Markdown/table/code rendering, dark/light themes, and live EN/ZH switching.
+
+## CLI Reference
+
+| Command | Equivalent npm Script | Purpose |
+| --- | --- | --- |
+| `node bin/harness-hub.mjs [start] [options]` | `npm start` | Start Harness Hub in Hub mode (default) or LAN Node mode. |
+| `node bin/harness-hub.mjs start --demo` | `npm run demo` | Launch the interactive bilingual Demo workbench without local CLIs. |
+| `node bin/harness-hub.mjs start --lan` | `npm run lan` | Bind `0.0.0.0`, require salted `scrypt` login, and print LAN URLs + ASCII QR code. |
+| `node bin/harness-hub.mjs start --mode node` | `npm run node-agent` | Announce local harnesses on the trusted LAN via mDNS. |
+| `node bin/harness-hub.mjs init [--with-examples]` | `npm run init` | Initialize credentials, config, and clean Unified Memory templates. |
+| `node bin/harness-hub.mjs discover [--timeout 3000] [--json]` | `npm run discover` | Print detected local harnesses, desktop/web apps, and LAN peers. |
+| `node bin/harness-memory.mjs <subcommand>` | `npm run memory:init` / `memory:build` | Manage Unified Memory directly from the command line. |
+| `node bin/hub-ask.mjs <prompt>` | — | Run a one-shot query or cross-harness ask against a running Hub. |
+
+### `harness-hub start` Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--host <addr>` | `127.0.0.1` | Bind address (`--lan` switches default to `0.0.0.0`). |
+| `--port <num>` | `18788` | Listening TCP port. |
+| `--lan` | `false` | Bind `0.0.0.0`, enforce salted `scrypt` login, and display LAN URLs + ASCII QR code. |
+| `--mode <hub\|node>` | `hub` | Run as full web workbench (`hub`) or lightweight LAN peer agent (`node`). |
+| `--demo` | `false` | Enable the built-in bilingual synthetic demo adapter with streaming responses. |
+| `--name <instance>` | OS hostname | Friendly instance name advertised via mDNS and shown in the UI. |
+| `--no-mdns` | `false` | Disable UDP multicast mDNS broadcasting and browsing. |
+| `--config <path>` | `~/.harness-hub/config.json` | Path to a custom JSON configuration file. |
+
+## Deployment
+
+Production-ready templates live in `deploy/`:
+
+- **Docker** — [deploy/Dockerfile](deploy/Dockerfile) runs on `node:24-alpine` as a non-root user with an embedded `/healthz` check.
+- **Docker Compose & Optional Nginx SSE Proxy** — [deploy/docker-compose.yaml](deploy/docker-compose.yaml) and [deploy/nginx.conf.template](deploy/nginx.conf.template) include hardened container settings and unbuffered SSE routing for `/api/events`.
+- **Linux systemd** — [deploy/harness-hub.service.example](deploy/harness-hub.service.example) for background user or system services.
+- **macOS launchd** — [deploy/harness-hub.plist.example](deploy/harness-hub.plist.example) for a native LaunchAgent.
+
+```bash
+# Build and launch a quick containerized demo (sign in as admin / demo)
+docker build -f deploy/Dockerfile -t harness-hub .
+docker run --rm -p 127.0.0.1:18788:18788 -e HARNESS_HUB_PASSWORD=demo harness-hub start --host 0.0.0.0 --demo
+
+# Or start with Docker Compose
+HARNESS_HUB_PASSWORD="change-me" docker compose -f deploy/docker-compose.yaml up -d
+```
+
+## Security & Non-Goals
+
+Harness Hub combines effortless trusted-LAN discovery with strict safety boundaries:
+
+- **Safe Network & Auth Defaults** — Binds `127.0.0.1` by default. `--lan` automatically enforces salted `scrypt` login, `HttpOnly` `SameSite=Lax` session cookies, logout revocation, and CSRF/Origin verification. Trusted-LAN `--mode node` connects directly out of the box and supports optional `HARNESS_HUB_NODE_TOKEN` Bearer authentication for stricter networks.
+- **Confinement & Sanitization** — Workspace file access, Git diffs, and skill symlinks enforce realpath containment (`assertPathUnderRoots`). Session IDs are strictly validated (`safeSessionId`), local probes enforce loopback checks (`assertLoopbackUrl`), child processes inherit a sanitized environment (`sanitizeChildEnv`), sensitive filenames are blocked (`isSensitiveFilename`), and memory writes pass through `scrubSecrets`.
+- **Safe Adapter Defaults** — Every coding harness adapter starts in a restricted sandbox mode, surfacing sensitive tool approvals in the Pending Interactions dock.
+- **Explicit Non-Goals** — Harness Hub intentionally omits unofficial API reverse proxies, credential-forwarding shims, browser cookie/history or private application database scrapers, automated UI/clipboard hijacking, and arbitrary remote SSH command execution. Expose Harness Hub outside a trusted LAN only behind TLS termination (Nginx/Caddy) or a private VPN.
+
+Read the complete threat model and hardening checklist in [docs/SECURITY.md](docs/SECURITY.md).
+
+## Documentation
+
+| Topic | English | 简体中文 |
+| --- | --- | --- |
+| Overview & Quickstart | [README.md](README.md) | [README.zh-CN.md](README.zh-CN.md) |
+| Architecture & API Reference | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [docs/ARCHITECTURE.zh-CN.md](docs/ARCHITECTURE.zh-CN.md) |
+| LAN Auto-Discovery & Desktop/Web Apps | [docs/LAN-AND-APPS.md](docs/LAN-AND-APPS.md) | [docs/LAN-AND-APPS.zh-CN.md](docs/LAN-AND-APPS.zh-CN.md) |
+| Unified Cross-Harness Memory (SIM v2) | [docs/UNIFIED-MEMORY.md](docs/UNIFIED-MEMORY.md) | [docs/UNIFIED-MEMORY.zh-CN.md](docs/UNIFIED-MEMORY.zh-CN.md) |
+| Security Model & Non-Goals | [docs/SECURITY.md](docs/SECURITY.md) | [docs/SECURITY.zh-CN.md](docs/SECURITY.zh-CN.md) |
+
+## License
+
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,100 @@
+# Harness Hub — Hardened Docker Compose Deployment
+# Usage:
+#   # Start locally (bound to host 127.0.0.1:18788 by default)
+#   HARNESS_HUB_PASSWORD="change-me" docker compose -f deploy/docker-compose.yaml up -d
+#
+#   # Start interactive demo without external CLIs
+#   HARNESS_HUB_DEMO=1 HARNESS_HUB_PASSWORD="demo-password" docker compose -f deploy/docker-compose.yaml up -d
+#
+#   # Start with optional Nginx SSE reverse proxy profile
+#   HARNESS_HUB_PASSWORD="change-me" HARNESS_HUB_TRUST_PROXY=1 \
+#     docker compose -f deploy/docker-compose.yaml --profile proxy up -d
+#
+# Note on LAN mDNS auto-discovery on Linux:
+#   Docker bridge networks isolate UDP multicast (224.0.0.251:5353).
+#   To auto-discover LAN peer nodes inside Linux Docker, switch harness-hub to
+#   network_mode: host, or add LAN peer URLs via Discovery -> "+ Add LAN Node URL".
+
+services:
+  harness-hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: harness-hub:latest
+    container_name: harness-hub
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    ports:
+      # Safe default: expose only on host loopback.
+      # Change to "18788:18788" to accept direct LAN connections.
+      - "127.0.0.1:18788:18788"
+    environment:
+      HARNESS_HUB_HOST: "0.0.0.0"
+      HARNESS_HUB_PORT: "18788"
+      HARNESS_HUB_MODE: "${HARNESS_HUB_MODE:-hub}"
+      HARNESS_HUB_DEMO: "${HARNESS_HUB_DEMO:-0}"
+      HARNESS_HUB_INSTANCE_NAME: "${HARNESS_HUB_INSTANCE_NAME:-harness-hub-docker}"
+      HARNESS_HUB_DATA_DIR: "/data"
+      HARNESS_HUB_MEMORY_DIR: "/data/memory"
+      HARNESS_HUB_USERNAME: "${HARNESS_HUB_USERNAME:-admin}"
+      HARNESS_HUB_PASSWORD: "${HARNESS_HUB_PASSWORD:-}"
+      HARNESS_HUB_NODE_TOKEN: "${HARNESS_HUB_NODE_TOKEN:-}"
+      HARNESS_HUB_TRUST_PROXY: "${HARNESS_HUB_TRUST_PROXY:-0}"
+      HARNESS_HUB_COOKIE_SECURE: "${HARNESS_HUB_COOKIE_SECURE:-auto}"
+      # Optional: expose read-only or writable workspace path for git diff & @mentions
+      # HARNESS_HUB_WORKSPACES: "/workspace"
+    volumes:
+      - harness-hub-data:/data
+      # Optional workspace mount:
+      # - ./your-project:/workspace
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:18788/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    image: nginxinc/nginx-unprivileged:stable-alpine
+    container_name: harness-hub-nginx
+    profiles:
+      - proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /etc/nginx/conf.d
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    depends_on:
+      harness-hub:
+        condition: service_healthy
+    environment:
+      HARNESS_HUB_UPSTREAM: "harness-hub:18788"
+      SERVER_NAME: "_"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+
+volumes:
+  harness-hub-data:

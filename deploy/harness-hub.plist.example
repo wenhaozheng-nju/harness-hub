@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Harness Hub — macOS launchd LaunchAgent Example
+
+  Installation:
+    1. Copy to ~/Library/LaunchAgents/com.harness-hub.agent.plist
+    2. Replace __HOME__, __HARNESS_HUB_DIR__, and __NODE_BIN__ with your actual paths
+       (for example run: which node).
+    3. Create the log directory:
+         mkdir -p ~/Library/Logs/harness-hub
+    4. Load and start:
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.harness-hub.agent.plist
+    5. Check status or stop:
+         launchctl print gui/$(id -u)/com.harness-hub.agent
+         launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.harness-hub.agent.plist
+
+  Tip:
+    - Add "&#45;&#45;lan" to ProgramArguments to bind 0.0.0.0 with salted scrypt login.
+    - Add "&#45;&#45;mode" and "node" to announce this Mac as a trusted-LAN peer node.
+    - Optionally add HARNESS_HUB_NODE_TOKEN under EnvironmentVariables on shared networks.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.harness-hub.agent</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE_BIN__</string>
+    <string>__HARNESS_HUB_DIR__/bin/harness-hub.mjs</string>
+    <string>start</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>18788</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__HARNESS_HUB_DIR__</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>NODE_ENV</key>
+    <string>production</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HARNESS_HUB_DATA_DIR</key>
+    <string>__HOME__/.harness-hub</string>
+    <key>HARNESS_HUB_MEMORY_DIR</key>
+    <string>__HOME__/.harness-hub/memory</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/harness-hub/stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/harness-hub/stderr.log</string>
+</dict>
+</plist>
