@@ -240,7 +240,7 @@ export function createSkillsViewController({
     for (const harnessId of orderedIds) {
       const rawList = Array.isArray(modelsMap[harnessId]) ? modelsMap[harnessId] : [];
       if (!rawList.length) continue;
-      const readOnly = harnessId === "antigravity";
+      const readOnly = harnessId === "antigravity" && !adapterById.has(harnessId);
       const adapter = adapterById.get(harnessId) || {
         id: harnessId,
         name: readOnly ? "Antigravity" : harnessId,
@@ -349,7 +349,7 @@ export function createSkillsViewController({
           (item.defaultMode
             ? '<span class="chip chip-mono">' + escapeHtml(t("skills.modelPolicy", { mode: item.defaultMode })) + "</span>"
             : "") +
-          (item.readOnly
+          (item.harnessId === "antigravity" && (item.readOnly || item.quotaPct !== null)
             ? '<span class="chip">' + escapeHtml(item.quotaPct === null
               ? t("skills.modelQuotaUnknown")
               : t("skills.modelQuota", { percent: item.quotaPct })) + "</span>"

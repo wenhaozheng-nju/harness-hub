@@ -1324,7 +1324,10 @@ function renderChatHeader() {
     chipsEl.innerHTML =
       '<span class="pill pill-accent">' + escapeHtml(adapter ? adapter.name : s.harness) + "</span>" +
       (s.nodeName ? '<span class="pill">' + escapeHtml(s.nodeName) + "</span>" : "") +
-      (s.cwd ? '<span class="pill chip-mono">' + escapeHtml(shortenHomePath(s.cwd)) + "</span>" : "");
+      (s.cwd ? '<span class="pill chip-mono">' + escapeHtml(shortenHomePath(s.cwd)) + "</span>" : "") +
+      (s.nativeSessionId && s.nativeClient
+        ? '<button type="button" class="chip-btn" data-native-session>' + escapeHtml(t("chat.nativeSession")) + "</button>"
+        : "");
   }
 
   populateModelSelect($("chatModelSelect"), s.harness, s.model || "");
@@ -2464,8 +2467,12 @@ function handleSsePayload(evt) {
         ...(evt.meta.groupId !== undefined ? { groupId: evt.meta.groupId } : {})
       });
     }
-    if (isCurrentSession && evt.meta?.title) {
-      state.activeSession.title = evt.meta.title;
+    if (isCurrentSession && (evt.session?.nativeSessionId || evt.meta?.title)) {
+      if (evt.session?.nativeSessionId) {
+        const { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId } = evt.session;
+        Object.assign(state.activeSession, { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId });
+      }
+      if (evt.meta?.title) state.activeSession.title = evt.meta.title;
       renderChatHeader();
     }
     renderRail();
@@ -2587,6 +2594,30 @@ async function bootApp() {
 
 /* Event Wiring */
 function bindEvents() {
+  $("chatMetaChips")?.addEventListener("click", (event) => {
+    if (!event.target.closest("[data-native-session]")) return;
+    const session = state.activeSession;
+    if (!session?.nativeSessionId || !session.nativeClient) return;
+    const clients = { codex: "Codex", antigravity: "Antigravity", "claude-code": "Claude Code",
+      copilot: "GitHub Copilot CLI", openclaw: "OpenClaw", "gemini-cli": "Gemini CLI" };
+    const client = clients[session.nativeClient] || session.nativeClient;
+    const showId = (session.nativeClient === "openclaw" && session.sessionKey) || session.nativeSessionId;
+    const hasAttachCommand = session.nativeClient === "claude-code" && /^[a-f0-9]{8}$/i.test(session.nativeAttachId || "");
+    const copyValue = hasAttachCommand ? "claude attach " + session.nativeAttachId : showId;
+    openModal({
+      title: t("chat.nativeSession"),
+      subtitle: t(session.nativeResumeMode === "shared" ? "chat.nativeShared" : "chat.nativeAfterTurn", { client }),
+      bodyHtml: '<p><code class="inline-url">' + escapeHtml(copyValue) + "</code></p>" +
+        '<button type="button" class="btn btn-primary" data-copy-native-session>' +
+        escapeHtml(t(copyValue === showId ? "chat.copyNativeId" : "chat.copyAttachCommand")) + "</button>",
+      onMount(root) {
+        root.querySelector("[data-copy-native-session]")?.addEventListener("click", async () => {
+          const ok = await copyTextToClipboard(copyValue);
+          showToast(ok ? t("chat.copied") : t("chat.copyFailed"), ok ? "info" : "error");
+        });
+      }
+    });
+  });
   // Topbar & navigation
   $("btnToggleDrawer")?.addEventListener("click", () => {
     if (state.view === "assistant") {

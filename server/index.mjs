@@ -675,7 +675,7 @@ export async function createHubServer(opts = {}) {
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
     if (effectiveCwd) {
       effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
-    } else if (config.workspaces.length > 0 && !(cleanHarness === "codex" && cleanSessionId)) {
+    } else if (config.workspaces.length > 0 && !cleanSessionId) {
       effectiveCwd = config.workspaces[0];
     }
 
@@ -726,7 +726,8 @@ export async function createHubServer(opts = {}) {
 
     const onEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
-      if (evt.sessionId && !runRecord.sessionId) {
+      const evtType = String(evt.type || "");
+      if (evt.sessionId && (!runRecord.sessionId || evtType === "turn.started")) {
         runRecord.sessionId = String(evt.sessionId);
       }
       if (evt.turnId && !runRecord.turnId) {
@@ -740,7 +741,6 @@ export async function createHubServer(opts = {}) {
         runRecord.reply = evt.message.text;
       }
 
-      const evtType = String(evt.type || "");
       const terminalStatus = TERMINAL_TURN_STATES.get(evtType);
       if (terminalStatus) {
         if (runRecord.terminalEmitted) return;
@@ -781,7 +781,7 @@ export async function createHubServer(opts = {}) {
         sessionId: evt.sessionId || runRecord.sessionId,
       });
 
-      if (runRecord.sessionId) {
+      if (evtType === "turn.started" && runRecord.sessionId) {
         resolveStarted({
           runId,
           harness: cleanHarness,
@@ -797,6 +797,7 @@ export async function createHubServer(opts = {}) {
         sessionId: cleanSessionId,
         cwd: effectiveCwd,
         prompt: effectivePrompt,
+        ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim().slice(0, 120) } : {}),
         model: effectiveModel,
         mode: effectiveMode,
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
@@ -810,6 +811,11 @@ export async function createHubServer(opts = {}) {
     runRecord.turnPromise = turnPromise;
     turnPromise.then(
       (result) => {
+        if (result?.detached) {
+          const error = makeHttpError("Hub stopped observing the native turn", 503);
+          rejectStarted(error);
+          return;
+        }
         const finalSessionId = String(result?.sessionId || runRecord.sessionId || cleanSessionId || "");
         const finalTurnId = String(result?.turnId || runRecord.turnId || "");
         const finalReply = typeof result?.reply === "string" ? result.reply : runRecord.reply;
@@ -841,6 +847,7 @@ export async function createHubServer(opts = {}) {
       },
       (err) => {
         if (!runRecord.terminalEmitted) runRecord.status = "error";
+        if (err?.requiresNativeReview) runRecord.requiresNativeReview = true;
         if (runRecord.status === "error") runRecord.error = err?.message || "Turn execution failed";
         runRecord.completedAtMs = Date.now();
         persistRunReceipt(runRecord);
@@ -867,7 +874,7 @@ export async function createHubServer(opts = {}) {
     return { started, turnPromise, runRecord };
   }
 
-  async function interruptActiveRunById(runId) {
+  async function interruptActiveRunById(runId, reason) {
     const run = activeRuns.get(runId);
     if (!run) return { ok: false, error: "Active run not found" };
     if (run.terminalEmitted || run.status !== "running") {
@@ -875,7 +882,7 @@ export async function createHubServer(opts = {}) {
     }
     // Pass the run identity alone. An adapter's session fallback can select another
     // concurrent turn when this run has just exited.
-    return adapters.interruptTurn(run.harness, { runId, turnId: run.turnId });
+    return adapters.interruptTurn(run.harness, { runId, turnId: run.turnId, ...(reason ? { reason } : {}) });
   }
 
   const unifiedAssistant = createUnifiedAssistantManager({
@@ -1201,6 +1208,7 @@ export async function createHubServer(opts = {}) {
             ok: true,
             runId: started.runId,
             sessionId: started.sessionId,
+            turnId: started.turnId,
             harness: started.harness,
           });
           return;
@@ -1517,6 +1525,7 @@ export async function createHubServer(opts = {}) {
           ok: true,
           runId: started.runId,
           sessionId: started.sessionId,
+          turnId: started.turnId,
           harness: started.harness,
         });
         return;
@@ -2308,7 +2317,7 @@ export async function createHubServer(opts = {}) {
         ...[...activeRuns.values()]
           .filter((run) => run.status === "running" && !run.terminalEmitted)
           .map(async (run) => {
-            const result = await interruptActiveRunById(run.runId);
+            const result = await interruptActiveRunById(run.runId, "shutdown");
             if (result?.ok) await run.turnPromise;
           }),
       ]), 1500);

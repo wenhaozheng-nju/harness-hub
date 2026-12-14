@@ -205,6 +205,15 @@ await test("manager executes continue_session, acceptance verification, runtime-
             turnPromise: Promise.reject(new Error("Upstream rate limit 429")),
           };
         }
+        if (mode === "native_review") {
+          return {
+            started: { runId, harness, sessionId },
+            runRecord: { runId, harness, sessionId, status: "running" },
+            turnPromise: Promise.reject(Object.assign(new Error("Native outcome is unconfirmed"), {
+              requiresNativeReview: true, nativeSessionId: sessionId,
+            })),
+          };
+        }
         return {
           started: { runId, harness, sessionId },
           runRecord: { runId, harness, sessionId, status: "running", reply: "" },
@@ -295,12 +304,21 @@ await test("manager executes continue_session, acceptance verification, runtime-
     assert.equal(sub2.turn.dispatches[1].model, "claude-opus-4");
     assert.equal(sub2.turn.status, "completed");
 
+    mode = "native_review";
+    const native = mgr.submitUserMessage(sub1.thread.id, { prompt: "Fix the sample race condition", lang: "en" });
+    await native.done;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(native.turn.status, "needs_escalation");
+    assert.equal(native.turn.dispatches.length, 1, "an ambiguous native result cannot auto-dispatch a second worker");
+    assert.equal(native.turn.dispatches[0].requiresNativeReview, true);
+    await assert.rejects(mgr.reverifyTurn(sub1.thread.id, native.turn.id), { statusCode: 409 });
+
     mode = "plan";
     mgr.updatePreferences({ dispatchMode: "plan", autoEscalate: false });
     const sub3 = mgr.submitUserMessage(sub1.thread.id, { prompt: "Add structured logging to web-app", lang: "zh" });
     await sub3.done;
     assert.equal(sub3.turn.status, "awaiting_confirm");
-    assert.equal(launched.length, 3);
+    assert.equal(launched.length, 4);
     await mgr.confirmTurnDispatch(sub1.thread.id, sub3.turn.id, {
       harness: "claude",
       model: "claude-opus-4",
@@ -308,10 +326,10 @@ await test("manager executes continue_session, acceptance verification, runtime-
       promptToWorker: "Add structured logging to web-app.",
     });
     await new Promise((r) => setTimeout(r, 40));
-    assert.equal(launched.length, 4);
-    assert.equal(launched[3].harness, "claude");
-    assert.equal(launched[3].body.model, "claude-opus-4");
-    assert.ok(!launched[3].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
+    assert.equal(launched.length, 5);
+    assert.equal(launched[4].harness, "claude");
+    assert.equal(launched[4].body.model, "claude-opus-4");
+    assert.ok(!launched[4].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

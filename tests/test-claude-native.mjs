@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { createClaudeAdapter } from "../server/adapters/claude.mjs";
+
+const attachId = "e38e6c45";
+const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
+
+async function fixture(t, { attach = false } = {}) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const claudeHome = path.join(tmp, "claude");
+  const workDir = path.join(tmp, "work");
+  const cli = path.join(tmp, "claude-fixture");
+  const transcript = path.join(claudeHome, "projects", "sample-workspace", nativeId + ".jsonl");
+  const agentState = path.join(tmp, "agent.json");
+  const invocationFile = path.join(tmp, "invocations.jsonl");
+  const releaseFile = path.join(tmp, "release");
+  await fs.mkdir(workDir);
+  await fs.mkdir(path.dirname(transcript), { recursive: true });
+  await fs.writeFile(cli, `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const trace = ${JSON.stringify(invocationFile)};
+const state = ${JSON.stringify(agentState)};
+const release = ${JSON.stringify(releaseFile)};
+const sessionId = ${JSON.stringify(nativeId)};
+const shortId = ${JSON.stringify(attachId)};
+const transcript = ${JSON.stringify(transcript)};
+fs.appendFileSync(trace, JSON.stringify(args) + "\\n");
+if (args[0] === "agents") {
+  process.stdout.write(fs.existsSync(state) ? fs.readFileSync(state, "utf8") : "[]");
+} else if (args[0] === "--bg") {
+  fs.writeFileSync(state, JSON.stringify([{ id: shortId, sessionId, state: "working", kind: "background" }]));
+  fs.writeFileSync(transcript, JSON.stringify({
+    uuid: "initial-user", sessionId, cwd: process.cwd(), type: "user", message: { role: "user", content: args.at(-1) }
+  }) + "\\n");
+  console.log("backgrounded · " + shortId + "\\n  claude attach " + shortId);
+} else {
+  const chosen = args[args.indexOf("--session-id") + 1];
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: chosen }));
+  const interval = setInterval(() => {
+    if (!fs.existsSync(release)) return;
+    clearInterval(interval);
+    console.log(JSON.stringify({ type: "result", session_id: chosen, result: "Synthetic response." }));
+  }, 20);
+}
+`, { mode: 0o700 });
+  const adapter = createClaudeAdapter({ config: {
+    stateDir: path.join(tmp, "state"), claudeHome, claudeBin: cli,
+    claudeNativeAttach: attach, claudeNativePollMs: 20,
+  } });
+  return { adapter, claudeHome, workDir, transcript, agentState, invocationFile, releaseFile };
+}
+
+function waitForStart(adapter, params) {
+  let resolveStarted;
+  const started = new Promise((resolve) => { resolveStarted = resolve; });
+  const events = [];
+  const done = adapter.startTurn({ ...params, onEvent(event) {
+    events.push(event);
+    if (event.type === "turn.started") resolveStarted(event);
+  } });
+  return { started: Promise.race([
+    started,
+    done.then(() => { throw new Error("Claude run ended before emitting turn.started"); }),
+  ]), done, events };
+}
+
+test("Claude background start binds the daemon UUID before emitting turn.started", async (t) => {
+  const f = await fixture(t, { attach: true });
+  const run = waitForStart(f.adapter, { cwd: f.workDir, prompt: "Start the synthetic task" });
+  const start = await run.started;
+  const detail = await f.adapter.getSessionDetail(nativeId);
+  assert.equal(detail.session.id, start.sessionId);
+  assert.equal(detail.session.nativeSessionId, nativeId);
+  assert.equal(detail.session.nativeAttachId, attachId);
+  assert.equal(detail.session.nativeResumeMode, "shared");
+  assert.equal(detail.activeTurnId, start.turnId);
+  assert.equal(detail.canReply, false);
+  await assert.rejects(f.adapter.startTurn({ sessionId: nativeId, prompt: "Competing Hub resume" }), { statusCode: 409 });
+  // The attached daemon owns the transcript and can receive another native reply.
+  await fs.appendFile(f.transcript, [
+    { type: "assistant", uuid: "a1", message: { role: "assistant", content: "Synthetic original response." } },
+    { type: "user", uuid: "u2", message: { role: "user", content: "Native follow-up" } },
+    { type: "assistant", uuid: "a2", message: { role: "assistant", content: "Native answer." } },
+  ].map((row) => JSON.stringify({ ...row, sessionId: nativeId, cwd: f.workDir }) + "\n").join(""));
+  const nextState = f.agentState + ".next";
+  await fs.writeFile(nextState, JSON.stringify([{ id: attachId, sessionId: nativeId, state: "done", kind: "background" }]));
+  await fs.rename(nextState, f.agentState);
+  assert.equal((await run.done).reply, "Synthetic original response.");
+  assert.equal((await f.adapter.getSessionDetail(start.sessionId)).messages.at(-1).text, "Native answer.");
+  assert.equal((await f.adapter.listSessions()).length, 1);
+  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(invocations.filter((args) => args[0] === "--bg").length, 1);
+  assert.equal(invocations.some((args) => args.includes("--resume")), false);
+});
+
+test("print mode binds the intended native UUID and refuses concurrent Hub resumes", async (t) => {
+  const f = await fixture(t);
+  const run = waitForStart(f.adapter, { cwd: f.workDir, prompt: "Synthetic task" });
+  const start = await run.started;
+  const before = await f.adapter.getSessionDetail(start.sessionId);
+  assert.match(before.session.nativeSessionId, /^[a-f0-9-]{36}$/);
+  assert.equal(before.session.nativeResumeMode, "after-turn");
+  await assert.rejects(f.adapter.startTurn({ sessionId: before.session.nativeSessionId, prompt: "Concurrent" }), { statusCode: 409 });
+  await fs.writeFile(f.releaseFile, "");
+  assert.equal((await run.done).reply, "Synthetic response.");
+  const first = JSON.parse((await fs.readFile(f.invocationFile, "utf8")).trim().split("\n")[0]);
+  assert.equal(first[first.indexOf("--session-id") + 1], before.session.nativeSessionId);
+});
+
+test("a live native Claude session is never resumed in another CLI process", async (t) => {
+  const f = await fixture(t);
+  await fs.writeFile(f.transcript, JSON.stringify({ type: "user", sessionId: nativeId, cwd: f.workDir,
+    message: { role: "user", content: "Synthetic native prompt" } }) + "\n");
+  const sessions = path.join(f.claudeHome, "sessions");
+  await fs.mkdir(sessions);
+  await fs.writeFile(path.join(sessions, process.pid + ".json"), JSON.stringify({ sessionId: nativeId, pid: process.pid }));
+  await assert.rejects(f.adapter.startTurn({ sessionId: nativeId, prompt: "Concurrent resume" }), { statusCode: 409 });
+  await assert.rejects(fs.stat(f.invocationFile), { code: "ENOENT" });
+});
+
+test("Hub shutdown detaches its monitor without stopping the native agent", async (t) => {
+  const f = await fixture(t, { attach: true });
+  const run = waitForStart(f.adapter, { cwd: f.workDir, runId: "detach-fixture", prompt: "Synthetic shutdown task" });
+  const start = await run.started;
+  assert.deepEqual(await f.adapter.interruptTurn({ runId: "detach-fixture", reason: "shutdown" }),
+    { ok: false, detached: true });
+  assert.deepEqual(await run.done, { sessionId: start.sessionId, turnId: start.turnId, detached: true });
+  assert.equal((await f.adapter.getSessionDetail(nativeId)).session.nativeAttachId, attachId);
+  assert.equal(run.events.some((event) => ["turn.completed", "turn.interrupted", "turn.error"].includes(event.type)), false);
+  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(invocations.some((args) => args[0] === "stop"), false);
+});

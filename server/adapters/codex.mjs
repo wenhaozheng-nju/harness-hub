@@ -12,6 +12,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { createCodexAppServer } from "../lib/codex-app-server.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
@@ -323,6 +324,18 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
   const compressedCache = new Map();
+  const appServer = config.codexAppServerUrl && !config.demo ? createCodexAppServer({
+    config,
+    resolveNativeId: async (id) => {
+      const cleanId = safeSessionId(id);
+      if (!cleanId.startsWith("codex_")) return cleanId;
+      const { map } = await scanLocalRollouts(cleanId);
+      const nativeId = map.get(cleanId)?.data?.cliSessionId;
+      if (!nativeId) throw makeHttpError("Codex session does not have a native thread binding", 409);
+      return safeSessionId(nativeId);
+    },
+    readArchived: async (id) => (await readArchivedThreadIds([id])).has(id),
+  }) : null;
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "workspace-write");
 
@@ -358,6 +371,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
     return false;
   };
+  const findActiveCliSession = (id) => [...activeProcs.values()].find((entry) =>
+    entry.sessionId === id || entry.record.cliSessionId === id);
   const isHubRecordRunning = (hubRecord) =>
     hubRecord?.session?.status === "running" || hasActiveProcForSession(hubRecord?.session?.id);
 
@@ -368,9 +383,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     const info = getDiscovered();
     return {
       id: "codex",
-      name: "Codex CLI",
-      category: info?.category || "cli",
-      available: Boolean(info?.available),
+      name: appServer ? "Codex App Server" : "Codex CLI",
+      category: appServer ? "app-server" : info?.category || "cli",
+      available: Boolean(appServer || info?.available),
       running: Boolean(info?.running),
       remote: false,
       safeModes: [...SAFE_MODES],
@@ -648,14 +663,21 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     return { map, aliasToCanonical };
   };
 
+  const cliSessionSummary = (data) => {
+    const nativeSessionId = data.cliSessionId || (!data.session.id.startsWith("codex_") ? data.session.id : "");
+    return nativeSessionId ? { ...data.session, nativeSessionId,
+      nativeClient: "codex", nativeResumeMode: "after-turn" } : data.session;
+  };
+
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
+    if (appServer) return appServer.listSessions({ search, limit });
     const { map } = await scanLocalRollouts();
     const q = String(search || "").trim().toLowerCase();
     const entries = Array.from(map.values());
     const archivedIds = await readArchivedThreadIds(entries.map(({ data }) => data.cliSessionId || data.session.id));
     let list = entries
       .filter(({ data }) => !archivedIds.has(data.cliSessionId || data.session.id))
-      .map(({ data }) => data.session);
+      .map(({ data }) => cliSessionSummary(data));
     if (q) {
       list = list.filter(
         (s) =>
@@ -691,8 +713,21 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
+    if (appServer) return appServer.getSessionDetail(sessionId, { limit });
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
+    const active = findActiveCliSession(cleanId);
+    if (active) {
+      return {
+        session: cliSessionSummary(active.record),
+        messages: active.record.messages.slice(-maxLimit).map((message) => ({
+          ...message, text: sanitizeMessageText(message.text, { role: message.role }),
+        })),
+        artifacts: [],
+        canReply: true,
+        activeTurnId: active.record.session.status === "running" ? active.turnId : null,
+      };
+    }
     const { map, aliasToCanonical } = await scanLocalRollouts(cleanId);
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
     const found = canonicalId ? map.get(canonicalId) : null;
@@ -712,7 +747,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       await saveHubSession(found.data).catch(() => {});
     }
     return {
-      session: archived ? { ...found.data.session, archived: true, status: "archived" } : found.data.session,
+      session: archived ? { ...cliSessionSummary(found.data), archived: true, status: "archived" } : cliSessionSummary(found.data),
       messages: (found.data.messages || []).slice(-maxLimit),
       artifacts: [],
       canReply: !archived,
@@ -721,6 +756,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent } = {}) => {
+    if (appServer) return appServer.startTurn({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent });
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {
@@ -747,6 +783,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
     let record;
     if (sessionId) {
+      if (findActiveCliSession(sid)) throw makeHttpError("Codex session already has an active Hub turn", 409);
       const assertNotArchived = async (nativeId) => {
         if ((await readArchivedThreadIds([nativeId])).has(nativeId)) {
           throw archivedSessionError(nativeId);
@@ -838,7 +875,6 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
     };
-    if (!sessionId) announceStart();
 
     let args;
     if (record.cliSessionId) {
@@ -861,13 +897,17 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     };
 
     return new Promise((resolve, reject) => {
+      if (findActiveCliSession(sid) || (record.cliSessionId && findActiveCliSession(record.cliSessionId))) {
+        reject(makeHttpError("Codex session already has an active Hub turn", 409));
+        return;
+      }
       const child = spawn(binPath, args, {
         cwd: resolvedCwd,
         env: { ...sanitizeChildEnv(), CODEX_HOME: codexHome },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true
       });
-      activeProcs.set(activeKey, { child, sessionId: sid, interrupted: false });
+      activeProcs.set(activeKey, { child, sessionId: sid, turnId, record, interrupted: false });
 
       let stdoutBuf = "";
       let stderrBuf = "";
@@ -894,9 +934,13 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           (typeof evt?.thread_id === "string" && evt.thread_id.trim()) ||
           (typeof evt?.session_id === "string" && evt.session_id.trim()) ||
           "";
-        if (capturedId && record.cliSessionId !== capturedId) {
-          record.cliSessionId = capturedId;
-          if (announcedStart) persistRecord().catch(() => {});
+        if (capturedId && !record.cliSessionId) {
+          try { record.cliSessionId = safeSessionId(capturedId); } catch { return; }
+          persistRecord().then(() => {
+            if (activeProcs.has(activeKey)) emit({
+              type: "session.updated", harness: "codex", sessionId: sid, session: cliSessionSummary(record),
+            });
+          }).catch(() => {});
         }
         if (evt?.type === "turn.started" || String(evt?.type || "").startsWith("item.")) announceStart();
         const deltaText =
@@ -926,7 +970,6 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
       child.on("error", async (err) => {
         spawnFailed = true;
-        activeProcs.delete(activeKey);
         const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
         if (!announcedStart) {
           reject(new Error(safeErr));
@@ -943,7 +986,6 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         if (spawnFailed) return;
         if (stdoutBuf.trim()) handleJsonLine(stdoutBuf);
         const entry = activeProcs.get(activeKey);
-        activeProcs.delete(activeKey);
 
         if (entry?.interrupted) {
           announceStart();
@@ -958,9 +1000,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         }
 
         if (code !== 0 || turnFailure) {
-          if (sessionId && !announcedStart) {
+          if (!announcedStart) {
             const failure = turnFailure || stderrBuf.trim() || assistantMsg.text;
-            const archivedIds = await readArchivedThreadIds([record.cliSessionId]).catch(() => new Set());
+            const archivedIds = record.cliSessionId
+              ? await readArchivedThreadIds([record.cliSessionId]).catch(() => new Set()) : new Set();
             if (archivedIds.size || isArchivedCliError(failure)) {
               reject(archivedSessionError(record.cliSessionId));
             } else {
@@ -989,10 +1032,13 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         emit({ type: "turn.completed", runId: activeKey, harness: "codex", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
         resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
       });
+    }).finally(() => {
+      if (activeProcs.get(activeKey)?.record === record) activeProcs.delete(activeKey);
     });
   };
 
-  const interruptTurn = async ({ runId, sessionId } = {}) => {
+  const interruptTurn = async ({ runId, sessionId, reason } = {}) => {
+    if (appServer) return appServer.interruptTurn({ runId, reason });
     for (const [key, entry] of activeProcs.entries()) {
       if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
         entry.interrupted = true;

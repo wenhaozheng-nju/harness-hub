@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { setTimeout as timeout } from "node:timers/promises";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { createAntigravityAdapter } from "../server/adapters/antigravity.mjs";
+
+const sessionId = "desktop-conversation-id";
+const userPrompt = "Evaluate the synthetic example";
+const rootReply = "The original Hub turn has finished.";
+const followupPrompt = "Native user follow-up";
+const followupReply = "Output from a different native turn";
+
+function step(step_index, type, content, status = "DONE") {
+  return { step_index, type, content, status, created_at: "2026-01-01T00:00:00Z" };
+}
+
+async function fixture(t) {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "harness-antigravity-test-"));
+  const home = path.join(temp, "desktop");
+  const daemon = path.join(home, "daemon");
+  const logs = path.join(home, "brain", sessionId, ".system_generated", "logs");
+  const projectsDir = path.join(temp, "desktop-projects");
+  const cwd = path.join(temp, "workspace");
+  await Promise.all([daemon, logs, projectsDir, cwd].map((dir) => mkdir(dir, { recursive: true })));
+  await writeFile(path.join(projectsDir, "example.json"), JSON.stringify({
+    id: "desktop-project-id",
+    projectResources: { resources: [{ folderUri: pathToFileURL(cwd).href }] },
+  }));
+  let created = false;
+  let runState = "RUN_STATE_IDLE";
+  let rejectSends = false;
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    try {
+      assert.equal(req.headers["x-antigravity-csrf-token"], "synthetic-token");
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const rpcName = req.url.split("/").at(-1);
+      calls.push({ rpcName, body });
+      let result = {};
+      if (rpcName === "CreateConversation") {
+        created = true;
+        result = { conversation: { id: sessionId } };
+      } else if (rpcName === "GetConversation" && created) {
+        result = { id: sessionId, state: { runState } };
+      } else if (rpcName === "GetAllCascadeTrajectories") {
+        result = { trajectorySummaries: created ? {
+          [sessionId]: { summary: "Native conversation", status: runState },
+        } : {} };
+      } else if (rpcName === "GetUserStatus") {
+        result = { userStatus: { cascadeModelConfigData: {
+          defaultOverrideModelConfig: { modelOrAlias: { model: "EXAMPLE_HIGH" } },
+          clientModelConfigs: [
+            { modelId: "example-high", modelOrAlias: { model: "EXAMPLE_HIGH" }, label: "Example High" },
+          ],
+        } } };
+      } else if (rpcName === "SendUserCascadeMessage" && created && !rejectSends) {
+        runState = "RUN_STATE_RUNNING";
+      } else {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(result));
+    } catch {
+      res.writeHead(500).end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await writeFile(path.join(daemon, "hub_fixture.json"), JSON.stringify({
+    pid: process.pid, httpPort: server.address().port, csrfToken: "synthetic-token",
+  }));
+  const pendingPolls = [];
+  let releaseAll = false;
+  const adapter = createAntigravityAdapter({
+    config: { antigravityHome: home, antigravityProjectsDir: projectsDir },
+    discovery: {
+      getSnapshot: () => ({ localHarnesses: [{ id: "antigravity", available: true, running: true }] }),
+    },
+    wait: () => releaseAll ? Promise.resolve() : new Promise((resolve) => pendingPolls.push(resolve)),
+    watchMs: 2000,
+  });
+  t.after(async () => {
+    releaseAll = true;
+    pendingPolls.splice(0).forEach((resolve) => resolve());
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(temp, { recursive: true, force: true });
+  });
+  return {
+    adapter,
+    calls,
+    cwd,
+    set runState(value) { runState = value; },
+    set rejectSends(value) { rejectSends = value; },
+    async save(steps) {
+      await writeFile(path.join(logs, "transcript.jsonl"), steps.map((row) => JSON.stringify(row) + "\n").join(""));
+    },
+    async poll() {
+      while (!pendingPolls.length) await timeout(5);
+      pendingPolls.shift()();
+    },
+  };
+}
+
+test("native ID is available while running and a desktop reply stays on the same thread", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  const { adapter, calls, cwd } = state;
+  assert.equal(adapter.getDescriptor().available, true);
+  let onStarted;
+  const started = new Promise((resolve) => { onStarted = resolve; });
+  const emitted = [];
+  const running = adapter.startTurn({
+    cwd, prompt: userPrompt, title: "Synthetic title", model: "example-high",
+    onEvent(event) {
+      emitted.push(event);
+      if (event.type === "turn.started") onStarted(event);
+    },
+  });
+  const event = await Promise.race([started, running]);
+  assert.equal(event.sessionId, sessionId);
+  assert.deepEqual(calls.map((entry) => entry.rpcName), ["GetUserStatus", "CreateConversation", "SendUserCascadeMessage"]);
+  assert.deepEqual(calls[1].body, { projectId: "desktop-project-id", title: "Synthetic title", model: "example-high" });
+  assert.deepEqual(calls[2].body, {
+    cascadeId: sessionId,
+    items: [{ text: userPrompt }],
+    cascadeConfig: { plannerConfig: { requestedModel: { model: "EXAMPLE_HIGH" } } },
+  });
+
+  await state.save([step(0, "USER_INPUT", userPrompt)]);
+  const active = await adapter.getSessionDetail(sessionId);
+  assert.equal(active.session.id, sessionId);
+  assert.equal(active.session.nativeClient, "antigravity");
+  assert.equal(active.session.nativeResumeMode, "shared");
+  assert.equal(active.session.status, "running");
+  assert.equal(active.activeTurnId, event.turnId);
+  assert.deepEqual(active.messages.map((item) => item.text), [userPrompt]);
+  assert.equal((await adapter.listSessions())[0].id, sessionId);
+  await assert.rejects(adapter.startTurn({ sessionId, prompt: "Duplicate Hub launch" }), { statusCode: 409 });
+
+  // Simulate the native desktop adding a reply while the Hub still observes the original work.
+  await state.save([
+    step(0, "USER_INPUT", userPrompt),
+    step(1, "PLANNER_RESPONSE", rootReply),
+    step(2, "USER_INPUT", followupPrompt),
+    step(3, "PLANNER_RESPONSE", followupReply, "RUNNING"),
+  ]);
+  assert.equal((await adapter.interruptTurn({ runId: event.runId })).ok, false);
+  await state.poll();
+  const result = await running;
+  assert.equal(result.reply, rootReply);
+  assert.equal(result.sessionId, sessionId);
+  const both = await adapter.getSessionDetail(sessionId);
+  assert.equal(both.session.status, "running");
+  assert.deepEqual(both.messages.map((item) => item.text), [userPrompt, rootReply, followupPrompt, followupReply]);
+  assert.equal(both.activeTurnId, null);
+  assert.equal(calls.filter((entry) => entry.rpcName === "SendUserCascadeMessage").length, 1);
+  assert.equal(emitted.some((item) => item.message?.text === followupReply), false);
+  await assert.rejects(adapter.startTurn({ sessionId, prompt: "Do not replace native work" }), { statusCode: 409 });
+});
+
+test("unknown acknowledgement is reported without duplicate submission", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  state.rejectSends = true;
+  await assert.rejects(state.adapter.startTurn({ prompt: userPrompt }), {
+    statusCode: 502, requiresNativeReview: true, nativeSessionId: sessionId,
+  });
+  assert.deepEqual(state.calls.map(({ rpcName }) => rpcName), ["GetUserStatus", "CreateConversation", "SendUserCascadeMessage"]);
+  assert.equal(state.calls[1].body.projectId, undefined);
+  assert.equal(state.calls[1].body.model, "example-high");
+});
+
+test("native models and workspace permission settings are inherited on continuation", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  state.rejectSends = true;
+  await assert.rejects(state.adapter.startTurn({ prompt: userPrompt }), { statusCode: 502 });
+  state.rejectSends = false;
+  let onStarted;
+  const started = new Promise((resolve) => { onStarted = resolve; });
+  const pending = state.adapter.startTurn({
+    sessionId, prompt: followupPrompt,
+    onEvent(evt) { if (evt.type === "turn.started") onStarted(); },
+  });
+  await Promise.race([started, pending]);
+  assert.deepEqual(state.calls.at(-1), {
+    rpcName: "SendUserCascadeMessage", body: { cascadeId: sessionId, items: [{ text: followupPrompt }] },
+  });
+  await state.save([step(0, "USER_INPUT", followupPrompt), step(1, "PLANNER_RESPONSE", followupReply)]);
+  state.runState = "RUN_STATE_IDLE";
+  await state.poll();
+  assert.equal((await pending).reply, followupReply);
+  const names = state.calls.map((entry) => entry.rpcName);
+  assert.equal(names.every((name) => !/permission|annotation|setting/i.test(name)), true);
+});
+
+test("native reply during generation leaves an ambiguous Hub result unclaimed", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  let onStarted;
+  const started = new Promise((resolve) => { onStarted = resolve; });
+  const pending = state.adapter.startTurn({
+    prompt: userPrompt,
+    onEvent(evt) { if (evt.type === "turn.started") onStarted(); },
+  });
+  const rejection = assert.rejects(pending, { statusCode: 409, requiresNativeReview: true, nativeSessionId: sessionId });
+  await Promise.race([started, pending]);
+  await state.save([
+    step(0, "USER_INPUT", userPrompt),
+    step(1, "PLANNER_RESPONSE", "Incomplete answer", "RUNNING"),
+    step(2, "USER_INPUT", followupPrompt),
+  ]);
+  await state.poll();
+  await rejection;
+  const detail = await state.adapter.getSessionDetail(sessionId);
+  assert.equal(detail.session.status, "running");
+  assert.equal(detail.messages.at(-1).text, followupPrompt);
+  assert.ok(state.calls.every((call) => call.rpcName !== "CancelCascadeInvocation"));
+});

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -183,6 +184,14 @@ function buildCompositeSafeId(agentId, rawSessionId) {
   }
 }
 
+function canonicalSessionId(agentId, rawSessionId, sessionKey) {
+  const prefix = `agent:${agentId}:dashboard:`;
+  const dashboardId = typeof sessionKey === "string" && sessionKey.startsWith(prefix)
+    ? sessionKey.slice(prefix.length)
+    : "";
+  return buildCompositeSafeId(agentId, dashboardId || rawSessionId);
+}
+
 function parseOpenClawAgentJsonOutput(stdoutText) {
   const trimmed = String(stdoutText || "").trim();
   if (!trimmed) {
@@ -271,7 +280,8 @@ function sanitizeSessionSummary(session) {
 
 export function createOpenClawAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
-  const openclawHome = config.openclawHome || process.env.OPENCLAW_HOME || path.join(home, ".openclaw");
+  const explicitHome = config.openclawHome || process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_HOME;
+  const openclawHome = explicitHome || path.join(home, ".openclaw");
   const openclawConfigPath = path.join(openclawHome, "openclaw.json");
   const openclawAgentsDir = path.join(openclawHome, "agents");
   const openclawStateDbPath = path.join(openclawHome, "state", "openclaw.sqlite");
@@ -281,6 +291,10 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [hubStoreDir];
   const openclawAllowedRoots = [openclawHome];
   const activeProcs = new Map();
+  const supportsSessionKey = createCliFlagProbe(["agent"], "--session-key");
+  const findActive = (ids, key) => [...activeProcs.values()].find((run) =>
+    ids.includes(run.sessionId) || (key && key === run.sessionKey)
+  );
 
   let configCache = { sig: "", data: null };
 
@@ -685,7 +699,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         let fallbackQueries = 0;
         for (const n of nodes) {
           if (!includeAutomated && isAutomatedSessionKey(n.session_key, n.created_via)) continue;
-          const compositeId = buildCompositeSafeId(aid, n.current_session_id);
+          const compositeId = canonicalSessionId(aid, n.current_session_id, n.session_key);
           if (!compositeId) continue;
 
           let preview = "";
@@ -773,7 +787,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     return collected;
   };
 
-  const readNativeSqliteSessionDetail = async (cleanId, { limit = 200 } = {}) => {
+  const readNativeSqliteSessionDetail = async (cleanId, { limit = 200, sessionKey } = {}) => {
     const DatabaseSync = await loadDatabaseSync();
     if (!DatabaseSync) return null;
 
@@ -838,10 +852,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         const node = db
           .prepare(
             `SELECT ${selectCols.join(", ")} FROM session_nodes n${joinClause}
-             WHERE n.current_session_id = ? OR n.session_key = ? OR n.session_key = ?
+             WHERE n.current_session_id = ? OR n.session_key = ? OR n.session_key = ? OR n.session_key = ?
+             ORDER BY CASE WHEN n.session_key = ? THEN 0 ELSE 1 END
              LIMIT 1`
           )
-          .get(parsedId.targetId, parsedId.targetId, dashboardKey);
+          .get(parsedId.targetId, parsedId.targetId, dashboardKey, sessionKey || dashboardKey, sessionKey || dashboardKey);
 
         if (!node) continue;
 
@@ -911,7 +926,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           "default";
         const updatedAtMs = normalizeTimestampMs(node.last_activity_at ?? node.updated_at);
         const createdAtMs = normalizeTimestampMs(node.created_at ?? node.updated_at, updatedAtMs);
-        const returnedId = buildCompositeSafeId(aid, node.current_session_id) || cleanId;
+        const returnedId = canonicalSessionId(aid, node.current_session_id, node.session_key) || cleanId;
 
         return {
           session: {
@@ -977,12 +992,21 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       // empty hub store
     }
 
+    for (const run of activeProcs.values()) {
+      if (!agentId || run.record.session.agentId === agentId) {
+        byId.set(run.sessionId, sanitizeSessionSummary(run.record.session));
+      }
+    }
+
+    const aliases = new Map([...byId.values()].filter((session) => session.sessionKey)
+      .map((session) => [session.sessionKey, session.id]));
     const nativeSessions = await scanNativeSqliteSessions({ limit, agentId, includeAutomated }).catch(() => []);
     for (const s of nativeSessions) {
-      const existing = byId.get(s.id);
-      if (!existing || (s.updatedAtMs || 0) > (existing.updatedAtMs || 0)) {
-        byId.set(s.id, s);
-      }
+      const id = aliases.get(s.sessionKey) || s.id;
+      const active = findActive([id, s.id], s.sessionKey);
+      byId.set(id, { ...s, id, nativeSessionId: s.rawSessionId,
+        nativeClient: "openclaw", nativeResumeMode: "shared",
+        ...(active && !s.archived ? { status: "running" } : {}) });
     }
 
     const list = Array.from(byId.values());
@@ -1006,23 +1030,29 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const safeLimit = Math.max(1, Number(limit) || 200);
-    try {
-      const rec = await loadSession(cleanId);
-      return {
-        session: sanitizeSessionSummary(rec.session),
-        messages: sanitizeStoredMessages((rec.messages || []).slice(-safeLimit)),
-        artifacts: [],
-        canReply: !rec.session?.archived,
-        activeTurnId: null
-      };
-    } catch {
-      // Fall back to strictly read-only native OpenClaw SQLite lookup
-    }
-
-    const nativeDetail = await readNativeSqliteSessionDetail(cleanId, { limit: safeLimit });
+    const cached = findActive([cleanId])?.record || await loadSession(cleanId).catch(() => null);
+    const nativeDetail = await readNativeSqliteSessionDetail(cleanId, {
+      limit: safeLimit, sessionKey: cached?.session?.sessionKey,
+    });
     if (nativeDetail) {
-      return nativeDetail;
+      const active = findActive([cleanId, nativeDetail.session.id], nativeDetail.session.sessionKey);
+      const cachedSession = cached?.session || active?.record.session;
+      return {
+        ...nativeDetail,
+        session: { ...nativeDetail.session, id: cachedSession?.id || nativeDetail.session.id,
+          nativeSessionId: nativeDetail.session.rawSessionId,
+          nativeClient: "openclaw", nativeResumeMode: "shared",
+          ...(active && !nativeDetail.session.archived ? { status: "running" } : {}) },
+        activeTurnId: active?.turnId || null,
+      };
     }
+    if (cached) return {
+      session: sanitizeSessionSummary(cached.session),
+      messages: sanitizeStoredMessages((cached.messages || []).slice(-safeLimit)),
+      artifacts: [],
+      canReply: !cached.session?.archived,
+      activeTurnId: findActive([cleanId], cached.session.sessionKey)?.turnId || null,
+    };
 
     const err = new Error(`OpenClaw session not found: ${cleanId}`);
     err.statusCode = 404;
@@ -1062,49 +1092,61 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     const safeMode = resolveSafeMode(mode);
     const safeModel = model && String(model).trim() !== "default" ? normalizeSafeModelId(model) : "";
     const safeThinking = normalizeSafeThinking(thinking ?? reasoningEffort ?? "");
-    const resolvedCwd = cwd ? String(cwd) : process.cwd();
-    const sid = sessionId ? safeSessionId(sessionId) : `openclaw_${crypto.randomBytes(6).toString("hex")}`;
-    const parsedComposite = parseCompositeSessionId(sid);
-    const resolvedAgentId =
-      (agentId && isSafeAgentId(agentId) ? String(agentId).trim() : "") ||
-      (parsedComposite.isComposite ? parsedComposite.agentId : "");
-    const cliSessionId = parsedComposite.isComposite ? parsedComposite.targetId : sid;
-
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();
 
-    let record;
-    try {
-      record = await loadSession(sid);
-    } catch {
-      if (sessionId) {
-        const nativeDetail = await readNativeSqliteSessionDetail(sid, { limit: 1 }).catch(() => null);
-        if (nativeDetail?.session?.archived) {
-          const err = new Error("OpenClaw session " + sid + " is archived. Unarchive it before continuing.");
-          err.statusCode = 409;
-          throw err;
-        }
-        if (nativeDetail?.session) {
-          record = {
-            session: { ...nativeDetail.session, id: sid },
-            messages: [],
-          };
-        }
-      }
+    const inputId = sessionId ? safeSessionId(sessionId) : "";
+    const parsedComposite = parseCompositeSessionId(inputId);
+    let record = inputId ? await loadSession(inputId).catch(() => null) : null;
+    const nativeDetail = inputId ? await readNativeSqliteSessionDetail(inputId, {
+      limit: 200, sessionKey: record?.session?.sessionKey,
+    }) : null;
+    if (!record && nativeDetail?.session?.id) {
+      record = await loadSession(nativeDetail.session.id).catch(() => null);
     }
-    if (record?.session?.archived) {
+    if (nativeDetail?.session?.archived || (!nativeDetail && record?.session?.archived)) {
+      const sid = inputId;
       const err = new Error("OpenClaw session " + sid + " is archived. Unarchive it before continuing.");
       err.statusCode = 409;
       throw err;
     }
-    const resolvedModel = safeModel || record?.session?.model || "default";
-    if (!record) {
-      record = {
+    const requestedAgent = isSafeAgentId(agentId) ? String(agentId).trim() : "";
+    const boundAgent = nativeDetail?.session?.agentId || record?.session?.agentId || parsedComposite.agentId;
+    if (boundAgent && requestedAgent && boundAgent !== requestedAgent) {
+      throw Object.assign(new Error("Cannot change the agent for an existing OpenClaw session"), { statusCode: 409 });
+    }
+    let resolvedAgentId = boundAgent || requestedAgent;
+    if (!resolvedAgentId) {
+      const { agents } = await readNativeConfig() || {};
+      const systemAgent = agents?.defaults?.systemAgent?.agentId;
+      const legacyDefault = Array.isArray(agents?.list) ? agents.list.find((entry) => entry?.default === true)?.id : "";
+      const configured = systemAgent || legacyDefault;
+      resolvedAgentId = isSafeAgentId(configured) ? configured : (await listAgents())[0]?.id || "main";
+    }
+    const generatedId = inputId ? "" : crypto.randomUUID();
+    const sid = record?.session?.id || nativeDetail?.session?.id || inputId ||
+      buildCompositeSafeId(resolvedAgentId, generatedId);
+    const cliSessionId = nativeDetail?.session?.rawSessionId || parsedComposite.targetId || generatedId;
+    const knownKey = nativeDetail?.session?.sessionKey || record?.session?.sessionKey || "";
+    const sessionKey = await supportsSessionKey(binPath)
+      ? knownKey || (!inputId ? `agent:${resolvedAgentId}:dashboard:${generatedId}` : "")
+      : "";
+    if (findActive([inputId, sid], knownKey || sessionKey)) {
+      throw Object.assign(new Error("OpenClaw session already has an active Hub turn"), { statusCode: 409 });
+    }
+    const sourceSession = nativeDetail?.session || record?.session;
+    const resolvedCwd = cwd ? String(cwd) : sourceSession?.cwd || process.cwd();
+    const resolvedModel = safeModel || sourceSession?.model || "default";
+    const runRecord = sourceSession ? {
+      session: { ...sourceSession, id: sid, ...(knownKey || sessionKey ? { sessionKey: knownKey || sessionKey } : {}) },
+      messages: [...(nativeDetail?.messages?.length ? nativeDetail.messages : record?.messages || [])],
+    } : {
         session: {
           id: sid,
           harness: "openclaw",
           ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+          ...(sessionKey ? { sessionKey } : {}),
           title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
           preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
@@ -1116,7 +1158,6 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         },
         messages: []
       };
-    }
 
     const userMsg = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
@@ -1132,33 +1173,18 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       status: "running",
       createdAtMs: now
     };
-    record.messages.push(userMsg, assistantMsg);
-    record.session.status = "running";
-    record.session.model = resolvedModel;
+    runRecord.messages.push(userMsg, assistantMsg);
+    runRecord.session.status = "running";
+    runRecord.session.model = resolvedModel;
     if (safeThinking) {
-      record.session.thinking = safeThinking;
-      record.session.reasoningEffort = safeThinking;
+      runRecord.session.thinking = safeThinking;
+      runRecord.session.reasoningEffort = safeThinking;
     }
-    record.session.updatedAtMs = now;
+    runRecord.session.updatedAtMs = now;
 
-    emit({
-      type: "turn.started",
-      runId: activeKey,
-      harness: "openclaw",
-      sessionId: sid,
-      turnId,
-      model: resolvedModel,
-      ...(safeThinking ? { thinking: safeThinking } : {}),
-      ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
-      mode: safeMode,
-      timestampMs: now
-    });
-    emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...userMsg } });
-    emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...assistantMsg } });
-
-    const args = ["agent"];
-    if (resolvedAgentId) args.push("--agent", resolvedAgentId);
-    args.push("--session-id", cliSessionId);
+    const args = ["agent", "--agent", resolvedAgentId];
+    if (sessionKey) args.push("--session-key", safeSessionId(sessionKey));
+    else args.push("--session-id", safeSessionId(cliSessionId));
     if (safeModel) args.push("--model", safeModel);
     if (safeThinking) args.push("--thinking", safeThinking);
     args.push("--message", cleanPrompt, "--json");
@@ -1166,14 +1192,38 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     return new Promise((resolve, reject) => {
       const child = spawn(binPath, args, {
         cwd: resolvedCwd,
-        env: sanitizeChildEnv(),
+        env: sanitizeChildEnv(explicitHome ? { OPENCLAW_STATE_DIR: openclawHome } : {}),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true
       });
-      activeProcs.set(activeKey, { child, sessionId: sid, interrupted: false });
+      activeProcs.set(activeKey, { child, sessionId: sid, sessionKey: knownKey || sessionKey,
+        record: runRecord, turnId, interrupted: false });
+      const startedSave = saveSession(structuredClone(runRecord)).catch(() => {});
+      emit({
+        type: "turn.started",
+        runId: activeKey,
+        harness: "openclaw",
+        sessionId: sid,
+        turnId,
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(nativeDetail?.session?.rawSessionId ? { nativeSessionId: nativeDetail.session.rawSessionId } : {}),
+        model: resolvedModel,
+        ...(safeThinking ? { thinking: safeThinking } : {}),
+        agentId: resolvedAgentId,
+        mode: safeMode,
+        timestampMs: now
+      });
+      emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...userMsg } });
+      emit({ type: "message.created", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...assistantMsg } });
 
       let rawStdout = "";
       let stderrBuf = "";
+      let finished = false;
+      const saveFinal = async () => {
+        await startedSave;
+        await saveSession(runRecord).catch(() => {});
+        activeProcs.delete(activeKey);
+      };
 
       child.stdout.on("data", (chunk) => {
         rawStdout += chunk.toString("utf8");
@@ -1183,24 +1233,26 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       });
 
       child.on("error", async (err) => {
-        activeProcs.delete(activeKey);
+        if (finished) return;
+        finished = true;
         const safeErr = scrubSecrets(err?.message || "Failed to spawn openclaw CLI");
         assistantMsg.status = "error";
-        record.session.status = "error";
-        await saveSession(record).catch(() => {});
+        runRecord.session.status = "error";
+        await saveFinal();
         emit({ type: "turn.error", runId: activeKey, harness: "openclaw", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
         reject(new Error(safeErr));
       });
 
       child.on("close", async (code) => {
+        if (finished) return;
+        finished = true;
         const entry = activeProcs.get(activeKey);
-        activeProcs.delete(activeKey);
 
         if (entry?.interrupted) {
           assistantMsg.status = "completed";
-          record.session.status = "idle";
-          record.session.updatedAtMs = Date.now();
-          await saveSession(record).catch(() => {});
+          runRecord.session.status = "idle";
+          runRecord.session.updatedAtMs = Date.now();
+          await saveFinal();
           emit({ type: "message.completed", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...assistantMsg } });
           emit({ type: "turn.interrupted", runId: activeKey, harness: "openclaw", sessionId: sid, turnId, timestampMs: Date.now() });
           resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
@@ -1210,12 +1262,12 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         const parsedOut = parseOpenClawAgentJsonOutput(rawStdout);
         const replyText = parsedOut.replyText;
 
-        if ((code !== 0 || parsedOut.failed) && !replyText) {
+        if (code !== 0 || parsedOut.failed) {
           const safeErr = scrubSecrets(parsedOut.errorText || stderrBuf.trim() || `openclaw exited with code ${code}`);
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
-          record.session.status = "error";
-          await saveSession(record).catch(() => {});
+          runRecord.session.status = "error";
+          await saveFinal();
           emit({ type: "turn.error", runId: activeKey, harness: "openclaw", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
           reject(new Error(safeErr));
           return;
@@ -1223,14 +1275,14 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
         assistantMsg.text = sanitizeMessageText(scrubSecrets(String(replyText || "")), { role: "assistant" });
         assistantMsg.status = "completed";
-        record.session.status = "idle";
-        record.session.updatedAtMs = Date.now();
-        record.session.preview = toPlainPreview(assistantMsg.text, 140);
-        await saveSession(record).catch(() => {});
+        runRecord.session.status = "idle";
+        runRecord.session.updatedAtMs = Date.now();
+        runRecord.session.preview = toPlainPreview(assistantMsg.text, 140);
+        await saveFinal();
 
         emit({ type: "message.delta", runId: activeKey, harness: "openclaw", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: assistantMsg.text, text: assistantMsg.text });
         emit({ type: "message.completed", runId: activeKey, harness: "openclaw", sessionId: sid, message: { ...assistantMsg } });
-        emit({ type: "session.updated", harness: "openclaw", sessionId: sid, session: record.session });
+        emit({ type: "session.updated", harness: "openclaw", sessionId: sid, session: runRecord.session });
         emit({ type: "turn.completed", runId: activeKey, harness: "openclaw", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
         resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
       });
@@ -1239,7 +1291,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
   const interruptTurn = async ({ runId, sessionId } = {}) => {
     for (const [key, entry] of activeProcs.entries()) {
-      if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
+      if (runId ? key === runId : sessionId && entry.sessionId === sessionId) {
         entry.interrupted = true;
         try {
           entry.child.kill("SIGTERM");

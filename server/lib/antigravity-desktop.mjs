@@ -10,6 +10,7 @@ const GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserSt
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MODEL_ID = /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i;
+const DEFAULT_DAEMON_DIR = path.join(os.homedir(), ".gemini", "antigravity", "daemon");
 
 function isPidAlive(pid) {
   try {
@@ -56,13 +57,15 @@ async function discoverDaemon(daemonDir) {
 async function readRpcResponse(response) {
   if (response.statusCode < 200 || response.statusCode >= 300) {
     response.destroy();
-    return {};
+    const error = new Error("Antigravity desktop RPC returned HTTP " + response.statusCode);
+    error.statusCode = response.statusCode;
+    throw error;
   }
   const chunks = [];
   let size = 0;
   for await (const chunk of response) {
     size += chunk.length;
-    if (size > MAX_RESPONSE_BYTES) return {};
+    if (size > MAX_RESPONSE_BYTES) throw new Error("Antigravity desktop response is too large");
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -91,13 +94,27 @@ function callDesktopRpc(daemon, rpcPath, body, timeoutMs) {
   });
 }
 
-function modelsFromStatus(status, quotas) {
-  const configs = (status?.userStatus ?? status)?.cascadeModelConfigData?.clientModelConfigs;
-  if (!Array.isArray(configs)) return [];
+export async function connectAntigravityDesktop(daemonDir = DEFAULT_DAEMON_DIR) {
+  const daemon = await discoverDaemon(daemonDir);
+  if (!daemon) return null;
+  return (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
+}
+
+export async function readAntigravityModelCatalog(callRpc) {
+  const status = await callRpc(GET_USER_STATUS, {});
+  const catalog = (status?.userStatus ?? status)?.cascadeModelConfigData;
+  return {
+    configs: (Array.isArray(catalog?.clientModelConfigs) ? catalog.clientModelConfigs : []).filter((config) =>
+      typeof config?.modelId === "string" && MODEL_ID.test(config.modelId)
+    ),
+    defaultModel: catalog?.defaultOverrideModelConfig?.modelOrAlias?.model,
+  };
+}
+
+function modelsFromStatus(configs, quotas) {
   const models = new Map();
   for (const config of configs) {
     const id = config?.modelId;
-    if (typeof id !== "string" || !MODEL_ID.test(id)) continue;
     const rawLabel = typeof config.label === "string" ? config.label.trim() : "";
     const label = rawLabel && rawLabel.length <= 100 && /^[\p{L}\p{N} ._()+-]+$/u.test(rawLabel) ? rawLabel : id;
     const quota = findAntigravityModelQuota(quotas, label, id);
@@ -112,18 +129,18 @@ function modelsFromStatus(status, quotas) {
 }
 
 export function createAntigravityDesktopCatalog({
-  daemonDir = path.join(os.homedir(), ".gemini", "antigravity", "daemon"),
+  daemonDir = DEFAULT_DAEMON_DIR,
+  includeQuota = true,
 } = {}) {
   let inFlight;
   async function collect() {
-    const daemon = await discoverDaemon(daemonDir);
-    if (!daemon) return [];
-    const callRpc = (rpcPath, body, timeoutMs) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
+    const callRpc = await connectAntigravityDesktop(daemonDir);
+    if (!callRpc) return [];
     const [status, quota] = await Promise.all([
-      callRpc(GET_USER_STATUS, {}, 3000).catch(() => null),
-      readAntigravityModelQuotas(callRpc).catch(() => new Map()),
+      readAntigravityModelCatalog(callRpc).catch(() => ({ configs: [] })),
+      includeQuota ? readAntigravityModelQuotas(callRpc).catch(() => new Map()) : new Map(),
     ]);
-    return modelsFromStatus(status, quota);
+    return modelsFromStatus(status.configs, quota);
   }
   return function listAntigravityModels() {
     if (!inFlight) inFlight = collect().finally(() => { inFlight = null; });

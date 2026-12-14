@@ -67,6 +67,14 @@ export const HARNESS_PROFILES = Object.freeze({
     strengthsEn: "Long-context repository analysis, research, and CLI coding tasks",
     strengthsZh: "超长上下文分析、调研综合与 CLI 开发任务",
   },
+  antigravity: {
+    canEditLocalFiles: true,
+    canRunShell: true,
+    isLocalFree: false,
+    isRemote: false,
+    strengthsEn: "Native Antigravity desktop conversations and registered workspaces",
+    strengthsZh: "反重力桌面原生会话与已注册工作区",
+  },
   openclaw: {
     canEditLocalFiles: true,
     canRunShell: true,
@@ -1857,7 +1865,7 @@ export function createUnifiedAssistantManager({
           ? "continue_session"
           : "create_session",
         harness: routing.harness,
-        sessionId: routing.targetSessionId || "",
+        sessionId: err?.nativeSessionId || routing.targetSessionId || "",
         sessionTitle:
           routing.targetSessionTitle ||
           routing.titleForNewSession ||
@@ -1873,6 +1881,7 @@ export function createUnifiedAssistantManager({
         progressText: L(lang, "Dispatch failed: ", "派活启动失败：") + (err?.message || String(err)),
         replyPreview: "",
         errorText: err?.message || String(err),
+        requiresNativeReview: err?.requiresNativeReview === true,
         acceptance: null,
       };
       turn.dispatches.push(failedDispatch);
@@ -1916,6 +1925,7 @@ export function createUnifiedAssistantManager({
         : L(lang, "New session created and running...", "已新建子会话并开始执行…"),
       replyPreview: String(runRecord?.reply || "").slice(0, 1800),
       errorText: runRecord?.error || "",
+      requiresNativeReview: runRecord?.requiresNativeReview === true,
       acceptance: null,
     };
 
@@ -1941,6 +1951,7 @@ export function createUnifiedAssistantManager({
       if (launched?.turnPromise && typeof launched.turnPromise.then === "function") {
         launched.turnPromise.then(
           (res) => {
+            if (res?.detached) return;
             onTrackedRunFinished(runId, {
               status: runRecord?.status === "interrupted" ? "interrupted" : "completed",
               sessionId: res?.sessionId || runRecord?.sessionId || dispatch.sessionId,
@@ -1955,6 +1966,7 @@ export function createUnifiedAssistantManager({
               status: "error",
               sessionId: runRecord?.sessionId || dispatch.sessionId,
               error: err?.message || String(err),
+              requiresNativeReview: err?.requiresNativeReview === true,
               reply: runRecord?.reply || dispatch.replyPreview,
             }).catch(() => {});
           }
@@ -1990,10 +2002,11 @@ export function createUnifiedAssistantManager({
         : "completed";
     dispatch.finishedAtMs = nowMs();
     if (result?.error) dispatch.errorText = String(result.error);
+    if (result?.requiresNativeReview) dispatch.requiresNativeReview = true;
 
     let finalReply = String(result?.reply || dispatch.replyPreview || "").trim();
     let toolSummary = "";
-    if (dispatch.sessionId && typeof getSessionDetail === "function") {
+    if (!dispatch.requiresNativeReview && dispatch.sessionId && typeof getSessionDetail === "function") {
       const detail = await getSessionDetail(dispatch.harness, dispatch.sessionId, {
         limit: 24,
       }).catch(() => null);
@@ -2234,6 +2247,7 @@ export function createUnifiedAssistantManager({
     }
 
     const canAutoEscalate =
+      !dispatch.requiresNativeReview &&
       store.preferences.autoEscalate &&
       dispatch.acceptance?.verdict === "failed" &&
       dispatch.acceptance?.shouldEscalate &&
@@ -2707,6 +2721,11 @@ export function createUnifiedAssistantManager({
     if (!turn || !lastDispatch) {
       const err = new Error("No dispatch found to re-verify");
       err.statusCode = 404;
+      throw err;
+    }
+    if (lastDispatch.requiresNativeReview) {
+      const err = new Error("Open the native session to verify which response belongs to this task.");
+      err.statusCode = 409;
       throw err;
     }
     let reply = lastDispatch.replyPreview || "";

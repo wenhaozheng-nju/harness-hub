@@ -74,6 +74,44 @@ test("SSE replay coalesces snapshots and signals gaps and oversized replay batch
   assert.equal(gapReset.replayReset, true);
 });
 
+test("send exposes the adapter's canonical session and turn IDs while the turn is still active", async (t) => {
+  let release;
+  const active = new Promise((resolve) => { release = resolve; });
+  const session = {
+    id: "native-id", harness: "demo", status: "running",
+    nativeSessionId: "native-id", nativeClient: "codex", nativeResumeMode: "shared",
+  };
+  const { hub: pendingHub } = fixture(t, { adapters: {
+    async startTurn(_harness, { sessionId, onEvent }) {
+      assert.equal(sessionId, "existing-alias");
+      onEvent({ type: "turn.started", sessionId: session.id, turnId: "turn-native" });
+      await active;
+      return { sessionId: session.id, turnId: "turn-native", reply: "Complete." };
+    },
+    async getSessionDetail(_harness, id) {
+      assert.equal(id, session.id);
+      return { session, messages: [], activeTurnId: "turn-native" };
+    },
+  } });
+  const hub = await pendingHub;
+  try {
+    const response = await fetch(hub.url + "/api/sessions/demo/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: hub.url },
+      body: JSON.stringify({ sessionId: "existing-alias", prompt: "Continue the sample" }),
+    });
+    assert.equal(response.status, 200);
+    const started = await response.json();
+    assert.equal(started.sessionId, session.id);
+    assert.equal(started.turnId, "turn-native");
+    const detail = await (await fetch(hub.url + "/api/sessions/demo/native-id")).json();
+    assert.equal(detail.session.nativeSessionId, session.id);
+    assert.equal(detail.activeTurnId, started.turnId);
+  } finally {
+    release();
+  }
+});
+
 test("restart replays only outcome evidence tied to the saved assistant message", async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-receipts-"));
   const receiptsFile = path.join(dataDir, "turn-receipts.json");

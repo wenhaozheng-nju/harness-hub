@@ -192,6 +192,11 @@ See [docs/LAN-AND-APPS.md](docs/LAN-AND-APPS.md) for step-by-step LAN setup, Mus
 
 ### Optional desktop integrations
 
+- **Codex.** Set `HARNESS_HUB_CODEX_APP_SERVER_URL` to the loopback WebSocket of the same Codex App Server your native client uses. For capability-token authentication, set `HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE` to a private token file. Hub starts a persistent thread on that server and exposes its ID under **Native session**. A client on the same server can steer the active turn. The default CLI path binds the native ID for resume after the turn.
+- **Claude Code.** Set `HARNESS_HUB_CLAUDE_NATIVE_ATTACH=1` with a Claude Code installation that supports Agent view and `--bg`. New conversations run in Claude Code's background manager. Open them in Agent view or copy the `claude attach` command from **Native session**. Print-mode sessions support resume after the turn.
+- **Antigravity.** Set `HARNESS_HUB_ANTIGRAVITY_NATIVE=1` on the same desktop host. Register a workspace in the desktop app before choosing it in Hub. Tasks use the desktop conversation ID, desktop permissions, and native transcript. Handle desktop prompts and follow-ups in the app.
+- **Other harnesses.** OpenClaw uses a shared Gateway session key when the installed CLI supports it. Copilot CLI and Gemini CLI expose their native IDs for resume after the current turn. Gemini API, Ollama and Demo keep Hub-managed sessions. LAN forwarding inherits the capabilities of its node.
+
 - Set `HARNESS_HUB_ANTIGRAVITY_QUOTA=1` on the desktop host and open **Skills & Models → Models**. The Hub reads quota from the local Antigravity daemon. A reported zero appears as `0%` and missing data appears as unavailable.
 - Set `HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE` to the local BrowserOS runtime JSON file, and open the target conversation in the signed-in BrowserOS browser. In **Discovery → Muse → Sync reply**, paste the original user message. The Hub reads the matching reply and artifact links into the dialog for review or copying. The dialog does not add the transcript to Hub history. This action requires a loopback Hub or an authenticated Hub login.
 

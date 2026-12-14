@@ -1,5 +1,6 @@
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
 import { createAntigravityDesktopCatalog } from "../lib/antigravity-desktop.mjs";
+import { createAntigravityAdapter } from "./antigravity.mjs";
 import { createClaudeAdapter } from "./claude.mjs";
 import { createCodexAdapter } from "./codex.mjs";
 import { createCopilotAdapter } from "./copilot.mjs";
@@ -17,13 +18,18 @@ export { formatRemoteHarnessId, parseRemoteHarnessId };
 
 export function createAdapterRegistry({ config = {}, discovery, interactions } = {}) {
   const localAdapters = new Map();
-  const listAntigravityModels = config.antigravityQuota && !config.demo
+  // Node endpoints need an explicit token before they can attach to desktop-owned sessions.
+  const nativeConfig = config.mode === "node" && !config.nodeToken
+    ? { ...config, codexAppServerUrl: "", claudeNativeAttach: false }
+    : config;
+  const enableAntigravity = config.antigravityNative && !config.demo && config.mode !== "node";
+  const listAntigravityModels = config.antigravityQuota && !config.demo && !enableAntigravity
     ? createAntigravityDesktopCatalog()
     : null;
 
   const demoAdapter = createDemoAdapter({ config, enabled: Boolean(config.demo) });
-  const codexAdapter = createCodexAdapter({ config, discovery, interactions });
-  const claudeAdapter = createClaudeAdapter({ config, discovery, interactions });
+  const codexAdapter = createCodexAdapter({ config: nativeConfig, discovery, interactions });
+  const claudeAdapter = createClaudeAdapter({ config: nativeConfig, discovery, interactions });
   const copilotAdapter = createCopilotAdapter({ config, discovery, interactions });
   const geminiAdapter = createGeminiAdapter({ config, discovery, interactions });
   const openclawAdapter = createOpenClawAdapter({ config, discovery, interactions });
@@ -38,6 +44,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   localAdapters.set("gemini", geminiAdapter);
   localAdapters.set("openclaw", openclawAdapter);
   localAdapters.set("ollama", ollamaAdapter);
+  if (enableAntigravity) localAdapters.set("antigravity", createAntigravityAdapter({ config, discovery }));
   if (!config.demo) {
     localAdapters.set("demo", demoAdapter);
   }

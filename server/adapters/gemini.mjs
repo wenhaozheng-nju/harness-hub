@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertPathUnderRoots,
@@ -14,6 +15,12 @@ import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "sandbox"]);
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const NATIVE_SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const CLI_INIT_TIMEOUT_MS = 30_000;
+
+function sessionError(message, statusCode) {
+  return Object.assign(new Error(message), { statusCode });
+}
 
 const OFFICIAL_GEMINI_MODELS = Object.freeze([
   { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "google", default: true },
@@ -46,6 +53,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   const hubStoreDir = path.join(stateDir, "sessions", "gemini");
   const allowedRoots = [hubStoreDir];
   const activeRuns = new Map();
+  const activeSessions = new Map();
 
   const getApiKey = () => String(config.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "sandbox");
@@ -97,13 +105,18 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
-          if (parsed?.session?.id) list.push(sanitizeSessionSummary(parsed.session));
+          if (parsed?.session?.id && !activeSessions.get(parsed.session.id)?.record) {
+            list.push(sanitizeSessionSummary(parsed.session));
+          }
         } catch {
           // skip
         }
       }
     } catch {
       // empty store
+    }
+    for (const run of activeSessions.values()) {
+      if (run.record) list.push(sanitizeSessionSummary(run.record.session));
     }
     const q = String(search || "").trim().toLowerCase();
     const filtered = q
@@ -120,14 +133,15 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
 
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
+    const run = activeSessions.get(cleanId);
     try {
-      const rec = await loadSession(cleanId);
+      const rec = run?.record || await loadSession(cleanId);
       return {
         session: sanitizeSessionSummary(rec.session),
         messages: sanitizeStoredMessages((rec.messages || []).slice(-Math.max(1, Number(limit) || 200))),
         artifacts: [],
         canReply: true,
-        activeTurnId: null
+        activeTurnId: run?.record ? run.turnId : null
       };
     } catch {
       const err = new Error(`Gemini session not found: ${cleanId}`);
@@ -240,183 +254,216 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     }
   };
 
-  const runViaOfficialCli = async ({ binPath, record, assistantMsg, activeKey, sid, turnId, model, cwd, prompt, emit }) => {
-    const args = ["--sandbox", "-p", prompt];
-    if (model) args.unshift("-m", model);
+  const runViaOfficialCli = async ({
+    binPath, record, assistantMsg, activeKey, sid, turnId, model, cwd, prompt, emit, onStarted,
+  }) => {
+    const expectedId = record.session.nativeSessionId;
+    const args = ["--sandbox", "--output-format", "stream-json", "-m", model, "-p", prompt];
+    if (expectedId) args.unshift("--resume", expectedId);
 
-    return new Promise((resolve, reject) => {
-      const child = spawn(binPath, args, {
-        cwd,
-        env: sanitizeChildEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
+    const child = spawn(binPath, args, {
+      cwd,
+      env: sanitizeChildEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    const run = { type: "cli", child, sessionId: sid, interrupted: false };
+    activeRuns.set(activeKey, run);
+
+    let stderrBuf = "";
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8").slice(0, 16_384 - stderrBuf.length);
+    });
+    let processError;
+    child.once("error", (err) => { processError = err; });
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    let nativeBound = false;
+    let initTimedOut = false;
+    let result;
+    const initTimer = setTimeout(() => {
+      initTimedOut = true;
+      child.kill("SIGKILL");
+    }, CLI_INIT_TIMEOUT_MS);
+    initTimer.unref();
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+
+    try {
+      for await (const line of lines) {
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (event?.type === "init" && !nativeBound && !run.interrupted) {
+          const nativeId = event.session_id;
+          if (!NATIVE_SESSION_ID.test(nativeId || "")) {
+            throw sessionError("Gemini CLI returned an invalid session identifier.", 502);
+          }
+          if (expectedId && expectedId !== nativeId) {
+            throw sessionError("Gemini CLI did not resume the requested native session.", 409);
+          }
+          clearTimeout(initTimer);
+          Object.assign(record.session, {
+            nativeSessionId: nativeId,
+            nativeClient: "gemini-cli",
+            nativeResumeMode: "after-turn",
+          });
+          await saveSession(record);
+          nativeBound = true;
+          onStarted();
+        } else if (nativeBound && !run.interrupted &&
+          event?.type === "message" && event.role === "assistant" && typeof event.content === "string") {
+          assistantMsg.text = event.delta === true ? assistantMsg.text + event.content : event.content;
+          emit({
+            type: "message.delta",
+            runId: activeKey,
+            harness: "gemini",
+            sessionId: sid,
+            messageId: assistantMsg.id,
+            role: "assistant",
+            ...(event.delta === true ? { delta: event.content } : {}),
+            text: assistantMsg.text,
+          });
+        } else if (event?.type === "result") {
+          result = event;
+        }
+      }
+
+      const code = await closed;
+      if (!nativeBound) {
+        if (run.interrupted) throw sessionError("Gemini CLI was stopped before the session opened.", 409);
+        if (initTimedOut) throw sessionError("Gemini CLI did not identify a session before the startup deadline.", 504);
+        const reason = processError?.message || result?.error?.message || stderrBuf.trim() ||
+          "Gemini CLI did not report a native session ID. Verify that your CLI supports stream-json.";
+        throw sessionError(scrubSecrets(String(reason).slice(0, 1000)), 502);
+      }
+      if (!run.interrupted && (code !== 0 || processError || result?.status !== "success")) {
+        const reason = result?.error?.message || processError?.message || stderrBuf.trim() ||
+          "Gemini CLI exited without a successful result.";
+        throw sessionError(scrubSecrets(String(reason).slice(0, 1000)), 502);
+      }
+
+      assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
+      assistantMsg.status = run.interrupted ? "interrupted" : "completed";
+      record.session.status = "idle";
+      record.session.updatedAtMs = Date.now();
+      if (assistantMsg.text) record.session.preview = toPlainPreview(assistantMsg.text, 140);
+      await saveSession(record);
+      emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
+      emit({ type: "session.updated", harness: "gemini", sessionId: sid, session: record.session });
+      emit({
+        type: run.interrupted ? "turn.interrupted" : "turn.completed",
+        runId: activeKey, harness: "gemini", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now(),
       });
-      activeRuns.set(activeKey, { type: "cli", child, sessionId: sid, interrupted: false });
-
-      let stderrBuf = "";
-      child.stdout.on("data", (chunk) => {
-        const delta = chunk.toString("utf8");
-        if (!delta) return;
-        assistantMsg.text += delta;
-        emit({
-          type: "message.delta",
-          runId: activeKey,
-          harness: "gemini",
-          sessionId: sid,
-          messageId: assistantMsg.id,
-          role: "assistant",
-          delta,
-          text: assistantMsg.text
-        });
-      });
-
-      child.stderr.on("data", (chunk) => {
-        if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8");
-      });
-
-      child.on("error", async (err) => {
-        activeRuns.delete(activeKey);
-        const safeErr = scrubSecrets(err?.message || "Failed to spawn official gemini CLI");
+      return { sessionId: sid, turnId, reply: assistantMsg.text };
+    } catch (err) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+      const cleanError = sessionError(scrubSecrets(err?.message || "Gemini CLI request failed"), err.statusCode || 502);
+      if (nativeBound) {
         assistantMsg.status = "error";
+        assistantMsg.text = cleanError.message;
         record.session.status = "error";
         await saveSession(record).catch(() => {});
-        emit({ type: "turn.error", runId: activeKey, harness: "gemini", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-        reject(new Error(safeErr));
-      });
-
-      child.on("close", async (code) => {
-        const entry = activeRuns.get(activeKey);
-        activeRuns.delete(activeKey);
-
-        if (entry?.interrupted) {
-          assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
-          assistantMsg.status = "completed";
-          record.session.status = "idle";
-          record.session.updatedAtMs = Date.now();
-          if (assistantMsg.text) record.session.preview = toPlainPreview(assistantMsg.text, 140);
-          await saveSession(record).catch(() => {});
-          emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
-          emit({ type: "turn.interrupted", runId: activeKey, harness: "gemini", sessionId: sid, turnId, timestampMs: Date.now() });
-          resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
-          return;
-        }
-
-        if (code !== 0 && !assistantMsg.text) {
-          const safeErr = scrubSecrets(stderrBuf.trim() || `gemini CLI exited with code ${code}`);
-          assistantMsg.status = "error";
-          assistantMsg.text = safeErr;
-          record.session.status = "error";
-          await saveSession(record).catch(() => {});
-          emit({ type: "turn.error", runId: activeKey, harness: "gemini", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-          reject(new Error(safeErr));
-          return;
-        }
-
-        assistantMsg.text = sanitizeMessageText(scrubSecrets(assistantMsg.text), { role: "assistant" });
-        assistantMsg.status = "completed";
-        record.session.status = "idle";
-        record.session.updatedAtMs = Date.now();
-        record.session.preview = toPlainPreview(assistantMsg.text, 140);
-        await saveSession(record).catch(() => {});
-        emit({ type: "message.completed", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
-        emit({ type: "session.updated", harness: "gemini", sessionId: sid, session: record.session });
-        emit({ type: "turn.completed", runId: activeKey, harness: "gemini", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
-        resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
-      });
-    });
+        emit({ type: "turn.error", runId: activeKey, harness: "gemini", sessionId: sid, turnId,
+          error: cleanError.message, timestampMs: Date.now() });
+      }
+      throw cleanError;
+    } finally {
+      clearTimeout(initTimer);
+      lines.close();
+      activeRuns.delete(activeKey);
+    }
   };
 
   const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
-    if (!cleanPrompt) {
-      const err = new Error("Prompt is required");
-      err.statusCode = 400;
-      throw err;
-    }
+    if (!cleanPrompt) throw sessionError("Prompt is required", 400);
 
-    const apiKey = getApiKey();
-    const binPath = await findBinaryOnPath(
-      config.geminiBin || process.env.HARNESS_HUB_GEMINI_BIN || "gemini",
-      [path.join(home, ".local", "bin")]
-    );
-    if (!apiKey && !binPath) {
-      const err = new Error("Install official gemini CLI or set GEMINI_API_KEY to use Gemini");
-      err.statusCode = 503;
-      throw err;
-    }
-
-    const safeMode = resolveSafeMode(mode);
-    const resolvedModel = model ? String(model).trim() : "gemini-2.5-pro";
-    const resolvedCwd = cwd ? String(cwd) : process.cwd();
     const sid = sessionId ? safeSessionId(sessionId) : `gemini_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
-    const now = Date.now();
+    if (activeSessions.has(sid)) throw sessionError("Gemini session already has an active turn.", 409);
+    const sessionLock = { turnId, record: null };
+    activeSessions.set(sid, sessionLock);
 
-    let record;
     try {
-      record = await loadSession(sid);
-    } catch {
-      record = {
+      const existing = sessionId ? await loadSession(sid).catch((err) => {
+        if (err?.code === "ENOENT") throw sessionError("Gemini session not found.", 404);
+        throw err;
+      }) : null;
+      const apiKey = getApiKey();
+      const backend = existing?.backend || (existing?.session?.nativeSessionId ? "cli" : apiKey ? "api" : "cli");
+      if (backend !== "api" && backend !== "cli") throw sessionError("Unknown Gemini session backend.", 409);
+      if (backend === "cli" && existing && !NATIVE_SESSION_ID.test(existing.session?.nativeSessionId || "")) {
+        throw sessionError("This legacy Gemini session has no native CLI ID. Start a new CLI session.", 409);
+      }
+      const binPath = backend === "cli" ? await findBinaryOnPath(
+        config.geminiBin || process.env.HARNESS_HUB_GEMINI_BIN || "gemini", [path.join(home, ".local", "bin")],
+      ) : null;
+      if (backend === "api" && !apiKey) throw sessionError("Set GEMINI_API_KEY to resume the Gemini API session.", 503);
+      if (backend === "cli" && !binPath) throw sessionError("Install the official Gemini CLI to use its native sessions.", 503);
+
+      const safeMode = resolveSafeMode(mode);
+      const resolvedModel = String(model || existing?.session?.model || "gemini-2.5-pro").trim();
+      const savedCwd = existing?.session?.cwd;
+      const requestedCwd = backend === "cli" && savedCwd ? savedCwd : cwd || savedCwd ||
+        config.workspaces?.[0] || process.cwd();
+      const resolvedCwd = config.allowedRoots?.length
+        ? assertPathUnderRoots(requestedCwd, config.allowedRoots)
+        : requestedCwd;
+      if (backend === "cli" && savedCwd && cwd) {
+        const [supplied, original] = await Promise.all([
+          fs.realpath(cwd).catch(() => path.resolve(cwd)),
+          fs.realpath(resolvedCwd).catch(() => path.resolve(resolvedCwd)),
+        ]);
+        if (supplied !== original) throw sessionError("Resume the Gemini CLI session from its original workspace.", 409);
+      }
+      const now = Date.now();
+      const record = existing || {
         session: {
-          id: sid,
-          harness: "gemini",
-          title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
-          preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
-          cwd: resolvedCwd,
-          model: resolvedModel,
-          status: "running",
-          createdAtMs: now,
-          updatedAtMs: now
+          id: sid, harness: "gemini", title: toPlainPreview(cleanPrompt, 64),
+          preview: toPlainPreview(cleanPrompt, 120), cwd: resolvedCwd, createdAtMs: now,
         },
-        messages: []
+        messages: [],
       };
+      record.backend = backend;
+      const userMsg = {
+        id: `msg_${crypto.randomBytes(4).toString("hex")}`, role: "user", text: cleanPrompt,
+        status: "completed", createdAtMs: now,
+      };
+      const assistantMsg = {
+        id: `msg_${crypto.randomBytes(4).toString("hex")}`, role: "assistant", text: "",
+        status: "running", createdAtMs: now,
+      };
+      record.messages.push(userMsg, assistantMsg);
+      Object.assign(record.session, { status: "running", model: resolvedModel, cwd: resolvedCwd, updatedAtMs: now });
+      const announce = () => {
+        sessionLock.record = record;
+        const { nativeSessionId, nativeClient, nativeResumeMode } = record.session;
+        emit({ type: "turn.started", runId: activeKey, harness: "gemini", sessionId: sid, turnId,
+          model: resolvedModel, mode: safeMode, timestampMs: now,
+          ...(nativeSessionId ? { nativeSessionId, nativeClient, nativeResumeMode } : {}) });
+        emit({ type: "message.created", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...userMsg } });
+        emit({ type: "message.created", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
+      };
+
+      const execution = { record, assistantMsg, activeKey, sid, turnId, model: resolvedModel, emit };
+      if (backend === "api") {
+        announce();
+        return await runViaOfficialApi({ ...execution, apiKey });
+      }
+      return await runViaOfficialCli({ ...execution, binPath, cwd: resolvedCwd, prompt: cleanPrompt, onStarted: announce });
+    } finally {
+      activeSessions.delete(sid);
     }
-
-    const userMsg = {
-      id: `msg_${crypto.randomBytes(4).toString("hex")}`,
-      role: "user",
-      text: cleanPrompt,
-      status: "completed",
-      createdAtMs: now
-    };
-    const assistantMsg = {
-      id: `msg_${crypto.randomBytes(4).toString("hex")}`,
-      role: "assistant",
-      text: "",
-      status: "running",
-      createdAtMs: now
-    };
-    record.messages.push(userMsg, assistantMsg);
-    record.session.status = "running";
-    record.session.model = resolvedModel;
-    record.session.updatedAtMs = now;
-
-    emit({ type: "turn.started", runId: activeKey, harness: "gemini", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
-    emit({ type: "message.created", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...userMsg } });
-    emit({ type: "message.created", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
-
-    if (apiKey) {
-      return runViaOfficialApi({ apiKey, record, assistantMsg, activeKey, sid, turnId, model: resolvedModel, emit });
-    }
-    return runViaOfficialCli({
-      binPath,
-      record,
-      assistantMsg,
-      activeKey,
-      sid,
-      turnId,
-      model: resolvedModel,
-      cwd: resolvedCwd,
-      prompt: cleanPrompt,
-      emit
-    });
   };
 
   const interruptTurn = async ({ runId, sessionId } = {}) => {
     for (const [key, entry] of activeRuns.entries()) {
-      if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
+      if (runId ? key === runId : sessionId && entry.sessionId === sessionId) {
         if (entry.type === "api") {
           entry.controller.abort();
         } else {
@@ -435,6 +482,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    if (activeSessions.has(cleanId)) throw sessionError("Stop the active Gemini turn before deleting its Hub session.", 409);
     try {
       const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
       await fs.unlink(filePath);

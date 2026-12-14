@@ -1021,6 +1021,7 @@ console.log(JSON.stringify({ type: "assistant", session_id: sid, message: { role
     `
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
+if (argv.includes("--help")) process.exit(0);
 fs.appendFileSync(${JSON.stringify(copilotLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
 const resumeArg = argv.find((a) => a.startsWith("--resume="));
 const sid = resumeArg ? resumeArg.slice("--resume=".length) : "copilot-native-captured-01";
@@ -1201,6 +1202,7 @@ console.log(JSON.stringify({ type: "assistant", session_id: sid, message: { role
     `
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
+if (argv.includes("--help")) process.exit(0);
 fs.appendFileSync(${JSON.stringify(copilotLog)}, JSON.stringify({ argv }) + "\\n");
 const resumeArg = argv.find((a) => a.startsWith("--resume="));
 const sid = resumeArg ? resumeArg.slice("--resume=".length) : "copilot-bidir-nat-1";

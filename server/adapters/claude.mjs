@@ -1,8 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -15,6 +17,13 @@ import { findBinaryOnPath } from "../discovery/local.mjs";
 const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
+const execFileAsync = promisify(execFile);
+const NATIVE_AGENT_ID = /^[a-f0-9]{8}$/i;
+const NATIVE_SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+function claudeError(message, statusCode) {
+  return Object.assign(new Error(message), { statusCode });
+}
 
 const PUBLIC_CLAUDE_MODELS = Object.freeze([
   { id: "sonnet", label: "Claude Sonnet (Official CLI)", provider: "anthropic", default: true },
@@ -89,6 +98,7 @@ function parseClaudeJsonl(rawText, fileInfo) {
     } catch {
       continue;
     }
+    if (obj.isSidechain || obj.type === "api-request-blob") continue;
     if (obj.sessionId) sessionId = String(obj.sessionId);
     if (obj.cwd) cwd = String(obj.cwd);
     const ts = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
@@ -236,38 +246,44 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   };
   if (tokensUsed === undefined) delete mergedSession.tokensUsed;
 
-  const mergedRecord = {
+  return {
     ...hubRecord,
     session: mergedSession,
     messages: useNativeMessages ? nativeMsgs.slice() : hubMsgs.slice(),
     ...(cliSessionId ? { cliSessionId } : {})
   };
-
-  return {
-    record: mergedRecord,
-    syncedFromNative: Boolean(useNativeMessages || (nativeIsFresher && nativeUpdated > hubUpdated))
-  };
 }
 
 export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
+  const claudeHome = config.claudeHome || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const claudeProjectsDir =
-    config.claudeProjectsDir || path.join(config.claudeHome || path.join(home, ".claude"), "projects");
+    config.claudeProjectsDir || path.join(claudeHome, "projects");
   const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "claude");
   const allowedRoots = [claudeProjectsDir, hubStoreDir];
   const activeProcs = new Map();
+  const activeSessions = new Map();
+  const attachEnabled = config.claudeNativeAttach ??
+    /^(1|true|yes|on)$/i.test(process.env.HARNESS_HUB_CLAUDE_NATIVE_ATTACH || "");
+  const buildChildEnv = () => sanitizeChildEnv(
+    config.claudeHome ? { CLAUDE_CONFIG_DIR: config.claudeHome } : {}
+  );
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "default");
 
-  const hasActiveProcForSession = (sessionId) => {
-    for (const entry of activeProcs.values()) {
-      if (entry.sessionId === sessionId) return true;
-    }
-    return false;
-  };
+  const hasActiveProcForSession = (sessionId) => activeSessions.has(sessionId);
   const isHubRecordRunning = (hubRecord) =>
-    hubRecord?.session?.status === "running" || hasActiveProcForSession(hubRecord?.session?.id);
+    hasActiveProcForSession(hubRecord?.session?.id);
+
+  const nativeFields = (record) => ({
+    ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}),
+    ...(record.cliSessionId ? {
+      nativeClient: "claude-code",
+      nativeResumeMode: record.backgroundId ? "shared" : "after-turn",
+    } : {}),
+    ...(NATIVE_AGENT_ID.test(record.backgroundId || "") ? { nativeAttachId: record.backgroundId } : {}),
+  });
 
   const getDiscovered = () =>
     discovery?.getSnapshot?.()?.localHarnesses?.find((h) => h.id === "claude") || null;
@@ -300,7 +316,40 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     await fs.rename(tmp, filePath);
   };
 
-  const scanLocalSessions = async () => {
+  async function findNativeAgent(binPath, cwd, backgroundId) {
+    const { stdout } = await execFileAsync(binPath, ["agents", "--json", "--all"], {
+      cwd, env: buildChildEnv(), timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true,
+    });
+    const agents = JSON.parse(stdout);
+    if (!Array.isArray(agents)) throw new Error("Claude Code agent status could not be read");
+    return agents.find((agent) => agent.id === backgroundId && agent.kind === "background" &&
+      NATIVE_SESSION_ID.test(agent.sessionId) && agent.sessionId.startsWith(backgroundId)) || null;
+  }
+
+  async function hasNativeOwner(nativeId) {
+    const sessionsDir = path.join(claudeHome, "sessions");
+    const files = await fs.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
+    for (const file of files) {
+      if (!file.isFile() || !/^\d+\.json$/.test(file.name)) continue;
+      try {
+        const filePath = assertPathUnderRoots(path.join(sessionsDir, file.name), [sessionsDir]);
+        const state = JSON.parse(await readBoundedText(filePath, 32 * 1024));
+        if (state.sessionId !== nativeId || state.pid !== Number(path.basename(file.name, ".json")) ||
+            !Number.isSafeInteger(state.pid) || state.pid < 1) continue;
+        try {
+          process.kill(state.pid, 0);
+          return true;
+        } catch (error) {
+          if (error.code === "EPERM") return true;
+        }
+      } catch {
+        // A stale or incomplete native registration does not own the session.
+      }
+    }
+    return false;
+  }
+
+  const scanLocalSessions = async (targetId = "") => {
     const map = new Map();
     const aliasToCanonical = new Map();
     const seenNativeIds = new Set();
@@ -314,12 +363,14 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
           if (parsed?.session?.id) {
             const canonicalId = parsed.session.id;
+            Object.assign(parsed.session, nativeFields(parsed));
+            const active = activeSessions.get(canonicalId);
+            if (!active && parsed.session.status === "running" && !parsed.backgroundId) parsed.session.status = "idle";
             map.set(canonicalId, {
               kind: "hub",
               filePath: full,
               rawHubData: parsed,
-              data: parsed,
-              nativeSynced: false
+              data: parsed
             });
             if (typeof parsed.cliSessionId === "string" && parsed.cliSessionId.trim()) {
               aliasToCanonical.set(parsed.cliSessionId.trim(), canonicalId);
@@ -333,6 +384,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       // hub store empty
     }
 
+    const lookupId = aliasToCanonical.get(targetId) || targetId;
+    const preferredNativeId = map.get(lookupId)?.data?.cliSessionId || targetId;
     const foundFiles = [];
     try {
       const projectDirs = await fs.readdir(claudeProjectsDir, { withFileTypes: true });
@@ -356,7 +409,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       // ~/.claude/projects may not exist
     }
 
-    foundFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const preferred = (f) => path.basename(f.path, ".jsonl") === preferredNativeId;
+    foundFiles.sort((a, b) => Number(preferred(b)) - Number(preferred(a)) || b.mtimeMs - a.mtimeMs);
     for (const fileInfo of foundFiles.slice(0, MAX_SCANNED_FILES)) {
       try {
         const confined = assertPathUnderRoots(fileInfo.path, allowedRoots);
@@ -368,12 +422,11 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         const canonicalId = map.has(nativeId) ? nativeId : aliasToCanonical.get(nativeId);
         const existing = canonicalId ? map.get(canonicalId) : null;
         if (existing?.kind === "hub") {
-          const merged = mergeHubWithNative(existing.rawHubData, parsed, {
+          existing.data = mergeHubWithNative(existing.rawHubData, parsed, {
             nativeId,
             isRunning: isHubRecordRunning(existing.rawHubData)
           });
-          existing.data = merged.record;
-          existing.nativeSynced = merged.syncedFromNative;
+          existing.nativeData = parsed;
           aliasToCanonical.set(nativeId, canonicalId);
         } else if (!map.has(nativeId)) {
           map.set(nativeId, { kind: "native", filePath: confined, data: parsed });
@@ -404,7 +457,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
-    const { map, aliasToCanonical } = await scanLocalSessions();
+    const { map, aliasToCanonical } = await scanLocalSessions(cleanId);
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
     const found = canonicalId ? map.get(canonicalId) : null;
     if (!found) {
@@ -412,24 +465,21 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       err.statusCode = 404;
       throw err;
     }
-    if (
-      found.kind === "hub" &&
-      found.nativeSynced &&
-      !isHubRecordRunning(found.rawHubData) &&
-      !hasActiveProcForSession(found.data.session.id)
-    ) {
-      await saveHubSession(found.data).catch(() => {});
-    }
+    const active = activeSessions.get(found.data.session.id);
+    const liveBackgroundMessages = active?.nativeMode && found.nativeData?.messages?.length
+      ? found.nativeData.messages : null;
     return {
-      session: found.data.session,
-      messages: (found.data.messages || []).slice(-maxLimit),
+      session: { ...found.data.session,
+        ...nativeFields(found.kind === "native" ? { cliSessionId: found.data.session.id } : found.data),
+      },
+      messages: (liveBackgroundMessages || found.data.messages || []).slice(-maxLimit),
       artifacts: [],
-      canReply: true,
-      activeTurnId: null
+      canReply: !hasActiveProcForSession(found.data.session.id) && !found.data.backgroundId,
+      activeTurnId: active?.turnId || null
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, title, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {
@@ -450,7 +500,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
     const safeMode = resolveSafeMode(mode);
     const requestedModel = model ? String(model).trim() : "";
-    const resolvedCwd = cwd ? String(cwd) : process.cwd();
+    let resolvedCwd = cwd ? String(cwd) : process.cwd();
     let sid = sessionId ? safeSessionId(sessionId) : `claude_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -458,7 +508,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
     let record;
     if (sessionId) {
-      const { map, aliasToCanonical } = await scanLocalSessions();
+      const { map, aliasToCanonical } = await scanLocalSessions(sid);
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
       if (found) {
@@ -482,6 +532,15 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
           };
         }
       }
+      if (!record?.cliSessionId) throw claudeError("Claude session could not be located for resume", 404);
+      if (record.backgroundId) {
+        throw claudeError("This conversation is owned by a Claude Code background agent. Continue it with Claude Code Agent view or claude attach.", 409);
+      }
+      if (!cwd && record.session.cwd) {
+        resolvedCwd = config.allowedRoots?.length
+          ? assertPathUnderRoots(record.session.cwd, config.allowedRoots)
+          : record.session.cwd;
+      }
     }
     const resolvedModel = requestedModel || record?.session?.model || "sonnet";
     if (!record) {
@@ -489,7 +548,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         session: {
           id: sid,
           harness: "claude",
-          title: cleanPrompt.slice(0, 64),
+          title: String(title || cleanPrompt).slice(0, 64),
           preview: cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
           model: resolvedModel,
@@ -502,6 +561,34 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
 
     const turnStartMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
+    const nativeLockId = record.cliSessionId || sid;
+    if (activeSessions.has(sid) || activeSessions.has(nativeLockId)) {
+      throw claudeError("A Hub turn is already running in this Claude session", 409);
+    }
+    if (activeProcs.has(activeKey)) throw claudeError("A Claude run already has this ID", 409);
+    const entry = { sessionId: sid, turnId,
+      child: null, interrupted: false, monitor: new AbortController() };
+    const lockedIds = new Set([sid, nativeLockId]);
+    for (const id of lockedIds) activeSessions.set(id, entry);
+    activeProcs.set(activeKey, entry);
+    const bindNativeId = (id) => {
+      if (activeSessions.has(id) && activeSessions.get(id) !== entry) {
+        throw claudeError("Another Hub run owns this native Claude session", 409);
+      }
+      record.cliSessionId = id;
+      lockedIds.add(id);
+      activeSessions.set(id, entry);
+    };
+    const release = () => {
+      for (const id of lockedIds) {
+        if (activeSessions.get(id) === entry) activeSessions.delete(id);
+      }
+      if (activeProcs.get(activeKey) === entry) activeProcs.delete(activeKey);
+    };
+    if (sessionId && await hasNativeOwner(record.cliSessionId)) {
+      release();
+      throw claudeError("Open Claude Code owns this session. Continue it in the native client or detach before resuming here.", 409);
+    }
     const userMsg = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
       role: "user",
@@ -521,19 +608,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     record.session.model = resolvedModel;
     record.session.updatedAtMs = turnStartMs;
 
-    emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
-    emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...userMsg } });
-    emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
-
-    const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", safeMode];
-    if (requestedModel || !record.cliSessionId) {
-      if (resolvedModel) args.push("--model", resolvedModel);
-    }
-    if (record.cliSessionId) args.push("--resume", record.cliSessionId);
-    args.push("--", cleanPrompt);
-
     let pendingSave = Promise.resolve();
     const persistRecord = () => {
+      Object.assign(record.session, nativeFields(record));
       const snapshot = structuredClone(record);
       pendingSave = pendingSave
         .catch(() => {})
@@ -541,14 +618,132 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       return pendingSave;
     };
 
+    const announce = () => {
+      emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
+      emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...userMsg } });
+      emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
+      emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });
+    };
+
+    const finish = async (status, error = "") => {
+      assistantMsg.status = status === "error" ? "error" : "completed";
+      if (error) assistantMsg.text = error;
+      record.session.status = status === "error" ? "error" : "idle";
+      record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
+      record.session.preview = toPlainPreview(assistantMsg.text, 140);
+      await persistRecord().catch(() => {});
+      emit({ type: "message.completed", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
+      emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });
+      emit({ type: "turn." + status, runId: activeKey, harness: "claude", sessionId: sid, turnId,
+        ...(status === "completed" ? { reply: assistantMsg.text } : {}), ...(error ? { error } : {}), timestampMs: Date.now() });
+      if (status === "error") {
+        throw Object.assign(new Error(error), {
+          ...(entry.nativeMode ? { requiresNativeReview: true, nativeSessionId: record.cliSessionId } : {}),
+        });
+      }
+      return { sessionId: sid, turnId, reply: assistantMsg.text };
+    };
+
+    if (attachEnabled && !sessionId) {
+      entry.nativeMode = true;
+      let backgroundId = "";
+      let announced = false;
+      try {
+        const launchArgs = ["--bg", "--permission-mode", safeMode, "--model", resolvedModel];
+        if (title) launchArgs.push("--name", String(title).slice(0, 64));
+        // Background mode owns the conversation; do not generate or replace its UUID.
+        const { stdout } = await execFileAsync(binPath, [...launchArgs, "--", cleanPrompt], {
+          cwd: resolvedCwd, env: buildChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
+        }).catch((error) => {
+          // execFile errors include argv (and thus the user's prompt) in their message.
+          throw claudeError(scrubSecrets(String(error.stderr || "Claude Code could not start a background session").slice(0, 600)), 503);
+        });
+        backgroundId = /^backgrounded[^\r\n]*?\b([a-f0-9]{8})\s*$/im.exec(stdout)?.[1] || "";
+        if (!backgroundId) throw claudeError("Claude Code started without a recognizable attachment ID. Check Claude Code Agent view.", 503);
+        entry.stop = () => execFileAsync(binPath, ["stop", backgroundId], {
+          cwd: resolvedCwd, env: buildChildEnv(), timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
+        });
+        let agent;
+        const attachDeadline = Date.now() + 10_000;
+        do {
+          agent = await findNativeAgent(binPath, resolvedCwd, backgroundId).catch(() => null);
+          if (agent || entry.interrupted || entry.detached) break;
+          await delay(250);
+        } while (Date.now() < attachDeadline);
+        if (entry.detached) return { sessionId: sid, turnId, detached: true };
+        if (entry.interrupted) return { sessionId: sid, turnId, interrupted: true };
+        if (!agent) throw claudeError("Claude Code has not registered this background session. Check Claude Code Agent view.", 503);
+        record.backgroundId = backgroundId;
+        bindNativeId(agent.sessionId);
+        await persistRecord();
+        announce();
+        announced = true;
+
+        let unknownStates = 0;
+        while (!entry.interrupted && !entry.detached) {
+          if (agent?.state === "done") {
+            const { map } = await scanLocalSessions(agent.sessionId);
+            // Read native transcript without rewriting it or confusing another conversation with this one.
+            const transcript = map.get(sid)?.nativeData?.messages || [];
+            const index = transcript.findIndex((message) => message.role === "user" &&
+              message.text === sanitizeMessageText(cleanPrompt, { role: "user" }).trim());
+            const turnMessages = index < 0 ? [] : transcript.slice(index + 1);
+            const nextPrompt = turnMessages.findIndex((message) => message.role === "user");
+            const originalTurn = nextPrompt < 0 ? turnMessages : turnMessages.slice(0, nextPrompt);
+            assistantMsg.text = originalTurn.filter((message) => message.role === "assistant")
+              .map((message) => message.text).join("\n");
+            if (assistantMsg.text) return await finish("completed");
+          }
+          if (agent?.state === "failed" || agent?.state === "stopped") {
+            return await finish("error", "Claude Code background session ended before a response could be confirmed.");
+          }
+          unknownStates = !agent || agent.state === "done" ? unknownStates + 1 : 0;
+          if (unknownStates >= 5) return await finish("error", "Could not verify the Claude Code background response. Check Agent view.");
+          // The CLI daemon remains the only writer. During waits, reply in the attached native session.
+          await delay(config.claudeNativePollMs || 2500, undefined, { signal: entry.monitor.signal }).catch(() => {});
+          if (!entry.interrupted && !entry.detached) {
+            agent = await findNativeAgent(binPath, resolvedCwd, backgroundId).catch(() => null);
+            if (agent?.sessionId !== record.cliSessionId) agent = null;
+          }
+        }
+        if (entry.detached) return { sessionId: sid, turnId, detached: true };
+        return await finish("interrupted");
+      } catch (error) {
+        error.requiresNativeReview = true;
+        if (announced && assistantMsg.status === "running") return await finish("error", error.message);
+        throw error;
+      } finally {
+        release();
+      }
+    }
+
+    const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", safeMode];
+    if (requestedModel || !record.cliSessionId) {
+      if (resolvedModel) args.push("--model", resolvedModel);
+    }
+    if (record.cliSessionId) args.push("--resume", record.cliSessionId);
+    else {
+      bindNativeId(crypto.randomUUID());
+      args.push("--session-id", record.cliSessionId);
+    }
+    args.push("--", cleanPrompt);
+
+    try {
+      await persistRecord();
+    } catch (error) {
+      release();
+      throw error;
+    }
+    announce();
+
     return new Promise((resolve, reject) => {
       const child = spawn(binPath, args, {
         cwd: resolvedCwd,
-        env: sanitizeChildEnv(),
+        env: buildChildEnv(),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true
       });
-      activeProcs.set(activeKey, { child, sessionId: sid, interrupted: false });
+      entry.child = child;
 
       let stdoutBuf = "";
       let stderrBuf = "";
@@ -564,10 +759,16 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
           return;
         }
         if (obj.session_id && typeof obj.session_id === "string") {
-          const capturedId = obj.session_id.trim();
-          if (capturedId && record.cliSessionId !== capturedId) {
-            record.cliSessionId = capturedId;
-            persistRecord().catch(() => {});
+          try {
+            const capturedId = safeSessionId(obj.session_id.trim());
+            if (!sessionId && record.cliSessionId !== capturedId) {
+              bindNativeId(capturedId);
+              persistRecord().then(() => {
+                emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });
+              }).catch(() => {});
+            }
+          } catch {
+            // A malformed CLI identifier cannot be used to bind a conversation.
           }
         }
         if (obj.type === "assistant" && obj.message) {
@@ -596,73 +797,51 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8");
       });
 
-      child.on("error", async (err) => {
-        activeProcs.delete(activeKey);
-        const safeErr = scrubSecrets(err?.message || "Failed to spawn claude CLI");
-        assistantMsg.status = "error";
-        record.session.status = "error";
-        await persistRecord().catch(() => {});
-        emit({ type: "turn.error", runId: activeKey, harness: "claude", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-        reject(new Error(safeErr));
-      });
-
-      child.on("close", async (code) => {
+      let spawnError;
+      child.once("error", (error) => { spawnError = error; });
+      child.once("close", async (code) => {
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
-        const entry = activeProcs.get(activeKey);
-        activeProcs.delete(activeKey);
-
-        if (entry?.interrupted) {
-          assistantMsg.status = "completed";
-          record.session.status = "idle";
-          record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
-          await persistRecord().catch(() => {});
-          emit({ type: "message.completed", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
-          emit({ type: "turn.interrupted", runId: activeKey, harness: "claude", sessionId: sid, turnId, timestampMs: Date.now() });
-          resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
-          return;
+        try {
+          if (entry.interrupted) resolve(await finish("interrupted"));
+          else if (spawnError || code !== 0) {
+            await finish("error", scrubSecrets(stderrBuf.trim() || spawnError?.message || `claude exited with code ${code}`));
+          } else resolve(await finish("completed"));
+        } catch (error) {
+          reject(error);
+        } finally {
+          release();
         }
-
-        if (code !== 0 && !assistantMsg.text) {
-          const safeErr = scrubSecrets(stderrBuf.trim() || `claude exited with code ${code}`);
-          assistantMsg.status = "error";
-          assistantMsg.text = safeErr;
-          record.session.status = "error";
-          await persistRecord().catch(() => {});
-          emit({ type: "turn.error", runId: activeKey, harness: "claude", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-          reject(new Error(safeErr));
-          return;
-        }
-
-        assistantMsg.status = "completed";
-        record.session.status = "idle";
-        record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
-        record.session.preview = toPlainPreview(assistantMsg.text, 140);
-        await persistRecord().catch(() => {});
-        emit({ type: "message.completed", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
-        emit({ type: "session.updated", harness: "claude", sessionId: sid, session: record.session });
-        emit({ type: "turn.completed", runId: activeKey, harness: "claude", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
-        resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
       });
     });
   };
 
-  const interruptTurn = async ({ runId, sessionId } = {}) => {
-    for (const [key, entry] of activeProcs.entries()) {
-      if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
-        entry.interrupted = true;
-        try {
-          entry.child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-        return { ok: true };
-      }
+  const interruptTurn = async ({ runId, sessionId, reason } = {}) => {
+    const entry = runId ? activeProcs.get(runId) : activeSessions.get(sessionId);
+    if (!entry) return { ok: false };
+    if (entry.nativeMode && reason === "shutdown") {
+      entry.detached = true;
+      entry.monitor.abort();
+      return { ok: false, detached: true };
     }
-    return { ok: false };
+    if (entry.nativeMode) {
+      if (!entry.stop) return { ok: false };
+      try {
+        await entry.stop();
+      } catch {
+        return { ok: false };
+      }
+      entry.interrupted = true;
+      entry.monitor.abort();
+      return { ok: true };
+    }
+    if (!entry.child) return { ok: false };
+    entry.interrupted = true;
+    return { ok: entry.child.kill("SIGTERM") };
   };
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    if (activeSessions.has(cleanId)) return { ok: false };
     try {
       const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), [hubStoreDir]);
       await fs.unlink(filePath);

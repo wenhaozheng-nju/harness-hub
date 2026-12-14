@@ -1,0 +1,451 @@
+import crypto from "node:crypto";
+import { constants } from "node:fs";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { sanitizeMessageText, toPlainPreview } from "./sanitize.mjs";
+import { assertPathUnderRoots, safeSessionId, scrubSecrets } from "./security.mjs";
+
+const RPC_TIMEOUT_MS = 15_000;
+const MAX_TURN_MS = 60 * 60 * 1000;
+const MAX_PRE_START_EVENTS = 512;
+const MAX_PRE_START_BYTES = 1024 * 1024;
+const MAX_STREAM_TEXT = 256 * 1024;
+const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
+function httpError(message, statusCode) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function endpointFor(value) {
+  const url = URL.parse(value);
+  if (!url || url.protocol !== "ws:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
+    !url.port || url.username || url.password || url.search || url.hash) {
+    throw httpError("Codex App Server must be a loopback WebSocket URL with an explicit port", 503);
+  }
+  return url.href;
+}
+
+async function connect(config, onNotification = () => {}) {
+  const endpoint = endpointFor(config.codexAppServerUrl);
+  const headers = {};
+  if (config.codexAppServerTokenFile) {
+    let token;
+    try {
+      const file = await fs.open(config.codexAppServerTokenFile,
+        constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > 4096 ||
+          (process.platform !== "win32" && (stat.mode & 0o077))) throw new Error();
+        const data = Buffer.alloc(4097);
+        const { bytesRead } = await file.read(data, 0, data.length, 0);
+        if (bytesRead > 4096) throw new Error();
+        token = data.toString("utf8", 0, bytesRead).trim();
+      } finally {
+        await file.close();
+      }
+    } catch {
+      throw httpError("Cannot read the private Codex App Server token file", 503);
+    }
+    if (!/^[\x21-\x7e]{1,2048}$/.test(token)) throw httpError("Invalid Codex App Server token file", 503);
+    headers.Authorization = "Bearer " + token;
+  }
+
+  const ws = new WebSocket(endpoint, { headers });
+  let nextId = 0;
+  let closed = false;
+  let notifyClose;
+  const unexpectedClose = new Promise((resolve) => { notifyClose = resolve; });
+  const pending = new Map();
+  function disconnect() {
+    if (closed) return;
+    closed = true;
+    const err = httpError("Connection to Codex App Server closed", 503);
+    notifyClose(err);
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    pending.clear();
+    ws.close();
+  }
+  function call(method, params) {
+    if (closed || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(httpError("Codex App Server is unavailable", 503));
+    }
+    const id = ++nextId;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(httpError("Codex App Server request timed out: " + method, 504));
+      }, RPC_TIMEOUT_MS);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch {
+        disconnect();
+      }
+    });
+  }
+
+  ws.addEventListener("close", disconnect);
+  ws.addEventListener("error", disconnect);
+  ws.addEventListener("message", ({ data }) => {
+    if (typeof data !== "string" || data.length > MAX_MESSAGE_BYTES) return;
+    let message;
+    try { message = JSON.parse(data); } catch { return; }
+    if (message?.id != null && typeof message.method === "string") {
+      // The daemon may ask even with the non-interactive approval policy. Fail the
+      // request explicitly. Never grant permissions or invent a user response.
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ id: message.id, error: {
+            code: -32601, message: "This Hub connection cannot answer interactive Codex requests.",
+          } }));
+        } catch { disconnect(); }
+      }
+      return;
+    }
+    if (message?.id != null) {
+      const request = pending.get(message.id);
+      if (!request) return;
+      pending.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.error) {
+        const text = scrubSecrets(String(message.error.message || "Codex App Server rejected the request").slice(0, 1000));
+        const status = /archived|active turn|already.*(active|running)|in progress/i.test(text) ? 409 :
+          /not found|unknown thread|no rollout found|not loaded/i.test(text) ? 404 : 502;
+        request.reject(Object.assign(httpError(text, status), { rpcCode: message.error.code, rpcRejection: true }));
+      } else {
+        request.resolve(message.result);
+      }
+    } else if (typeof message?.method === "string") {
+      onNotification(message.method, message.params || {});
+    }
+  });
+
+  let connectTimer;
+  try {
+    await Promise.race([
+      new Promise((resolve) => ws.addEventListener("open", resolve, { once: true })),
+      unexpectedClose.then((err) => { throw err; }),
+      new Promise((_, reject) => {
+        connectTimer = setTimeout(() => reject(httpError("Codex App Server connection timed out", 503)), 4000);
+      }),
+    ]);
+    await call("initialize", {
+      clientInfo: { name: "harness-hub", title: "Harness Hub", version: "1.0.0" },
+      capabilities: { experimentalApi: true },
+    });
+    ws.send(JSON.stringify({ method: "initialized" }));
+    return { call, close: disconnect, unexpectedClose };
+  } catch (error) {
+    disconnect();
+    throw error;
+  } finally {
+    clearTimeout(connectTimer);
+  }
+}
+
+function messageFromItem(item, createdAtMs, status = "completed") {
+  let role;
+  let rawText;
+  if (item.type === "userMessage") {
+    role = "user";
+    rawText = Array.isArray(item.content)
+      ? item.content.filter((part) => part?.type === "text").map((part) => part.text).join("\n") : "";
+  } else if (item.type === "agentMessage") {
+    role = "assistant";
+    rawText = item.text;
+  } else if (item.type === "commandExecution" || item.type === "mcpToolCall" || item.type === "fileChange") {
+    role = "tool";
+    rawText = item.command || item.tool || item.type;
+  } else {
+    return null;
+  }
+  if (typeof item.id !== "string" || typeof rawText !== "string") return null;
+  return { id: item.id, role, text: sanitizeMessageText(rawText, { role }), status, createdAtMs };
+}
+
+function nativeStatus(thread) {
+  const latest = thread.turns?.at(-1);
+  if (latest?.status === "inProgress") return "running";
+  if (thread.status?.type === "active" || thread.activeTurnId) return "running";
+  if (latest?.status === "failed" || thread.status?.type === "systemError") return "error";
+  return thread.archived ? "archived" : "idle";
+}
+
+function sessionFromThread(thread, previous = {}) {
+  const id = safeSessionId(thread.id);
+  return {
+    ...previous,
+    id,
+    harness: "codex",
+    title: toPlainPreview(thread.name || previous.title || thread.preview, 80) || "Codex " + id.slice(0, 12),
+    preview: toPlainPreview(thread.preview || previous.preview, 140),
+    cwd: thread.cwd || previous.cwd || "",
+    model: thread.model || previous.model || "",
+    status: nativeStatus(thread),
+    createdAtMs: Number(thread.createdAt) * 1000 || previous.createdAtMs || Date.now(),
+    updatedAtMs: Number(thread.updatedAt) * 1000 || previous.updatedAtMs || Date.now(),
+    nativeSessionId: id,
+    nativeClient: "codex",
+    nativeResumeMode: "shared",
+    ...(thread.archived ? { archived: true } : {}),
+  };
+}
+
+export function createCodexAppServer({ config, resolveNativeId, readArchived, connectClient = connect }) {
+  const activeByThread = new Map();
+  const activeByRun = new Map();
+  const pendingThreads = new Set();
+
+  function requireWorkspace(cwd) {
+    if (typeof cwd !== "string" || !path.isAbsolute(cwd)) throw httpError("Codex session has no valid workspace", 409);
+    return config.allowedRoots?.length ? assertPathUnderRoots(cwd, config.allowedRoots) : cwd;
+  }
+
+  async function listSessions({ search = "", limit = 80 } = {}) {
+    const client = await connectClient(config);
+    try {
+      const result = await client.call("thread/list", {
+        limit: Math.min(200, Math.max(1, Number(limit) || 80)),
+        archived: false,
+        ...(search.trim() ? { searchTerm: search.trim().slice(0, 200) } : {}),
+      });
+      const sessions = new Map();
+      for (const thread of Array.isArray(result?.data) ? result.data : []) {
+        try {
+          requireWorkspace(thread.cwd);
+          const live = activeByThread.get(thread.id);
+          const session = sessionFromThread(thread, live?.session);
+          sessions.set(session.id, live ? { ...session, status: "running" } : session);
+        } catch { /* Skip malformed or out-of-scope daemon records. */ }
+      }
+      for (const { session } of activeByThread.values()) {
+        const term = search.trim().toLowerCase();
+        if (!sessions.has(session.id) && (!term || [session.title, session.preview, session.cwd]
+          .some((value) => value.toLowerCase().includes(term)))) sessions.set(session.id, { ...session });
+      }
+      return [...sessions.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, limit);
+    } finally { client.close(); }
+  }
+
+  async function getSessionDetail(id, { limit = 200 } = {}) {
+    const threadId = await resolveNativeId(id);
+    const client = await connectClient(config);
+    try {
+      const result = await client.call("thread/read", { threadId, includeTurns: true }).catch((error) => {
+        if (error.rpcCode !== -32601 || !/list.turns/i.test(error.message)) throw error;
+        // A newly registered thread may advertise its identity before its turn list is ready.
+        return client.call("thread/read", { threadId, includeTurns: false });
+      });
+      const thread = result?.thread;
+      if (thread?.id !== threadId) throw httpError("Codex session not found", 404);
+      requireWorkspace(thread.cwd);
+      const live = activeByThread.get(threadId);
+      const session = sessionFromThread(thread, live?.session);
+      if (await readArchived(threadId)) {
+        session.status = "archived";
+        session.archived = true;
+      } else if (live) {
+        session.status = "running";
+      }
+      const messages = new Map();
+      const lastTurns = (thread.turns || []).slice(-Math.max(1, Math.min(200, Number(limit) || 200)));
+      for (const turn of lastTurns) {
+        for (const item of turn.items || []) {
+          const message = messageFromItem(item, session.updatedAtMs);
+          if (message) messages.set(message.id, message);
+        }
+      }
+      for (const message of live?.messages.values() || []) {
+        if (!messages.has(message.id) || messages.get(message.id).text.length <= message.text.length) {
+          messages.set(message.id, { ...message });
+        }
+      }
+      const activeTurnId = live?.turnId || thread.activeTurnId ||
+        lastTurns.findLast((turn) => turn.status === "inProgress")?.id || null;
+      return {
+        session,
+        messages: [...messages.values()].slice(-Math.max(1, Math.min(200, Number(limit) || 200))),
+        artifacts: [],
+        canReply: !session.archived,
+        activeTurnId: session.archived ? null : activeTurnId,
+      };
+    } finally { client.close(); }
+  }
+
+  async function startTurn({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent }) {
+    const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
+    const cleanPrompt = String(prompt || "").trim();
+    if (!cleanPrompt) throw httpError("Prompt is required", 400);
+    const effort = String(reasoningEffort || "").trim().toLowerCase();
+    if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
+    const safeMode = mode === "read-only" ? "read-only" : "workspace-write";
+    const key = runId || crypto.randomUUID();
+    let threadId = sessionId ? await resolveNativeId(sessionId) : "";
+    const lockedThread = threadId;
+    if (threadId && (pendingThreads.has(threadId) || activeByThread.has(threadId))) {
+      throw httpError("Codex session already has an active turn", 409);
+    }
+    if (threadId) pendingThreads.add(threadId);
+    let client;
+    let run;
+    let turnTimer;
+    let settleTurn;
+    let reply = "";
+    let requestSent = false;
+    let responseConfirmed = false;
+    let queuedBytes = 0;
+    let queuedTerminal;
+    const queued = [];
+    const done = new Promise((resolve) => { settleTurn = resolve; });
+    const emit = (event) => emitEvent({ runId: key, harness: "codex", sessionId: threadId, turnId: run?.turnId, ...event });
+
+    function onNotification(method, params) {
+      if (!requestSent || params.threadId !== threadId) return;
+      if (!run?.turnId) {
+        if (method === "turn/completed") {
+          queuedTerminal = [method, params];
+        } else if (queued.length < MAX_PRE_START_EVENTS && queuedBytes < MAX_PRE_START_BYTES &&
+          ["item/started", "item/completed", "item/agentMessage/delta"].includes(method)) {
+          queuedBytes += Buffer.byteLength(JSON.stringify(params));
+          if (queuedBytes <= MAX_PRE_START_BYTES) queued.push([method, params]);
+        }
+        return;
+      }
+      if ((params.turnId || params.turn?.id) !== run.turnId) return;
+      if (method === "item/agentMessage/delta" && typeof params.delta === "string" && typeof params.itemId === "string") {
+        const current = run.messages.get(params.itemId) || {
+          id: params.itemId, role: "assistant", text: "", status: "running", createdAtMs: Date.now(),
+        };
+        if (!run.messages.has(current.id)) emit({ type: "message.created", message: { ...current } });
+        const delta = params.delta.slice(0, Math.max(0, MAX_STREAM_TEXT - current.text.length));
+        if (!delta) return;
+        current.text += delta;
+        run.messages.set(current.id, current);
+        emit({ type: "message.delta", messageId: current.id, role: "assistant", delta, text: current.text });
+      } else if ((method === "item/started" || method === "item/completed") && params.item) {
+        const message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
+        if (!message) return;
+        const previous = run.messages.get(message.id);
+        if (previous && !message.text) message.text = previous.text;
+        run.messages.set(message.id, message);
+        if (message.role === "assistant" && method === "item/completed") reply = message.text;
+        emit({ type: method === "item/started" ? "message.created" : "message.completed", message });
+      } else if (method === "turn/completed") {
+        settleTurn(params.turn);
+      }
+    }
+
+    try {
+      client = await connectClient(config, onNotification);
+      let workingDir;
+      let thread;
+      if (threadId) {
+        if (await readArchived(threadId)) throw httpError("Codex session is archived. Unarchive it before continuing.", 409);
+        const snapshot = (await client.call("thread/read", { threadId, includeTurns: false }))?.thread;
+        if (snapshot?.id !== threadId) throw httpError("Codex session not found", 404);
+        workingDir = requireWorkspace(snapshot.cwd);
+        if (cwd && requireWorkspace(cwd) !== workingDir) {
+          throw httpError("A shared Codex thread must use its original workspace", 409);
+        }
+        if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
+        thread = (await client.call("thread/resume", { threadId, excludeTurns: true }))?.thread;
+      } else {
+        workingDir = requireWorkspace(String(cwd || config.workspaces?.[0] || process.cwd()));
+        const stat = await fs.stat(workingDir).catch(() => null);
+        if (!stat?.isDirectory()) throw httpError("Codex working directory does not exist or is not a directory", 400);
+        thread = (await client.call("thread/start", {
+          cwd: workingDir,
+          ephemeral: false,
+          threadSource: "user",
+          sandbox: safeMode,
+          approvalPolicy: "never",
+          ...(model ? { model } : {}),
+        }))?.thread;
+        threadId = safeSessionId(thread?.id);
+      }
+      if (thread?.id !== threadId) throw httpError("Codex App Server returned an unexpected thread", 502);
+      if (requireWorkspace(thread.cwd || workingDir) !== workingDir) {
+        throw httpError("Codex App Server changed the thread workspace", 409);
+      }
+      if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);
+      const session = sessionFromThread(thread, {
+        cwd: workingDir, model, title: toPlainPreview(cleanPrompt, 80), preview: toPlainPreview(cleanPrompt, 140),
+      });
+      session.status = "running";
+      run = { client, session, turnId: "", messages: new Map(), detach: () => settleTurn(null) };
+      activeByThread.set(threadId, run);
+      activeByRun.set(key, run);
+      requestSent = true;
+      const result = await client.call("turn/start", {
+        threadId,
+        clientUserMessageId: crypto.randomUUID(),
+        input: [{ type: "text", text: cleanPrompt, text_elements: [] }],
+        cwd: workingDir,
+        approvalPolicy: "never",
+        sandboxPolicy: { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: false },
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      });
+      run.turnId = safeSessionId(result?.turn?.id);
+      emit({ type: "turn.started", session, model: session.model, mode: safeMode });
+      emit({ type: "session.updated", session });
+      for (const [method, params] of queued) onNotification(method, params);
+      if (queuedTerminal) onNotification(...queuedTerminal);
+      const final = ["completed", "interrupted", "failed"].includes(result?.turn?.status)
+        ? result.turn
+        : await Promise.race([
+            done,
+            client.unexpectedClose.then((err) => { throw err; }),
+            new Promise((_, reject) => {
+              turnTimer = setTimeout(() => reject(httpError("Codex turn is still unverified in the App Server", 504)), MAX_TURN_MS);
+            }),
+          ]);
+      if (final?.status === "failed") {
+        responseConfirmed = true;
+        throw httpError(scrubSecrets(final.error?.message || "Codex turn failed"), 502);
+      }
+      if (!["completed", "interrupted"].includes(final?.status)) {
+        throw httpError("Codex App Server returned an unknown turn state", 502);
+      }
+      if (!reply) {
+        reply = (final.items || []).map((item) => messageFromItem(item, Date.now()))
+          .filter((message) => message?.role === "assistant").at(-1)?.text ||
+          [...run.messages.values()].filter((message) => message.role === "assistant").at(-1)?.text || "";
+      }
+      emit({ type: final.status === "interrupted" ? "turn.interrupted" : "turn.completed", reply });
+      return { sessionId: threadId, turnId: run.turnId, reply };
+    } catch (error) {
+      if (run?.detached) return { sessionId: threadId, turnId: run.turnId, detached: true };
+      if ((requestSent && !responseConfirmed && !error.rpcRejection) || (sessionId && error.statusCode === 409)) {
+        error.requiresNativeReview = true;
+        error.nativeSessionId = threadId;
+      }
+      throw error;
+    } finally {
+      clearTimeout(turnTimer);
+      if (lockedThread) pendingThreads.delete(lockedThread);
+      if (run && activeByThread.get(threadId) === run) activeByThread.delete(threadId);
+      activeByRun.delete(key);
+      client?.close();
+    }
+  }
+
+  async function interruptTurn({ runId, reason } = {}) {
+    const run = activeByRun.get(runId);
+    if (run && reason === "shutdown") {
+      run.detached = true;
+      run.detach();
+      run.client.close();
+      return { ok: false, detached: true };
+    }
+    if (!run?.turnId) return { ok: false };
+    await run.client.call("turn/interrupt", { threadId: run.session.id, turnId: run.turnId });
+    return { ok: true };
+  }
+
+  return { listSessions, getSessionDetail, startTurn, interruptTurn };
+}
