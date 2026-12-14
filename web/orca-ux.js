@@ -1694,7 +1694,7 @@ export function createFollowupQueueController({
       return item;
     }
 
-    const pending = { steer, completed: false };
+    const pending = { steer, completed: false, completedRuns: new Set() };
     drainingKeys.set(k, pending);
     entry.inFlightId = item.id;
     let replayCompletion = false;
@@ -1723,7 +1723,8 @@ export function createFollowupQueueController({
         }
         cleanupIfEmpty(k);
         persist();
-        replayCompletion = pending.completed && result?.nativeSteer === true;
+        replayCompletion = (pending.completed && result?.nativeSteer === true) ||
+          pending.completedRuns.has(result?.runId);
       }
       return item;
     } catch (err) {
@@ -1797,11 +1798,16 @@ export function createFollowupQueueController({
       return null;
     }
     const pending = drainingKeys.get(k);
-    if (pending?.steer) {
-      pending.completed = true;
+    if (pending) {
+      if (pending.steer) pending.completed = true;
+      if (!isStr && arg.runId) pending.completedRuns.add(arg.runId);
       return null;
     }
     return drainNext(k);
+  }
+
+  function completedBeforeAcknowledgement(key, runId) {
+    return drainingKeys.get(resolveKey(key))?.completedRuns.has(runId) === true;
   }
 
   function reconcileNativeTurn(key, detail) {
@@ -1946,6 +1952,7 @@ export function createFollowupQueueController({
     isSending,
     drainNext,
     onTurnComplete,
+    completedBeforeAcknowledgement,
     reconcileNativeTurn,
     steerNow,
     getQueue,

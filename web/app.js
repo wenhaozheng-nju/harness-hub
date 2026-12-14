@@ -965,7 +965,7 @@ async function sendQueuedMessage(item, key, steer = false) {
     return { deferred: true, activeTurnId: error.activeTurnId };
   });
   if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
-  if (sent.deferred) return sent;
+  return sent;
 }
 
 function isSessionRunningByKey(key) {
@@ -2063,11 +2063,15 @@ async function sendMessage({
       })
     });
     const nextSessionId = res?.sessionId || sessionId;
+    const queuedRun = harness === "copilot" && deferDesktopBusy && res?.runId ? { runId: res.runId } : null;
+    if (queuedRun && followupQueue.completedBeforeAcknowledgement(sessionKeyOf(harness, nextSessionId), queuedRun.runId)) {
+      return queuedRun;
+    }
     const activeMatches = state.activeSession?.id === nextSessionId && state.activeSession?.harness === harness;
     if (keepFocus && !activeMatches) {
       upsertSessionSummary({ id: nextSessionId, harness, status: "running", updatedAtMs: Date.now() });
       renderRail();
-      return true;
+      return queuedRun ?? true;
     }
     state.activeRunId = res?.runId || null;
 
@@ -2111,7 +2115,7 @@ async function sendMessage({
         renderChatMessages();
       }
     }
-    return true;
+    return queuedRun ?? true;
   } catch (err) {
     if (deferDesktopBusy && err.code === "COPILOT_DESKTOP_BUSY") throw err;
     showToast(t("chat.sendFailed", { error: err?.message || String(err) }), "error");
@@ -2787,7 +2791,7 @@ function handleSsePayload(evt) {
           followupQueue.pauseOnError(evt.error || t("orca.queue.pausedInterrupted"), eventSessionKey);
         }
       } else if (type === "turn.completed") {
-        void followupQueue.onTurnComplete({ sessionKey: eventSessionKey });
+        void followupQueue.onTurnComplete({ sessionKey: eventSessionKey, runId: evt.runId });
       }
     }
     renderRail();

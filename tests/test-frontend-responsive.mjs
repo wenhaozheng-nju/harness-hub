@@ -453,6 +453,34 @@ await test("follow-up queue pauses on reload during delivery and replays complet
   assert.deepEqual(JSON.parse(backing.get(FOLLOWUP_QUEUE_STORAGE_KEY)), {});
 });
 
+await test("Copilot queue advances when the acknowledged run already completed", async () => {
+  const { createFollowupQueueController } = await import("../web/orca-ux.js");
+  const key = "copilot:fixture";
+  const sent = [];
+  let acknowledge;
+  const ctrl = createFollowupQueueController({
+    storage: { getItem() {}, setItem() {} },
+    isSessionRunning: () => false,
+    onSendNext(item) {
+      sent.push(item.text);
+      if (item.text === "first") return new Promise(resolve => { acknowledge = resolve; });
+      return true;
+    },
+  });
+  ctrl.enqueue("first", null, key);
+  ctrl.enqueue("second", null, key);
+  const draining = ctrl.drainNext(key);
+  await ctrl.onTurnComplete({ sessionKey: key, runId: "stale" });
+  assert.equal(ctrl.completedBeforeAcknowledgement(key, "accepted"), false);
+  await ctrl.onTurnComplete({ sessionKey: key, runId: "accepted" });
+  assert.equal(ctrl.completedBeforeAcknowledgement(key, "accepted"), true);
+  assert.deepEqual(sent, ["first"]);
+  acknowledge({ runId: "accepted" });
+  await draining;
+  assert.deepEqual(sent, ["first", "second"]);
+  assert.equal(ctrl.getCount(key), 0);
+});
+
 await test("Copilot Desktop composer inserts directly at the front and drains on its matching completion", async () => {
   const { createFollowupQueueController } = await import("../web/orca-ux.js");
   const app = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
@@ -656,7 +684,7 @@ await test("app.js and cross-harness-sheet.js wire session cleanup, background q
   assert.ok(appJs.includes("followupQueue.clear(key, { force: true })"), "app.js must clear session followup queue on deletion");
   assert.ok(appJs.includes('syncBrowserHash({ view: "workspace" })'), "app.js must reset hash when deleting active session");
   assert.ok(appJs.includes('type === "turn.interrupted"'), "app.js must pause queue on turn.interrupted");
-  assert.ok(appJs.includes("followupQueue.onTurnComplete({ sessionKey: eventSessionKey })"), "app.js must drain background session queues by eventSessionKey");
+  assert.ok(appJs.includes("followupQueue.onTurnComplete({ sessionKey: eventSessionKey, runId: evt.runId })"), "app.js must pass the session and run IDs when draining background queues");
   assert.ok(appJs.includes("steerActiveTurn(session, steerTurnId"), "app.js sendQueuedMessage must prefer backend /steer when supported");
   assert.ok(appJs.includes("assistantView.syncLiveSessions()"), "app.js must sync live sessions into assistant view");
 
