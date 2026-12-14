@@ -1454,6 +1454,7 @@ export function createFollowupQueueController({
   canSteer,
   onSendNext,
   onSteerNow,
+  onRender,
   storage: storageArg
 } = {}) {
   const storage = resolveStorage(storageArg);
@@ -1550,7 +1551,7 @@ export function createFollowupQueueController({
     return String((k && store[k]?.pauseReason) || "");
   }
 
-  function enqueue(itemOrText, overrides = null, keyOverride) {
+  function enqueue(itemOrText, overrides = null, keyOverride, { first = false } = {}) {
     const k = resolveKey(keyOverride);
     const entry = ensureEntry(k);
     if (!entry) return null;
@@ -1569,8 +1570,13 @@ export function createFollowupQueueController({
       overrides: isObj && itemOrText.overrides !== undefined ? itemOrText.overrides : (overrides || null),
       createdAtMs: (isObj && Number(itemOrText.createdAtMs)) || Date.now()
     };
-    entry.items.push(item);
-    persist();
+    if (first) entry.items.unshift(item);
+    else entry.items.push(item);
+    if (!persist() && !item.images?.length) {
+      entry.items.splice(entry.items.indexOf(item), 1);
+      cleanupIfEmpty(k);
+      throw new Error(tr("orca.queue.saveFailed"));
+    }
     render();
     return { ...item };
   }
@@ -1702,6 +1708,14 @@ export function createFollowupQueueController({
       if (store[k] === entry) {
         delete entry.inFlightId;
         const curIdx = entry.items.findIndex((it) => it.id === item.id);
+        if (result?.deferred && curIdx >= 0) {
+          for (const queued of entry.items) {
+            queued.waitForNative = true;
+            queued.afterTurnId = result.activeTurnId || null;
+          }
+          persist();
+          return null;
+        }
         if (curIdx >= 0) entry.items.splice(curIdx, 1);
         if (entry.items.length === 0) {
           entry.paused = false;
@@ -1790,6 +1804,34 @@ export function createFollowupQueueController({
     return drainNext(k);
   }
 
+  function reconcileNativeTurn(key, detail) {
+    const k = resolveKey(key);
+    const entry = store[k];
+    if (!entry?.items.length) return;
+    if (detail.externalTurn) {
+      const turnId = detail.activeTurnId;
+      if (turnId) {
+        let changed = false;
+        for (const item of entry.items) {
+          if (!item.waitForNative || item.afterTurnId !== turnId) {
+            item.waitForNative = true;
+            item.afterTurnId = turnId;
+            changed = true;
+          }
+        }
+        if (changed) persist();
+      }
+      return;
+    }
+    const { terminalTurnId, terminalTurnStatus, terminalTurnEndedAtMs } = detail;
+    const next = entry.items[0];
+    if (detail.session?.status !== "idle" || isRunningForKey(k) || drainingKeys.has(k) || entry.paused || !next.waitForNative ||
+        !terminalTurnId || !["completed", "interrupted"].includes(terminalTurnStatus) || entry.lastNativeTurnId === terminalTurnId ||
+        (next.afterTurnId ? next.afterTurnId !== terminalTurnId : !(terminalTurnEndedAtMs >= next.createdAtMs))) return;
+    entry.lastNativeTurnId = terminalTurnId;
+    return onTurnComplete({ sessionKey: k, error: terminalTurnStatus === "interrupted" ? tr("orca.queue.pausedInterrupted") : "" });
+  }
+
   const onContainerClick = (event) => {
     const btn = event.target?.closest?.("[data-fq-action]");
     if (!btn || btn.disabled) return;
@@ -1812,6 +1854,7 @@ export function createFollowupQueueController({
     if (!containerEl || typeof document === "undefined") return;
     const k = resolveKey();
     const list = getQueue(k);
+    onRender?.({ key: k, count: list.length, sending: drainingKeys.has(k) });
     if (!list.length) {
       containerEl.hidden = true;
       containerEl.innerHTML = "";
@@ -1903,6 +1946,7 @@ export function createFollowupQueueController({
     isSending,
     drainNext,
     onTurnComplete,
+    reconcileNativeTurn,
     steerNow,
     getQueue,
     getCount,

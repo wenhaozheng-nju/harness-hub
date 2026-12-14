@@ -219,7 +219,13 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
       messages: Array.isArray(detail.messages) ? detail.messages : [],
       artifacts: Array.isArray(detail.artifacts) ? detail.artifacts : [],
       canReply: Boolean(detail.canReply ?? true),
-      activeTurnId: detail.activeTurnId || null
+      activeTurnId: detail.activeTurnId || null,
+      ...(detail.externalTurn ? { externalTurn: true } : {}),
+      ...(detail.terminalTurnId ? {
+        terminalTurnId: detail.terminalTurnId,
+        terminalTurnStatus: detail.terminalTurnStatus,
+        terminalTurnEndedAtMs: detail.terminalTurnEndedAtMs,
+      } : {}),
     };
   };
 

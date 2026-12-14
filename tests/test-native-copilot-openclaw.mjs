@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 import { createOpenClawAdapter } from "../server/adapters/openclaw.mjs";
+import { createAdapterRegistry } from "../server/adapters/registry.mjs";
+import { createHubServer } from "../server/index.mjs";
 
 const PLATFORM_MOD_URL = new URL("../server/lib/platform.mjs", import.meta.url).href;
 
@@ -80,6 +82,99 @@ else {
   }
   return { root, cli, writeCli, readLaunch, release: () => fs.writeFile(signalFile, "") };
 }
+
+test("Copilot Desktop reports an external turn until the native database clears it", async (t) => {
+  const { root, cli, writeCli, readLaunch, release } = await fixture(t);
+  const nativeId = "fixture-copilot-desktop";
+  const stateDir = path.join(root, "session-state");
+  const nativeDir = path.join(stateDir, nativeId);
+  await fs.mkdir(nativeDir, { recursive: true });
+  const eventsFile = path.join(nativeDir, "events.jsonl");
+  const started = Date.now() - 1500;
+  const updated = new Date(started).toISOString();
+  const event = (type, data, at = started) => JSON.stringify({ type, data, timestamp: new Date(at).toISOString() }) + "\n";
+  await fs.writeFile(eventsFile, event("user.message", { interactionId: "prompt-1", content: "Native prompt" }) +
+    event("assistant.turn_start", { interactionId: "prompt-1" }) + event("assistant.turn_end", {}));
+  const desktop = new DatabaseSync(path.join(root, "data.db"));
+  t.after(() => desktop.close());
+  desktop.exec("PRAGMA journal_mode = WAL; CREATE TABLE sessions (id TEXT PRIMARY KEY, is_running INT, was_interrupted INT, updated_at TEXT)");
+  desktop.prepare("INSERT INTO sessions VALUES (?, 1, 0, ?)").run(nativeId, updated);
+  const launchedFile = path.join(root, "launched.json");
+  await writeCli("Copilot fixture", `writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));`);
+
+  const config = { stateDir: root, copilotStateDir: stateDir, copilotBin: cli };
+  const adapter = createCopilotAdapter({ config });
+  const hub = await createHubServer({
+    host: "127.0.0.1", port: 0, noMdns: true, localOnly: true, dataDir: path.join(root, "hub"), workspaces: [root],
+    memory: {}, discovery: {}, adapters: createAdapterRegistry({ config, discovery: {} }),
+  });
+  t.after(() => hub.stop());
+  const detailUrl = `${hub.url}/api/sessions/copilot/${nativeId}`;
+  const detail = await adapter.getSessionDetail(nativeId);
+  assert.equal(detail.session.status, "running");
+  assert.equal(detail.externalTurn, true);
+  assert.equal(detail.activeTurnId, "desktop:prompt-1");
+  assert.equal(detail.terminalTurnId, undefined, "intermediate tool turn_end cannot release the queue");
+  assert.equal((await adapter.listSessions({})).find(({ id }) => id === nativeId).status, "running");
+  const exposed = await fetch(detailUrl).then(res => res.json());
+  assert.equal(exposed.externalTurn, true);
+  assert.equal(exposed.activeTurnId, detail.activeTurnId);
+  const declined = await fetch(`${hub.url}/api/sessions/copilot/send`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: hub.url },
+    body: JSON.stringify({ sessionId: nativeId, cwd: root, prompt: "Queue first" }),
+  });
+  assert.equal(declined.status, 409);
+  assert.deepEqual(await declined.json(), {
+    ok: false, code: "COPILOT_DESKTOP_BUSY", activeTurnId: detail.activeTurnId, error: "Copilot Desktop is still running this turn.",
+  });
+  await assert.rejects(fs.stat(launchedFile), { code: "ENOENT" });
+
+  let wake;
+  const nextChange = () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Desktop change did not reach focused watcher")), 4000);
+    wake = () => { clearTimeout(timer); resolve(); };
+  });
+  const ready = nextChange();
+  const stop = adapter.watchSession(nativeId, () => wake());
+  t.after(stop);
+  await ready;
+  const change = nextChange();
+  desktop.prepare("UPDATE sessions SET is_running = 0, was_interrupted = 1 WHERE id = ?").run(nativeId);
+  await change;
+  const interrupted = await adapter.getSessionDetail(nativeId);
+  assert.equal(interrupted.terminalTurnId, "desktop:prompt-1");
+  assert.equal(interrupted.terminalTurnStatus, "interrupted");
+
+  const ended = Date.now();
+  await fs.appendFile(eventsFile, event("assistant.turn_end", {}, ended));
+  desktop.prepare("UPDATE sessions SET was_interrupted = 0 WHERE id = ?").run(nativeId);
+  const completed = await adapter.getSessionDetail(nativeId);
+  assert.equal(completed.session.status, "idle");
+  assert.equal(completed.terminalTurnId, "desktop:prompt-1");
+  assert.equal(completed.terminalTurnStatus, "completed");
+  assert.equal(completed.terminalTurnEndedAtMs, ended);
+  const terminal = await fetch(detailUrl).then(res => res.json());
+  assert.equal(terminal.terminalTurnId, detail.activeTurnId);
+  assert.equal(terminal.terminalTurnEndedAtMs, ended);
+
+  desktop.prepare("UPDATE sessions SET is_running = 1, updated_at = ? WHERE id = ?")
+    .run(new Date(ended + 1).toISOString(), nativeId);
+  const starting = await fetch(detailUrl).then(res => res.json());
+  assert.equal(starting.externalTurn, true);
+  assert.equal(starting.activeTurnId, null, "app bootstrapping must not reuse the previous prompt ID");
+  desktop.prepare("UPDATE sessions SET is_running = 0 WHERE id = ?").run(nativeId);
+
+  const run = adapter.startTurn({ sessionId: nativeId, cwd: root, prompt: "Queue first" });
+  try {
+    const args = await readLaunch(launchedFile);
+    assert.ok(args.includes(`--resume=${nativeId}`));
+    assert.deepEqual(args.slice(0, 2), ["-p", "Queue first"]);
+  } finally {
+    await release();
+    await run;
+  }
+});
 
 test("Copilot prebinds the official native UUID while the CLI owns its transcript", async (t) => {
   const { root, cli, writeCli, readLaunch, release } = await fixture(t);

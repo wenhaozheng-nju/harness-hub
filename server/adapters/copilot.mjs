@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -112,6 +113,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
   let reasoningEffort = "";
   let updatedAtMs = Math.floor(stat.mtimeMs || Date.now());
   let createdAtMs = Math.floor(stat.birthtimeMs || updatedAtMs);
+  let desktopTurn = null;
 
   for (const line of rawText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -128,6 +130,18 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     }
     if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
+    const data = evt.data || {};
+    if (!data.parentToolCallId) {
+      const promptId = evt.type === "user.message" && data.delivery !== "steering"
+        ? data.interactionId || evt.id
+        : evt.type === "assistant.turn_start" ? data.interactionId : "";
+      if (promptId) {
+        desktopTurn = { id: "desktop:" + promptId, endedAtMs: 0, interrupted: false };
+      } else if (desktopTurn && (evt.type === "assistant.turn_end" || evt.type === "abort")) {
+        desktopTurn.endedAtMs = Number.isFinite(ts) ? ts : updatedAtMs;
+        desktopTurn.interrupted ||= evt.type === "abort";
+      }
+    }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
       (evt.type === "session.model_change" && evt.data?.source !== "agent")) {
       selectedModel = String(evt.data?.selectedModel || evt.data?.newModel || evt.data?.model || selectedModel);
@@ -175,7 +189,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       createdAtMs,
       updatedAtMs
     },
-    messages
+    messages,
+    desktopTurn
   };
 }
 
@@ -241,7 +256,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
     model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "claude-sonnet-4.5"),
     reasoningEffort: nativeIsFresher && nativeSession.reasoningEffort
       ? nativeSession.reasoningEffort : (hubSession.reasoningEffort || nativeSession.reasoningEffort),
-    status: isRunning
+    status: isRunning || nativeSession.status === "running"
       ? "running"
       : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
     createdAtMs,
@@ -266,6 +281,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     path.join(config.copilotHome || process.env.COPILOT_HOME || path.join(home, ".copilot"), "session-state");
   const copilotDbRoot = config.copilotHome || path.dirname(copilotStateDir);
   const copilotDbPath = path.join(copilotDbRoot, "session-store.db");
+  const desktopDbPath = path.join(copilotDbRoot, "data.db");
   const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "copilot");
   const allowedRoots = [copilotStateDir, hubStoreDir];
@@ -342,10 +358,10 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
-  const readNativeIndex = async (reader) => {
+  const readDatabase = async (database, reader) => {
     let db;
     try {
-      const dbPath = assertPathUnderRoots(copilotDbPath, [copilotDbRoot]);
+      const dbPath = assertPathUnderRoots(database, [copilotDbRoot]);
       if (!(await fs.stat(dbPath)).isFile()) return null;
       const { DatabaseSync } = await import("node:sqlite");
       db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
@@ -357,6 +373,27 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     }
   };
 
+  const readNativeIndex = (reader) => readDatabase(copilotDbPath, reader);
+  const readDesktopSession = (sid) => readDatabase(desktopDbPath, db => db.prepare(
+    "SELECT is_running, was_interrupted, updated_at FROM sessions WHERE id = ?"
+  ).get(sid));
+  const readRunningDesktopSessions = () => readDatabase(desktopDbPath, db => new Map(db.prepare(
+    "SELECT id, is_running, updated_at FROM sessions WHERE is_running = 1"
+  ).all().map(row => [row.id, row])));
+
+  function getRunningDesktopTurnId(desktop, turn) {
+    // The App updates its running flag before the new prompt reaches the transcript.
+    if (!desktop?.is_running || !turn) return null;
+    return turn.endedAtMs && turn.endedAtMs < nativeTimeMs(desktop.updated_at) ? null : turn.id;
+  }
+
+  function applyDesktopStatus(data, desktop) {
+    if (!desktop?.is_running) return data;
+    return { ...data, session: { ...data.session, status: "running", updatedAtMs: Math.max(
+      data.session.updatedAtMs, nativeTimeMs(desktop.updated_at),
+    ) } };
+  }
+
   const readNativeSessionById = async (nativeId) => {
     let sid;
     try {
@@ -365,7 +402,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       const stat = await fs.stat(eventsPath);
       const text = await readBoundedText(eventsPath);
       const data = parseCopilotEvents(text, sid, stat);
-      if (data.messages.length) return { sid, eventsPath, data };
+      if (data.messages.length || data.desktopTurn) return { sid, eventsPath, data };
     } catch {}
     if (!sid) return null;
     return readNativeIndex((db) => {
@@ -417,32 +454,45 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       if (nativeSessionId) aliasToCanonical.set(nativeSessionId, sessionId);
     }
 
-    const addNative = ({ sid, eventsPath, data }) => {
+    const addNative = ({ sid, eventsPath, data, desktop }) => {
+      data = applyDesktopStatus(data, desktop);
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const existing = canonicalId ? map.get(canonicalId) : null;
       if (existing?.kind === "hub") {
         existing.data = mergeHubWithNative(existing.rawHubData, data, {
           nativeId: sid, isRunning: isHubRecordRunning(existing.rawHubData),
         });
+        existing.desktop = desktop;
+        existing.desktopTurn = data.desktopTurn;
         aliasToCanonical.set(sid, canonicalId);
       } else if (!map.has(sid)) {
-        map.set(sid, { kind: "native", filePath: eventsPath, data });
+        map.set(sid, { kind: "native", filePath: eventsPath, data, desktop, desktopTurn: data.desktopTurn });
       }
     };
 
     if (targetId) {
       const lookupId = map.get(targetId)?.data.cliSessionId || targetId;
-      const session = await readNativeSessionById(lookupId);
-      if (session) addNative(session);
+      const [session, desktop] = await Promise.all([readNativeSessionById(lookupId), readDesktopSession(lookupId)]);
+      if (session) addNative({ ...session, desktop });
+      else if (map.has(targetId)) {
+        const record = map.get(targetId);
+        record.data = applyDesktopStatus(record.data, desktop);
+        record.desktop = desktop;
+      }
       return { map, aliasToCanonical };
     }
 
-    const index = await readNativeIndex((db) => ({
+    const [index, desktopRunning] = await Promise.all([readNativeIndex((db) => ({
       knownIds: new Set(db.prepare("SELECT id FROM sessions").all().map(({ id }) => id)),
       rows: db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s ORDER BY s.updated_at DESC LIMIT ?`).all(MAX_INDEXED_SESSIONS),
-    }));
+    })), readRunningDesktopSessions()]);
     for (const row of index?.rows || []) {
-      try { addNative({ sid: row.id, data: indexedSession(row) }); } catch {}
+      try { addNative({ sid: row.id, data: indexedSession(row), desktop: desktopRunning?.get(row.id) }); } catch {}
+    }
+    for (const [sid, desktop] of desktopRunning || []) {
+      if (map.get(map.has(sid) ? sid : aliasToCanonical.get(sid))?.desktop) continue;
+      const session = await readNativeSessionById(sid);
+      if (session) addNative({ ...session, desktop });
     }
 
     try {
@@ -463,7 +513,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       for (const { sid, eventsPath, stat } of candidates.slice(0, 60)) {
         try {
           const text = await readBoundedText(eventsPath);
-          addNative({ sid, eventsPath, data: parseCopilotEvents(text, sid, stat) });
+          addNative({ sid, eventsPath, data: parseCopilotEvents(text, sid, stat), desktop: desktopRunning?.get(sid) });
         } catch {
           // ignore invalid or missing events file
         }
@@ -503,6 +553,10 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       err.statusCode = 404;
       throw err;
     }
+    const active = activeForSession(cleanId);
+    const { desktop, desktopTurn } = found;
+    const externalRunning = !active && Boolean(desktop?.is_running);
+    const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
     return {
       session: found.data.cliSessionId
         ? { ...found.data.session, nativeSessionId: found.data.cliSessionId, nativeClient: "copilot", nativeResumeMode: "after-turn" }
@@ -510,9 +564,66 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       messages: (found.data.messages || []).slice(-maxLimit),
       artifacts: [],
       canReply: true,
-      activeTurnId: activeForSession(cleanId)?.turnId || null
+      activeTurnId: active?.turnId || getRunningDesktopTurnId(desktop, desktopTurn),
+      ...(externalRunning ? { externalTurn: true } : {}),
+      ...(!active && desktop && !externalRunning && desktopTurn && endedAtMs ? {
+        terminalTurnId: desktopTurn.id,
+        terminalTurnStatus: desktop.was_interrupted || desktopTurn.interrupted ? "interrupted" : "completed",
+        terminalTurnEndedAtMs: endedAtMs,
+      } : {}),
     };
   };
+
+  function watchSession(id, notify) {
+    const cleanId = safeSessionId(id);
+    const watchers = new Map();
+    let stopped = false;
+    let timer;
+    const schedule = () => {
+      if (stopped || timer) return;
+      timer = setTimeout(() => { timer = null; notify(); }, 300);
+      timer.unref?.();
+    };
+    const watchPath = (file, onChange) => {
+      if (watchers.has(file)) return;
+      try {
+        const watcher = watch(file, { persistent: false }, onChange);
+        watchers.set(file, watcher);
+        watcher.on("error", () => { watcher.close(); watchers.delete(file); });
+      } catch { /* Optional native files are absent on CLI-only installations. */ }
+    };
+    const watchFiles = (dir, files) => {
+      const attach = (name) => {
+        const file = path.join(dir, name);
+        watchPath(file, (event) => {
+          if (event === "rename") {
+            watchers.get(file)?.close();
+            watchers.delete(file);
+            attach(name);
+          }
+          schedule();
+        });
+      };
+      watchPath(dir, (_event, filename) => {
+        const changed = filename ? files.filter(name => name === String(filename)) : files;
+        if (!changed.length) return;
+        for (const name of changed) attach(name);
+        schedule();
+      });
+      for (const name of files) attach(name);
+    };
+    watchFiles(copilotDbRoot, ["data.db", "data.db-wal"]);
+    void getSessionDetail(cleanId, { limit: 1 }).then(({ session }) => {
+      if (stopped) return;
+      watchFiles(path.join(copilotStateDir, safeSessionId(session.nativeSessionId || cleanId)), ["events.jsonl"]);
+      schedule();
+    }).catch(() => {});
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      for (const watcher of watchers.values()) watcher.close();
+    };
+  }
 
   const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, copilotMode, sandbox, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
@@ -565,6 +676,11 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sid });
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
+      if (found?.desktop?.is_running) {
+        throw Object.assign(new Error("Copilot Desktop is still running this turn."), {
+          statusCode: 409, code: "COPILOT_DESKTOP_BUSY", activeTurnId: getRunningDesktopTurnId(found.desktop, found.desktopTurn),
+        });
+      }
       if (found) {
         if (found.kind === "hub") {
           sid = found.data.session.id;
@@ -953,6 +1069,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     listModels,
     listSessions,
     getSessionDetail,
+    watchSession,
     startTurn,
     interruptTurn,
     deleteSession

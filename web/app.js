@@ -103,6 +103,7 @@ const state = {
   activeCanReply: true,
   activeRunId: null,
   activeTurnId: null,
+  activeNativeTurnDetail: null,
 
   sseStatus: "connecting",
   lastEventSeq: 0
@@ -224,7 +225,7 @@ async function apiFetch(url, options = {}) {
 
   if (!resp.ok) {
     const errMsg = (data && typeof data === "object" && (data.error || data.message)) || ("HTTP " + resp.status);
-    throw new Error(errMsg);
+    throw Object.assign(new Error(errMsg), { code: data?.code, activeTurnId: data?.activeTurnId });
   }
   return data;
 }
@@ -929,6 +930,7 @@ async function sendQueuedMessage(item, key, steer = false) {
     ? active
     : state.sessions.find((entry) => sessionKeyOf(entry) === key);
   if (!session) throw new Error(t("chat.readOnly"));
+  if (steer && session.harness === "copilot") return false;
 
   if (steer && getAdapter(session.harness)?.supportsTurnSteering) {
     const steerTurnId = (session === active ? state.activeTurnId : "") || session.activeTurnId || "";
@@ -955,9 +957,15 @@ async function sendQueuedMessage(item, key, steer = false) {
     sandbox: overrides.sandbox || "",
     claudeMode: overrides.claudeMode || "",
     agyPermission: overrides.agyPermission || "",
-    keepFocus: true
+    keepFocus: true,
+    deferDesktopBusy: true,
+  }).catch((error) => {
+    if (error.code !== "COPILOT_DESKTOP_BUSY") throw error;
+    if (isActiveSession(session.harness, session.id)) scheduleFocusedRefresh();
+    return { deferred: true, activeTurnId: error.activeTurnId };
   });
   if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
+  if (sent.deferred) return sent;
 }
 
 function isSessionRunningByKey(key) {
@@ -973,7 +981,13 @@ const followupQueue = createFollowupQueueController({
   containerEl: $("followupQueueBar"),
   getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
   isSessionRunning: (key) => isSessionRunningByKey(key),
-  canSteer: (key) => isSessionRunningByKey(key),
+  canSteer: (key) => state.activeSession?.harness !== "copilot" && isSessionRunningByKey(key),
+  onRender({ key, count, sending }) {
+    const first = $("btnChatQueueFirst");
+    if (!first) return;
+    first.hidden = state.activeSession?.harness !== "copilot" || !count || !(sending || isSessionRunningByKey(key));
+    first.disabled = !state.activeCanReply || chatSubmitInFlight;
+  },
   onSendNext: (item, key) => sendQueuedMessage(item, key, false),
   onSteerNow: (item, key) => sendQueuedMessage(item, key, true)
 });
@@ -1869,6 +1883,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   state.activeMessages = [];
   state.activeRunId = null;
   state.activeTurnId = null;
+  state.activeNativeTurnDetail = null;
   state.activeCanReply = false;
   state.unseenScrollCount = 0;
   attentionCtrl.markRead(sessionKeyOf(harness, sessionId));
@@ -1889,6 +1904,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
     state.activeMessages = Array.isArray(detail?.messages) ? detail.messages : [];
     state.activeCanReply = detail?.canReply !== false;
     state.activeTurnId = detail?.activeTurnId || null;
+    if (harness === "copilot") state.activeNativeTurnDetail = detail;
     if (Array.isArray(linksRes?.links)) state.links = linksRes.links;
 
     const draft = loadDrafts()[harness + ":" + sessionId] || "";
@@ -1901,6 +1917,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
     renderRail();
     renderWorkspaceStage();
     scrollChatToBottom(true);
+    if (harness === "copilot" && detail) void followupQueue.reconcileNativeTurn(sessionKeyOf(harness, sessionId), detail);
   } catch (err) {
     if (selection === sessionSelection && isActiveSession(harness, sessionId)) {
       showToast(err?.message || String(err), "error");
@@ -1959,6 +1976,7 @@ async function refreshFocusedSession() {
     state.activeMessages = Array.isArray(detail.messages) ? detail.messages : [];
     state.activeCanReply = detail.canReply !== false;
     state.activeTurnId = detail.activeTurnId || null;
+    if (harness === "copilot") state.activeNativeTurnDetail = detail;
     upsertSessionSummary(detail.session);
     renderChatHeader();
     renderChatMessages();
@@ -1966,7 +1984,9 @@ async function refreshFocusedSession() {
     renderRail();
     assistantView.syncLiveSessions();
     const focusedKey = sessionKeyOf(harness, id);
-    if (wasRunning && detail.session.status === "idle") {
+    if (harness === "copilot") {
+      void followupQueue.reconcileNativeTurn(focusedKey, detail);
+    } else if (wasRunning && detail.session.status === "idle") {
       void followupQueue.onTurnComplete({ sessionKey: focusedKey });
     } else if (wasRunning && detail.session.status === "error") {
       followupQueue.pauseOnError(t("status.error"), focusedKey);
@@ -2017,7 +2037,8 @@ async function sendMessage({
   agyPermission = "",
   title = "",
   images,
-  keepFocus = false
+  keepFocus = false,
+  deferDesktopBusy = false,
 }) {
   const cleanPrompt = String(prompt || "").trim();
   if ((!cleanPrompt && !images?.length) || !harness) return false;
@@ -2092,6 +2113,7 @@ async function sendMessage({
     }
     return true;
   } catch (err) {
+    if (deferDesktopBusy && err.code === "COPILOT_DESKTOP_BUSY") throw err;
     showToast(t("chat.sendFailed", { error: err?.message || String(err) }), "error");
     return false;
   }
@@ -2241,6 +2263,7 @@ function cleanupDeletedSessionLocalState(harness, sessionId) {
     state.activeMessages = [];
     state.activeRunId = null;
     state.activeTurnId = null;
+    state.activeNativeTurnDetail = null;
     state.activeCanReply = false;
     if (state.view === "workspace") {
       syncBrowserHash({ view: "workspace" });
@@ -2664,6 +2687,7 @@ function handleSsePayload(evt) {
       state.activeSession.status = "running";
       state.activeRunId = evt.runId || state.activeRunId;
       state.activeTurnId = evt.turnId || state.activeTurnId;
+      state.activeNativeTurnDetail = null;
       renderChatHeader();
       renderChatComposerState();
     }
@@ -3406,6 +3430,8 @@ function bindEvents() {
     const pending = chatImages.snapshot();
     if (!prompt && !pending.entries.length) return;
     const key = sessionKeyOf(s);
+    const queueFirst = s.harness === "copilot" && e.submitter?.id === "btnChatQueueFirst";
+    const before = state.activeNativeTurnDetail;
     const steerTurnId = activeSteeringTurn();
     const controls = readChatTurnControls(s);
     chatSubmitInFlight = true;
@@ -3418,11 +3444,23 @@ function bindEvents() {
         state.sessions.some((session) => sessionKeyOf(session) === key && session.status === "running");
       if (steerTurnId) {
         await steerActiveTurn(s, steerTurnId, prompt, images);
-      } else if (isRunning) {
-        followupQueue.enqueue({ text: prompt, images, overrides: controls }, null, key);
-        showToast(t(images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
+      } else if (isRunning || queueFirst || (s.harness === "copilot" && followupQueue.isSending(key))) {
+        const latest = stillActive ? state.activeNativeTurnDetail : null;
+        const native = latest?.externalTurn ? latest : before?.externalTurn ? before : null;
+        followupQueue.enqueue({ text: prompt, images, overrides: controls, ...(native ? {
+          waitForNative: true, afterTurnId: native.activeTurnId || null,
+        } : {}) }, null, key, { first: queueFirst });
+        showToast(t(queueFirst ? "chat.queuedFirstFeedback" : images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
+        if (native && latest) void followupQueue.reconcileNativeTurn(key, latest);
+        else if (!isRunning && !followupQueue.isSending(key)) void followupQueue.drainNext(key);
       } else {
-        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, ...controls, images, keepFocus: true });
+        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, ...controls, images, keepFocus: true, deferDesktopBusy: true }).catch((error) => {
+          if (error.code !== "COPILOT_DESKTOP_BUSY") throw error;
+          followupQueue.enqueue({ text: prompt, images, overrides: controls, waitForNative: true, afterTurnId: error.activeTurnId }, null, key);
+          showToast(t(images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
+          if (isActiveSession(s.harness, s.id)) scheduleFocusedRefresh();
+          return true;
+        });
         if (!sent) return;
       }
       chatImages.clear(pending);

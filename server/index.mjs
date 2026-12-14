@@ -1008,6 +1008,11 @@ export async function createHubServer(opts = {}) {
       },
       (err) => {
         upload?.discard();
+        if (err?.code === "COPILOT_DESKTOP_BUSY") {
+          activeRuns.delete(runId);
+          rejectStarted(err);
+          return;
+        }
         if (!runRecord.terminalEmitted) runRecord.status = "error";
         if (err?.requiresNativeReview) runRecord.requiresNativeReview = true;
         if (runRecord.status === "error") runRecord.error = err?.message || "Turn execution failed";
@@ -2579,6 +2584,7 @@ export async function createHubServer(opts = {}) {
       sendJson(res, status, {
         ok: false,
         error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
+        ...(err?.code === "COPILOT_DESKTOP_BUSY" ? { code: err.code, activeTurnId: err.activeTurnId } : {}),
       });
     }
   }

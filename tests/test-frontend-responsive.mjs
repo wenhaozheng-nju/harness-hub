@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -450,6 +451,104 @@ await test("follow-up queue pauses on reload during delivery and replays complet
   assert.deepEqual(sent, ["send next"]);
   assert.equal(ctrl.getCount(key), 0);
   assert.deepEqual(JSON.parse(backing.get(FOLLOWUP_QUEUE_STORAGE_KEY)), {});
+});
+
+await test("Copilot Desktop composer inserts directly at the front and drains on its matching completion", async () => {
+  const { createFollowupQueueController } = await import("../web/orca-ux.js");
+  const app = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  const formStart = app.indexOf('  $("chatComposerForm")?.addEventListener("submit",');
+  const formEnd = app.indexOf("\n  // Modal close handlers", formStart);
+  const session = { harness: "copilot", id: "desktop-fixture", status: "running" };
+  const key = "copilot:desktop-fixture";
+  const nativeTurn = { externalTurn: true, activeTurnId: "desktop:prompt-1", session };
+  const state = { activeSession: session, activeNativeTurnDetail: nativeTurn, activeCanReply: true, sessions: [session] };
+  const input = { value: "" };
+  const sent = [];
+  const storage = new Map();
+  let busyReply;
+  let deferred;
+  let refreshes = 0;
+  const queue = createFollowupQueueController({
+    isSessionRunning: (k) => k === key && state.activeSession.status === "running",
+    storage: { getItem: name => storage.get(name), setItem: (name, value) => storage.set(name, value) },
+    onSendNext: (item) => {
+      if (deferred) return { deferred: true, activeTurnId: deferred };
+      sent.push({ text: item.text, overrides: item.overrides });
+    },
+  });
+  let submit;
+  const form = { addEventListener(_type, fn) { submit = fn; } };
+  let savedDraft;
+  runInNewContext(app.slice(formStart, formEnd), {
+    $: (id) => id === "chatComposerForm" ? form : input,
+    state,
+    chatSubmitInFlight: false,
+    chatImages: { snapshot: () => ({ entries: [] }), encode: async () => [], setBusy() {}, clear() {} },
+    activeSteeringTurn: () => null,
+    sessionKeyOf: ({ harness, id }) => harness + ":" + id,
+    readChatTurnControls: () => ({ model: "selected-model", effort: "high" }),
+    renderChatComposerState() {},
+    sendMessage: async () => {
+      if (busyReply) throw Object.assign(new Error("Desktop busy"), { code: "COPILOT_DESKTOP_BUSY", activeTurnId: busyReply });
+      assert.fail("running Copilot prompt was sent directly");
+    },
+    steerActiveTurn: () => assert.fail("running Copilot prompt was interrupted or steered"),
+    isActiveSession: () => true,
+    scheduleFocusedRefresh: () => { refreshes++; },
+    followupQueue: queue,
+    chatSlashOverrides: new Map(),
+    chatPromptHistory: [],
+    autoGrowTextarea() {},
+    saveDraft: (_key, value) => { savedDraft = value; },
+    showToast() {},
+    t: (key) => key,
+  });
+  async function enqueue(text, button) {
+    input.value = text;
+    await submit({ preventDefault() {}, submitter: { id: button } });
+    assert.equal(input.value, "");
+    assert.equal(savedDraft, "");
+  }
+  await enqueue("original follow-up", "btnChatSend");
+  await enqueue("urgent follow-up", "btnChatQueueFirst");
+  assert.deepEqual(queue.getQueue(key).map(item => item.text), ["urgent follow-up", "original follow-up"]);
+  assert.deepEqual(sent, []);
+  session.status = "idle";
+  const end = { session, terminalTurnStatus: "completed", terminalTurnEndedAtMs: Date.now() };
+  await queue.reconcileNativeTurn(key, { ...end, terminalTurnId: "desktop:previous" });
+  assert.deepEqual(sent, []);
+  const match = { ...end, terminalTurnId: nativeTurn.activeTurnId };
+  await Promise.all([queue.reconcileNativeTurn(key, match), queue.reconcileNativeTurn(key, match)]);
+  await queue.reconcileNativeTurn(key, match);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, "urgent follow-up");
+  assert.equal(sent[0].overrides.model, "selected-model");
+  assert.equal(sent[0].overrides.effort, "high");
+  assert.deepEqual(queue.getQueue(key).map(item => item.text), ["original follow-up"]);
+  await queue.onTurnComplete({ sessionKey: key });
+  assert.deepEqual(sent.map(item => item.text), ["urgent follow-up", "original follow-up"]);
+
+  const pending = { text: "after interruption", waitForNative: true, afterTurnId: "desktop:next" };
+  queue.enqueue(pending, null, key);
+  await queue.reconcileNativeTurn(key, { ...end, terminalTurnId: pending.afterTurnId, terminalTurnStatus: "interrupted" });
+  assert.equal(queue.isPaused(key), true);
+  assert.deepEqual(queue.getQueue(key).map(item => item.text), [pending.text]);
+
+  queue.clear(key);
+  state.activeNativeTurnDetail = null;
+  busyReply = "desktop:race";
+  await enqueue("stale view follow-up", "btnChatSend");
+  assert.equal(refreshes, 1);
+  assert.equal(queue.getQueue(key)[0].afterTurnId, busyReply);
+  deferred = "desktop:newer";
+  await queue.reconcileNativeTurn(key, { ...end, terminalTurnId: busyReply });
+  assert.equal(queue.getQueue(key)[0].afterTurnId, deferred);
+  assert.equal(queue.isPaused(key), false);
+  const resolved = { ...end, terminalTurnId: deferred };
+  deferred = null;
+  await queue.reconcileNativeTurn(key, resolved);
+  assert.equal(sent.at(-1).text, "stale view follow-up");
+  assert.equal(queue.getCount(key), 0);
 });
 
 await test("composer-images.js normalizes image/jpg to image/jpeg", async () => {
