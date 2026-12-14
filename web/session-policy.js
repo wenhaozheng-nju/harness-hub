@@ -116,6 +116,16 @@ export function resolveAssistOptionApplication(
   if (Object.prototype.hasOwnProperty.call(SECONDARY_MODE_FIELDS, key)) {
     const field = SECONDARY_MODE_FIELDS[key];
     const matched = matchOptionValue(modeOptions, val, { allowAliases: false });
+    if (field === "copilotMode") {
+      // Copilot interprets this field as a permission mode, not a separate feature.
+      if (!matched) return null;
+      return {
+        target: "mode",
+        selectValue: matched,
+        overridePatch: null,
+        toastText: formatPolicyModeLabel(matched),
+      };
+    }
     return {
       target: "mode",
       selectValue: matched,

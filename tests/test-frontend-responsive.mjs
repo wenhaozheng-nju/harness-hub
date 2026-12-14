@@ -282,7 +282,7 @@ await test("session-policy.js maps slash permission/mode keys safely and formats
   assert.equal(agyReview.target, "mode");
   assert.equal(agyReview.selectValue, "request_review");
 
-  // Secondary protocol modes (Codex /plan, Copilot /fleet, Antigravity /swarm) preserve overridePatch
+  // Codex collaboration mode does not double as a permission setting.
   const codexPlan = resolveAssistOptionApplication(
     { kind: "set_option", key: "collaborationMode", value: "plan" },
     { modeOptions: ["read-only", "workspace-write"] }
@@ -290,11 +290,13 @@ await test("session-policy.js maps slash permission/mode keys safely and formats
   assert.equal(codexPlan.target, "mode");
   assert.equal(codexPlan.overridePatch.collaborationMode, "plan");
 
-  const copilotFleet = resolveAssistOptionApplication(
-    { kind: "set_option", key: "copilotMode", value: "fleet" },
-    { modeOptions: ["read-only", "sandbox"] }
-  );
-  assert.equal(copilotFleet.overridePatch.copilotMode, "fleet");
+  const copilotPicker = { modeOptions: ["read-only", "sandbox"] };
+  for (const value of ["fleet", "plan", "autopilot", "standard", "full"]) {
+    assert.equal(resolveAssistOptionApplication({ key: "copilotMode", value }, copilotPicker), null);
+  }
+  const copilotReadOnly = resolveAssistOptionApplication({ key: "copilotMode", value: "read-only" }, copilotPicker);
+  assert.equal(copilotReadOnly.selectValue, "read-only");
+  assert.equal(copilotReadOnly.overridePatch, null);
 
   // Reasoning effort & thinking
   const eff = resolveAssistOptionApplication(
@@ -373,12 +375,13 @@ await test("orca-ux.js followup queue enforces transactional sendItem + draining
   assert.equal(sendCalls, 0);
   assert.equal(steerCalls, 1);
 
-  // Resolve steer -> itemA removed & persisted
+  // A fallback interrupt/send must not replay completion from the old turn.
   releaseSend();
   await steerPromise;
   assert.equal(ctrl.isSending("codex:active"), false);
   assert.equal(ctrl.getCount("codex:active"), 1);
   assert.equal(ctrl.getQueue("codex:active")[0].id, itemB.id);
+  assert.equal(sendCalls, 0);
 
   // Background session drains independently even while activeKey is codex:active
   const bgDrainPromise = ctrl.onTurnComplete("codex:bg");
@@ -403,6 +406,52 @@ await test("orca-ux.js followup queue enforces transactional sendItem + draining
   assert.equal(ctrl.getCount("codex:active"), 0);
 });
 
+await test("follow-up queue pauses on reload during delivery and replays completion after native steer", async () => {
+  const { createFollowupQueueController, FOLLOWUP_QUEUE_STORAGE_KEY } = await import("../web/orca-ux.js");
+  const key = "codex:session";
+  const backing = new Map();
+  const storage = {
+    getItem: (name) => backing.get(name),
+    setItem: (name, value) => backing.set(name, value),
+  };
+  let finishSteer;
+  let running = true;
+  const sent = [];
+  const ctrl = createFollowupQueueController({
+    storage,
+    isSessionRunning: (k) => k === key && running,
+    onSteerNow: async (item) => {
+      const saved = JSON.parse(backing.get(FOLLOWUP_QUEUE_STORAGE_KEY))[key];
+      assert.equal(saved.inFlightId, item.id, "write the in-flight marker before sending");
+      assert.equal(saved.items[0].id, item.id, "retain the unconfirmed item for manual verification");
+      await new Promise((resolve) => { finishSteer = resolve; });
+      return { nativeSteer: true };
+    },
+    onSendNext: (item) => { sent.push(item.text); },
+  });
+  const first = ctrl.enqueue("possibly delivered", null, key);
+  ctrl.enqueue("send next", null, key);
+  const steering = ctrl.steerNow(first.id, key);
+  running = false;
+
+  const reloaded = createFollowupQueueController({
+    storage,
+    onSendNext: (item) => { sent.push(item.text); },
+  });
+  assert.equal(reloaded.getQueue(key)[0].id, first.id);
+  assert.equal(reloaded.isPaused(key), true);
+  assert.equal(await reloaded.onTurnComplete(key), null);
+  assert.deepEqual(sent, []);
+
+  assert.equal(await ctrl.onTurnComplete(key), null);
+  assert.deepEqual(sent, [], "completion must wait for the steer response");
+  finishSteer();
+  await steering;
+  assert.deepEqual(sent, ["send next"]);
+  assert.equal(ctrl.getCount(key), 0);
+  assert.deepEqual(JSON.parse(backing.get(FOLLOWUP_QUEUE_STORAGE_KEY)), {});
+});
+
 await test("composer-images.js normalizes image/jpg to image/jpeg", async () => {
   const { mimeTypeFor, normalizeImageMimeType } = await import("../web/composer-images.js");
   assert.equal(normalizeImageMimeType("image/jpg"), "image/jpeg");
@@ -413,37 +462,92 @@ await test("composer-images.js normalizes image/jpg to image/jpeg", async () => 
   assert.equal(mimeTypeFor({ type: "image/png", name: "ui.png" }), "image/png");
 });
 
-await test("assistant-view.js merges live child session states and guards thread switch races and hash reset", async () => {
-  const { resolveEffectiveDispatchStatus } = await import("../web/assistant-view.js");
-  const completedDispatch = { harness: "codex", sessionId: "s1", status: "completed", progressText: "Done" };
-  const liveRunning = resolveEffectiveDispatchStatus(completedDispatch, true, {
-    status: "running",
-    progressText: "Running follow-up checks",
-  });
-  assert.equal(liveRunning.status, "running");
-  assert.equal(liveRunning.isLiveOverride, true);
-  assert.equal(liveRunning.liveProgress, "Running follow-up checks");
-
-  const liveWaiting = resolveEffectiveDispatchStatus(completedDispatch, true, {
-    status: "waiting_input",
-    progressText: "Approve bash command",
-  });
-  assert.equal(liveWaiting.status, "waiting_input");
-  assert.equal(liveWaiting.isLiveOverride, true);
-
-  // Historical non-last dispatches must not be overridden by current session status
-  const nonLast = resolveEffectiveDispatchStatus(completedDispatch, false, { status: "running" });
-  assert.equal(nonLast.status, "completed");
-  assert.equal(nonLast.isLiveOverride, false);
-
-  // Verify source-level wiring of race guards, draft protection, openThread fallback, and hash reset
+await test("Assistant guards thread switch races and preserves unsent composer drafts", () => {
   const astSrc = fs.readFileSync(path.join(WEB_DIR, "assistant-view.js"), "utf8");
   assert.ok(astSrc.includes("ast.activeThreadId === threadId"), "assistant-view.js must guard async action writes with activeThreadId check");
   assert.ok(astSrc.includes('hasComposerDraft("new")'), "assistant-view.js must guard New Thread button against unsent drafts");
   assert.ok(astSrc.includes("selection !== ast.threadSelection"), "assistant-view.js must guard New Thread response against concurrent selection");
   assert.ok(astSrc.includes("await openThread(fallbackThreadId"), "assistant-view.js activate must load fallback threads[0] via openThread");
-  assert.ok(astSrc.includes('syncBrowserHash?.({ view: "assistant" })'), "assistant-view.js must reset URL hash when deleting the last thread");
-  assert.ok(astSrc.includes("syncLiveSessions"), "assistant-view.js must export syncLiveSessions on controller");
+});
+
+await test("Assistant isolates live dispatches and keeps confirmation edits and the Workspace hash", async () => {
+  const { createAssistantViewController } = await import("../web/assistant-view.js");
+  const turn = (id, status, startedAtMs) => ({
+    id,
+    status: status === "completed" ? status : "worker_running",
+    dispatches: [{ harness: "codex", sessionId: "shared", runId: id, status, startedAtMs, progressText: id + " saved" }],
+  });
+  const thread = {
+    id: "thread",
+    turns: [
+      turn("finished", "completed", 1),
+      turn("older", "running", 2),
+      turn("latest", "running", 3),
+      { id: "confirm", status: "awaiting_confirm", routing: { harness: "codex", reasoningEffort: "medium" } },
+    ],
+  };
+  const hashes = [];
+  let live = { status: "waiting_input", progressText: "Live status" };
+  const listeners = {};
+  const noop = () => {};
+  const node = () => ({
+    dataset: {}, style: {}, value: "", addEventListener: noop, setAttribute: noop, replaceChildren: noop,
+    querySelector: () => null, querySelectorAll: () => [],
+  });
+  const stream = { ...node(), addEventListener: (type, cb) => { listeners[type] = cb; } };
+  const nodes = new Map(["astBtnImage", "astImageInput", "astImagePreviews", "astComposerInput", "astComposerForm"]
+    .map((id) => ["#" + id, node()]));
+  nodes.set("#astStream", stream);
+  const container = { querySelector: (id) => nodes.get(id), querySelectorAll: () => [], hidden: false };
+  const priorDocument = globalThis.document;
+  const priorSelect = globalThis.HTMLSelectElement;
+  globalThis.document = { getElementById: () => null };
+  globalThis.HTMLSelectElement = class {};
+  try {
+    const ctrl = createAssistantViewController({
+      containerEl: container,
+      apiFetch: async () => ({ ok: true, activeThread: structuredClone(thread) }),
+      showToast: (message) => assert.fail(message),
+      getLiveSession: (harness, id) => harness === "codex" && id === "shared" ? live : null,
+      syncBrowserHash: (route) => hashes.push(route),
+    });
+    await ctrl.activate();
+    const article = (id) => stream.innerHTML.match(new RegExp(`<article class="ast-turn" data-turn-id="${id}">.*?</article>`, "s"))?.[0] || "";
+    assert.match(article("finished"), /finished saved/);
+    assert.match(article("older"), /older saved/);
+    assert.match(article("latest"), /Live status/);
+
+    const effort = Object.assign(new HTMLSelectElement(), { value: "max", dataset: { overrideField: "effort" } });
+    const fields = {
+      '[data-override-field="harness"]': { value: "codex" },
+      '[data-override-field="effort"]': effort,
+      "[data-ast-action]": { dataset: { turnId: "confirm", astAction: "confirm-dispatch" } },
+    };
+    effort.closest = () => ({ querySelector: (selector) => fields[selector] });
+    listeners.change({ target: effort });
+    live = { status: "waiting_input", progressText: "Unrelated session activity", activeRunId: "another-run" };
+    ctrl.syncLiveSessions();
+    assert.doesNotMatch(stream.innerHTML, /Unrelated session activity/);
+    assert.match(article("confirm"), /value="max" selected/);
+    live = { status: "running", progressText: "Matched run", activeRunId: "older" };
+    ctrl.syncLiveSessions();
+    assert.match(article("older"), /Matched run/);
+    assert.doesNotMatch(article("latest"), /Matched run/);
+    assert.match(article("confirm"), /value="max" selected/);
+
+    container.hidden = true;
+    ctrl.handleSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
+    assert.deepEqual(hashes, [], "a hidden Assistant must not change the Workspace route");
+    container.hidden = false;
+    await ctrl.activate({ force: true });
+    ctrl.handleSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
+    assert.deepEqual(hashes, [{ view: "assistant" }]);
+  } finally {
+    if (priorDocument === undefined) delete globalThis.document;
+    else globalThis.document = priorDocument;
+    if (priorSelect === undefined) delete globalThis.HTMLSelectElement;
+    else globalThis.HTMLSelectElement = priorSelect;
+  }
 });
 
 await test("app.js and cross-harness-sheet.js wire session cleanup, background queue SSE, and relay waiting_input / ?wait=1", () => {

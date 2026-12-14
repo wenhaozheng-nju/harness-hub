@@ -1459,7 +1459,13 @@ export function createFollowupQueueController({
   const storage = resolveStorage(storageArg);
   const loaded = safeJsonParse(storage.getItem(FOLLOWUP_QUEUE_STORAGE_KEY), {});
   const store = loaded && typeof loaded === "object" && !Array.isArray(loaded) ? { ...loaded } : {};
-  const drainingKeys = new Set();
+  const drainingKeys = new Map();
+  for (const entry of Object.values(store)) {
+    if (!entry?.inFlightId) continue;
+    delete entry.inFlightId;
+    entry.paused = true;
+    entry.pauseReason = tr("orca.queue.pausedUnconfirmed");
+  }
 
   function persist() {
     try {
@@ -1469,7 +1475,10 @@ export function createFollowupQueueController({
         if (items.length) persistable[key] = { ...entry, items };
       }
       storage.setItem(FOLLOWUP_QUEUE_STORAGE_KEY, JSON.stringify(persistable));
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function resolveKey(overrideKey) {
@@ -1655,7 +1664,7 @@ export function createFollowupQueueController({
     return true;
   }
 
-  async function sendItem(idOrIndex, callback, keyOverride) {
+  async function sendItem(idOrIndex, callback, keyOverride, { steer = false } = {}) {
     const k = resolveKey(keyOverride);
     if (!k || drainingKeys.has(k)) return null;
     const entry = store[k];
@@ -1679,36 +1688,43 @@ export function createFollowupQueueController({
       return item;
     }
 
-    drainingKeys.add(k);
-    render();
+    const pending = { steer, completed: false };
+    drainingKeys.set(k, pending);
+    entry.inFlightId = item.id;
+    let replayCompletion = false;
     try {
+      if (!persist()) throw new Error(tr("orca.queue.saveFailed"));
+      render();
       const result = await callback(item, k);
       if (result === false) {
         throw new Error(tr("orca.queue.pausedDefault"));
       }
-      const cur = store[k];
-      if (cur) {
-        const curIdx = cur.items.findIndex((it) => it.id === item.id);
-        if (curIdx >= 0) cur.items.splice(curIdx, 1);
-        if (cur.items.length === 0) {
-          cur.paused = false;
-          cur.pauseReason = "";
+      if (store[k] === entry) {
+        delete entry.inFlightId;
+        const curIdx = entry.items.findIndex((it) => it.id === item.id);
+        if (curIdx >= 0) entry.items.splice(curIdx, 1);
+        if (entry.items.length === 0) {
+          entry.paused = false;
+          entry.pauseReason = "";
         }
         cleanupIfEmpty(k);
         persist();
+        replayCompletion = pending.completed && result?.nativeSteer === true;
       }
       return item;
     } catch (err) {
-      const cur = store[k];
-      if (cur && cur.items.length > 0) {
-        cur.paused = true;
-        cur.pauseReason = String(err?.message || tr("orca.queue.pausedDefault")).trim();
+      if (store[k] === entry) {
+        delete entry.inFlightId;
+        entry.paused = entry.items.length > 0;
+        entry.pauseReason = entry.paused ? String(err?.message || tr("orca.queue.pausedDefault")).trim() : "";
+        cleanupIfEmpty(k);
         persist();
       }
       throw err;
     } finally {
       drainingKeys.delete(k);
       render();
+      if (replayCompletion) void drainNext(k);
     }
   }
 
@@ -1753,7 +1769,7 @@ export function createFollowupQueueController({
       : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
     if (idx < 0 || idx >= entry.items.length) return null;
 
-    return sendItem(entry.items[idx].id, onSteerNow, k);
+    return sendItem(entry.items[idx].id, onSteerNow, k, { steer: true });
   }
 
   function onTurnComplete(arg = {}) {
@@ -1764,6 +1780,11 @@ export function createFollowupQueueController({
     if (!k) return null;
     if (error) {
       pauseOnError(typeof error === "string" ? error : (error?.message || ""), k);
+      return null;
+    }
+    const pending = drainingKeys.get(k);
+    if (pending?.steer) {
+      pending.completed = true;
       return null;
     }
     return drainNext(k);

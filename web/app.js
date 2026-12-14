@@ -841,7 +841,12 @@ function handleAssistApplyOption(action, isChat) {
     effortOptions: effortSel ? Array.from(effortSel.options).map((o) => o.value) : [],
     effortDisabled: Boolean(effortSel?.disabled)
   });
-  if (!applied) return;
+  if (!applied) {
+    if (String(action.option || action.key || "").trim().toLowerCase() === "copilotmode") {
+      showToast(t("assist.modeUnavailable", { mode: action.chipLabel || action.value }), "error");
+    }
+    return;
+  }
 
   if (applied.target === "mode" && applied.selectValue && modeSel) {
     modeSel.value = applied.selectValue;
@@ -929,7 +934,7 @@ async function sendQueuedMessage(item, key, steer = false) {
     const steerTurnId = (session === active ? state.activeTurnId : "") || session.activeTurnId || "";
     if (steerTurnId) {
       await steerActiveTurn(session, steerTurnId, item.text, item.images || []);
-      return;
+      return { nativeSteer: true };
     }
   }
 
@@ -945,7 +950,6 @@ async function sendQueuedMessage(item, key, steer = false) {
     mode: overrides.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
     effort: overrides.effort ?? "",
     collaborationMode: overrides.collaborationMode || "",
-    copilotMode: overrides.copilotMode || "",
     agyMode: overrides.agyMode || "",
     thinking: overrides.thinking || "",
     sandbox: overrides.sandbox || "",
@@ -1153,7 +1157,6 @@ function readChatTurnControls(session) {
     mode: slash.mode || $("chatModeSelect")?.value || "",
     effort: $("chatEffortSelect")?.value || "",
     ...(slash.collaborationMode ? { collaborationMode: slash.collaborationMode } : {}),
-    ...(slash.copilotMode ? { copilotMode: slash.copilotMode } : {}),
     ...(slash.agyMode ? { agyMode: slash.agyMode } : {}),
     ...(slash.thinking ? { thinking: slash.thinking } : {}),
     ...(slash.sandbox ? { sandbox: slash.sandbox } : {}),
@@ -2007,7 +2010,6 @@ async function sendMessage({
   mode = "",
   effort = "",
   collaborationMode = "",
-  copilotMode = "",
   agyMode = "",
   thinking = "",
   sandbox = "",
@@ -2030,7 +2032,6 @@ async function sendMessage({
         mode: mode || undefined,
         reasoningEffort: effort || undefined,
         collaborationMode: collaborationMode || undefined,
-        copilotMode: copilotMode || undefined,
         agyMode: agyMode || undefined,
         thinking: thinking || undefined,
         sandbox: sandbox || undefined,
@@ -2653,6 +2654,7 @@ function handleSsePayload(evt) {
       harness: evt.harness,
       status: "running",
       activeTurnId: evt.turnId || undefined,
+      activeRunId: evt.runId || undefined,
       progressText: evt.progressText || "",
       model: evt.model || undefined,
       updatedAtMs: evt.timestampMs || Date.now()
@@ -2734,6 +2736,7 @@ function handleSsePayload(evt) {
       harness: evt.harness,
       status: nextStatus,
       activeTurnId: null,
+      activeRunId: null,
       progressText: "",
       updatedAtMs: Date.now(),
       unread: !isCurrentSession
@@ -2778,6 +2781,7 @@ function handleSsePayload(evt) {
       id: item.sessionId,
       harness: item.harness,
       status: "waiting_input",
+      ...(evt.runId ? { activeRunId: evt.runId } : {}),
       progressText: item.title || item.summary || ""
     });
     renderInteractionsBanner();
@@ -3236,7 +3240,6 @@ function bindEvents() {
         mode,
         effort,
         collaborationMode: slash.collaborationMode || "",
-        copilotMode: slash.copilotMode || "",
         agyMode: slash.agyMode || "",
         thinking: slash.thinking || "",
         sandbox: slash.sandbox || "",
