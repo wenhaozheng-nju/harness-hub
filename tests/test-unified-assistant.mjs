@@ -13,6 +13,7 @@ import {
   createUnifiedAssistantManager,
 } from "../server/lib/unified-assistant.mjs";
 import { parseHashRoute, formatHashRoute } from "../web/orca-ux.js";
+import { createAssistantViewController } from "../web/assistant-view.js";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
 const results = [];
@@ -327,6 +328,14 @@ await test("manager executes continue_session, acceptance verification, runtime-
     assert.equal(launched[4].harness, "claude");
     assert.equal(launched[4].body.model, "claude-opus-4");
     assert.ok(!launched[4].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
+
+    const retry = await mgr.escalateTurn(sub1.thread.id, native.turn.id, {
+      harness: "claude", model: "claude-haiku-3.5", reasoningEffort: "low",
+    });
+    assert.equal(launched.length, 6);
+    assert.equal(retry.dispatch.model, "claude-haiku-3.5");
+    assert.equal(launched[5].body.model, "claude-haiku-3.5");
+    assert.equal(launched[5].body.reasoningEffort, "low");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -363,6 +372,12 @@ await test("live isolated Hub HTTP API in --demo mode runs full Assistant lifecy
       body: JSON.stringify({ dispatchMode: "plan" }),
     });
     assert.equal(prefRes.status, 200);
+    const savedPreferences = await prefRes.json();
+    assert.equal(savedPreferences.preferences.dispatchMode, "plan");
+    assert.equal(savedPreferences.preferencesRevision, st.preferencesRevision + 1);
+    const readBack = await (await fetch(base + "/api/assistant/state?probe=0")).json();
+    assert.equal(readBack.preferencesRevision, savedPreferences.preferencesRevision);
+    assert.deepEqual(readBack.preferences, savedPreferences.preferences);
 
     const msgRes = await fetch(base + "/api/assistant/threads/new/messages", {
       method: "POST",
@@ -438,6 +453,183 @@ await test("orca-ux hash router supports #view=assistant, #view=assistant&thread
   });
   assert.equal(formatHashRoute({ view: "assistant" }), "#view=assistant");
   assert.equal(formatHashRoute({ view: "assistant", id: "ast_123" }), "#view=assistant&thread=ast_123");
+});
+
+function mockAssistantView({ apiFetch, workerModels = [] }) {
+  const saved = new Map(["document", "HTMLSelectElement", "requestAnimationFrame"].map((key) => [
+    key, Object.getOwnPropertyDescriptor(globalThis, key),
+  ]));
+  const focused = { getElementById: () => null, activeElement: null };
+  class Select {}
+  globalThis.document = focused;
+  globalThis.HTMLSelectElement = Select;
+  globalThis.requestAnimationFrame = (callback) => setImmediate(callback);
+  const noop = () => {};
+  const node = () => ({
+    dataset: {}, style: {}, value: "", innerHTML: "", addEventListener(type, cb) { this[type] = cb; },
+    setAttribute: noop, replaceChildren: noop, querySelector: () => null, querySelectorAll: () => [],
+  });
+  const nodes = new Map(["astBtnImage", "astImageInput", "astImagePreviews", "astComposerInput", "astComposerForm",
+    "astStream", "astMasterModelSelect"].map((name) => ["#" + name, node()]));
+  const stream = nodes.get("#astStream");
+  stream.contains = (el) => el instanceof Select;
+  const errors = [];
+  const view = createAssistantViewController({
+    containerEl: { querySelector: (id) => nodes.get(id), querySelectorAll: () => [] },
+    apiFetch,
+    showToast: (message, level) => { if (level === "error") errors.push(message); },
+    getModels: () => ({ codex: workerModels }),
+    getAdapters: () => fixtureAdapters(),
+  });
+  const restore = () => {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  };
+  return { view, stream, master: nodes.get("#astMasterModelSelect"), Select, focused, errors, restore };
+}
+
+await test("custom retry keeps the full model list and focused picker through live updates and a failed send", async () => {
+  const workerModels = Array.from({ length: 34 }, (_, index) => ({ id: "worker-" + index }));
+  const dispatch = {
+    attempt: 1, harness: "codex", model: "worker-0", status: "error", progressText: "before",
+    acceptance: { verdict: "failed", summary: "Failed run", escalationPlan: { harness: "codex", model: "worker-0" } },
+  };
+  const turn = { id: "failed", status: "needs_escalation", dispatches: [dispatch] };
+  const thread = { id: "assistant-thread", turns: [turn] };
+  const submitted = [];
+  const app = mockAssistantView({ workerModels, apiFetch: async (url, opts) => {
+    if (url.startsWith("/api/assistant/state?")) return { ok: true, activeThread: structuredClone(thread) };
+    assert.equal(url, "/api/assistant/threads/assistant-thread/turns/failed/escalate");
+    submitted.push(JSON.parse(opts.body));
+    if (submitted.length === 1) throw new Error("Temporary request failure");
+    return { ok: true, thread: structuredClone(thread) };
+  } });
+  try {
+    await app.view.activate();
+    const buttonFor = (action, form) => ({ dataset: { turnId: turn.id, astAction: action }, closest: () => form });
+    const click = (button) => app.stream.click({ target: { closest: () => button } });
+    await click(buttonFor("toggle-custom-escalate"));
+    assert.match(app.stream.innerHTML, /value="worker-33"/);
+
+    const retry = buttonFor("escalate-custom");
+    const model = Object.assign(new app.Select(), { value: "worker-0", dataset: { overrideField: "model" } });
+    const fields = {
+      '[data-override-field="harness"]': { value: "codex" },
+      '[data-override-field="workspace"]': { value: "" },
+      '[data-override-field="model"]': model,
+      '[data-override-field="effort"]': { value: "high" },
+      "[data-ast-action]": retry,
+    };
+    const form = {
+      querySelector: (selector) => fields[selector],
+      contains: (el) => el === model,
+    };
+    retry.closest = model.closest = () => form;
+    app.focused.activeElement = model;
+    const before = app.stream.innerHTML;
+    const progress = (progressText) => app.view.handleSseEvent({
+      type: "assistant.dispatch.progress", threadId: thread.id, turnId: turn.id,
+      attempt: 1, dispatch: { ...dispatch, progressText },
+    });
+    progress("Update during selection");
+    assert.equal(app.stream.innerHTML, before, "the native select must not be replaced while focused");
+    model.value = "worker-33";
+    app.stream.change({ target: model });
+    app.focused.activeElement = null;
+    app.stream.focusout({ target: model, relatedTarget: null });
+    await new Promise(setImmediate);
+    assert.match(app.stream.innerHTML, /Update during selection/);
+    assert.match(app.stream.innerHTML, /value="worker-33" selected/);
+
+    await click(retry);
+    assert.deepEqual(app.errors, ["Temporary request failure"]);
+    progress("Update after rejected retry");
+    assert.match(app.stream.innerHTML, /value="worker-33" selected/);
+    await click(retry);
+    assert.deepEqual(submitted.map((payload) => payload.model), ["worker-33", "worker-33"]);
+  } finally {
+    app.restore();
+  }
+});
+
+await test("manual master preference stays selected across pending PATCH and stale state/SSE snapshots", async () => {
+  const snapshot = (masterModel, preferencesRevision) => ({
+    ok: true, preferences: { masterModel }, preferencesRevision,
+    masterModels: ["worker-a", "worker-b", "worker-c"].map((id) => ({ id })),
+  });
+  let releaseState;
+  let initial = true;
+  const writes = [];
+  const app = mockAssistantView({ apiFetch: (url, opts) => {
+    if (url.startsWith("/api/assistant/state?")) {
+      if (initial) {
+        initial = false;
+        return Promise.resolve(snapshot("worker-b", 1));
+      }
+      return new Promise((resolve) => { releaseState = resolve; });
+    }
+    assert.equal(url, "/api/assistant/preferences");
+    return new Promise((resolve) => writes.push({ resolve, body: JSON.parse(opts.body) }));
+  } });
+  try {
+    await app.view.activate();
+    const stale = app.view.activate({ force: true });
+    const change = (value) => app.master.change({ target: { value } });
+    const sendEvent = (model, revision) => app.view.handleSseEvent({
+      type: "assistant.preferences.updated", ...snapshot(model, revision),
+    });
+    const first = change("worker-a");
+    await Promise.resolve();
+    const last = change("worker-c");
+    sendEvent("worker-b", 1);
+    assert.equal(app.master.value, "worker-c");
+    assert.deepEqual(writes.map(({ body }) => body.masterModel), ["worker-a"]);
+    writes[0].resolve(snapshot("worker-a", 2));
+    await first;
+    await Promise.resolve();
+    assert.equal(app.master.value, "worker-c");
+    assert.deepEqual(writes.map(({ body }) => body.masterModel), ["worker-a", "worker-c"]);
+    writes[1].resolve(snapshot("worker-c", 3));
+    await last;
+    releaseState(snapshot("worker-b", 1));
+    await stale;
+    sendEvent("worker-a", 2);
+    assert.equal(app.master.value, "worker-c");
+    sendEvent("worker-b", 4);
+    assert.equal(app.master.value, "worker-b", "newer preferences from another client still synchronize");
+  } finally {
+    app.restore();
+  }
+});
+
+await test("assistant preference revision agrees across saves, SSE, state and restart", async () => {
+  const dir = makeTempDir();
+  const notifications = [];
+  const stateFile = path.join(dir, "assistant.json");
+  const options = {
+    stateFile,
+    broadcastEvent: (event) => notifications.push(event),
+    getRuntimeContext: async () => ({ adapters: [] }),
+    discoverProviders: async () => ({ models: [], publicModels: [], health: {} }),
+  };
+  try {
+    fs.writeFileSync(stateFile, JSON.stringify({ preferences: { masterModel: "old-model" }, threads: [] }));
+    const manager = createUnifiedAssistantManager(options);
+    assert.equal((await manager.getStateSnapshot()).preferencesRevision, 0);
+    const expected = manager.updatePreferences({ masterModel: "worker-a" });
+    const changed = manager.updatePreferences({ masterModel: "worker-b" });
+    assert.equal(expected.preferencesRevision, 1);
+    assert.equal(changed.preferencesRevision, 2);
+    assert.equal(changed.preferences.masterModel, "worker-b");
+    assert.deepEqual(notifications.at(-1), { type: "assistant.preferences.updated", ...changed });
+    const reopened = createUnifiedAssistantManager(options);
+    const { preferences, preferencesRevision } = await reopened.getStateSnapshot({ probe: false });
+    assert.deepEqual({ preferences, preferencesRevision }, changed);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

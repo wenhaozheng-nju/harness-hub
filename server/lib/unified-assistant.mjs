@@ -1670,6 +1670,7 @@ export function createUnifiedAssistantManager({
   let store = {
     version: 1,
     preferences: { ...DEFAULT_PREFERENCES },
+    preferencesRevision: 0,
     threads: [],
   };
 
@@ -1711,6 +1712,9 @@ export function createUnifiedAssistantManager({
           ...DEFAULT_PREFERENCES,
           ...(raw.preferences && typeof raw.preferences === "object" ? raw.preferences : {}),
         };
+        if (Number.isSafeInteger(raw.preferencesRevision) && raw.preferencesRevision >= 0) {
+          store.preferencesRevision = raw.preferencesRevision;
+        }
         if (Array.isArray(raw.threads)) {
           store.threads = raw.threads.slice(0, MAX_THREADS);
         }
@@ -1733,7 +1737,7 @@ export function createUnifiedAssistantManager({
       }
       if (dirty) saveStore();
     } catch {
-      store = { version: 1, preferences: { ...DEFAULT_PREFERENCES }, threads: [] };
+      store = { version: 1, preferences: { ...DEFAULT_PREFERENCES }, preferencesRevision: 0, threads: [] };
     }
   }
 
@@ -1985,7 +1989,12 @@ export function createUnifiedAssistantManager({
     return true;
   }
 
+  function getPreferencesSnapshot() {
+    return { preferences: { ...store.preferences }, preferencesRevision: store.preferencesRevision };
+  }
+
   function updatePreferences(patch = {}) {
+    const previous = getPreferencesSnapshot();
     if (typeof patch.masterModel === "string" && patch.masterModel.trim()) {
       store.preferences.masterModel = patch.masterModel.trim().slice(0, 120);
     }
@@ -1998,9 +2007,18 @@ export function createUnifiedAssistantManager({
     if (typeof patch.autoFallbackMaster === "boolean") {
       store.preferences.autoFallbackMaster = patch.autoFallbackMaster;
     }
-    saveStore();
-    emit("assistant.preferences.updated", { preferences: { ...store.preferences } });
-    return { ...store.preferences };
+    store.preferencesRevision += 1;
+    try {
+      saveStore({ requirePersistence: true });
+    } catch (error) {
+      Object.assign(store, previous);
+      throw Object.assign(new Error("Could not save assistant preferences / 无法保存统一助手偏好", { cause: error }), {
+        statusCode: 507,
+      });
+    }
+    const snapshot = getPreferencesSnapshot();
+    emit("assistant.preferences.updated", snapshot);
+    return snapshot;
   }
 
   async function getStateSnapshot({ threadId = "", probe = true } = {}) {
@@ -2021,7 +2039,7 @@ export function createUnifiedAssistantManager({
     const activeThread = threadId ? getThread(threadId) : store.threads[0] || null;
     const effective = resolveEffectiveMasterSpec(store.preferences.masterModel, providers);
     return {
-      preferences: { ...store.preferences },
+      ...getPreferencesSnapshot(),
       effectiveMasterModel: effective?.id || "builtin:heuristic",
       masterModels: providers.publicModels,
       masterHealth: providers.health,

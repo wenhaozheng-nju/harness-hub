@@ -1983,8 +1983,8 @@ export async function createHubServer(opts = {}) {
 
       if (method === "PATCH" && pathname === "/api/assistant/preferences") {
         const body = await readJsonBody(req);
-        const preferences = unifiedAssistant.updatePreferences(body || {});
-        sendJson(res, 200, { ok: true, preferences });
+        const snapshot = unifiedAssistant.updatePreferences(body || {});
+        sendJson(res, 200, { ok: true, ...snapshot });
         return;
       }
 

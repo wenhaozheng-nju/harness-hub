@@ -97,6 +97,10 @@ export function createAssistantViewController({
       autoEscalate: false,
       autoFallbackMaster: true,
     },
+    savedPreferences: {},
+    preferencesRevision: -1,
+    pendingPreferences: new Map(),
+    preferencesSave: Promise.resolve(),
     effectiveMasterModel: "builtin:heuristic",
     masterModels: [],
     masterHealth: null,
@@ -112,6 +116,8 @@ export function createAssistantViewController({
     expandedCustomEscalate: new Set(),
     overrideDrafts: new Map(),
     conversationHtml: null,
+    renderedThreadId: "",
+    pendingConversationRender: null,
   };
 
   function getEl(id) {
@@ -311,6 +317,39 @@ export function createAssistantViewController({
     ast.mounted = true;
   }
 
+  function applyPreferences({ preferences, preferencesRevision = 0 } = {}) {
+    if (preferences && preferencesRevision >= ast.preferencesRevision) {
+      ast.savedPreferences = { ...ast.savedPreferences, ...preferences };
+      ast.preferencesRevision = preferencesRevision;
+    }
+    Object.assign(ast.preferences, ast.savedPreferences);
+    for (const [name, draft] of ast.pendingPreferences) ast.preferences[name] = draft.value;
+  }
+
+  function savePreference(name, value) {
+    const draft = { value };
+    ast.pendingPreferences.set(name, draft);
+    ast.preferences[name] = value;
+    renderHeaderControls();
+    ast.preferencesSave = ast.preferencesSave.then(async () => {
+      if (ast.pendingPreferences.get(name) !== draft) return false;
+      try {
+        const snapshot = await apiFetch("/api/assistant/preferences", {
+          method: "PATCH",
+          body: JSON.stringify({ [name]: value }),
+        });
+        if (ast.pendingPreferences.get(name) === draft) ast.pendingPreferences.delete(name);
+        applyPreferences(snapshot);
+        renderHeaderControls();
+        return true;
+      } catch (err) {
+        if (ast.pendingPreferences.get(name) === draft) showToast?.(err?.message || String(err), "error");
+        return false;
+      }
+    });
+    return ast.preferencesSave;
+  }
+
   function bindStaticEvents() {
     getEl("astDrawerBackdrop")?.addEventListener("click", () => setDrawerOpen(false));
     getEl("astBtnMobileDrawer")?.addEventListener("click", () => toggleDrawer());
@@ -344,51 +383,22 @@ export function createAssistantViewController({
       }
     });
 
-    getEl("astMasterModelSelect")?.addEventListener("change", async (e) => {
-      const val = e.target.value;
-      ast.preferences.masterModel = val;
-      renderHeaderControls();
-      try {
-        await apiFetch("/api/assistant/preferences", {
-          method: "PATCH",
-          body: JSON.stringify({ masterModel: val }),
-        });
-      } catch (err) {
-        showToast?.(err?.message || String(err), "error");
-      }
-    });
+    getEl("astMasterModelSelect")?.addEventListener("change", (e) => savePreference("masterModel", e.target.value));
 
     containerEl.querySelectorAll("[data-dispatch-mode]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const mode = btn.getAttribute("data-dispatch-mode");
         if (!mode || mode === ast.preferences.dispatchMode) return;
-        ast.preferences.dispatchMode = mode;
-        renderHeaderControls();
-        try {
-          await apiFetch("/api/assistant/preferences", {
-            method: "PATCH",
-            body: JSON.stringify({ dispatchMode: mode }),
-          });
-        } catch (err) {
-          showToast?.(err?.message || String(err), "error");
-        }
+        return savePreference("dispatchMode", mode);
       });
     });
 
     getEl("astBtnAutoEscalate")?.addEventListener("click", async () => {
       const next = !ast.preferences.autoEscalate;
-      ast.preferences.autoEscalate = next;
-      renderHeaderControls();
-      try {
-        await apiFetch("/api/assistant/preferences", {
-          method: "PATCH",
-          body: JSON.stringify({ autoEscalate: next }),
-        });
+      if (await savePreference("autoEscalate", next)) {
         showToast?.(
           next ? t("assistant.autoEscalateEnabledToast") : t("assistant.autoEscalateDisabledToast")
         );
-      } catch (err) {
-        showToast?.(err?.message || String(err), "error");
       }
     });
 
@@ -425,6 +435,13 @@ export function createAssistantViewController({
     bindRichMediaHandlers(stream);
     stream?.addEventListener("click", onStreamClick);
     stream?.addEventListener("change", onStreamChange);
+    stream?.addEventListener("focusout", (e) => {
+      const form = e.target.closest(".ast-override-form");
+      if (!ast.pendingConversationRender || !form || form.contains(e.relatedTarget)) return;
+      requestAnimationFrame(() => {
+        if (ast.pendingConversationRender) renderConversation(ast.pendingConversationRender);
+      });
+    });
   }
 
   async function submitPrompt(overrideText = "") {
@@ -579,7 +596,7 @@ export function createAssistantViewController({
     if (!normalized.length && !selectedModel) {
       opts.push('<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>");
     }
-    for (const m of normalized.slice(0, 32)) {
+    for (const m of normalized) {
       opts.push(
         '<option value="' +
           escapeHtml(m.id) +
@@ -716,11 +733,11 @@ export function createAssistantViewController({
         applyActionThreadResult(res?.thread, { scrollBottom: true });
         showToast?.(t("assistant.escalatedToast"));
       } else if (action === "escalate-custom") {
-        ast.expandedCustomEscalate.delete(turnId);
         const res = await apiFetch(base + "/escalate", {
           method: "POST",
           body: JSON.stringify(readOverrides()),
         });
+        ast.expandedCustomEscalate.delete(turnId);
         ast.overrideDrafts.get(threadId)?.delete(draftKey);
         applyActionThreadResult(res?.thread, { scrollBottom: true });
         showToast?.(t("assistant.escalatedToast"));
@@ -911,9 +928,7 @@ export function createAssistantViewController({
     if (sel) {
       sel.setAttribute("aria-label", t("assistant.masterModelAria"));
       const opts = [
-        '<option value="auto"' +
-          (ast.preferences.masterModel === "auto" ? " selected" : "") +
-          ">" +
+        '<option value="auto">' +
           escapeHtml(t("assistant.masterAuto")) +
           "</option>",
       ];
@@ -921,16 +936,14 @@ export function createAssistantViewController({
         opts.push(
           '<option value="' +
             escapeHtml(m.id) +
-            '"' +
-            (m.id === ast.preferences.masterModel ? " selected" : "") +
-            ">" +
+            '">' +
             escapeHtml(modelDisplayName(m)) +
             "</option>"
         );
       }
       const nextHtml = opts.join("");
       if (sel.innerHTML !== nextHtml) sel.innerHTML = nextHtml;
-      sel.value = ast.preferences.masterModel;
+      if (sel.value !== ast.preferences.masterModel) sel.value = ast.preferences.masterModel;
     }
 
     const autoBtn = getEl("astModeAutoBtn");
@@ -1501,6 +1514,15 @@ export function createAssistantViewController({
     const turns = ast.activeThread?.turns || [];
     const liveDispatches = getThreadLiveDispatches(turns, getLiveSession);
     const html = turns.length ? turns.map((turn) => renderTurnHtml(turn, liveDispatches)).join("") : renderWelcomeHtml();
+    const focused = document.activeElement;
+    // Applying a live update while the override form is focused would replace its native select.
+    if (html !== ast.conversationHtml && ast.renderedThreadId === ast.activeThreadId &&
+        focused instanceof HTMLSelectElement && focused.closest(".ast-override-form") && stream.contains(focused)) {
+      ast.pendingConversationRender = { scrollBottom, preserveScroll };
+      return;
+    }
+    ast.pendingConversationRender = null;
+    ast.renderedThreadId = ast.activeThreadId;
     if (html !== ast.conversationHtml) {
       ast.conversationHtml = html;
       stream.innerHTML = html;
@@ -1563,7 +1585,7 @@ export function createAssistantViewController({
       q.set("probe", probe ? "1" : "0");
       const res = await apiFetch("/api/assistant/state?" + q.toString());
       if (res?.ok) {
-        if (res.preferences) ast.preferences = { ...ast.preferences, ...res.preferences };
+        applyPreferences(res);
         if (res.effectiveMasterModel) ast.effectiveMasterModel = res.effectiveMasterModel;
         if (Array.isArray(res.masterModels)) ast.masterModels = res.masterModels;
         if (res.masterHealth) ast.masterHealth = res.masterHealth;
@@ -1591,7 +1613,7 @@ export function createAssistantViewController({
   function handleSseEvent(evt) {
     if (!evt || !String(evt.type || "").startsWith("assistant.")) return;
     if (evt.type === "assistant.preferences.updated" && evt.preferences) {
-      ast.preferences = { ...ast.preferences, ...evt.preferences };
+      applyPreferences(evt);
       if (ast.mounted) renderHeaderControls();
       return;
     }
