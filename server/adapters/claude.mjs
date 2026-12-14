@@ -13,15 +13,17 @@ import {
 } from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
+  canUseFullAccess,
+  safeSessionFilename,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
-import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
+import { createCliFlagProbe, createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
-const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits", "bypassPermissions"]);
+const SAFE_MODES = Object.freeze(["plan", "default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
@@ -272,13 +274,51 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const activeProcs = new Map();
   const activeSessions = new Map();
   const probeInputFormatFlag = createCliFlagProbe([], "--input-format");
+  const probeHelpText = createCliHelpProbe([]);
   const attachEnabled = config.claudeNativeAttach ??
     /^(1|true|yes|on)$/i.test(process.env.HARNESS_HUB_CLAUDE_NATIVE_ATTACH || "");
-  const buildChildEnv = () => sanitizeChildEnv(
-    config.claudeHome ? { CLAUDE_CONFIG_DIR: config.claudeHome } : {}
-  );
+  const allowFullAccess = () =>
+    canUseFullAccess(config, {
+      adapterOptIn:
+        config.claudeAllowFullAccess !== undefined
+          ? config.claudeAllowFullAccess === true
+          : undefined,
+    });
+  const buildChildEnv = ({ relayDepth, relayChain } = {}) => {
+    const extra = {};
+    if (config.claudeHome) extra.CLAUDE_CONFIG_DIR = config.claudeHome;
+    const anthropicKey = config.anthropicApiKey || process.env.ANTHROPIC_API_KEY;
+    if (anthropicKey) extra.ANTHROPIC_API_KEY = String(anthropicKey);
+    if (relayDepth !== undefined) extra.HARNESS_HUB_RELAY_DEPTH = String(relayDepth);
+    if (relayChain !== undefined) {
+      extra.HARNESS_HUB_RELAY_CHAIN = Array.isArray(relayChain)
+        ? relayChain.join(",")
+        : String(relayChain);
+    }
+    return sanitizeChildEnv(extra);
+  };
 
-  const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "default");
+  const resolveSafeMode = (mode) => {
+    const norm = String(mode || "").trim();
+    if (norm === "bypassPermissions" || norm === "bypass") {
+      if (!allowFullAccess()) {
+        throw claudeError("Claude bypassPermissions requires a loopback Hub or explicit host opt-in", 403);
+      }
+      return "bypassPermissions";
+    }
+    return SAFE_MODES.includes(norm) ? norm : "default";
+  };
+
+  const resolveCliPermissionMode = async (binPath, safeMode) => {
+    if (safeMode !== "default" && safeMode !== "manual") return safeMode;
+    const help = await probeHelpText(binPath).catch(() => "");
+    const pmSection = help.match(/--permission-mode[\s\S]{0,240}/i)?.[0] || "";
+    const mentionsManual = /["'\s,(|]manual["'\s,)|]/i.test(pmSection);
+    const mentionsDefault = /["'\s,(|]default["'\s,)|]/i.test(pmSection);
+    if (safeMode === "default" && mentionsManual && !mentionsDefault) return "manual";
+    if (safeMode === "manual" && mentionsDefault && !mentionsManual) return "default";
+    return safeMode;
+  };
 
   const hasActiveProcForSession = (sessionId) => activeSessions.has(sessionId);
   const isHubRecordRunning = (hubRecord) =>
@@ -308,7 +348,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       available: Boolean(info?.available),
       running: Boolean(info?.running),
       remote: false,
-      safeModes: [...SAFE_MODES],
+      safeModes: allowFullAccess()
+        ? [...SAFE_MODES]
+        : SAFE_MODES.filter((m) => m !== "bypassPermissions"),
       defaultMode: "default",
       reasoningEfforts: [...REASONING_EFFORTS],
       supportsStreaming: true,
@@ -320,9 +362,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const listModels = async () => PUBLIC_CLAUDE_MODELS.map((m) => ({ ...m }));
 
   const saveHubSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -489,7 +531,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, title, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, claudeMode, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -514,7 +556,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       throw claudeError("This Claude Code version cannot receive images. Update Claude Code or remove the images.", 415);
     }
 
-    const safeMode = resolveSafeMode(mode);
+    const safeMode = resolveSafeMode(claudeMode || mode);
+    const cliPermissionMode = await resolveCliPermissionMode(binPath, safeMode);
     const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
     const effort = rawEffort === "auto" || rawEffort === "default" ? "" : rawEffort;
     if (effort && !REASONING_EFFORTS.includes(effort)) throw claudeError("Invalid Claude Code reasoning effort", 400);
@@ -674,12 +717,12 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       let backgroundId = "";
       let announced = false;
       try {
-        const launchArgs = ["--bg", "--permission-mode", safeMode, "--model", resolvedModel];
+        const launchArgs = ["--bg", "--permission-mode", cliPermissionMode, "--model", resolvedModel];
         if (effort) launchArgs.push("--effort", effort);
         if (title) launchArgs.push("--name", String(title).slice(0, 64));
         // Background mode owns the conversation; do not generate or replace its UUID.
         const { stdout } = await execCliFile(binPath, [...launchArgs, "--", cleanPrompt], {
-          cwd: resolvedCwd, env: buildChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
+          cwd: resolvedCwd, env: buildChildEnv({ relayDepth, relayChain }), timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
         }).catch((error) => {
           // execFile errors include argv (and thus the user's prompt) in their message.
           throw claudeError(scrubSecrets(String(error.stderr || "Claude Code could not start a background session").slice(0, 600)), 503);
@@ -743,7 +786,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       }
     }
 
-    const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", safeMode];
+    const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", cliPermissionMode];
     if (effort) args.push("--effort", effort);
     if (requestedModel || !record.cliSessionId) {
       if (resolvedModel) args.push("--model", resolvedModel);
@@ -798,7 +841,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       try {
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
-          env: buildChildEnv(),
+          env: buildChildEnv({ relayDepth, relayChain }),
           stdio: [inputLine ? "pipe" : "ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -836,8 +879,13 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         if (obj.type === "assistant" && obj.message) {
           const text = extractMessageText(obj.message.content);
           if (text && text !== assistantMsg.text) {
-            const delta = text.startsWith(assistantMsg.text) ? text.slice(assistantMsg.text.length) : text;
-            assistantMsg.text = text.startsWith(assistantMsg.text) ? text : (assistantMsg.text + text);
+            const sep = assistantMsg.text ? "\n\n" : "";
+            const delta = text.startsWith(assistantMsg.text)
+              ? text.slice(assistantMsg.text.length)
+              : sep + text;
+            assistantMsg.text = text.startsWith(assistantMsg.text)
+              ? text
+              : assistantMsg.text + sep + text;
             if (delta) {
               emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
             }
@@ -913,9 +961,10 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(cleanId);
     if (activeSessions.has(cleanId)) return { ok: false };
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), [hubStoreDir]);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), [hubStoreDir]);
       await fs.unlink(filePath);
       return { ok: true };
     } catch {

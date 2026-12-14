@@ -386,6 +386,7 @@ export function normalizeUserInputAnswers(rawAnswers, questions = []) {
 export function createInteractionStore() {
   const byRequestId = new Map();
   const responders = new Map();
+  const inFlight = new Set();
 
   function upsert(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -428,10 +429,12 @@ export function createInteractionStore() {
       err.statusCode = 404;
       throw err;
     }
+    if (inFlight.has(key)) {
+      const err = new Error("Interaction response is already in progress");
+      err.statusCode = 409;
+      throw err;
+    }
     const handler = responders.get(key);
-    byRequestId.delete(key);
-    responders.delete(key);
-
     const decision = String(payload.decision || payload.action || "approve");
     const feedback = typeof payload.feedback === "string" ? payload.feedback : typeof payload.note === "string" ? payload.note : "";
     const note = typeof payload.note === "string" ? payload.note : feedback;
@@ -458,10 +461,17 @@ export function createInteractionStore() {
       resolvedAtMs: Date.now(),
       resolvedReason: String(payload.resolvedReason || "user_response"),
     };
-    if (typeof handler === "function") {
-      await handler(resolution);
+    inFlight.add(key);
+    try {
+      if (typeof handler === "function") {
+        await handler(resolution);
+      }
+      byRequestId.delete(key);
+      responders.delete(key);
+      return resolution;
+    } finally {
+      inFlight.delete(key);
     }
-    return resolution;
   }
 
   function resolve(requestId, { reason = "resolved" } = {}) {
@@ -550,6 +560,7 @@ export function createInteractionStore() {
   function clear() {
     byRequestId.clear();
     responders.clear();
+    inFlight.clear();
   }
 
   return {

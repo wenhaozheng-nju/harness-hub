@@ -25,6 +25,7 @@ const SUITES = [
   { name: "muse", file: "test-muse.mjs" },
   { name: "runtime-recovery", file: "test-runtime-recovery.mjs" },
   { name: "unified-assistant", file: "test-unified-assistant.mjs" },
+  { name: "backend-regressions", file: "test-backend-regressions.mjs" },
   { name: "composer-enter", file: "test-composer-enter.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },

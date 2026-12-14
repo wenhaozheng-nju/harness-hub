@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bindComposerEnter } from "../web/composer-enter.js";
+import { mimeTypeFor, normalizeImageMimeType } from "../web/composer-images.js";
 
 function fixture(options = {}) {
   const input = new EventTarget();
@@ -49,4 +50,12 @@ test("IME confirmation and composer completion take precedence over submission",
   assert.equal(input.key(), true);
   assert.equal(completions, 1);
   assert.equal(input.sends, 0);
+});
+
+test("composer image MIME normalization maps image/jpg to image/jpeg", () => {
+  assert.equal(normalizeImageMimeType("image/jpg"), "image/jpeg");
+  assert.equal(normalizeImageMimeType("IMAGE/JPG; charset=utf-8"), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "image/jpg", name: "shot.jpg" }), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "application/octet-stream", name: "IMG_001.JPG" }), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "image/webp", name: "preview.webp" }), "image/webp");
 });

@@ -33,6 +33,25 @@ function scrollToBottom(el) {
   });
 }
 
+export function resolveEffectiveDispatchStatus(d, isLastDispatch, liveSess = null) {
+  const liveSt = isLastDispatch ? liveSess?.status || d?.liveSessionStatus || "" : "";
+  if (d?.status === "waiting_input" || liveSt === "waiting_input") {
+    return {
+      status: "waiting_input",
+      isLiveOverride: d?.status !== "waiting_input",
+      liveProgress: liveSess?.progressText || "",
+    };
+  }
+  if (d?.status === "running" || liveSt === "running") {
+    return {
+      status: "running",
+      isLiveOverride: d?.status !== "running",
+      liveProgress: liveSess?.progressText || "",
+    };
+  }
+  return { status: d?.status || "", isLiveOverride: false, liveProgress: "" };
+}
+
 export function createAssistantViewController({
   containerEl,
   apiFetch,
@@ -40,6 +59,7 @@ export function createAssistantViewController({
   getAdapters,
   getModels,
   getWorkspaces,
+  getLiveSession,
   onOpenSession,
   onOpenDiscovery,
   syncBrowserHash,
@@ -77,6 +97,25 @@ export function createAssistantViewController({
 
   function composerKey() {
     return ast.activeThreadId || "new";
+  }
+
+  function hasComposerDraft(key = composerKey()) {
+    const ta = getEl("astComposerInput");
+    const text = key === composerKey()
+      ? String(ta?.value || "")
+      : String(ast.composerDrafts.get(key) || "");
+    const hasImages = key === composerKey()
+      ? Boolean(ast.composerImages?.snapshot?.()?.entries?.length)
+      : false;
+    return Boolean(text.trim() || hasImages);
+  }
+
+  function getDispatchLiveStatus(d, isLastDispatch) {
+    const liveSess =
+      isLastDispatch && d?.harness && d?.sessionId
+        ? getLiveSession?.(d.harness, d.sessionId) || null
+        : null;
+    return resolveEffectiveDispatchStatus(d, isLastDispatch, liveSess);
   }
 
   function resizeComposer(input) {
@@ -173,7 +212,11 @@ export function createAssistantViewController({
                 tr.status === "routing" ||
                 tr.status === "dispatching" ||
                 tr.status === "worker_running" ||
-                tr.status === "verifying"
+                tr.status === "verifying" ||
+                (tr.dispatches || []).some((d, i, arr) => {
+                  const eff = getDispatchLiveStatus(d, i === arr.length - 1);
+                  return eff.status === "running" || eff.status === "waiting_input";
+                })
             )
               ? "running"
               : turns.some((tr) => tr.status === "awaiting_confirm")
@@ -257,14 +300,24 @@ export function createAssistantViewController({
 
     getEl("astBtnNewThread")?.addEventListener("click", async () => {
       setDrawerOpen(false);
+      if (!ast.activeThreadId && hasComposerDraft("new")) {
+        showToast?.(t("assistant.newThreadDraftPending"));
+        getEl("astComposerInput")?.focus();
+        return;
+      }
+      const selection = ast.threadSelection;
       try {
         const res = await apiFetch("/api/assistant/threads", {
           method: "POST",
           body: JSON.stringify({}),
         });
         if (res?.thread) {
-          selectThread(res.thread.id, res.thread);
           upsertThreadSummary(res.thread);
+          if (selection !== ast.threadSelection) {
+            renderThreadList();
+            return;
+          }
+          selectThread(res.thread.id, res.thread);
           renderAll({ scrollBottom: true });
           syncBrowserHash?.({ view: "assistant", id: res.thread.id });
           getEl("astComposerInput")?.focus();
@@ -608,27 +661,30 @@ export function createAssistantViewController({
         "/turns/" +
         encodeURIComponent(turnId);
 
+      const applyActionThreadResult = (thread, { scrollBottom = false } = {}) => {
+        if (!thread) return;
+        upsertThreadSummary(thread);
+        if (ast.activeThreadId === threadId) {
+          ast.activeThread = thread;
+          renderAll(scrollBottom ? { scrollBottom: true } : { preserveScroll: true });
+        } else {
+          renderThreadList();
+        }
+      };
+
       if (action === "confirm-dispatch") {
         const res = await apiFetch(base + "/confirm", {
           method: "POST",
           body: JSON.stringify(readOverrides()),
         });
-        if (res?.thread) {
-          ast.activeThread = res.thread;
-          upsertThreadSummary(res.thread);
-          renderAll({ preserveScroll: true });
-        }
+        applyActionThreadResult(res?.thread);
         showToast?.(t("assistant.confirmedToast"));
       } else if (action === "escalate-suggested") {
         const res = await apiFetch(base + "/escalate", {
           method: "POST",
           body: JSON.stringify({}),
         });
-        if (res?.thread) {
-          ast.activeThread = res.thread;
-          upsertThreadSummary(res.thread);
-          renderAll({ scrollBottom: true });
-        }
+        applyActionThreadResult(res?.thread, { scrollBottom: true });
         showToast?.(t("assistant.escalatedToast"));
       } else if (action === "escalate-custom") {
         ast.expandedCustomEscalate.delete(turnId);
@@ -636,33 +692,21 @@ export function createAssistantViewController({
           method: "POST",
           body: JSON.stringify(readOverrides()),
         });
-        if (res?.thread) {
-          ast.activeThread = res.thread;
-          upsertThreadSummary(res.thread);
-          renderAll({ scrollBottom: true });
-        }
+        applyActionThreadResult(res?.thread, { scrollBottom: true });
         showToast?.(t("assistant.escalatedToast"));
       } else if (action === "reverify") {
         const res = await apiFetch(base + "/reverify", {
           method: "POST",
           body: JSON.stringify({}),
         });
-        if (res?.thread) {
-          ast.activeThread = res.thread;
-          upsertThreadSummary(res.thread);
-          renderAll({ preserveScroll: true });
-        }
+        applyActionThreadResult(res?.thread);
         showToast?.(t("assistant.reverifiedToast"));
       } else if (action === "stop-worker") {
         const res = await apiFetch(base + "/stop", {
           method: "POST",
           body: JSON.stringify({}),
         });
-        if (res?.thread) {
-          ast.activeThread = res.thread;
-          upsertThreadSummary(res.thread);
-          renderAll({ preserveScroll: true });
-        }
+        applyActionThreadResult(res?.thread);
         showToast?.(t("assistant.stoppedToast"));
       }
     } catch (err) {
@@ -802,8 +846,12 @@ export function createAssistantViewController({
             ast.threads = ast.threads.filter((x) => x.id !== delId);
             if (ast.activeThreadId === delId) {
               selectThread("", null);
-              if (ast.threads[0]?.id) await openThread(ast.threads[0].id, { syncHash: true });
-              else renderAll();
+              if (ast.threads[0]?.id) {
+                await openThread(ast.threads[0].id, { syncHash: true });
+              } else {
+                syncBrowserHash?.({ view: "assistant" });
+                renderAll();
+              }
             } else {
               renderThreadList();
             }
@@ -1102,10 +1150,17 @@ export function createAssistantViewController({
     }
 
     for (const d of turn.dispatches || []) {
-      const isRunning = d.status === "running";
-      const isWaiting = d.status === "waiting_input";
+      const isLastDispatchInTurn = d === turn.dispatches[turn.dispatches.length - 1];
+      const eff = getDispatchLiveStatus(d, isLastDispatchInTurn);
+      const isRunning = eff.status === "running";
+      const isWaiting = eff.status === "waiting_input";
       const chip = isRunning
-        ? { cls: "is-running", text: t("assistant.workerStatus.running", { elapsed: fmtElapsed(d.startedAtMs) }) }
+        ? {
+            cls: "is-running",
+            text: eff.isLiveOverride
+              ? t("assistant.workerStatus.liveRunning")
+              : t("assistant.workerStatus.running", { elapsed: fmtElapsed(d.startedAtMs) }),
+          }
         : isWaiting
         ? { cls: "is-waiting", text: t("assistant.workerStatus.waiting") }
         : d.status === "completed"
@@ -1127,7 +1182,7 @@ export function createAssistantViewController({
         : "";
 
       const stopBtn =
-        isRunning || isWaiting
+        d.status === "running" || d.status === "waiting_input"
           ? '<button type="button" class="ast-btn-sm danger" data-ast-action="stop-worker" data-turn-id="' +
             escapeHtml(turn.id) +
             '">' +
@@ -1310,7 +1365,11 @@ export function createAssistantViewController({
           '    <div class="ast-progress-line">' +
           (isRunning ? '<span class="ast-dot pulse"></span>' : "") +
           "<span>" +
-          escapeHtml(d.progressText || "") +
+          escapeHtml(
+            (eff.isLiveOverride && eff.liveProgress) ||
+              d.progressText ||
+              (isRunning ? t("assistant.workerStatus.liveRunningHint") : "")
+          ) +
           "</span></div>" +
           replyDetails +
           acceptHtml +
@@ -1478,12 +1537,16 @@ export function createAssistantViewController({
         if (res.telemetry) ast.telemetry = res.telemetry;
         if (Array.isArray(res.adapters)) ast.adapters = res.adapters;
         if (Array.isArray(res.threads)) ast.threads = res.threads;
+        let fallbackThreadId = "";
         if (selection === ast.threadSelection) {
           if (res.activeThread) selectThread(res.activeThread.id, res.activeThread);
-          else if (!ast.activeThreadId && ast.threads[0]) selectThread(ast.threads[0].id, null);
+          else if (!ast.activeThreadId && ast.threads[0]?.id) fallbackThreadId = ast.threads[0].id;
         }
         ast.loaded = true;
         renderAll({ scrollBottom: !force });
+        if (fallbackThreadId && !ast.activeThreadId && selection === ast.threadSelection) {
+          await openThread(fallbackThreadId, { syncHash: false });
+        }
       }
     } catch (err) {
       showToast?.(err?.message || String(err), "error");
@@ -1518,7 +1581,11 @@ export function createAssistantViewController({
       if (ast.mounted) {
         if (ast.activeThreadId === evt.threadId) {
           selectThread("", null);
-          if (ast.threads[0]?.id) void openThread(ast.threads[0].id, { syncHash: true });
+          if (ast.threads[0]?.id) {
+            void openThread(ast.threads[0].id, { syncHash: true });
+          } else {
+            syncBrowserHash?.({ view: "assistant" });
+          }
         }
         renderAll({ preserveScroll: true });
       }
@@ -1552,11 +1619,25 @@ export function createAssistantViewController({
     }
   }
 
+  function syncLiveSessions() {
+    if (ast.activeThread) {
+      upsertThreadSummary(ast.activeThread);
+    }
+    if (!ast.mounted) {
+      updateTopbarBadge();
+      return;
+    }
+    renderThreadList();
+    renderConversation({ preserveScroll: true });
+    updateTopbarBadge();
+  }
+
   return {
     activate,
     openThread,
     render: () => renderAll({ preserveScroll: true }),
     handleSseEvent,
+    syncLiveSessions,
     toggleDrawer,
     clearComposerDrafts,
   };

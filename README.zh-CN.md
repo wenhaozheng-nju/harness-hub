@@ -225,7 +225,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 
 - **iPhone 与手机端** — 启用 `viewport-fit=cover` 并为顶栏、抽屉、弹窗与输入框配置四向 `env(safe-area-inset-*)`；横竖屏均通过 `visualViewport` 动态适配软键盘高度；输入框采用 `16px` 字号防止 iOS Safari 自动放大；核心触控控件不小于 `44px`；会话栏采用 `85vw` 侧滑抽屉，选择器与交接窗采用底部弹窗。
 - **iPad 与平板端** — 分栏工作区布局，在 `<=1024px` 粗指针设备上同时保持触控目标尺寸与软键盘视口适配。
-- **桌面端** — 四标签页多栏工作台配备 `Cmd/Ctrl+K` / `Cmd/Ctrl+J` 命令面板、活动与未读通知铃铛、运行中后续消息队列与 Prompt Jump Rail、支持行级批注的 Git Diff 抽屉、`/` / `@` / `$` 补全、离线 KaTeX 公式与 Mermaid 图表、Media Lightbox 灯箱、URL Hash 路由、明暗主题，以及主顶栏与局域网登录页同步提供的实时 `EN / 中文` 语言切换（按浏览器持久化，默认读取 `--lang` / `HARNESS_HUB_LANG`）。
+- **桌面端** — 五标签页多栏工作台配备 `Cmd/Ctrl+K` / `Cmd/Ctrl+J` 命令面板、活动与未读通知铃铛、运行中后续消息队列与 Prompt Jump Rail、支持行级批注的 Git Diff 抽屉、`/` / `@` / `$` 补全、离线 KaTeX 公式与 Mermaid 图表、Media Lightbox 灯箱、URL Hash 路由、明暗主题，以及主顶栏与局域网登录页同步提供的实时 `EN / 中文` 语言切换（按浏览器持久化，默认读取 `--lang` / `HARNESS_HUB_LANG`）。
 
 ## 命令行参考
 

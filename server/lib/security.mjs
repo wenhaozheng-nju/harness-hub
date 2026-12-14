@@ -175,6 +175,14 @@ export function safeSessionId(id) {
   return trimmed;
 }
 
+export function safeSessionFilename(id) {
+  const cleanId = safeSessionId(id);
+  // Encode colons (e.g. OpenClaw session keys like "agent:main:web") so local
+  // JSON filenames never collide with Windows NTFS Alternate Data Streams (ADS).
+  // Standard IDs without ":" or "%" remain verbatim.
+  return cleanId.replace(/%/g, "%25").replace(/:/g, "%3A");
+}
+
 export function safeHarnessId(id) {
   if (typeof id !== "string") {
     throw makeHttpError("Invalid harness id: must be a string", 400);
@@ -274,6 +282,26 @@ export function isLoopbackAddress(remoteAddress) {
   const clean = raw.startsWith("::ffff:") ? raw.slice(7) : raw;
   if (clean === "::1" || clean === "[::1]" || clean === "localhost") return true;
   return isLoopbackIpv4(clean);
+}
+
+export function canUseFullAccess(config = {}, { env = process.env, adapterOptIn = undefined } = {}) {
+  const cfg = config && typeof config === "object" ? config : {};
+  if (cfg.demo === true) return false;
+  if (
+    adapterOptIn === true ||
+    cfg.allowFullAccess === true ||
+    env?.HARNESS_HUB_ALLOW_FULL_ACCESS === "1"
+  ) {
+    return true;
+  }
+  if (adapterOptIn === false || cfg.allowFullAccess === false) {
+    return false;
+  }
+  if (cfg.lan === true || cfg.trustProxy === true) {
+    return false;
+  }
+  const host = cfg.host ?? "127.0.0.1";
+  return isLoopbackAddress(host);
 }
 
 export function assertLoopbackUrl(urlStr) {

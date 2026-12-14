@@ -291,6 +291,23 @@ function parseWorktrees(raw, currentRepoRootReal) {
   return out;
 }
 
+function stripSensitiveDiffSections(rawDiff) {
+  if (!rawDiff || typeof rawDiff !== "string") return "";
+  const lines = rawDiff.split("\n");
+  const out = [];
+  let skip = false;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      const m = line.match(/^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/);
+      const p1 = m ? m[1] : "";
+      const p2 = m ? m[2] : "";
+      skip = Boolean((p1 && isSensitiveFilename(p1)) || (p2 && isSensitiveFilename(p2)));
+    }
+    if (!skip) out.push(line);
+  }
+  return out.join("\n");
+}
+
 function truncateUtf8Diff(text, maxBytes = MAX_DIFF_BYTES) {
   const raw = String(text || "");
   if (Buffer.byteLength(raw, "utf8") <= maxBytes) {
@@ -401,17 +418,40 @@ export async function getWorkspaceDiff({ cwd = "", file = "", allowedRoots = def
         .join("\n");
     }
   } else if (totalFiles > 0) {
-    if (parsedStatus.hasHead) {
-      const dRes = await runGit(["diff", "--no-color", "HEAD"], repoRootReal);
-      rawDiff = dRes.ok ? dRes.stdout : "";
-    } else {
-      const [dStaged, dUnstaged] = await Promise.all([
-        runGit(["diff", "--no-color", "--cached"], repoRootReal),
-        runGit(["diff", "--no-color"], repoRootReal),
-      ]);
-      rawDiff = [dStaged.ok ? dStaged.stdout : "", dUnstaged.ok ? dUnstaged.stdout : ""]
-        .filter(Boolean)
-        .join("\n");
+    const safeTrackedPaths = [];
+    const seenTracked = new Set();
+    for (const f of files) {
+      if (f.untracked) continue;
+      if (isSensitiveFilename(f.path)) continue;
+      if (f.origPath && isSensitiveFilename(f.origPath)) continue;
+      const check = validateRelativeFile(f.path, repoRootReal);
+      if (!check.ok || !check.file) continue;
+      if (!seenTracked.has(check.file)) {
+        seenTracked.add(check.file);
+        safeTrackedPaths.push(check.file);
+      }
+      if (f.origPath && !seenTracked.has(f.origPath)) {
+        const origCheck = validateRelativeFile(f.origPath, repoRootReal);
+        if (origCheck.ok && origCheck.file) {
+          seenTracked.add(origCheck.file);
+          safeTrackedPaths.push(origCheck.file);
+        }
+      }
+    }
+    if (safeTrackedPaths.length > 0) {
+      if (parsedStatus.hasHead) {
+        const dRes = await runGit(["diff", "--no-color", "HEAD", "--", ...safeTrackedPaths], repoRootReal);
+        rawDiff = dRes.ok ? dRes.stdout : "";
+      } else {
+        const [dStaged, dUnstaged] = await Promise.all([
+          runGit(["diff", "--no-color", "--cached", "--", ...safeTrackedPaths], repoRootReal),
+          runGit(["diff", "--no-color", "--", ...safeTrackedPaths], repoRootReal),
+        ]);
+        rawDiff = [dStaged.ok ? dStaged.stdout : "", dUnstaged.ok ? dUnstaged.stdout : ""]
+          .filter(Boolean)
+          .join("\n");
+      }
+      rawDiff = stripSensitiveDiffSections(rawDiff);
     }
     if (!rawDiff.trim()) {
       const untrackedFiles = files.filter((f) => f.untracked).slice(0, MAX_UNTRACKED_PREVIEW_FILES);

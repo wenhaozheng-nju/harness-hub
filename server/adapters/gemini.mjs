@@ -14,10 +14,12 @@ import {
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertPathUnderRoots,
+  safeSessionFilename,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
+import { createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "sandbox"]);
@@ -61,6 +63,8 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [hubStoreDir];
   const activeRuns = new Map();
   const activeSessions = new Map();
+  const probeHelp = createCliHelpProbe([]);
+  const effectivePlatform = config.platform || process.platform;
 
   const getApiKey = () => String(config.geminiApiKey || process.env.GEMINI_API_KEY || "").trim();
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "sandbox");
@@ -89,15 +93,15 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   const listModels = async () => OFFICIAL_GEMINI_MODELS.map((m) => ({ ...m }));
 
   const loadSession = async (sessionId) => {
-    const cleanId = safeSessionId(sessionId);
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const cleanFile = safeSessionFilename(sessionId);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     return JSON.parse(await fs.readFile(filePath, "utf8"));
   };
 
   const saveSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -260,11 +264,26 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   };
 
   const runViaOfficialCli = async ({
-    binPath, record, assistantMsg, activeKey, sid, turnId, model, safeMode, cwd, prompt, emit, onStarted,
+    binPath, record, assistantMsg, activeKey, sid, turnId, model, safeMode, cwd, prompt, relayDepth, relayChain, emit, onStarted,
   }) => {
     const expectedId = record.session.nativeSessionId;
+    const requiresSandbox = safeMode === "sandbox" || safeMode === "read-only";
+    if (requiresSandbox && effectivePlatform === "win32") {
+      if (safeMode === "read-only" || config.geminiAllowUnsandboxedWin !== true) {
+        throw sessionError(
+          "Gemini CLI sandbox/read-only isolation is unavailable on Windows. Use Gemini API (GEMINI_API_KEY) or a sandboxed POSIX host.",
+          403
+        );
+      }
+    }
     const args = ["--output-format", "stream-json", "-m", model, "-p", prompt];
-    if (safeMode === "sandbox" && process.platform !== "win32") {
+    if (safeMode === "read-only") {
+      const helpText = await probeHelp(binPath).catch(() => "");
+      if (/(?:^|\s)--approval-mode(?=[=\s]|$)/m.test(helpText)) {
+        args.unshift("--approval-mode", "plan");
+      }
+    }
+    if (requiresSandbox && effectivePlatform !== "win32") {
       args.unshift("--sandbox");
     }
     if (expectedId) args.unshift("--resume", expectedId);
@@ -274,6 +293,12 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
       const geminiEnvExtra = {};
       const gKey = config.geminiApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
       if (gKey) geminiEnvExtra.GEMINI_API_KEY = String(gKey);
+      if (relayDepth !== undefined) geminiEnvExtra.HARNESS_HUB_RELAY_DEPTH = String(relayDepth);
+      if (relayChain !== undefined) {
+        geminiEnvExtra.HARNESS_HUB_RELAY_CHAIN = Array.isArray(relayChain)
+          ? relayChain.join(",")
+          : String(relayChain);
+      }
       child = spawnCli(binPath, args, {
         cwd,
         env: sanitizeChildEnv(geminiEnvExtra),
@@ -400,7 +425,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     }
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, sandbox, relayDepth, relayChain, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) throw sessionError("Prompt is required", 400);
@@ -429,7 +454,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
       if (backend === "api" && !apiKey) throw sessionError("Set GEMINI_API_KEY to resume the Gemini API session.", 503);
       if (backend === "cli" && !binPath) throw sessionError("Install the official Gemini CLI to use its native sessions.", 503);
 
-      const safeMode = resolveSafeMode(mode);
+      const safeMode = resolveSafeMode(sandbox || mode);
       const resolvedModel = String(model || existing?.session?.model || "gemini-2.5-pro").trim();
       const savedCwd = existing?.session?.cwd ? stripWinVerbatimPrefix(String(existing.session.cwd)) : "";
       const requestedCwd = stripWinVerbatimPrefix(
@@ -484,7 +509,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         return await runViaOfficialApi({ ...execution, apiKey });
       }
       return await runViaOfficialCli({
-        ...execution, binPath, cwd: resolvedCwd, prompt: cleanPrompt, onStarted: announce,
+        ...execution, binPath, cwd: resolvedCwd, prompt: cleanPrompt, relayDepth, relayChain, onStarted: announce,
       });
     } finally {
       activeSessions.delete(sid);
@@ -508,9 +533,10 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(cleanId);
     if (activeSessions.has(cleanId)) throw sessionError("Stop the active Gemini turn before deleting its Hub session.", 409);
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
       await fs.unlink(filePath);
       return { ok: true };
     } catch {

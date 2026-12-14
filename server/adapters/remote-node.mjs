@@ -19,7 +19,9 @@ export function parseRemoteHarnessId(harnessId) {
   return null;
 }
 
-export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
+export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTimeoutMs } = {}) {
+  const MAX_BUFFERED_EVENTS = 500;
+  const effectiveTimeoutMs = Math.max(100, Number(turnTimeoutMs ?? node?.turnTimeoutMs) || 120_000);
   const nodeId = node.nodeId;
   const localId = formatRemoteHarnessId(nodeId, remoteHarness);
   const activeRuns = new Map();
@@ -139,7 +141,7 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, thinking, agentId, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, sandbox, claudeMode, agyPermission, collaborationMode, networkAccess, reasoningEffort, thinking, agentId, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const peer = resolvePeer();
     const controller = new AbortController();
@@ -244,6 +246,9 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
                 try {
                   const parsed = JSON.parse(dataLines.join("\n"));
                   if (!resolvedRemoteRunId) {
+                    if (bufferedEvents.length >= MAX_BUFFERED_EVENTS) {
+                      bufferedEvents.shift();
+                    }
                     bufferedEvents.push(parsed);
                   } else {
                     dispatchRemoteEvent(parsed);
@@ -270,6 +275,11 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
             prompt,
             model,
             mode,
+            ...(sandbox ? { sandbox } : {}),
+            ...(claudeMode ? { claudeMode } : {}),
+            ...(agyPermission ? { agyPermission } : {}),
+            ...(collaborationMode ? { collaborationMode } : {}),
+            ...(networkAccess === true ? { networkAccess: true } : {}),
             ...(reasoningEffort ? { reasoningEffort } : {}),
             ...(thinking ? { thinking } : {}),
             ...(agentId ? { agentId } : {})
@@ -310,14 +320,25 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
         }
       }
 
-      // Safety timeout so broken remote streams never hang forever
+      // Safety timeout so broken remote streams never hang forever or silently resolve as success
       const timeoutTimer = setTimeout(() => {
-        finishTurn({
+        if (finished) return;
+        const timeoutMsg = "Remote LAN node turn timed out without a terminal event";
+        emit({
+          type: "turn.error",
+          runId: activeKey,
+          harness: localId,
           sessionId: resolvedSessionId,
           turnId: sendData.turnId || null,
-          reply: latestReply
+          error: timeoutMsg,
+          nodeId,
+          nodeName: peer.name,
+          timestampMs: Date.now()
         });
-      }, 120_000);
+        const err = new Error(timeoutMsg);
+        err.statusCode = 504;
+        finishTurn(null, err);
+      }, effectiveTimeoutMs);
       timeoutTimer.unref?.();
 
       try {
@@ -334,9 +355,17 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
     }
   };
 
-  const interruptTurn = async ({ runId } = {}) => {
+  const interruptTurn = async ({ runId, sessionId } = {}) => {
     const peer = resolvePeer();
-    const entry = runId ? activeRuns.get(runId) : null;
+    let entry = runId ? activeRuns.get(runId) : null;
+    if (!entry && sessionId) {
+      for (const candidate of activeRuns.values()) {
+        if (candidate.sessionId === sessionId) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
     const targetRunId = entry?.remoteRunId || runId;
     if (!targetRunId) return { ok: false };
     try {

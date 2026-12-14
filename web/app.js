@@ -52,6 +52,11 @@ import {
   openCrossHarnessSheet,
   renderEnhancedLineageStrip
 } from "./cross-harness-sheet.js";
+import {
+  formatPolicyModeLabel,
+  resolveAssistOptionApplication,
+  resolveAssistPickerTarget
+} from "./session-policy.js";
 
 const THEME_KEY = "harness_hub_theme";
 const GROUP_MODE_KEY = "harness_hub_group_mode";
@@ -156,6 +161,8 @@ function saveDraft(key, text) {
 function clearSensitiveLocalState() {
   launchImages?.clearAll();
   chatImages?.clearAll();
+  lpSlashOverrides = {};
+  chatSlashOverrides.clear();
   assistantView.clearComposerDrafts();
   followupQueue.clearImages();
   for (const key of SENSITIVE_STORAGE_KEYS) {
@@ -710,6 +717,8 @@ const assistantView = createAssistantViewController({
   getAdapters: () => state.adapters,
   getModels: () => state.models,
   getWorkspaces: () => state.workspaces,
+  getLiveSession: (harness, sessionId) =>
+    state.sessions.find((s) => s.harness === harness && s.id === sessionId) || null,
   onOpenSession: (harness, sessionId) => {
     selectSession(harness, sessionId);
   },
@@ -781,45 +790,84 @@ function handleAssistUiAction(actionName) {
   }
 }
 
+let lpSlashOverrides = {};
+const chatSlashOverrides = new Map();
+
+function mergeComposerSlashOverrides(isChat, patch) {
+  if (!patch || typeof patch !== "object") return;
+  const entries = Object.entries(patch).filter(([, v]) => v !== undefined && v !== null && v !== "");
+  if (!entries.length) return;
+  if (!isChat) {
+    lpSlashOverrides = { ...lpSlashOverrides, ...Object.fromEntries(entries) };
+    return;
+  }
+  const key = state.activeSession ? sessionKeyOf(state.activeSession) : "";
+  if (!key) return;
+  chatSlashOverrides.set(key, {
+    ...(chatSlashOverrides.get(key) || {}),
+    ...Object.fromEntries(entries)
+  });
+}
+
+function clearComposerPolicyOverrides(isChat) {
+  const clearKeys = (obj) => {
+    if (!obj || typeof obj !== "object") return {};
+    const next = { ...obj };
+    delete next.mode;
+    delete next.sandbox;
+    delete next.claudeMode;
+    delete next.agyPermission;
+    return next;
+  };
+  if (!isChat) {
+    lpSlashOverrides = clearKeys(lpSlashOverrides);
+    return;
+  }
+  const key = state.activeSession ? sessionKeyOf(state.activeSession) : "";
+  if (!key || !chatSlashOverrides.has(key)) return;
+  const next = clearKeys(chatSlashOverrides.get(key));
+  if (Object.keys(next).length) chatSlashOverrides.set(key, next);
+  else chatSlashOverrides.delete(key);
+}
+
 function handleAssistApplyOption(action, isChat) {
   if (!action || typeof action !== "object") return;
-  const key = String(action.option || action.key || "").toLowerCase();
-  const val = String(action.value || "").trim();
-  if (!val) return;
-  if (key === "mode" || key === "policy") {
-    const sel = $(isChat ? "chatModeSelect" : "lpModeSelect");
-    if (sel && Array.from(sel.options).some((o) => o.value === val)) {
-      sel.value = val;
-      sel.dispatchEvent(new Event("change"));
-      showToast(val);
-    }
-    return;
+  const modeSel = $(isChat ? "chatModeSelect" : "lpModeSelect");
+  const modelSel = $(isChat ? "chatModelSelect" : "lpModelSelect");
+  const effortSel = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
+  const applied = resolveAssistOptionApplication(action, {
+    modeOptions: modeSel ? Array.from(modeSel.options).map((o) => o.value) : [],
+    modelOptions: modelSel ? Array.from(modelSel.options).map((o) => o.value) : [],
+    effortOptions: effortSel ? Array.from(effortSel.options).map((o) => o.value) : [],
+    effortDisabled: Boolean(effortSel?.disabled)
+  });
+  if (!applied) return;
+
+  if (applied.target === "mode" && applied.selectValue && modeSel) {
+    modeSel.value = applied.selectValue;
+    modeSel.dispatchEvent(new Event("change"));
+  } else if (applied.target === "model" && applied.selectValue && modelSel) {
+    modelSel.value = applied.selectValue;
+    modelSel.dispatchEvent(new Event("change"));
+  } else if (applied.target === "effort" && applied.selectValue && effortSel) {
+    effortSel.value = applied.selectValue;
+    effortSel.dispatchEvent(new Event("change"));
   }
-  if (key === "model") {
-    const sel = $(isChat ? "chatModelSelect" : "lpModelSelect");
-    if (sel && Array.from(sel.options).some((o) => o.value === val)) {
-      sel.value = val;
-      sel.dispatchEvent(new Event("change"));
-      showToast(val);
-    }
-    return;
+
+  if (applied.overridePatch && Object.keys(applied.overridePatch).length) {
+    mergeComposerSlashOverrides(isChat, applied.overridePatch);
   }
-  if (key === "effort" || key === "thinking") {
-    const sel = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
-    if (sel && Array.from(sel.options).some((o) => o.value === val)) {
-      sel.value = val;
-      sel.dispatchEvent(new Event("change"));
-      showToast(val);
-    }
+  if (applied.toastText) {
+    showToast(applied.toastText);
   }
 }
 
 function handleAssistOpenPicker(target, isChat) {
-  const tName = String(target || "").toLowerCase();
-  if (tName === "model") $(isChat ? "chatModelSelect" : "lpModelSelect")?.focus();
-  else if (tName === "mode" || tName === "policy") $(isChat ? "chatModeSelect" : "lpModeSelect")?.focus();
-  else if (tName === "effort") $(isChat ? "chatEffortSelect" : "lpEffortSelect")?.focus();
-  else if (tName === "group" && state.activeSession) openAssignGroupModal(state.activeSession.harness, state.activeSession.id);
+  const mapped = resolveAssistPickerTarget(target);
+  if (mapped === "model") $(isChat ? "chatModelSelect" : "lpModelSelect")?.focus();
+  else if (mapped === "mode") $(isChat ? "chatModeSelect" : "lpModeSelect")?.focus();
+  else if (mapped === "effort") $(isChat ? "chatEffortSelect" : "lpEffortSelect")?.focus();
+  else if (mapped === "group" && state.activeSession) openAssignGroupModal(state.activeSession.harness, state.activeSession.id);
 }
 
 const lpAssist = createComposerAssistController({
@@ -874,29 +922,55 @@ async function sendQueuedMessage(item, key, steer = false) {
   const active = state.activeSession;
   const session = active && sessionKeyOf(active) === key
     ? active
-    : state.sessions.find((item) => sessionKeyOf(item) === key);
+    : state.sessions.find((entry) => sessionKeyOf(entry) === key);
   if (!session) throw new Error(t("chat.readOnly"));
+
+  if (steer && getAdapter(session.harness)?.supportsTurnSteering) {
+    const steerTurnId = (session === active ? state.activeTurnId : "") || session.activeTurnId || "";
+    if (steerTurnId) {
+      await steerActiveTurn(session, steerTurnId, item.text, item.images || []);
+      return;
+    }
+  }
+
   if (steer && session === active && state.activeRunId) await interruptActiveRun();
+  const overrides = item.overrides && typeof item.overrides === "object" ? item.overrides : {};
   const sent = await sendMessage({
     harness: session.harness,
     sessionId: session.id,
     cwd: session.cwd || "",
     prompt: item.text,
     images: item.images,
-    model: item.overrides?.model ?? (session === active ? $("chatModelSelect")?.value || session.model || "" : session.model || ""),
-    mode: item.overrides?.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
-    effort: item.overrides?.effort ?? "",
+    model: overrides.model ?? (session === active ? $("chatModelSelect")?.value || session.model || "" : session.model || ""),
+    mode: overrides.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
+    effort: overrides.effort ?? "",
+    collaborationMode: overrides.collaborationMode || "",
+    copilotMode: overrides.copilotMode || "",
+    agyMode: overrides.agyMode || "",
+    thinking: overrides.thinking || "",
+    sandbox: overrides.sandbox || "",
+    claudeMode: overrides.claudeMode || "",
+    agyPermission: overrides.agyPermission || "",
     keepFocus: true
   });
   if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
 }
 
+function isSessionRunningByKey(key) {
+  const k = key || (state.activeSession ? sessionKeyOf(state.activeSession) : "");
+  if (!k) return false;
+  if (state.activeSession && sessionKeyOf(state.activeSession) === k) {
+    return Boolean(state.activeRunId || state.activeSession.status === "running");
+  }
+  return state.sessions.some((s) => sessionKeyOf(s) === k && s.status === "running");
+}
+
 const followupQueue = createFollowupQueueController({
   containerEl: $("followupQueueBar"),
   getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
-  isSessionRunning: () => Boolean(state.activeRunId || state.activeSession?.status === "running"),
-  canSteer: () => Boolean(state.activeRunId || state.activeSession?.status === "running"),
-  onSendNext: (item, key) => sendQueuedMessage(item, key),
+  isSessionRunning: (key) => isSessionRunningByKey(key),
+  canSteer: (key) => isSessionRunningByKey(key),
+  onSendNext: (item, key) => sendQueuedMessage(item, key, false),
   onSteerNow: (item, key) => sendQueuedMessage(item, key, true)
 });
 
@@ -1045,7 +1119,7 @@ function populateModeSelect(selectEl, harnessId, currentMode = "") {
     : [adapter?.defaultMode || "workspace-write"];
   const selectedMode = modes.includes(currentMode) ? currentMode : adapter?.defaultMode || modes[0];
   selectEl.innerHTML = modes
-    .map((m) => '<option value="' + escapeHtml(m) + '"' + (m === selectedMode ? " selected" : "") + ">" + escapeHtml(m) + "</option>")
+    .map((m) => '<option value="' + escapeHtml(m) + '"' + (m === selectedMode ? " selected" : "") + ">" + escapeHtml(formatPolicyModeLabel(m)) + "</option>")
     .join("");
 }
 
@@ -1073,10 +1147,18 @@ function populateEffortSelect(isChat, selectedEffort = "") {
 
 function readChatTurnControls(session) {
   const model = $("chatModelSelect")?.value || "";
+  const slash = chatSlashOverrides.get(sessionKeyOf(session)) || {};
   return {
     model: session.harness === "codex" && model === session.model ? "" : model || (session.harness === "codex" ? "" : session.model),
-    mode: $("chatModeSelect")?.value || "",
+    mode: slash.mode || $("chatModeSelect")?.value || "",
     effort: $("chatEffortSelect")?.value || "",
+    ...(slash.collaborationMode ? { collaborationMode: slash.collaborationMode } : {}),
+    ...(slash.copilotMode ? { copilotMode: slash.copilotMode } : {}),
+    ...(slash.agyMode ? { agyMode: slash.agyMode } : {}),
+    ...(slash.thinking ? { thinking: slash.thinking } : {}),
+    ...(slash.sandbox ? { sandbox: slash.sandbox } : {}),
+    ...(slash.claudeMode ? { claudeMode: slash.claudeMode } : {}),
+    ...(slash.agyPermission ? { agyPermission: slash.agyPermission } : {}),
   };
 }
 
@@ -1156,6 +1238,7 @@ function applyBootstrap(data, { preserveChatDom = false } = {}) {
   }
   if (state.view === "discovery") discoveryView.render();
   if (state.view === "skills") skillsView.render();
+  assistantView.syncLiveSessions();
 }
 
 function scheduleBootstrapRefresh(delayMs = 250) {
@@ -1315,8 +1398,11 @@ function renderLaunchpad() {
     })
     .join("");
 
+  const lpModeSelect = $("lpModeSelect");
+  const prevLpMode = lpModeSelect?.dataset.harness === state.selectedLaunchHarness ? lpModeSelect.value : "";
   populateModelSelect($("lpModelSelect"), state.selectedLaunchHarness);
-  populateModeSelect($("lpModeSelect"), state.selectedLaunchHarness);
+  populateModeSelect(lpModeSelect, state.selectedLaunchHarness, prevLpMode);
+  if (lpModeSelect) lpModeSelect.dataset.harness = state.selectedLaunchHarness;
   populateEffortSelect(false);
 
   const startersEl = $("lpStarters");
@@ -1390,7 +1476,9 @@ function renderChatHeader() {
   const isSameSession = modelSelect?.dataset.sessionKey === key;
   const chosenModel = isSameSession ? modelSelect.dataset.override : "";
   const chosenEffort = isSameSession ? $("chatEffortSelect")?.value : "";
-  const chosenMode = isSameSession ? modeSelect?.value : "";
+  const chosenMode = isSameSession
+    ? modeSelect?.value
+    : (s.mode || s.claudeMode || s.agyPermission || s.sandbox || "");
   populateModelSelect(modelSelect, s.harness, chosenModel || s.model || "");
   if (modelSelect) {
     modelSelect.dataset.sessionKey = key;
@@ -1873,10 +1961,12 @@ async function refreshFocusedSession() {
     renderChatMessages();
     renderChatComposerState();
     renderRail();
+    assistantView.syncLiveSessions();
+    const focusedKey = sessionKeyOf(harness, id);
     if (wasRunning && detail.session.status === "idle") {
-      void followupQueue.onTurnComplete();
+      void followupQueue.onTurnComplete({ sessionKey: focusedKey });
     } else if (wasRunning && detail.session.status === "error") {
-      followupQueue.pauseOnError(t("status.error"));
+      followupQueue.pauseOnError(t("status.error"), focusedKey);
     }
   } catch { /* The next focused event or reconnect can refresh the session. */ }
   finally {
@@ -1909,7 +1999,23 @@ async function steerActiveTurn(session, expectedTurnId, prompt, images) {
 }
 
 async function sendMessage({
-  harness, sessionId = "", cwd = "", prompt, model = "", mode = "", effort = "", title = "", images, keepFocus = false
+  harness,
+  sessionId = "",
+  cwd = "",
+  prompt,
+  model = "",
+  mode = "",
+  effort = "",
+  collaborationMode = "",
+  copilotMode = "",
+  agyMode = "",
+  thinking = "",
+  sandbox = "",
+  claudeMode = "",
+  agyPermission = "",
+  title = "",
+  images,
+  keepFocus = false
 }) {
   const cleanPrompt = String(prompt || "").trim();
   if ((!cleanPrompt && !images?.length) || !harness) return false;
@@ -1923,6 +2029,13 @@ async function sendMessage({
         model: model || undefined,
         mode: mode || undefined,
         reasoningEffort: effort || undefined,
+        collaborationMode: collaborationMode || undefined,
+        copilotMode: copilotMode || undefined,
+        agyMode: agyMode || undefined,
+        thinking: thinking || undefined,
+        sandbox: sandbox || undefined,
+        claudeMode: claudeMode || undefined,
+        agyPermission: agyPermission || undefined,
         title: title || undefined,
         ...(images?.length ? { images } : {})
       })
@@ -2103,6 +2216,41 @@ function openAssignGroupModal(harness, sessionId) {
   });
 }
 
+function cleanupDeletedSessionLocalState(harness, sessionId) {
+  const key = sessionKeyOf(harness, sessionId);
+  if (key) {
+    chatImages?.clearKey(key);
+    followupQueue.clear(key, { force: true });
+    chatSlashOverrides.delete(key);
+    saveDraft(key, "");
+  }
+  state.pendingInteractions = state.pendingInteractions.filter(
+    (item) => !(item.harness === harness && item.sessionId === sessionId)
+  );
+  state.sessions = state.sessions.filter(
+    (item) => !(item.harness === harness && item.id === sessionId)
+  );
+  const wasCurrent = Boolean(
+    state.activeSession &&
+    state.activeSession.harness === harness &&
+    state.activeSession.id === sessionId
+  );
+  if (wasCurrent) {
+    state.activeSession = null;
+    state.activeMessages = [];
+    state.activeRunId = null;
+    state.activeTurnId = null;
+    state.activeCanReply = false;
+    if (state.view === "workspace") {
+      syncBrowserHash({ view: "workspace" });
+    }
+  }
+  renderInteractionsBanner();
+  syncAttentionUi();
+  assistantView.syncLiveSessions();
+  return wasCurrent;
+}
+
 function openDeleteSessionConfirm(harness, sessionId) {
   const s = state.sessions.find((item) => item.harness === harness && item.id === sessionId) || state.activeSession;
   const title = s?.title || sessionId;
@@ -2120,11 +2268,7 @@ function openDeleteSessionConfirm(harness, sessionId) {
           await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
             method: "DELETE"
           });
-          state.sessions = state.sessions.filter((item) => !(item.harness === harness && item.id === sessionId));
-          if (state.activeSession && state.activeSession.harness === harness && state.activeSession.id === sessionId) {
-            state.activeSession = null;
-            state.activeMessages = [];
-          }
+          cleanupDeletedSessionLocalState(harness, sessionId);
           closeModal();
           showToast(t("rail.deleted"));
           renderRail();
@@ -2508,6 +2652,8 @@ function handleSsePayload(evt) {
       id: evt.sessionId,
       harness: evt.harness,
       status: "running",
+      activeTurnId: evt.turnId || undefined,
+      progressText: evt.progressText || "",
       model: evt.model || undefined,
       updatedAtMs: evt.timestampMs || Date.now()
     });
@@ -2520,6 +2666,7 @@ function handleSsePayload(evt) {
       renderChatComposerState();
     }
     renderRail();
+    assistantView.syncLiveSessions();
     return;
   }
 
@@ -2580,11 +2727,14 @@ function handleSsePayload(evt) {
 
   if (type === "turn.completed" || type === "turn.error" || type === "turn.interrupted") {
     const nextStatus = type === "turn.error" || evt.status === "error" ? "error" : "idle";
+    const eventSessionKey = evt.harness && evt.sessionId ? sessionKeyOf(evt.harness, evt.sessionId) : "";
     const prevSession = state.sessions.find((s) => s.harness === evt.harness && s.id === evt.sessionId);
     upsertSessionSummary({
       id: evt.sessionId,
       harness: evt.harness,
       status: nextStatus,
+      activeTurnId: null,
+      progressText: "",
       updatedAtMs: Date.now(),
       unread: !isCurrentSession
     });
@@ -2601,13 +2751,20 @@ function handleSsePayload(evt) {
       renderChatHeader();
       renderChatMessages();
       renderChatComposerState();
+    }
+    if (eventSessionKey) {
       if (type === "turn.error") {
-        followupQueue.pauseOnError(evt.error || t("status.error"));
+        followupQueue.pauseOnError(evt.error || t("status.error"), eventSessionKey);
+      } else if (type === "turn.interrupted") {
+        if (!followupQueue.isSending(eventSessionKey)) {
+          followupQueue.pauseOnError(evt.error || t("orca.queue.pausedInterrupted"), eventSessionKey);
+        }
       } else if (type === "turn.completed") {
-        followupQueue.onTurnComplete();
+        void followupQueue.onTurnComplete({ sessionKey: eventSessionKey });
       }
     }
     renderRail();
+    assistantView.syncLiveSessions();
     return;
   }
 
@@ -2617,22 +2774,42 @@ function handleSsePayload(evt) {
       ...state.pendingInteractions.filter((i) => i.requestId !== item.requestId),
       item
     ];
-    upsertSessionSummary({ id: item.sessionId, harness: item.harness, status: "waiting_input" });
+    upsertSessionSummary({
+      id: item.sessionId,
+      harness: item.harness,
+      status: "waiting_input",
+      progressText: item.title || item.summary || ""
+    });
     renderInteractionsBanner();
     syncAttentionUi();
     renderRail();
     renderInteractionDock();
+    assistantView.syncLiveSessions();
     return;
   }
 
   if (type === "interaction.resolved") {
     const reqId = evt.requestId || evt.interaction?.requestId;
+    const prevItem = reqId ? state.pendingInteractions.find((i) => i.requestId === reqId) : null;
     if (reqId) {
       state.pendingInteractions = state.pendingInteractions.filter((i) => i.requestId !== reqId);
     }
+    const targetHarness = evt.harness || evt.interaction?.harness || prevItem?.harness || "";
+    const targetSessionId = evt.sessionId || evt.interaction?.sessionId || prevItem?.sessionId || "";
+    if (targetHarness && targetSessionId) {
+      const stillPending = state.pendingInteractions.some(
+        (i) => i.harness === targetHarness && i.sessionId === targetSessionId
+      );
+      const sess = state.sessions.find((s) => s.harness === targetHarness && s.id === targetSessionId);
+      if (!stillPending && sess?.status === "waiting_input") {
+        upsertSessionSummary({ id: targetSessionId, harness: targetHarness, status: "running", progressText: "" });
+      }
+    }
     renderInteractionsBanner();
     syncAttentionUi();
+    renderRail();
     renderInteractionDock();
+    assistantView.syncLiveSessions();
     return;
   }
 
@@ -2664,16 +2841,13 @@ function handleSsePayload(evt) {
       renderChatHeader();
     }
     renderRail();
+    assistantView.syncLiveSessions();
     return;
   }
 
   if (type === "session.deleted" && evt.harness && evt.sessionId) {
-    state.sessions = state.sessions.filter(
-      (item) => !(item.harness === evt.harness && item.id === evt.sessionId)
-    );
-    if (isCurrentSession) {
-      state.activeSession = null;
-      state.activeMessages = [];
+    const wasCurrent = cleanupDeletedSessionLocalState(evt.harness, evt.sessionId);
+    if (wasCurrent) {
       renderWorkspaceStage();
     }
     renderRail();
@@ -2973,8 +3147,11 @@ function bindEvents() {
     const card = e.target.closest("[data-select-adapter]");
     if (!card || card.disabled) return;
     state.selectedLaunchHarness = card.getAttribute("data-select-adapter") || "";
+    lpSlashOverrides = {};
     renderLaunchpad();
   });
+  $("lpModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(false));
+  $("chatModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(true));
   $("lpModelSelect")?.addEventListener("change", () => populateEffortSelect(false));
   $("chatModelSelect")?.addEventListener("change", (event) => {
     event.target.dataset.override = event.target.value;
@@ -3042,16 +3219,34 @@ function bindEvents() {
     if ((!prompt && !pending.entries.length) || !harness || sendBtn.disabled) return;
     const cwd = String($("lpCwdInput")?.value || "").trim();
     const model = $("lpModelSelect")?.value || "";
-    const mode = $("lpModeSelect")?.value || "";
+    const mode = lpSlashOverrides.mode || $("lpModeSelect")?.value || "";
     const effort = $("lpEffortSelect")?.value || "";
+    const slash = { ...lpSlashOverrides };
     const titleEl = $("lpTitleInput");
     const titleDraft = titleEl.value;
     sendBtn.disabled = true;
     launchImages.setBusy(true);
     try {
       const images = await launchImages.encode(pending);
-      const sent = await sendMessage({ harness, cwd, prompt, model, mode, effort, title: titleDraft.trim(), images });
+      const sent = await sendMessage({
+        harness,
+        cwd,
+        prompt,
+        model,
+        mode,
+        effort,
+        collaborationMode: slash.collaborationMode || "",
+        copilotMode: slash.copilotMode || "",
+        agyMode: slash.agyMode || "",
+        thinking: slash.thinking || "",
+        sandbox: slash.sandbox || "",
+        claudeMode: slash.claudeMode || "",
+        agyPermission: slash.agyPermission || "",
+        title: titleDraft.trim(),
+        images
+      });
       if (!sent) return;
+      lpSlashOverrides = {};
       launchImages.clear(pending);
       if (prompt) lpPromptHistory.push(prompt);
       if (promptEl.value === draft) promptEl.value = "";
@@ -3228,6 +3423,7 @@ function bindEvents() {
         if (!sent) return;
       }
       chatImages.clear(pending);
+      chatSlashOverrides.delete(key);
       if (prompt) chatPromptHistory.push(prompt);
       if (state.activeSession && sessionKeyOf(state.activeSession) === key && input.value === draft) {
         input.value = "";

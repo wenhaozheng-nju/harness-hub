@@ -1008,6 +1008,7 @@ if (prompt === "Fail after partial output") {
     `
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
+if (argv.includes("--help")) process.exit(0);
 fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv, cwd: process.cwd() }) + "\\n");
 const resumeIdx = argv.indexOf("--resume");
 const sid = resumeIdx >= 0 && argv[resumeIdx + 1] ? argv[resumeIdx + 1] : "claude-native-captured-01";
@@ -1087,7 +1088,7 @@ console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, da
     const cxCalls = readLoggedInvocations(codexLog);
     assert.equal(cxCalls.length, 3);
     assert.deepEqual(cxCalls[0].argv, ["exec", "--json", "-s", "read-only", "--cd", workDir, "-m", "gpt-5-codex", "--", "First Codex turn"]);
-    assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-c", 'model_reasoning_effort="high"', "--", "codex-native-captured-01", "Second Codex turn"]);
+    assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-m", "gpt-5-codex", "-c", 'model_reasoning_effort="high"', "--", "codex-native-captured-01", "Second Codex turn"]);
     assert.ok(
       samePath(cxCalls[1].cwd, fs.realpathSync(workDir)),
       `Expected Codex resume cwd ${cxCalls[1].cwd} to match ${fs.realpathSync(workDir)}`
@@ -1193,6 +1194,7 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
     `
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
+if (argv.includes("--help")) process.exit(0);
 fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv }) + "\\n");
 const resumeIdx = argv.indexOf("--resume");
 const sid = resumeIdx >= 0 && argv[resumeIdx + 1] ? argv[resumeIdx + 1] : "claude-bidir-nat-1";

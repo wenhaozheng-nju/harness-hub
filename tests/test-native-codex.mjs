@@ -311,7 +311,7 @@ finish();
     assert.equal((await adapter.startTurn({ sessionId: started.sessionId, cwd: tmp, prompt: "Resume", mode: "danger-full-access", inputImages: [{ filePath }] })).reply,
       "CLI fixture complete.");
     const [createArgs, resumeArgs] = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    assert.deepEqual(createArgs.slice(-4), ["--image", filePath, "--", ""]);
+    assert.deepEqual(createArgs.slice(-4), ["--image", filePath, "--", "Please describe the attached images."]);
     assert.deepEqual(createArgs.slice(0, 4), ["exec", "--json", "-s", "workspace-write"]);
     assert.ok(createArgs.includes('model_reasoning_effort="ultra"'));
     assert.deepEqual(resumeArgs.slice(0, 2), ["exec", "resume"]);

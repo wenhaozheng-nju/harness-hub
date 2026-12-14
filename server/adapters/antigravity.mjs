@@ -12,10 +12,16 @@ import {
 } from "../lib/antigravity-desktop.mjs";
 import { expandUserPath, samePath, stripWinVerbatimPrefix } from "../lib/platform.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
-import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
+import { assertPathUnderRoots, canUseFullAccess, safeSessionId } from "../lib/security.mjs";
 
 const CONVERSATION = "/product.v1.ConversationService/";
 const LANGUAGE_SERVER = "/exa.language_server_pb.LanguageServerService/";
+const AGY_PERMISSION_ENUMS = Object.freeze({
+  default: "AGENT_PERMISSION_PRESET_DEFAULT",
+  request_review: "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+  auto: "AGENT_PERMISSION_PRESET_AUTO",
+  turbo: "AGENT_PERMISSION_PRESET_TURBO",
+});
 const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_PROJECT_BYTES = 256 * 1024;
 const POLL_INTERVAL_MS = 1500;
@@ -76,6 +82,15 @@ function messageFromStep(step) {
   };
 }
 
+function normalizeUserStepContent(content) {
+  const raw = String(content || "").trim();
+  const unwrapped = raw
+    .replace(/^<USER_REQUEST>\s*/i, "")
+    .replace(/\s*<\/USER_REQUEST>$/i, "")
+    .trim();
+  return sanitizeMessageText(unwrapped, { role: "user" }).trim() || unwrapped;
+}
+
 function publicTitle(text, fallback) {
   const cleaned = String(text || "").replace(/https?:\/\/[^\s<>"']+/gi, "[link]");
   return toPlainPreview(cleaned, 96) || fallback;
@@ -97,6 +112,27 @@ export function createAntigravityAdapter({
   const watchers = new Map();
   const busyIds = new Set();
   let snapshotRequest;
+
+  const allowFullAccess = () =>
+    canUseFullAccess(config, {
+      adapterOptIn:
+        config.antigravityAllowFullAccess !== undefined
+          ? config.antigravityAllowFullAccess === true
+          : undefined,
+    });
+
+  function resolveRequestedPermission(rawMode, rawPermission) {
+    const raw = String(rawPermission || rawMode || "").trim().toLowerCase();
+    if (!raw || raw === "cascade" || raw === "swarm") return "";
+    if (raw === "review") return "request_review";
+    if (raw === "turbo") {
+      if (!allowFullAccess()) {
+        throw httpError("Antigravity turbo mode requires a loopback Hub or explicit host opt-in", 403);
+      }
+      return "turbo";
+    }
+    return Object.hasOwn(AGY_PERMISSION_ENUMS, raw) ? raw : "";
+  }
 
   async function getConnection() {
     const callRpc = await connect();
@@ -253,9 +289,10 @@ export function createAntigravityAdapter({
     return match;
   }
 
-  async function startTurn({ runId = randomUUID(), sessionId, cwd, title, prompt, model, reasoningEffort, onEvent } = {}) {
+  async function startTurn({ runId = randomUUID(), sessionId, cwd, title, prompt, model, mode, agyPermission, reasoningEffort, onEvent } = {}) {
     const text = String(prompt || "").trim();
     if (!text) throw httpError("Prompt is required", 400);
+    const requestedPermission = resolveRequestedPermission(mode, agyPermission);
     const callRpc = await getConnection();
     let id = sessionId ? safeSessionId(sessionId) : "";
     if (id && busyIds.has(id)) throw unconfirmedTurn("This Antigravity conversation already has a Hub turn", 409, id);
@@ -287,6 +324,17 @@ export function createAntigravityAdapter({
           throw unconfirmedTurn("This Antigravity conversation is active in the desktop app", 409, id);
         }
       }
+      if (requestedPermission) {
+        await callRpc(
+          LANGUAGE_SERVER + "UpdateConversationAnnotations",
+          {
+            cascadeIds: [id],
+            annotations: { permissionPreset: AGY_PERMISSION_ENUMS[requestedPermission] },
+            mergeAnnotations: true,
+          },
+          5000
+        );
+      }
       const send = {
         cascadeId: id,
         items: [{ text }],
@@ -311,10 +359,12 @@ export function createAntigravityAdapter({
       sessions.set(id, session);
       const turnId = "antigravity-" + randomUUID();
       const controller = new AbortController();
-      watchers.set(runId, { sessionId: id, turnId, controller });
+      const watcherEntry = { sessionId: id, turnId, controller, cancelled: false };
+      watchers.set(runId, watcherEntry);
       const emit = (event) => onEvent?.({ ...event, harness: "antigravity", runId, sessionId: id, turnId });
       const deadline = Date.now() + watchMs;
       const emitted = new Map();
+      let lastAssistantText = "";
       try {
         emit({ type: "turn.started" });
         emit({ type: "session.updated", session });
@@ -322,14 +372,38 @@ export function createAntigravityAdapter({
           await wait(POLL_INTERVAL_MS, undefined, { signal: controller.signal, ref: false }).catch((error) => {
             if (!controller.signal.aborted) throw error;
           });
-          if (controller.signal.aborted) return { sessionId: id, turnId, detached: true };
+          if (controller.signal.aborted) {
+            if (watcherEntry.cancelled) {
+              emit({ type: "turn.interrupted", reply: lastAssistantText });
+              return { sessionId: id, turnId, reply: lastAssistantText, interrupted: true };
+            }
+            return { sessionId: id, turnId, detached: true };
+          }
           const [current, rows] = await Promise.all([
             readConversation(callRpc, id).catch(() => null), readTranscript(id),
           ]);
           const steps = rows.filter((step) => step.step_index > baseline);
-          const promptSteps = steps.filter((step) => step.type === "USER_INPUT" && String(step.content || "").trim() === text);
+          const promptSteps = steps.filter(
+            (step) =>
+              step.type === "USER_INPUT" &&
+              (String(step.content || "").trim() === text ||
+                normalizeUserStepContent(step.content) === text)
+          );
           if (promptSteps.length > 1) throw unconfirmedTurn("Identical native prompts make the Hub outcome ambiguous", 409, id);
-          const anchor = promptSteps[0]?.step_index;
+          let anchor = promptSteps[0]?.step_index;
+          if (anchor === undefined) {
+            const wrappedSteps = steps.filter(
+              (step) => step.type === "USER_INPUT" && normalizeUserStepContent(step.content).includes(text)
+            );
+            if (wrappedSteps.length === 1) {
+              anchor = wrappedSteps[0].step_index;
+            } else if (
+              steps.some((step) => step.type === "PLANNER_RESPONSE") &&
+              !steps.some((step) => step.type === "USER_INPUT")
+            ) {
+              anchor = baseline;
+            }
+          }
           if (anchor === undefined) continue;
           const after = steps.filter((step) => step.step_index > anchor);
           const nextUser = after.find((step) => step.type === "USER_INPUT" || step.type === "USER_INPUT_REENTRY");
@@ -338,6 +412,7 @@ export function createAntigravityAdapter({
             .map(messageFromStep)
             .filter((msg) => msg?.role === "assistant");
           for (const message of ownMessages) {
+            lastAssistantText = message.text || lastAssistantText;
             if (emitted.get(message.id) === message.text + message.status) continue;
             emitted.set(message.id, message.text + message.status);
             emit({ type: message.status === "running" ? "message.created" : "message.completed", message });
@@ -349,13 +424,17 @@ export function createAntigravityAdapter({
               if (nextUser) throw unconfirmedTurn("Native input continued before the Hub result could be confirmed", 409, id);
               continue;
             }
+            emit({ type: "turn.completed", reply: latest.text });
             return { sessionId: id, turnId, reply: latest.text };
           }
         }
         throw unconfirmedTurn("Antigravity outcome is unconfirmed. Follow the active conversation in desktop.", 504, id);
       } finally {
         watchers.delete(runId);
-        sessions.delete(id);
+        const cached = sessions.get(id);
+        if (cached) {
+          sessions.set(id, { ...cached, status: "idle", updatedAtMs: Date.now() });
+        }
       }
     } finally {
       if (id) busyIds.delete(id);
@@ -371,7 +450,7 @@ export function createAntigravityAdapter({
       available: Boolean(detected?.available),
       running: Boolean(detected?.running),
       remote: false,
-      safeModes: ["default"],
+      safeModes: ["default", "request_review", "auto", ...(allowFullAccess() ? ["turbo"] : [])],
       defaultMode: "default",
       supportsStreaming: true,
       supportsSessions: true,
@@ -385,12 +464,33 @@ export function createAntigravityAdapter({
     listSessions,
     getSessionDetail,
     startTurn,
-    async interruptTurn({ runId, reason } = {}) {
-      if (reason === "shutdown" && watchers.has(runId)) {
-        watchers.get(runId).controller.abort();
+    async interruptTurn({ runId, sessionId, reason } = {}) {
+      let watcher = runId ? watchers.get(runId) : null;
+      if (!watcher && sessionId) {
+        watcher = [...watchers.values()].find((entry) => entry.sessionId === sessionId) || null;
+      }
+      if (reason === "shutdown" && watcher) {
+        watcher.controller.abort();
         return { ok: false, detached: true };
       }
-      // The desktop exposes cancellation by conversation ID only.
+      const targetSessionId = watcher?.sessionId || (sessionId ? safeSessionId(sessionId) : "");
+      if (targetSessionId) {
+        try {
+          const callRpc = await getConnection();
+          await callRpc(
+            LANGUAGE_SERVER + "CancelCascadeInvocation",
+            { cascadeId: targetSessionId },
+            4000
+          );
+          if (watcher) {
+            watcher.cancelled = true;
+            watcher.controller.abort();
+          }
+          return { ok: true };
+        } catch {
+          // Daemon may not expose CancelCascadeInvocation; fall through safely.
+        }
+      }
       return { ok: false, error: "Stop this turn in Antigravity desktop." };
     },
     async deleteSession() {

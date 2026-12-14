@@ -12,13 +12,15 @@ import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import {
   assertPathUnderRoots,
+  safeSessionFilename,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
-const SAFE_MODES = Object.freeze(["read-only", "standard"]);
+const SAFE_MODES = Object.freeze(["standard"]);
+const MAX_STDOUT_BYTES = 512 * 1024;
 const SAFE_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
@@ -610,14 +612,23 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
   const loadSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    return JSON.parse(await fs.readFile(filePath, "utf8"));
+    const cleanFile = safeSessionFilename(cleanId);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
+    try {
+      return JSON.parse(await fs.readFile(filePath, "utf8"));
+    } catch (err) {
+      if (err?.code === "ENOENT" && cleanFile !== cleanId && process.platform !== "win32") {
+        const legacyPath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+        return JSON.parse(await fs.readFile(legacyPath, "utf8"));
+      }
+      throw err;
+    }
   };
 
   const saveSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -1090,6 +1101,8 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     thinking,
     reasoningEffort,
     agentId,
+    relayDepth,
+    relayChain,
     onEvent
   } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
@@ -1213,7 +1226,10 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     const args = ["agent", "--agent", resolvedAgentId];
     if (sessionKey) args.push("--session-key", safeSessionId(sessionKey));
     else args.push("--session-id", safeSessionId(cliSessionId));
-    if (safeModel) args.push("--model", safeModel);
+    const cliModel =
+      safeModel ||
+      (resolvedModel && resolvedModel !== "default" ? normalizeSafeModelId(resolvedModel) : "");
+    if (cliModel) args.push("--model", cliModel);
     if (safeThinking) args.push("--thinking", safeThinking);
     args.push("--message", cleanPrompt, "--json");
 
@@ -1260,9 +1276,16 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
       let child;
       try {
+        const openclawEnvExtra = explicitHome ? { OPENCLAW_STATE_DIR: openclawHome } : {};
+        if (relayDepth !== undefined) openclawEnvExtra.HARNESS_HUB_RELAY_DEPTH = String(relayDepth);
+        if (relayChain !== undefined) {
+          openclawEnvExtra.HARNESS_HUB_RELAY_CHAIN = Array.isArray(relayChain)
+            ? relayChain.join(",")
+            : String(relayChain);
+        }
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
-          env: sanitizeChildEnv(explicitHome ? { OPENCLAW_STATE_DIR: openclawHome } : {}),
+          env: sanitizeChildEnv(openclawEnvExtra),
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -1285,7 +1308,9 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       emitStartedEvents();
 
       child.stdout.on("data", (chunk) => {
-        rawStdout += String(chunk);
+        if (rawStdout.length < MAX_STDOUT_BYTES) {
+          rawStdout += String(chunk).slice(0, MAX_STDOUT_BYTES - rawStdout.length);
+        }
       });
       child.stderr.on("data", (chunk) => {
         if (stderrBuf.length < 16_384) stderrBuf += String(chunk);
@@ -1352,11 +1377,21 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(cleanId);
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
       await fs.unlink(filePath);
       return { ok: true };
     } catch {
+      if (cleanFile !== cleanId && process.platform !== "win32") {
+        try {
+          const legacyPath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+          await fs.unlink(legacyPath);
+          return { ok: true };
+        } catch {
+          return { ok: false };
+        }
+      }
       return { ok: false };
     }
   };

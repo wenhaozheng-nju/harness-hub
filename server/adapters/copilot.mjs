@@ -11,6 +11,8 @@ import {
 } from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
+  canUseFullAccess,
+  safeSessionFilename,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
@@ -278,7 +280,27 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     return probeSessionIdFlag(binary);
   };
 
-  const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "sandbox");
+  const allowFullAccess = () =>
+    canUseFullAccess(config, {
+      adapterOptIn:
+        config.copilotAllowFullAccess !== undefined
+          ? config.copilotAllowFullAccess === true
+          : undefined,
+    });
+
+  const resolveSafeMode = (mode) => {
+    const norm = String(mode || "").trim();
+    if (norm === "full" || norm === "allow-all") {
+      if (!allowFullAccess()) {
+        throw Object.assign(
+          new Error("Copilot full access (--allow-all) requires a loopback Hub or explicit host opt-in"),
+          { statusCode: 403 }
+        );
+      }
+      return "full";
+    }
+    return SAFE_MODES.includes(norm) ? norm : "sandbox";
+  };
 
   const activeForSession = (sessionId) => {
     for (const entry of activeProcs.values()) {
@@ -302,7 +324,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       available: Boolean(info?.available),
       running: Boolean(info?.running),
       remote: false,
-      safeModes: [...SAFE_MODES],
+      safeModes: allowFullAccess() ? [...SAFE_MODES] : SAFE_MODES.filter((m) => m !== "full"),
       defaultMode: "sandbox",
       reasoningEfforts: [...REASONING_EFFORTS],
       supportsStreaming: true,
@@ -314,9 +336,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const listModels = async () => OFFICIAL_COPILOT_MODELS.map((m) => ({ ...m }));
 
   const saveHubSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -492,7 +514,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, title, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, copilotMode, sandbox, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -514,7 +536,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       throw Object.assign(new Error("This Copilot CLI version cannot receive images. Update Copilot CLI or remove the images."), { statusCode: 415 });
     }
 
-    const safeMode = resolveSafeMode(mode);
+    const safeMode = resolveSafeMode(sandbox || copilotMode || mode);
     const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
     const effort = rawEffort === "auto" || rawEffort === "default" ? "" : rawEffort;
     if (effort && !REASONING_EFFORTS.includes(effort)) {
@@ -649,6 +671,12 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     if (process.env.COPILOT_GITHUB_TOKEN) {
       copilotEnvExtra.COPILOT_GITHUB_TOKEN = process.env.COPILOT_GITHUB_TOKEN;
     }
+    if (relayDepth !== undefined) copilotEnvExtra.HARNESS_HUB_RELAY_DEPTH = String(relayDepth);
+    if (relayChain !== undefined) {
+      copilotEnvExtra.HARNESS_HUB_RELAY_CHAIN = Array.isArray(relayChain)
+        ? relayChain.join(",")
+        : String(relayChain);
+    }
     const copilotEnv = sanitizeChildEnv(copilotEnvExtra);
     if (safeMode !== "full") {
       for (const key of Object.keys(copilotEnv)) {
@@ -753,8 +781,64 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
               session: { ...record.session, nativeSessionId: record.cliSessionId }
             });
           }
-          if (obj?.type === "user.message") return;
-          const delta = obj?.delta || obj?.data?.deltaContent || obj?.data?.content || obj?.text || "";
+          const evtType = typeof obj?.type === "string" ? obj.type : "";
+          const data = obj?.data && typeof obj.data === "object" ? obj.data : {};
+          if (evtType) {
+            if (
+              evtType === "assistant.message_delta" ||
+              evtType === "assistant.delta" ||
+              evtType === "content.delta"
+            ) {
+              const delta = String(
+                data.deltaContent ?? data.delta ?? obj.delta ?? data.content ?? data.text ?? ""
+              );
+              if (delta) {
+                assistantMsg.text += delta;
+                emit({
+                  type: "message.delta",
+                  runId: activeKey,
+                  harness: "copilot",
+                  sessionId: sid,
+                  messageId: assistantMsg.id,
+                  role: "assistant",
+                  delta,
+                  text: assistantMsg.text,
+                });
+              }
+            } else if (evtType === "assistant.message") {
+              const msgText = String(data.content ?? obj.content ?? obj.text ?? "");
+              if (msgText) {
+                let delta = "";
+                if (!assistantMsg.text) {
+                  assistantMsg.text = msgText;
+                  delta = msgText;
+                } else if (msgText.startsWith(assistantMsg.text)) {
+                  delta = msgText.slice(assistantMsg.text.length);
+                  assistantMsg.text = msgText;
+                } else if (assistantMsg.text === msgText || assistantMsg.text.endsWith(msgText)) {
+                  delta = "";
+                } else {
+                  delta = "\n\n" + msgText;
+                  assistantMsg.text += delta;
+                }
+                if (delta) {
+                  emit({
+                    type: "message.delta",
+                    runId: activeKey,
+                    harness: "copilot",
+                    sessionId: sid,
+                    messageId: assistantMsg.id,
+                    role: "assistant",
+                    delta,
+                    text: assistantMsg.text,
+                  });
+                }
+              }
+            }
+            // Ignore user.message, assistant.reasoning*, tool.execution*, session.*, result, etc.
+            return;
+          }
+          const delta = obj?.delta || obj?.text || "";
           if (typeof delta === "string" && delta) {
             assistantMsg.text += delta;
             emit({ type: "message.delta", runId: activeKey, harness: "copilot", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
@@ -852,9 +936,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   };
 
   const deleteSession = async (sessionId) => {
-    const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(sessionId);
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), [hubStoreDir]);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), [hubStoreDir]);
       await fs.unlink(filePath);
       return { ok: true };
     } catch {

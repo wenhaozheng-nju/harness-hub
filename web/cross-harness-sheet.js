@@ -16,6 +16,7 @@ const UNSAFE_MODE_RE = /bypass|danger|yolo|unrestricted|full[-_ ]?auto|never/i;
 const DEFAULT_REASONING_EFFORTS = ["low", "medium", "high"];
 const RECENT_TURN_OPTIONS = [4, 6, 8, 12, 16];
 const RELAY_TIMEOUT_MS = 120_000;
+const RELAY_WAIT_MORE_MS = 60_000;
 
 const FALLBACK_I18N = {
   en: {
@@ -51,9 +52,15 @@ const FALLBACK_I18N = {
     "ch.relay.resultHeading": "Relay Reply",
     "ch.relay.statusCompleted": "Completed",
     "ch.relay.statusRunning": "Still Running",
+    "ch.relay.statusWaitingInput": "Waiting for Input",
+    "ch.relay.statusTimeout": "Timed Out (Still Running)",
     "ch.relay.statusError": "Error",
-    "ch.relay.stillRunningHint": "The target harness is still running. Check status again or open the target session.",
+    "ch.relay.stillRunningHint": "The target harness is still running. Continue waiting or open the target session.",
+    "ch.relay.waitingInputHint": "The target harness needs approval or input. Open the target session to respond.",
+    "ch.relay.waitingInputDetail": "The target harness needs approval or input: \"{prompt}\"",
+    "ch.relay.timeoutHint": "The target harness is still working. Continue waiting or open the target session to watch live output.",
     "ch.relay.emptyReply": "The target harness finished without a text reply. Open the target session to inspect details.",
+    "ch.relay.continueWait": "Continue Waiting (+60s)",
     "ch.relay.checkStatus": "Check Status",
     "ch.relay.insertComposer": "Insert into Composer",
     "ch.relay.inserted": "Relay reply inserted into composer.",
@@ -102,9 +109,15 @@ const FALLBACK_I18N = {
     "ch.relay.resultHeading": "接力回复",
     "ch.relay.statusCompleted": "已完成",
     "ch.relay.statusRunning": "仍在运行",
+    "ch.relay.statusWaitingInput": "等待确认",
+    "ch.relay.statusTimeout": "等待超时（仍在后台运行）",
     "ch.relay.statusError": "执行异常",
-    "ch.relay.stillRunningHint": "目标引擎仍在后台运行，可点击刷新状态或直接打开目标会话查看。",
+    "ch.relay.stillRunningHint": "目标引擎仍在后台运行，可继续等待或直接打开目标会话查看。",
+    "ch.relay.waitingInputHint": "目标引擎需要人工审批或回答问题，请打开目标会话继续确认。",
+    "ch.relay.waitingInputDetail": "目标引擎需要人工审批或回答问题：“{prompt}”",
+    "ch.relay.timeoutHint": "目标引擎仍在处理中，可以继续等待 60 秒或直接打开目标会话查看实时输出。",
     "ch.relay.emptyReply": "目标引擎已完成运行，但未返回纯文本内容，可打开目标会话查看详情。",
+    "ch.relay.continueWait": "继续等待 (+60s)",
     "ch.relay.checkStatus": "刷新状态",
     "ch.relay.insertComposer": "插入输入框",
     "ch.relay.inserted": "已将接力回复插入输入框。",
@@ -571,17 +584,21 @@ export function openCrossHarnessSheet({
     return opts.join("");
   }
 
-  function renderSafeModeOptions(harnessId, selectedMode) {
+  function renderSafeModeOptions(harnessId, selectedMode, currentLang) {
     const adapter = getAdapterById(harnessId);
     const modes = getSafeModesForAdapter(adapter);
     const chosen = modes.includes(selectedMode) ? selectedMode : modes[0];
     return modes
-      .map(
-        (mode) =>
+      .map((mode) => {
+        const key = "mode." + mode;
+        const localized = t(key, null, currentLang);
+        const label = localized && localized !== key ? localized : mode;
+        return (
           '<option value="' + escapeHtml(mode) + '"' + (mode === chosen ? " selected" : "") + ">" +
-            escapeHtml(mode) +
+            escapeHtml(label) +
           "</option>"
-      )
+        );
+      })
       .join("");
   }
 
@@ -657,7 +674,7 @@ export function openCrossHarnessSheet({
           '<label class="form-field">' +
             '<span>' + escapeHtml(tr("ch.handoff.safeMode", null, currentLang)) + "</span>" +
             '<select class="field-select" data-ch-field="handoffSafeMode"' + (handoffSubmitting ? " disabled" : "") + ">" +
-              renderSafeModeOptions(handoffTarget, handoffSafeMode) +
+              renderSafeModeOptions(handoffTarget, handoffSafeMode, currentLang) +
             "</select>" +
           "</label>" +
           '<label class="form-field">' +
@@ -750,14 +767,29 @@ export function openCrossHarnessSheet({
 
     const resHarness = relayResult.harness || relayLastTarget || relayTarget;
     const resSessionId = relayResult.sessionId || relayResult.toSessionId || "";
+    const relayLookupId = relayResult.relayId || relayResult.runId || "";
     const status = String(relayResult.status || (relayResult.ok === false ? "error" : "completed")).toLowerCase();
     const replyText = String(relayResult.reply || "").trim();
-    const badgeCls = status === "error" ? "is-error" : (status === "running" ? "is-warn" : "is-good");
+    const badgeCls = status === "error"
+      ? "is-error"
+      : (status === "running" || status === "waiting_input" || status === "timeout" ? "is-warn" : "is-good");
     const statusLabel = status === "error"
       ? tr("ch.relay.statusError", null, currentLang)
-      : (status === "running"
-        ? tr("ch.relay.statusRunning", null, currentLang)
-        : tr("ch.relay.statusCompleted", null, currentLang));
+      : status === "waiting_input"
+      ? tr("ch.relay.statusWaitingInput", null, currentLang)
+      : status === "timeout"
+      ? tr("ch.relay.statusTimeout", null, currentLang)
+      : status === "running"
+      ? tr("ch.relay.statusRunning", null, currentLang)
+      : tr("ch.relay.statusCompleted", null, currentLang);
+    const pendingPrompt = String(
+      relayResult.pendingInteraction?.title ||
+      relayResult.pendingInteraction?.prompt ||
+      relayResult.pendingInteraction?.message ||
+      ""
+    ).trim();
+    const canWaitMore = Boolean(relayLookupId && (status === "running" || status === "timeout"));
+    const canCheckStatus = Boolean(relayLookupId && (status === "running" || status === "timeout" || status === "waiting_input"));
 
     return (
       '<div class="ch-relay-result">' +
@@ -772,6 +804,18 @@ export function openCrossHarnessSheet({
         "</div>" +
         (relayResult.error || relayError
           ? '<div class="ch-inline-error">' + escapeHtml(relayResult.error || relayError) + "</div>"
+          : "") +
+        (status === "waiting_input"
+          ? '<div class="meta-muted ch-relay-note">' +
+              escapeHtml(
+                pendingPrompt
+                  ? tr("ch.relay.waitingInputDetail", { prompt: truncateText(pendingPrompt, 120) }, currentLang)
+                  : tr("ch.relay.waitingInputHint", null, currentLang)
+              ) +
+            "</div>"
+          : "") +
+        (status === "timeout"
+          ? '<div class="meta-muted ch-relay-note">' + escapeHtml(tr("ch.relay.timeoutHint", null, currentLang)) + "</div>"
           : "") +
         (status === "running"
           ? '<div class="meta-muted ch-relay-note">' + escapeHtml(tr("ch.relay.stillRunningHint", null, currentLang)) + "</div>"
@@ -792,13 +836,18 @@ export function openCrossHarnessSheet({
                 escapeHtml(tr("ch.relay.copyReply", null, currentLang)) +
               "</button>"
             : "") +
-          (status === "running" && relayResult.relayId
-            ? '<button type="button" class="btn btn-secondary btn-sm" data-ch-act="poll-relay">' +
+          (canWaitMore
+            ? '<button type="button" class="btn btn-secondary btn-sm" data-ch-act="wait-relay">' +
+                escapeHtml(tr("ch.relay.continueWait", null, currentLang)) +
+              "</button>"
+            : "") +
+          (canCheckStatus
+            ? '<button type="button" class="btn btn-ghost btn-sm" data-ch-act="poll-relay">' +
                 escapeHtml(tr("ch.relay.checkStatus", null, currentLang)) +
               "</button>"
             : "") +
           (resSessionId && typeof onOpenSession === "function"
-            ? '<button type="button" class="btn ' + (replyText ? "btn-ghost" : "btn-primary") + ' btn-sm" data-ch-act="open-relay-session">' +
+            ? '<button type="button" class="btn ' + (status === "waiting_input" || !replyText ? "btn-primary" : "btn-ghost") + ' btn-sm" data-ch-act="open-relay-session">' +
                 escapeHtml(tr("ch.relay.openTarget", null, currentLang)) +
               "</button>"
             : "") +
@@ -1052,27 +1101,64 @@ export function openCrossHarnessSheet({
     }
   }
 
-  async function pollRelayStatus() {
-    const relayId = relayResult?.relayId;
+  async function pollRelayStatus({ wait = false } = {}) {
+    const relayId = relayResult?.relayId || relayResult?.runId;
     if (!relayId || relayInFlight || typeof apiFetch !== "function") return;
+    let signal;
+    if (wait) {
+      if (relayAbort) {
+        try { relayAbort.abort(); } catch {}
+      }
+      relayAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+      signal = relayAbort?.signal;
+      relayInFlight = true;
+      relayStartedAt = Date.now();
+      relayElapsedMs = 0;
+      relayError = "";
+      renderSheetBody();
+      startRelayTimer();
+    }
+    const qs = wait ? "?wait=1&timeoutMs=" + encodeURIComponent(String(RELAY_WAIT_MORE_MS)) : "";
     try {
-      const res = await apiFetch("/api/cross-harness/relays/" + encodeURIComponent(relayId));
-      if (!mounted) return;
+      const res = await apiFetch(
+        "/api/cross-harness/relays/" + encodeURIComponent(relayId) + qs,
+        signal ? { signal } : undefined
+      );
+      if (!mounted || signal?.aborted) return;
+      if (wait) {
+        relayInFlight = false;
+        relayElapsedMs = Date.now() - relayStartedAt;
+        stopRelayTimer();
+      }
       const rec = res?.relay || res;
       if (rec) {
         relayResult = {
           ...relayResult,
+          relayId: rec.relayId || relayResult.relayId,
+          runId: rec.runId || relayResult.runId,
           status: rec.status || relayResult.status,
           reply: typeof rec.reply === "string" ? rec.reply : relayResult.reply,
           sessionId: rec.toSessionId || rec.sessionId || relayResult.sessionId,
+          pendingInteraction: rec.pendingInteraction || null,
           error: rec.error || ""
         };
         relayError = rec.error || "";
+        if (relayResult.status === "completed" && relayResult.reply) {
+          showToast?.(tr("handoff.relaySuccess", null, getLang()));
+        }
         renderSheetBody();
       }
     } catch (err) {
-      if (!mounted) return;
-      showToast?.(err?.message || String(err), "error");
+      if (!mounted || err?.name === "AbortError" || signal?.aborted) return;
+      if (wait) {
+        relayInFlight = false;
+        relayElapsedMs = Date.now() - relayStartedAt;
+        stopRelayTimer();
+      }
+      const msg = err?.message || String(err);
+      if (wait) relayError = msg;
+      showToast?.(msg, "error");
+      if (wait) renderSheetBody();
     }
   }
 
@@ -1200,8 +1286,13 @@ export function openCrossHarnessSheet({
           return;
         }
 
+        if (act === "wait-relay") {
+          void pollRelayStatus({ wait: true });
+          return;
+        }
+
         if (act === "poll-relay") {
-          void pollRelayStatus();
+          void pollRelayStatus({ wait: false });
           return;
         }
 

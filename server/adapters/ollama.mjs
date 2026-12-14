@@ -7,6 +7,7 @@ import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertLoopbackUrl,
   assertPathUnderRoots,
+  safeSessionFilename,
   safeSessionId,
   scrubSecrets
 } from "../lib/security.mjs";
@@ -38,6 +39,7 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
   const hubStoreDir = path.join(stateDir, "sessions", "ollama");
   const allowedRoots = [hubStoreDir];
   const activeRuns = new Map();
+  const activeSessions = new Set();
 
   const resolveEndpoint = () => {
     const explicitOllama = String(config.ollamaUrl || process.env.OLLAMA_HOST || "").trim();
@@ -130,15 +132,15 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
   };
 
   const loadSession = async (sessionId) => {
-    const cleanId = safeSessionId(sessionId);
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const cleanFile = safeSessionFilename(sessionId);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     return JSON.parse(await fs.readFile(filePath, "utf8"));
   };
 
   const saveSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -200,7 +202,26 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     }
 
     const ep = resolveEndpoint();
-    let resolvedModel = model ? String(model).trim() : "";
+    const sid = sessionId ? safeSessionId(sessionId) : `ollama_${crypto.randomBytes(6).toString("hex")}`;
+    const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
+    const activeKey = runId || turnId;
+    if (activeSessions.has(sid)) {
+      const err = new Error("Ollama session already has an active turn");
+      err.statusCode = 409;
+      throw err;
+    }
+    activeSessions.add(sid);
+    try {
+    const now = Date.now();
+
+    let existing = null;
+    try {
+      existing = await loadSession(sid);
+    } catch {
+      existing = null;
+    }
+
+    let resolvedModel = model ? String(model).trim() : String(existing?.session?.model || "").trim();
     if (!resolvedModel) {
       const availableModels = await listModels();
       resolvedModel = availableModels[0]?.id || "";
@@ -211,31 +232,20 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
 
-    const sid = sessionId ? safeSessionId(sessionId) : `ollama_${crypto.randomBytes(6).toString("hex")}`;
-    const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
-    const activeKey = runId || turnId;
-    const now = Date.now();
-
-    let record;
-    try {
-      record = await loadSession(sid);
-    } catch {
-      const resolvedCwd = cwd ? String(cwd) : (config.workspaces?.[0] || process.cwd());
-      record = {
-        session: {
-          id: sid,
-          harness: "ollama",
-          title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
-          preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
-          cwd: resolvedCwd,
-          model: resolvedModel,
-          status: "running",
-          createdAtMs: now,
-          updatedAtMs: now
-        },
-        messages: []
-      };
-    }
+    const record = existing || {
+      session: {
+        id: sid,
+        harness: "ollama",
+        title: toPlainPreview(cleanPrompt, 64) || cleanPrompt.slice(0, 64),
+        preview: toPlainPreview(cleanPrompt, 120) || cleanPrompt.slice(0, 120),
+        cwd: cwd ? String(cwd) : (config.workspaces?.[0] || process.cwd()),
+        model: resolvedModel,
+        status: "running",
+        createdAtMs: now,
+        updatedAtMs: now
+      },
+      messages: []
+    };
 
     const userMsg = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
@@ -362,6 +372,9 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     } finally {
       activeRuns.delete(activeKey);
     }
+    } finally {
+      activeSessions.delete(sid);
+    }
   };
 
   const interruptTurn = async ({ runId, sessionId } = {}) => {
@@ -376,8 +389,14 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(cleanId);
+    if (activeSessions.has(cleanId)) {
+      const err = new Error("Stop the active Ollama turn before deleting its session");
+      err.statusCode = 409;
+      throw err;
+    }
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
       await fs.unlink(filePath);
       return { ok: true };
     } catch {

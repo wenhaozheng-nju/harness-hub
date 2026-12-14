@@ -169,7 +169,37 @@ await test("i18n.js provides EN and ZH dictionaries with key parity and clean lo
   const missingInEn = zhKeys.filter((k) => !(k in en));
   assert.deepEqual(missingInZh, [], `Missing ZH keys: ${missingInZh.slice(0, 10).join(", ")}`);
   assert.deepEqual(missingInEn, [], `Missing EN keys: ${missingInEn.slice(0, 10).join(", ")}`);
-  for (const requiredKey of ["nav.assistant", "palette.action.assistant", "assistant.title", "assistant.welcomeTitle", "assistant.confirmDispatch", "assistant.btnEscalateSuggested", "nav.skills", "palette.action.skills", "skills.title", "skills.section.matrix", "skills.section.models", "skills.startSession"]) {
+  for (const requiredKey of [
+    "nav.assistant",
+    "palette.action.assistant",
+    "assistant.title",
+    "assistant.welcomeTitle",
+    "assistant.confirmDispatch",
+    "assistant.btnEscalateSuggested",
+    "assistant.newThreadDraftPending",
+    "assistant.workerStatus.liveRunning",
+    "assistant.workerStatus.liveRunningHint",
+    "nav.skills",
+    "palette.action.skills",
+    "skills.title",
+    "skills.section.matrix",
+    "skills.section.models",
+    "skills.startSession",
+    "orca.queue.pausedDefault",
+    "orca.queue.pausedInterrupted",
+    "orca.queue.sending",
+    "mode.read-only",
+    "mode.workspace-write",
+    "mode.sandbox",
+    "mode.manual",
+    "mode.acceptEdits",
+    "mode.auto",
+    "mode.request_review",
+    "ch.relay.statusWaitingInput",
+    "ch.relay.statusTimeout",
+    "ch.relay.waitingInputHint",
+    "ch.relay.continueWait"
+  ]) {
     assert.ok(requiredKey in en && requiredKey in zh, `Missing required bilingual key: ${requiredKey}`);
   }
 
@@ -220,6 +250,217 @@ await test("rich-render.js renders Markdown cleanly and blocks XSS payloads", as
     assert.ok(!/href\s*=\s*["']?\s*javascript:/i.test(out), `javascript: URL survived for payload: ${payload}`);
     assert.ok(!/href\s*=\s*["']?\s*data:text\/html/i.test(out), `data:text/html URL survived for payload: ${payload}`);
   }
+});
+
+await test("session-policy.js maps slash permission/mode keys safely and formats bilingual labels", async () => {
+  const { formatPolicyModeLabel, resolveAssistOptionApplication, resolveAssistPickerTarget } = await import("../web/session-policy.js");
+  const { setLang } = await import("../web/i18n.js");
+
+  setLang("en");
+  assert.match(formatPolicyModeLabel("workspace-write", "en"), /Workspace Write/);
+  assert.match(formatPolicyModeLabel("read-only", "zh"), /只读/);
+
+  // Direct dropdown match for sandbox / claudeMode / agyPermission
+  const ro = resolveAssistOptionApplication(
+    { kind: "set_option", key: "sandbox", value: "read-only" },
+    { modeOptions: ["read-only", "workspace-write"] }
+  );
+  assert.equal(ro.target, "mode");
+  assert.equal(ro.selectValue, "read-only");
+
+  const claudeAuto = resolveAssistOptionApplication(
+    { kind: "set_option", key: "claudeMode", value: "auto" },
+    { modeOptions: ["plan", "manual", "acceptEdits", "auto"] }
+  );
+  assert.equal(claudeAuto.target, "mode");
+  assert.equal(claudeAuto.selectValue, "auto");
+
+  const agyReview = resolveAssistOptionApplication(
+    { kind: "set_option", key: "agyPermission", value: "request_review" },
+    { modeOptions: ["request_review", "default"] }
+  );
+  assert.equal(agyReview.target, "mode");
+  assert.equal(agyReview.selectValue, "request_review");
+
+  // Secondary protocol modes (Codex /plan, Copilot /fleet, Antigravity /swarm) preserve overridePatch
+  const codexPlan = resolveAssistOptionApplication(
+    { kind: "set_option", key: "collaborationMode", value: "plan" },
+    { modeOptions: ["read-only", "workspace-write"] }
+  );
+  assert.equal(codexPlan.target, "mode");
+  assert.equal(codexPlan.overridePatch.collaborationMode, "plan");
+
+  const copilotFleet = resolveAssistOptionApplication(
+    { kind: "set_option", key: "copilotMode", value: "fleet" },
+    { modeOptions: ["read-only", "sandbox"] }
+  );
+  assert.equal(copilotFleet.overridePatch.copilotMode, "fleet");
+
+  // Reasoning effort & thinking
+  const eff = resolveAssistOptionApplication(
+    { kind: "set_option", key: "reasoningEffort", value: "high" },
+    { effortOptions: ["low", "medium", "high"] }
+  );
+  assert.equal(eff.target, "effort");
+  assert.equal(eff.selectValue, "high");
+
+  const thinkOff = resolveAssistOptionApplication(
+    { kind: "set_option", key: "thinking", value: "off" },
+    { effortOptions: ["low", "medium", "high"] }
+  );
+  assert.equal(thinkOff.overridePatch.thinking, "off");
+
+  // Open-source guardrail: privileged mode not offered in safeModes must be blocked
+  const blockedBypass = resolveAssistOptionApplication(
+    { kind: "set_option", key: "claudeMode", value: "bypassPermissions" },
+    { modeOptions: ["plan", "manual", "acceptEdits"] }
+  );
+  assert.equal(blockedBypass, null);
+
+  assert.equal(resolveAssistPickerTarget("sandbox"), "mode");
+  assert.equal(resolveAssistPickerTarget("agyPermission"), "mode");
+  assert.equal(resolveAssistPickerTarget("reasoningEffort"), "effort");
+});
+
+await test("orca-ux.js followup queue enforces transactional sendItem + drainingKeys lock across background sessions", async () => {
+  const { createFollowupQueueController } = await import("../web/orca-ux.js");
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+
+  let activeKey = "codex:active";
+  const runningKeys = new Set(["codex:active"]);
+  let releaseSend = null;
+  let sendCalls = 0;
+  let steerCalls = 0;
+
+  const ctrl = createFollowupQueueController({
+    getSessionKey: () => activeKey,
+    isSessionRunning: (key) => runningKeys.has(key),
+    canSteer: (key) => runningKeys.has(key),
+    storage,
+    onSendNext: async () => {
+      sendCalls += 1;
+      await new Promise((resolve) => { releaseSend = resolve; });
+    },
+    onSteerNow: async () => {
+      steerCalls += 1;
+      await new Promise((resolve) => { releaseSend = resolve; });
+    },
+  });
+
+  // Enqueue two items on active session and one on background session
+  const itemA = ctrl.enqueue("first prompt", null, "codex:active");
+  const itemB = ctrl.enqueue("second prompt", null, "codex:active");
+  ctrl.enqueue("background prompt", null, "codex:bg");
+
+  // Steer locks drainingKeys so concurrent turn.completed / drainNext cannot double-send
+  const steerPromise = ctrl.steerNow(itemA.id, "codex:active");
+  assert.equal(ctrl.isSending("codex:active"), true);
+  // Item remains in queue & persisted until callback succeeds
+  assert.equal(ctrl.getCount("codex:active"), 2);
+  // Concurrent mutations and drainNext are blocked while locked
+  ctrl.remove(itemB.id, "codex:active");
+  ctrl.move(itemB.id, "up", "codex:active");
+  ctrl.clear("codex:active");
+  assert.equal(ctrl.getCount("codex:active"), 2);
+  runningKeys.delete("codex:active");
+  const racedDrain = await ctrl.onTurnComplete({ sessionKey: "codex:active" });
+  assert.equal(racedDrain, null);
+  assert.equal(sendCalls, 0);
+  assert.equal(steerCalls, 1);
+
+  // Resolve steer -> itemA removed & persisted
+  releaseSend();
+  await steerPromise;
+  assert.equal(ctrl.isSending("codex:active"), false);
+  assert.equal(ctrl.getCount("codex:active"), 1);
+  assert.equal(ctrl.getQueue("codex:active")[0].id, itemB.id);
+
+  // Background session drains independently even while activeKey is codex:active
+  const bgDrainPromise = ctrl.onTurnComplete("codex:bg");
+  assert.equal(ctrl.isSending("codex:bg"), true);
+  assert.equal(ctrl.getCount("codex:bg"), 1);
+  releaseSend();
+  await bgDrainPromise;
+  assert.equal(ctrl.getCount("codex:bg"), 0);
+  assert.equal(sendCalls, 1);
+
+  // Failure during sendItem keeps item intact and pauses queue
+  await assert.rejects(
+    ctrl.sendItem(itemB.id, async () => { throw new Error("network down"); }, "codex:active"),
+    /network down/
+  );
+  assert.equal(ctrl.getCount("codex:active"), 1);
+  assert.equal(ctrl.isPaused("codex:active"), true);
+  assert.equal(ctrl.getPauseReason("codex:active"), "network down");
+
+  // Force clear works even for cleanup on session deletion
+  ctrl.clear("codex:active", { force: true });
+  assert.equal(ctrl.getCount("codex:active"), 0);
+});
+
+await test("composer-images.js normalizes image/jpg to image/jpeg", async () => {
+  const { mimeTypeFor, normalizeImageMimeType } = await import("../web/composer-images.js");
+  assert.equal(normalizeImageMimeType("image/jpg"), "image/jpeg");
+  assert.equal(normalizeImageMimeType("IMAGE/JPG; charset=binary"), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "image/jpg", name: "photo.jpg" }), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "IMAGE/JPG", name: "scan" }), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "application/octet-stream", name: "camera.JPG" }), "image/jpeg");
+  assert.equal(mimeTypeFor({ type: "image/png", name: "ui.png" }), "image/png");
+});
+
+await test("assistant-view.js merges live child session states and guards thread switch races and hash reset", async () => {
+  const { resolveEffectiveDispatchStatus } = await import("../web/assistant-view.js");
+  const completedDispatch = { harness: "codex", sessionId: "s1", status: "completed", progressText: "Done" };
+  const liveRunning = resolveEffectiveDispatchStatus(completedDispatch, true, {
+    status: "running",
+    progressText: "Running follow-up checks",
+  });
+  assert.equal(liveRunning.status, "running");
+  assert.equal(liveRunning.isLiveOverride, true);
+  assert.equal(liveRunning.liveProgress, "Running follow-up checks");
+
+  const liveWaiting = resolveEffectiveDispatchStatus(completedDispatch, true, {
+    status: "waiting_input",
+    progressText: "Approve bash command",
+  });
+  assert.equal(liveWaiting.status, "waiting_input");
+  assert.equal(liveWaiting.isLiveOverride, true);
+
+  // Historical non-last dispatches must not be overridden by current session status
+  const nonLast = resolveEffectiveDispatchStatus(completedDispatch, false, { status: "running" });
+  assert.equal(nonLast.status, "completed");
+  assert.equal(nonLast.isLiveOverride, false);
+
+  // Verify source-level wiring of race guards, draft protection, openThread fallback, and hash reset
+  const astSrc = fs.readFileSync(path.join(WEB_DIR, "assistant-view.js"), "utf8");
+  assert.ok(astSrc.includes("ast.activeThreadId === threadId"), "assistant-view.js must guard async action writes with activeThreadId check");
+  assert.ok(astSrc.includes('hasComposerDraft("new")'), "assistant-view.js must guard New Thread button against unsent drafts");
+  assert.ok(astSrc.includes("selection !== ast.threadSelection"), "assistant-view.js must guard New Thread response against concurrent selection");
+  assert.ok(astSrc.includes("await openThread(fallbackThreadId"), "assistant-view.js activate must load fallback threads[0] via openThread");
+  assert.ok(astSrc.includes('syncBrowserHash?.({ view: "assistant" })'), "assistant-view.js must reset URL hash when deleting the last thread");
+  assert.ok(astSrc.includes("syncLiveSessions"), "assistant-view.js must export syncLiveSessions on controller");
+});
+
+await test("app.js and cross-harness-sheet.js wire session cleanup, background queue SSE, and relay waiting_input / ?wait=1", () => {
+  const appJs = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  assert.ok(appJs.includes("cleanupDeletedSessionLocalState"), "app.js must clean up local session state on deletion");
+  assert.ok(appJs.includes("chatImages?.clearKey(key)"), "app.js must clear unsent image drafts on session deletion");
+  assert.ok(appJs.includes("followupQueue.clear(key, { force: true })"), "app.js must clear session followup queue on deletion");
+  assert.ok(appJs.includes('syncBrowserHash({ view: "workspace" })'), "app.js must reset hash when deleting active session");
+  assert.ok(appJs.includes('type === "turn.interrupted"'), "app.js must pause queue on turn.interrupted");
+  assert.ok(appJs.includes("followupQueue.onTurnComplete({ sessionKey: eventSessionKey })"), "app.js must drain background session queues by eventSessionKey");
+  assert.ok(appJs.includes("steerActiveTurn(session, steerTurnId"), "app.js sendQueuedMessage must prefer backend /steer when supported");
+  assert.ok(appJs.includes("assistantView.syncLiveSessions()"), "app.js must sync live sessions into assistant view");
+
+  const chJs = fs.readFileSync(path.join(WEB_DIR, "cross-harness-sheet.js"), "utf8");
+  assert.ok(chJs.includes('status === "waiting_input"'), "cross-harness-sheet.js must render waiting_input relay status");
+  assert.ok(chJs.includes("?wait=1&timeoutMs="), "cross-harness-sheet.js must support ?wait=1 continue waiting");
+  assert.ok(chJs.includes('data-ch-act="wait-relay"'), "cross-harness-sheet.js must provide Continue Waiting button");
 });
 
 const failed = results.filter((r) => !r.ok);

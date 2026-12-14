@@ -403,7 +403,24 @@ export async function createHubServer(opts = {}) {
     dataDir: config.dataDir,
     allowedRoots: config.allowedRoots,
   });
-  const inputImageStore = createInputImageStore(path.join(config.dataDir, "user-images"));
+  const userImagesRoot = path.join(config.dataDir, "user-images");
+  const inputImageStore = createInputImageStore(userImagesRoot);
+  function isUnderUserImagesRoot(candidatePath) {
+    if (!candidatePath || typeof candidatePath !== "string") return false;
+    let realRoot;
+    try {
+      realRoot = fs.realpathSync(userImagesRoot);
+    } catch {
+      realRoot = path.resolve(userImagesRoot);
+    }
+    const normCand = process.platform === "win32"
+      ? path.resolve(candidatePath).toLowerCase()
+      : path.resolve(candidatePath);
+    const normRoot = process.platform === "win32" ? realRoot.toLowerCase() : realRoot;
+    if (normCand === normRoot) return true;
+    const rel = path.relative(normRoot, normCand);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  }
   let activeImageRequests = 0;
   async function withImageTurnBody(req, handle) {
     const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
@@ -412,16 +429,21 @@ export async function createHubServer(opts = {}) {
     if (largeRequest && activeImageRequests >= 4) {
       throw makeHttpError("Too many concurrent send requests / 发送请求较多，请稍后重试", 429);
     }
+    let body;
+    let decodedImages;
     if (largeRequest) activeImageRequests++;
     try {
-      const body = await readJsonBody(req, largeRequest ? MAX_IMAGE_REQUEST_BYTES : undefined, largeRequest ? 60_000 : 0);
+      body = await readJsonBody(req, largeRequest ? MAX_IMAGE_REQUEST_BYTES : undefined, largeRequest ? 60_000 : 0);
       if (body.images !== undefined && (!isJson || !auth.verifySameOrigin(req).ok)) {
         throw makeHttpError("Upload images from the current Hub / 请从当前工作台上传图片", 403);
       }
-      return await handle(body);
+      if (body.images !== undefined) {
+        decodedImages = decodeInputImages(body.images);
+      }
     } finally {
       if (largeRequest) activeImageRequests--;
     }
+    return await handle(decodedImages !== undefined ? { ...body, _decodedImages: decodedImages } : body);
   }
 
   function getTelemetryHomes() {
@@ -702,6 +724,21 @@ export async function createHubServer(opts = {}) {
     return Boolean(adapter?.getDescriptor?.()?.remote);
   }
 
+  function clearRunInteractions(runId, reason = "run_ended") {
+    if (!runId) return;
+    const cleared = interactions.clearForRun(runId, { reason });
+    for (const item of cleared) {
+      broadcastEvent({
+        type: "interaction.resolved",
+        requestId: item.requestId,
+        harness: item.harness,
+        sessionId: item.sessionId,
+        runId: item.runId || runId,
+        reason,
+      });
+    }
+  }
+
   async function runAdapterTurn(harness, body, { localOnly = false, fromAssistant = false } = {}) {
     const cleanHarness = safeHarnessId(harness);
     const remoteTarget = isRemoteHarness(cleanHarness);
@@ -719,20 +756,42 @@ export async function createHubServer(opts = {}) {
         415
       );
     }
-    const decodedImages = decodeInputImages(body.images);
+    const decodedImages = Array.isArray(body._decodedImages) ? body._decodedImages : decodeInputImages(body.images);
     const rawPrompt = String(body.prompt || "").trim();
     if (!rawPrompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
 
     const parsedDirectives = parseInlineSlashDirectives(cleanHarness, rawPrompt);
     let effectivePrompt = parsedDirectives.prompt;
-    const effectiveModel = body.model || parsedDirectives.directives.model || undefined;
-    const effectiveMode = body.mode || parsedDirectives.directives.mode || undefined;
-    const effectiveReasoningEffort =
-      body.reasoningEffort || parsedDirectives.directives.reasoningEffort || undefined;
-    const effectiveThinking = body.thinking || parsedDirectives.directives.thinking || undefined;
+    const dir = parsedDirectives.directives || {};
+    const effectiveModel = dir.model || body.model || undefined;
+    const effectiveSandbox = dir.sandbox || body.sandbox || undefined;
+    const effectiveClaudeMode = dir.claudeMode || body.claudeMode || undefined;
+    const effectiveAgyPermission = dir.agyPermission || body.agyPermission || undefined;
+    const effectiveCopilotMode = dir.copilotMode || body.copilotMode || undefined;
     const effectiveCollaborationMode =
-      body.collaborationMode || parsedDirectives.directives.collaborationMode || undefined;
-    const effectiveAgentId = body.agentId || parsedDirectives.directives.agentId || undefined;
+      dir.collaborationMode || body.collaborationMode || undefined;
+    const isCodexCollabOnlyDir =
+      cleanHarness === "codex" &&
+      !dir.sandbox &&
+      (dir.mode === "plan" || dir.mode === "default") &&
+      Boolean(dir.collaborationMode);
+    const effectiveMode =
+      dir.sandbox ||
+      dir.claudeMode ||
+      dir.agyPermission ||
+      dir.copilotMode ||
+      (!isCodexCollabOnlyDir && dir.mode) ||
+      body.sandbox ||
+      body.claudeMode ||
+      body.agyPermission ||
+      body.copilotMode ||
+      body.mode ||
+      dir.mode ||
+      undefined;
+    const effectiveReasoningEffort =
+      dir.reasoningEffort || dir.effort || body.reasoningEffort || body.effort || undefined;
+    const effectiveThinking = dir.thinking || body.thinking || undefined;
+    const effectiveAgentId = dir.agentId || body.agentId || undefined;
     const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
@@ -801,7 +860,7 @@ export async function createHubServer(opts = {}) {
         turnId: runRecord.turnId,
         messageId: "user-" + runId,
         text: rawPrompt,
-        nativeText: cleanHarness === "copilot" && !rawPrompt ? COPILOT_IMAGE_ONLY_PROMPT : undefined,
+        nativeText: !rawPrompt && (cleanHarness === "copilot" || cleanHarness === "codex") ? COPILOT_IMAGE_ONLY_PROMPT : undefined,
         createdAtMs: runRecord.startedAtMs,
       });
     };
@@ -829,6 +888,7 @@ export async function createHubServer(opts = {}) {
         runRecord.status = terminalStatus;
         runRecord.completedAtMs = Date.now();
         if (terminalStatus === "error") runRecord.error = evt.error || "Turn execution failed";
+        clearRunInteractions(runId, terminalStatus);
       }
       if (evt.message?.role === "assistant" && evt.message?.id) {
         runRecord.assistantMessageId = String(evt.message.id);
@@ -883,11 +943,17 @@ export async function createHubServer(opts = {}) {
         ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim().slice(0, 120) } : {}),
         model: effectiveModel,
         mode: effectiveMode,
+        ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
+        ...(effectiveClaudeMode ? { claudeMode: effectiveClaudeMode } : {}),
+        ...(effectiveAgyPermission ? { agyPermission: effectiveAgyPermission } : {}),
+        ...(effectiveCopilotMode ? { copilotMode: effectiveCopilotMode } : {}),
         ...(body.networkAccess === true && cleanHarness === "codex" ? { networkAccess: true } : {}),
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(effectiveThinking ? { thinking: effectiveThinking } : {}),
         ...(effectiveCollaborationMode ? { collaborationMode: effectiveCollaborationMode } : {}),
         ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+        ...(body.relayDepth !== undefined ? { relayDepth: body.relayDepth } : {}),
+        ...(body.relayChain !== undefined ? { relayChain: body.relayChain } : {}),
         onEvent,
       })
     );
@@ -922,6 +988,7 @@ export async function createHubServer(opts = {}) {
 
         if (!runRecord.terminalEmitted) {
           runRecord.terminalEmitted = true;
+          clearRunInteractions(runId, "completed");
           broadcastEvent({
             type: "turn.completed",
             runId,
@@ -942,6 +1009,7 @@ export async function createHubServer(opts = {}) {
         rejectStarted(err);
         if (!runRecord.terminalEmitted) {
           runRecord.terminalEmitted = true;
+          clearRunInteractions(runId, "error");
           broadcastEvent({
             type: "turn.error",
             runId,
@@ -970,7 +1038,11 @@ export async function createHubServer(opts = {}) {
     }
     // Pass the run identity alone. An adapter's session fallback can select another
     // concurrent turn when this run has just exited.
-    return adapters.interruptTurn(run.harness, { runId, turnId: run.turnId, ...(reason ? { reason } : {}) });
+    const result = await adapters.interruptTurn(run.harness, { runId, turnId: run.turnId, ...(reason ? { reason } : {}) });
+    if (result?.ok !== false) {
+      clearRunInteractions(runId, reason || "interrupted");
+    }
+    return result;
   }
 
   const unifiedAssistant = createUnifiedAssistantManager({
@@ -1509,6 +1581,13 @@ export async function createHubServer(opts = {}) {
           });
           return;
         }
+        if (isUnderUserImagesRoot(mediaInfo.filePath)) {
+          sendJson(res, 403, {
+            ok: false,
+            error: "Uploaded images must be accessed through /api/media/input",
+          });
+          return;
+        }
         mediaStore.sendMediaResponse(req, res, mediaInfo);
         return;
       }
@@ -1658,10 +1737,20 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && steerMatch) {
         const harness = safeHarnessId(safeDecodeSegment(steerMatch[1]));
         const sessionId = safeSessionId(safeDecodeSegment(steerMatch[2]));
+        const remoteTarget = isRemoteHarness(harness);
+        const adapter = adapters.getAdapter?.(harness);
         const result = await withImageTurnBody(req, async (body) => {
           const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
           const prompt = String(body.prompt || "").trim();
-          const images = decodeInputImages(body.images);
+          const hasRawImages = Array.isArray(body.images) && body.images.length > 0;
+          if (hasRawImages && (remoteTarget || !acceptsInputImages(adapter))) {
+            const label = adapter?.getDescriptor?.()?.label || harness;
+            throw makeHttpError(
+              label + ": image input is unavailable through this connection. Remove the images or switch harnesses. / 当前连接暂不支持图片，请移除图片或切换引擎。",
+              415
+            );
+          }
+          const images = Array.isArray(body._decodedImages) ? body._decodedImages : decodeInputImages(body.images);
           if (!prompt && !images.length) throw makeHttpError("Prompt is required", 400);
           if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
           const upload = inputImageStore.stage(images);
@@ -1670,8 +1759,13 @@ export async function createHubServer(opts = {}) {
               sessionId, expectedTurnId, prompt, ...(upload ? { inputImages: upload.inputImages } : {}),
             });
             upload?.commit({
-              harness, sessionId: steered.sessionId || sessionId, messageId: "steer-" + crypto.randomUUID(),
-              text: prompt, createdAtMs: Date.now(),
+              harness,
+              sessionId: steered.sessionId || sessionId,
+              turnId: steered.turnId || expectedTurnId,
+              messageId: "steer-" + crypto.randomUUID(),
+              requireExactMessageMatch: true,
+              text: prompt,
+              createdAtMs: Date.now(),
             });
             return { ok: true, ...steered, ...(upload ? { images: upload.display } : {}) };
           } catch (error) {
@@ -1786,6 +1880,7 @@ export async function createHubServer(opts = {}) {
           requestId,
           harness: resolved.harness,
           sessionId: resolved.sessionId,
+          runId: resolved.runId,
           decision: resolved.decision,
         });
         sendJson(res, 200, { ok: true, interaction: resolved });
@@ -1816,6 +1911,7 @@ export async function createHubServer(opts = {}) {
           requestId,
           harness: resolved.harness,
           sessionId: resolved.sessionId,
+          runId: resolved.runId,
           decision: resolved.decision,
         });
         sendJson(res, 200, { ok: true, interaction: resolved });
@@ -2229,6 +2325,8 @@ export async function createHubServer(opts = {}) {
           reasoningEffort: body.reasoningEffort || undefined,
           thinking: body.thinking || undefined,
           agentId: body.agentId || undefined,
+          relayDepth: check.nextDepth,
+          relayChain: check.nextChain,
         });
 
         const relay = relays.register({
@@ -2237,6 +2335,8 @@ export async function createHubServer(opts = {}) {
           fromSessionId: body.fromSessionId || "",
           toHarness: targetHarness,
           toSessionId: started.sessionId,
+          depth: check.nextDepth,
+          chain: check.nextChain,
         });
 
         if (body.fromHarness) {
@@ -2274,6 +2374,8 @@ export async function createHubServer(opts = {}) {
             runId: started.runId,
             sessionId: finalRec?.toSessionId || started.sessionId,
             harness: targetHarness,
+            depth: check.nextDepth,
+            chain: check.nextChain,
             status: finalRec?.status || "running",
             reply: finalRec?.reply || "",
             ...(finalRec?.error ? { error: finalRec.error } : {}),
@@ -2287,6 +2389,8 @@ export async function createHubServer(opts = {}) {
           runId: started.runId,
           sessionId: started.sessionId,
           harness: targetHarness,
+          depth: check.nextDepth,
+          chain: check.nextChain,
           status: "running",
         });
         return;

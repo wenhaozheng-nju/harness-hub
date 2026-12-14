@@ -455,12 +455,17 @@ function findPosixShellOnWin(env = process.env) {
 
 export function quoteCmdArg(arg) {
   const clean = String(arg ?? "").replace(/\r?\n/g, " ");
-  if (clean.length > 0 && /^[A-Za-z0-9_./:\\=-]+$/.test(clean)) {
+  if (clean.length > 0 && /^[A-Za-z0-9_./:\\=-]+$/.test(clean) && !clean.endsWith("\\")) {
     return clean;
   }
   // Substitute % via single-pass %__HH_PCT__% env var so cmd.exe never expands
-  // %VAR% tokens, and double internal quotes so cmd.exe and CommandLineToArgvW stay balanced.
-  const escaped = clean.replace(/%/g, "%__HH_PCT__%").replace(/"/g, '""');
+  // %VAR% tokens. Double backslashes immediately before quotes and at the end
+  // of the string so CommandLineToArgvW never treats the closing quote as escaped,
+  // and double internal quotes so cmd.exe quote parity stays balanced.
+  const escaped = clean
+    .replace(/%/g, "%__HH_PCT__%")
+    .replace(/(\\*)"/g, '$1$1""')
+    .replace(/(\\+)$/, "$1$1");
   return `"${escaped}"`;
 }
 

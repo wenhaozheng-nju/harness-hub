@@ -10,6 +10,7 @@ import {
 } from "./platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "./sanitize.mjs";
 import { assertPathUnderRoots, safeSessionId, scrubSecrets } from "./security.mjs";
+import { NATIVE_INPUT_IMAGE_PATHS } from "./input-images.mjs";
 
 const RPC_TIMEOUT_MS = 15_000;
 const MAX_TURN_MS = 60 * 60 * 1000;
@@ -159,13 +160,41 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
   }
 }
 
+function parseEpochMs(val) {
+  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
+    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+  }
+  if (typeof val === "string" && val.trim()) {
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
+function itemTimestampMs(item, turn, fallbackMs) {
+  return (
+    parseEpochMs(item?.createdAtMs ?? item?.createdAt ?? item?.created_at ?? item?.timestamp ?? item?.updatedAt) ||
+    parseEpochMs(turn?.createdAtMs ?? turn?.createdAt ?? turn?.created_at ?? turn?.startedAt ?? turn?.completedAt ?? turn?.updatedAt) ||
+    fallbackMs
+  );
+}
+
 function messageFromItem(item, createdAtMs, status = "completed") {
   let role;
   let rawText;
+  let localImagePaths;
   if (item.type === "userMessage") {
     role = "user";
     rawText = Array.isArray(item.content)
       ? item.content.filter((part) => part?.type === "text").map((part) => part.text).join("\n") : "";
+    if (Array.isArray(item.content)) {
+      const paths = item.content
+        .filter((part) => part?.type === "localImage" && typeof part.path === "string" && part.path)
+        .map((part) => part.path);
+      if (paths.length) localImagePaths = paths;
+    }
   } else if (item.type === "agentMessage") {
     role = "assistant";
     rawText = item.text;
@@ -176,7 +205,9 @@ function messageFromItem(item, createdAtMs, status = "completed") {
     return null;
   }
   if (typeof item.id !== "string" || typeof rawText !== "string") return null;
-  return { id: item.id, role, text: sanitizeMessageText(rawText, { role }), status, createdAtMs };
+  const msg = { id: item.id, role, text: sanitizeMessageText(rawText, { role }), status, createdAtMs };
+  if (localImagePaths) msg[NATIVE_INPUT_IMAGE_PATHS] = localImagePaths;
+  return msg;
 }
 
 function nativeStatus(thread) {
@@ -406,9 +437,22 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       }
       const messages = new Map();
       const lastTurns = (thread.turns || []).slice(-Math.max(1, Math.min(200, Number(limit) || 200)));
+      const totalItems = lastTurns.reduce(
+        (sum, turn) => sum + (Array.isArray(turn.items) ? turn.items.length : 0),
+        0
+      );
+      const baseFallbackMs =
+        Number(session.createdAtMs || 0) ||
+        Math.max(1, Number(session.updatedAtMs || Date.now()) - totalItems * 10);
+      let seqIdx = 0;
+      let lastTs = 0;
       for (const turn of lastTurns) {
         for (const item of turn.items || []) {
-          const message = messageFromItem(item, session.updatedAtMs);
+          const rawTs = itemTimestampMs(item, turn, baseFallbackMs + seqIdx * 10);
+          const ts = rawTs > lastTs ? rawTs : lastTs + 1;
+          lastTs = ts;
+          seqIdx++;
+          const message = messageFromItem(item, ts);
           if (message) messages.set(message.id, { ...message, turnId: turn.id });
         }
       }
@@ -460,13 +504,24 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     } finally { client.close(); }
   }
 
+  async function archiveThread(id) {
+    const threadId = await resolveNativeId(id);
+    const client = await connectClient(config, undefined, { passive: true });
+    try {
+      await client.call("thread/archive", { threadId });
+      return { ok: true, threadId };
+    } finally {
+      client.close();
+    }
+  }
+
   async function listModels() {
     const client = await connectClient(config);
     try { return await client.call("model/list", {}); }
     finally { client.close(); }
   }
 
-  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, networkAccess, onEvent }) {
+  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, collaborationMode, networkAccess, onEvent }) {
     const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
@@ -564,8 +619,9 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         throw httpError("Codex App Server changed the thread workspace", 409);
       }
       if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);
+      const effectiveModel = model || (sessionId && thread?.model ? thread.model : "");
       const session = sessionFromThread(thread, {
-        cwd: workingDir, model, title: toPlainPreview(cleanPrompt, 80), preview: toPlainPreview(cleanPrompt, 140),
+        cwd: workingDir, model: effectiveModel || model, title: toPlainPreview(cleanPrompt, 80), preview: toPlainPreview(cleanPrompt, 140),
       });
       session.status = "running";
       run = { client, session, turnId: "", messages: new Map(), detach: () => settleTurn(null) };
@@ -573,6 +629,9 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       activeByRun.set(key, run);
       requestSent = true;
       const input = codexInput(cleanPrompt, inputImages);
+      const cleanCollabMode = typeof collaborationMode === "string" && ["plan", "default"].includes(collaborationMode.trim().toLowerCase())
+        ? collaborationMode.trim().toLowerCase()
+        : "";
       const result = await client.call("turn/start", {
         threadId,
         clientUserMessageId: crypto.randomUUID(),
@@ -580,11 +639,12 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         cwd: workingDir,
         approvalPolicy: "never",
         sandboxPolicy,
-        ...(model ? { model } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effort ? { effort } : {}),
+        ...(cleanCollabMode ? { collaborationMode: cleanCollabMode } : {}),
       });
       run.turnId = safeSessionId(result?.turn?.id);
-      if (model) session.model = model;
+      if (effectiveModel) session.model = effectiveModel;
       if (effort) session.reasoningEffort = effort;
       emit({ type: "turn.started", session, model: session.model, mode: safeMode });
       emit({ type: "session.updated", session });
@@ -629,8 +689,15 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     }
   }
 
-  async function interruptTurn({ runId, reason } = {}) {
-    const run = activeByRun.get(runId);
+  async function interruptTurn({ runId, sessionId, reason } = {}) {
+    let run = runId ? activeByRun.get(runId) : null;
+    if (!run && sessionId) {
+      run = activeByThread.get(sessionId) || null;
+      if (!run) {
+        const nativeId = await resolveNativeId(sessionId).catch(() => "");
+        if (nativeId) run = activeByThread.get(nativeId) || null;
+      }
+    }
     if (run && reason === "shutdown") {
       run.detached = true;
       run.detach();
@@ -642,5 +709,5 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     return { ok: true };
   }
 
-  return { listModels, listSessions, getSessionDetail, watchSession, steerTurn, renameSession, startTurn, interruptTurn };
+  return { listModels, listSessions, getSessionDetail, watchSession, steerTurn, renameSession, archiveThread, startTurn, interruptTurn };
 }

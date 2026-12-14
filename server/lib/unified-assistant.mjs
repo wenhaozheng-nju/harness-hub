@@ -680,6 +680,11 @@ export function buildDefaultEscalationBackup({
   };
 }
 
+function adapterSupportsMode(desc, targetMode) {
+  const adv = desc?.safeModes || desc?.modes;
+  return Array.isArray(adv) && adv.some((m) => (m?.id || m) === targetMode);
+}
+
 export function validateAndNormalizeRoutingDecision({
   rawDecision,
   prompt,
@@ -849,6 +854,39 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
+  if (intent.readOnly && !explicitMode) {
+    const currentDesc = adapterById.get(harness);
+    if (!adapterSupportsMode(currentDesc, "read-only")) {
+      const readOnlyAdapters = (adapters || []).filter(
+        (a) => a && a.available !== false && adapterSupportsMode(a, "read-only")
+      );
+      if (readOnlyAdapters.length === 0) {
+        const err = new Error(
+          L(
+            lang,
+            "No online engine supports read-only mode for this request. Refusing to downgrade to a writable mode.",
+            "当前没有支持只读模式的在线引擎，已拒绝降级为可写模式。"
+          )
+        );
+        err.statusCode = 415;
+        throw err;
+      }
+      const prev = harness || "none";
+      harness = chooseBestCapableHarness({ adapters: readOnlyAdapters, telemetry, profile });
+      if (action === "continue_session" && targetSession?.harness !== harness) {
+        action = "create_session";
+        targetSession = null;
+      }
+      adjustments.push(
+        L(
+          lang,
+          "Request requires read-only execution; switched from " + prev + " to " + harness + " which enforces read-only mode.",
+          "任务要求只读执行，已从 " + prev + " 切换为支持只读模式的 " + harness + "。"
+        )
+      );
+    }
+  }
+
   const ws =
     action === "continue_session" && targetSession
       ? {
@@ -946,8 +984,29 @@ export function validateAndNormalizeRoutingDecision({
     ? advertisedModes.map((m) => m.id || m)
     : [];
   let mode = safeTrim(d.mode);
-  if (!explicitMode && !intent.explicitlyFull && ["danger-full-access", "bypassPermissions", "full"].includes(mode)) mode = "";
-  if (intent.readOnly && !explicitMode && supportedModes.includes("read-only")) mode = "read-only";
+  if (
+    !explicitMode &&
+    (!intent.explicitlyFull || intent.refusesFull) &&
+    ["danger-full-access", "bypassPermissions", "full", "turbo"].includes(mode)
+  ) {
+    mode = "";
+  }
+  if (intent.readOnly && !explicitMode) {
+    if (!supportedModes.includes("read-only")) {
+      const err = new Error(
+        L(
+          lang,
+          "Selected engine does not support read-only mode. Refusing to downgrade to a writable mode.",
+          "目标引擎不支持只读模式，已拒绝降级为可写模式。"
+        )
+      );
+      err.statusCode = 415;
+      throw err;
+    }
+    mode = "read-only";
+  } else if (intent.planOnly && !explicitMode && supportedModes.includes("plan")) {
+    mode = "plan";
+  }
   if (mode && supportedModes.length > 0 && !supportedModes.includes(mode)) {
     mode = "";
   }
@@ -1568,9 +1627,22 @@ export function createUnifiedAssistantManager({
 
   const trackedRuns = new Map();
   const confirmingTurns = new Set();
+  const verifyingDispatches = new WeakMap();
+  const pendingImageDeletes = new Map();
   const lastProgressBroadcastMs = new Map();
   let cachedProviders = null;
   let cachedProvidersAt = 0;
+
+  function retryImageDeletion(threadId) {
+    const turnIds = pendingImageDeletes.get(threadId);
+    if (!turnIds) return false;
+    for (const turnId of turnIds) {
+      removeTurnImages?.([], { threadId, turnId });
+    }
+    pendingImageDeletes.delete(threadId);
+    saveStore();
+    return true;
+  }
 
   function loadStore() {
     if (!stateFile) return;
@@ -1578,6 +1650,15 @@ export function createUnifiedAssistantManager({
       if (!fs.existsSync(stateFile)) return;
       const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
       if (raw && typeof raw === "object") {
+        for (const entry of Array.isArray(raw.pendingImageDeletes) ? raw.pendingImageDeletes : []) {
+          if (
+            typeof entry?.threadId === "string" &&
+            Array.isArray(entry.turnIds) &&
+            entry.turnIds.every((id) => typeof id === "string")
+          ) {
+            pendingImageDeletes.set(entry.threadId, entry.turnIds);
+          }
+        }
         store.preferences = {
           ...DEFAULT_PREFERENCES,
           ...(raw.preferences && typeof raw.preferences === "object" ? raw.preferences : {}),
@@ -1610,33 +1691,80 @@ export function createUnifiedAssistantManager({
 
   function saveStore({ requirePersistence = false } = {}) {
     if (!stateFile) return;
-    try {
-      const pruned = [];
-      store.threads.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
-      for (const th of store.threads.slice(MAX_THREADS)) {
-        for (const turn of th.turns || []) if (turn.images?.length) pruned.push([th.id, turn]);
-      }
-      const threads = store.threads.slice(0, MAX_THREADS).map((th) => {
-        const turns = th.turns || [];
+    const threadsSorted = [...store.threads].sort(
+      (a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0)
+    );
+    const retiredThreads = threadsSorted.splice(MAX_THREADS);
+    const trimmedTurns = new Map();
+    const pruned = [];
+    for (const th of retiredThreads) {
+      for (const turn of th.turns || []) if (turn.images?.length) pruned.push([th.id, turn]);
+    }
+    for (const th of threadsSorted) {
+      const turns = th.turns || [];
+      if (turns.length > MAX_TURNS_PER_THREAD) {
         for (const turn of turns.slice(0, -MAX_TURNS_PER_THREAD)) {
           if (turn.images?.length) pruned.push([th.id, turn]);
         }
-        return { ...th, turns: turns.slice(-MAX_TURNS_PER_THREAD) };
-      });
-      writeJsonAtomic(stateFile, { ...store, threads });
-      store.threads.length = Math.min(store.threads.length, MAX_THREADS);
-      store.threads.forEach((th, index) => { th.turns = threads[index].turns; });
-      for (const [threadId, turn] of pruned) {
-        try { removeTurnImages?.(turn.images, { threadId, turnId: turn.id }); } catch {}
+        trimmedTurns.set(th, turns.slice(-MAX_TURNS_PER_THREAD));
       }
+    }
+    try {
+      writeJsonAtomic(stateFile, {
+        ...store,
+        pendingImageDeletes: [...pendingImageDeletes].map(([threadId, turnIds]) => ({
+          threadId,
+          turnIds,
+        })),
+        threads: threadsSorted.map((th) =>
+          trimmedTurns.has(th) ? { ...th, turns: trimmedTurns.get(th) } : th
+        ),
+      });
     } catch (error) {
       if (requirePersistence) {
-        throw Object.assign(new Error("Could not save assistant conversation / 无法保存统一助手对话"), { statusCode: 507, cause: error });
+        throw Object.assign(
+          new Error("Could not save assistant conversation / 无法保存统一助手对话"),
+          { statusCode: 507, cause: error }
+        );
       }
+      return;
+    }
+    store.threads = threadsSorted;
+    for (const [th, turns] of trimmedTurns) th.turns = turns;
+    let addedPendingDeletes = false;
+    for (const [threadId, turn] of pruned) {
+      try {
+        removeTurnImages?.(turn.images, { threadId, turnId: turn.id });
+      } catch {
+        const existing = pendingImageDeletes.get(threadId) || [];
+        if (!existing.includes(turn.id)) {
+          pendingImageDeletes.set(threadId, [...existing, turn.id]);
+          addedPendingDeletes = true;
+        }
+      }
+    }
+    if (addedPendingDeletes) {
+      try {
+        writeJsonAtomic(stateFile, {
+          ...store,
+          pendingImageDeletes: [...pendingImageDeletes].map(([threadId, turnIds]) => ({
+            threadId,
+            turnIds,
+          })),
+          threads: store.threads,
+        });
+      } catch {}
     }
   }
 
   loadStore();
+  for (const threadId of [...pendingImageDeletes.keys()]) {
+    try {
+      retryImageDeletion(threadId);
+    } catch {
+      // The next delete request or restart can retry.
+    }
+  }
 
   function applyRecoveredOutcome(turn, dispatch, result) {
     const lang = turn.lang || "en";
@@ -1773,16 +1901,38 @@ export function createUnifiedAssistantManager({
 
   function deleteThread(threadId) {
     const idx = store.threads.findIndex((t) => t.id === threadId);
-    if (idx < 0) return false;
+    if (idx < 0) {
+      if (!retryImageDeletion(threadId)) return false;
+      emit("assistant.thread.deleted", { threadId });
+      return true;
+    }
     const [thread] = store.threads.splice(idx, 1);
     const attachedTurns = (thread.turns || []).filter((turn) => turn.images?.length);
+    if (attachedTurns.length) {
+      pendingImageDeletes.set(
+        threadId,
+        attachedTurns.map((turn) => turn.id)
+      );
+    }
     try {
       saveStore({ requirePersistence: attachedTurns.length > 0 });
     } catch (error) {
+      pendingImageDeletes.delete(threadId);
       store.threads.splice(idx, 0, thread);
       throw error;
     }
-    for (const turn of attachedTurns) removeTurnImages?.(turn.images, { threadId, turnId: turn.id });
+    if (attachedTurns.length) {
+      try {
+        retryImageDeletion(threadId);
+      } catch (error) {
+        throw Object.assign(
+          new Error(
+            "Image removal is pending; retry deleting this conversation / 图片清理未完成，请重试删除。"
+          ),
+          { statusCode: 507, cause: error }
+        );
+      }
+    }
     emit("assistant.thread.deleted", { threadId });
     return true;
   }
@@ -2112,7 +2262,12 @@ export function createUnifiedAssistantManager({
   }
 
   async function finalizeAndVerifyDispatch(th, turn, dispatch, workerReply, toolSummary = "") {
+    if (verifyingDispatches.has(dispatch)) {
+      return verifyingDispatches.get(dispatch);
+    }
+    const runVerify = (async () => {
     const lang = turn.lang || "en";
+    const intent = inspectTaskIntent(turn.userPrompt);
     turn.status = "verifying";
     turn.updatedAtMs = nowMs();
     saveStore();
@@ -2122,11 +2277,16 @@ export function createUnifiedAssistantManager({
       .then(() => getRuntimeContext())
       .catch(() => ({ adapters: [], models: {}, workspaces: [] }));
 
-    const compatibleAdapters = turn.images?.length
+    let compatibleAdapters = turn.images?.length
       ? (ctx.adapters || []).filter((adapter) =>
         adapter?.available && adapter.supportsImageInput === true
         && (!turn.requestedHarness || adapter.id === turn.requestedHarness))
       : ctx.adapters || [];
+    if (intent.readOnly) {
+      compatibleAdapters = compatibleAdapters.filter((adapter) =>
+        adapter?.available !== false && adapterSupportsMode(adapter, "read-only")
+      );
+    }
     const backup = buildDefaultEscalationBackup({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
@@ -2326,10 +2486,38 @@ export function createUnifiedAssistantManager({
       dispatch.acceptance?.escalationPlan &&
       (!turn.images?.length || compatibleAdapters.some((adapter) =>
         adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
+      (!intent.readOnly || compatibleAdapters.some((adapter) =>
+        adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
       dispatch.attempt <= MAX_AUTO_ESCALATIONS;
 
     if (canAutoEscalate) {
       const plan = dispatch.acceptance.escalationPlan;
+      const crossHarness = Boolean(
+        plan.harness && turn.routing?.harness && plan.harness !== turn.routing.harness
+      );
+      const nextMode = intent.readOnly
+        ? "read-only"
+        : crossHarness
+        ? ""
+        : turn.routing?.mode || "";
+      const nextRouting = {
+        ...(turn.routing || {}),
+        action: "create_session",
+        harness: plan.harness,
+        projectCwd: plan.projectCwd,
+        projectName: plan.projectName,
+        model: plan.model,
+        reasoningEffort: plan.reasoningEffort,
+        mode: nextMode,
+        networkAccess:
+          plan.harness === "codex" && nextMode === "read-only" && intent.network
+            ? true
+            : undefined,
+        promptToWorker: plan.handoffPrompt,
+        titleForNewSession:
+          L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
+      };
+      if (nextRouting.networkAccess === undefined) delete nextRouting.networkAccess;
       turn.status = "dispatching";
       turn.updatedAtMs = nowMs();
       saveStore();
@@ -2340,28 +2528,28 @@ export function createUnifiedAssistantManager({
         acceptance: dispatch.acceptance,
         turn,
       });
-      await executeDispatch(
-        th,
-        turn,
-        {
-          ...(turn.routing || {}),
-          action: "create_session",
-          harness: plan.harness,
-          projectCwd: plan.projectCwd,
-          projectName: plan.projectName,
-          model: plan.model,
-          reasoningEffort: plan.reasoningEffort,
-          promptToWorker: plan.handoffPrompt,
-          titleForNewSession:
-            L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
-        },
-        {
+      try {
+        await executeDispatch(th, turn, nextRouting, {
           actionOverride: "create_session",
           escalatedFromAttempt: dispatch.attempt,
           escalationReason: plan.reason,
-        }
-      );
-      return;
+        });
+        return;
+      } catch (err) {
+        turn.status = "needs_escalation";
+        turn.errorText = safeTrim(err?.message || "Auto-escalation failed", 320);
+        dispatch.progressText = L(
+          lang,
+          "Auto-escalation failed: " + turn.errorText,
+          "自动升级失败：" + turn.errorText
+        );
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+        return;
+      }
     }
 
     turn.status = dispatch.acceptance?.verdict === "passed" ? "completed" : "needs_escalation";
@@ -2376,6 +2564,15 @@ export function createUnifiedAssistantManager({
       turn,
     });
     emit("assistant.thread.updated", { thread: summarizeThread(th) });
+    })();
+    verifyingDispatches.set(dispatch, runVerify);
+    try {
+      return await runVerify;
+    } finally {
+      if (verifyingDispatches.get(dispatch) === runVerify) {
+        verifyingDispatches.delete(dispatch);
+      }
+    }
   }
 
   function handleWorkerBroadcastEvent(evt) {
@@ -2686,6 +2883,8 @@ export function createUnifiedAssistantManager({
             targetSessionId: "",
             targetSessionTitle: "",
             model: overrides.model || "",
+            mode: overrides.mode || "",
+            networkAccess: undefined,
           }
         : {}),
       ...(overrides.action && !switchedHarness ? { action: overrides.action } : {}),
@@ -2758,12 +2957,38 @@ export function createUnifiedAssistantManager({
       throw err;
     }
     const lang = turn.lang || "en";
-    const lastDispatch = (turn.dispatches || [])[turn.dispatches.length - 1] || null;
+    const intent = inspectTaskIntent(turn.userPrompt);
+    const lastDispatch = Array.isArray(turn.dispatches) ? turn.dispatches.at(-1) || null : null;
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
-    const escalationAdapters = assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness);
+    let escalationAdapters = assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness);
+    if (intent.readOnly) {
+      escalationAdapters = escalationAdapters.filter(
+        (adapter) => adapter?.available !== false && adapterSupportsMode(adapter, "read-only")
+      );
+      if (escalationAdapters.length === 0) {
+        const err = new Error(
+          L(
+            lang,
+            "No online engine supports read-only mode for escalation.",
+            "当前没有支持只读模式的在线引擎，无法升级派活。"
+          )
+        );
+        err.statusCode = 415;
+        throw err;
+      }
+    }
     const suggestedPlan = lastDispatch?.acceptance?.escalationPlan;
-    const suggested = !turn.images?.length || escalationAdapters.some((adapter) => adapter.id === suggestedPlan?.harness)
-      ? suggestedPlan : null;
+    const requestedHarness = safeTrim(overrides.harness);
+    const previousPlanHarness = suggestedPlan?.harness || lastDispatch?.harness || turn.routing?.harness || "";
+    const switchedFromSuggested =
+      Boolean(requestedHarness) && Boolean(suggestedPlan?.harness) && requestedHarness !== suggestedPlan.harness;
+    const suggested =
+      suggestedPlan &&
+      !switchedFromSuggested &&
+      (!turn.images?.length || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness)) &&
+      (!intent.readOnly || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness))
+        ? suggestedPlan
+        : null;
     const fallback = buildDefaultEscalationBackup({
       currentHarness: lastDispatch?.harness || turn.routing?.harness || "demo",
       currentModel: lastDispatch?.model || turn.routing?.model || "",
@@ -2774,7 +2999,23 @@ export function createUnifiedAssistantManager({
       lang,
     });
 
-    const targetHarness = safeTrim(overrides.harness) || suggested?.harness || fallback.harness;
+    const targetHarness = requestedHarness || suggested?.harness || fallback.harness;
+    if (intent.readOnly) {
+      const targetDesc =
+        escalationAdapters.find((a) => a.id === targetHarness) ||
+        (ctx.adapters || []).find((a) => a.id === targetHarness);
+      if (targetDesc && !adapterSupportsMode(targetDesc, "read-only")) {
+        const err = new Error(
+          L(
+            lang,
+            "Selected escalation engine does not support read-only mode.",
+            "所选升级引擎不支持只读模式，已拒绝降级为可写模式。"
+          )
+        );
+        err.statusCode = 415;
+        throw err;
+      }
+    }
     const ws = resolveWorkspacePath(
       safeTrim(overrides.projectCwd) ||
         suggested?.projectCwd ||
@@ -2785,15 +3026,30 @@ export function createUnifiedAssistantManager({
       turn.userPrompt,
       overrides.projectCwd !== undefined
     );
-    const targetModel = safeTrim(overrides.model) || suggested?.model || fallback.model;
+    const crossHarness = Boolean(
+      targetHarness && previousPlanHarness && targetHarness !== previousPlanHarness
+    );
+    const targetModel =
+      safeTrim(overrides.model) ||
+      suggested?.model ||
+      (targetHarness === fallback.harness
+        ? fallback.model
+        : pickBestModelForHarness(
+            targetHarness,
+            ctx.models || {},
+            turn.routing?.difficulty || "hard"
+          ).model);
     const targetEffort =
       overrides.reasoningEffort !== undefined
         ? safeTrim(overrides.reasoningEffort)
-        : suggested?.reasoningEffort || fallback.reasoningEffort || "high";
+        : suggested?.reasoningEffort ||
+          (targetHarness === fallback.harness ? fallback.reasoningEffort : "") ||
+          "high";
     const reason = safeTrim(overrides.reason) || suggested?.reason || fallback.reason;
     const handoffPrompt =
       safeTrim(overrides.promptToWorker) ||
       suggested?.handoffPrompt ||
+      suggestedPlan?.handoffPrompt ||
       L(
         lang,
         "Previous attempt on " +
@@ -2814,21 +3070,32 @@ export function createUnifiedAssistantManager({
           turn.userPrompt
       );
 
+    const nextMode = intent.readOnly
+      ? "read-only"
+      : safeTrim(overrides.mode) || (crossHarness ? "" : turn.routing?.mode || "");
+    const nextRouting = {
+      ...(turn.routing || {}),
+      action: "create_session",
+      harness: targetHarness,
+      projectCwd: ws.cwd,
+      projectName: ws.projectName,
+      model: targetModel,
+      reasoningEffort: targetEffort,
+      mode: nextMode,
+      networkAccess:
+        targetHarness === "codex" && nextMode === "read-only" && intent.network
+          ? true
+          : undefined,
+      promptToWorker: handoffPrompt,
+      titleForNewSession:
+        L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
+    };
+    if (nextRouting.networkAccess === undefined) delete nextRouting.networkAccess;
+
     const dispatch = await executeDispatch(
       th,
       turn,
-      {
-        ...(turn.routing || {}),
-        action: "create_session",
-        harness: targetHarness,
-        projectCwd: ws.cwd,
-        projectName: ws.projectName,
-        model: targetModel,
-        reasoningEffort: targetEffort,
-        promptToWorker: handoffPrompt,
-        titleForNewSession:
-          L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
-      },
+      nextRouting,
       {
         actionOverride: "create_session",
         escalatedFromAttempt: lastDispatch?.attempt || 1,
@@ -2846,7 +3113,7 @@ export function createUnifiedAssistantManager({
       throw err;
     }
     const turn = (th.turns || []).find((t) => t.id === turnId);
-    const lastDispatch = (turn?.dispatches || [])[turn.dispatches.length - 1];
+    const lastDispatch = Array.isArray(turn?.dispatches) ? turn.dispatches.at(-1) : null;
     if (!turn || !lastDispatch) {
       const err = new Error("No dispatch found to re-verify");
       err.statusCode = 404;

@@ -12,10 +12,18 @@ const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 
-function mimeTypeFor(file) {
-  const supplied = file.type.toLowerCase();
+export function normalizeImageMimeType(rawType) {
+  const supplied = String(rawType || "").trim().toLowerCase().split(";", 1)[0];
+  if (supplied === "image/jpg") return "image/jpeg";
+  return supplied;
+}
+
+export function mimeTypeFor(file) {
+  const supplied = normalizeImageMimeType(file?.type);
   if (supplied && supplied !== "application/octet-stream") return supplied;
-  return MIME_TYPES.get(file.name.split(".").pop().toLowerCase()) || "";
+  const name = String(file?.name || "");
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return MIME_TYPES.get(ext) || "";
 }
 
 function readData(file) {

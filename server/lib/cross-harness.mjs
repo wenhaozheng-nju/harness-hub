@@ -879,10 +879,16 @@ export function validateRelayRequest({
       error: "Cross-harness relay cycle detected for " + targetKey,
     };
   }
+  const sourceKey = cleanFrom && cleanFromId
+    ? cleanFrom + ":" + cleanFromId.toLowerCase()
+    : cleanFrom;
+  const nextChainSet = new Set(normChain);
+  if (sourceKey) nextChainSet.add(sourceKey);
+  if (targetKey) nextChainSet.add(targetKey);
   return {
     ok: true,
     nextDepth: numDepth + 1,
-    nextChain: [...normChain, cleanFrom && cleanFromId ? cleanFrom + ":" + cleanFromId : cleanTo],
+    nextChain: Array.from(nextChainSet),
   };
 }
 
@@ -942,11 +948,13 @@ export function createRelayRegistry({ maxEntries = 100 } = {}) {
     if (runId) byRunId.set(runId, relayId);
 
     if (relays.size > maxEntries) {
-      const oldest = relays.keys().next().value;
-      const oldRec = oldest ? relays.get(oldest) : null;
-      if (oldRec && oldRec.status !== "running") {
-        relays.delete(oldest);
-        if (oldRec.runId) byRunId.delete(oldRec.runId);
+      for (const [oldId, oldRec] of relays.entries()) {
+        if (relays.size <= maxEntries) break;
+        if (oldRec && oldRec.status !== "running") {
+          relays.delete(oldId);
+          if (oldRec.runId) byRunId.delete(oldRec.runId);
+          waiters.delete(oldId);
+        }
       }
     }
     return rec;

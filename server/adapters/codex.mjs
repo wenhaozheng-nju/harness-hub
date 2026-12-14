@@ -13,11 +13,13 @@ import {
 } from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
-  isLoopbackAddress,
+  canUseFullAccess as checkFullAccessGate,
+  safeSessionFilename,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
+import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { createCodexAppServer } from "../lib/codex-app-server.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
@@ -364,8 +366,14 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const activeProcs = new Map();
   const compressedCache = new Map();
   const rolloutWatches = new Map();
-  const canUseFullAccess = !config.demo && (isLoopbackAddress(config.host ?? "127.0.0.1") ||
-    (config.codexAllowFullAccess ?? (process.env.HARNESS_HUB_CODEX_ALLOW_FULL_ACCESS === "1")) === true);
+  const canUseFullAccess = checkFullAccessGate(config, {
+    adapterOptIn:
+      config.codexAllowFullAccess !== undefined
+        ? config.codexAllowFullAccess === true
+        : process.env.HARNESS_HUB_CODEX_ALLOW_FULL_ACCESS === "1"
+        ? true
+        : undefined,
+  });
   let modelCatalog = { until: 0, promise: null };
   const appServer = config.codexAppServerUrl && !config.demo ? createCodexAppServer({
     config,
@@ -512,9 +520,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const saveHubSession = async (record) => {
-    const cleanId = safeSessionId(record.session.id);
+    const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
-    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
+    const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -916,8 +924,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     };
   }
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, networkAccess, onEvent } = {}) => {
-    const safeMode = resolveSafeMode(mode);
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, sandbox, reasoningEffort, collaborationMode, networkAccess, relayDepth, relayChain, onEvent } = {}) => {
+    const safeMode = resolveSafeMode(sandbox || mode);
     const requestedModel = String(model || "").trim();
     const requestedEffort = String(reasoningEffort || "").trim().toLowerCase();
     if (requestedEffort && !/^[a-z][a-z0-9_-]{0,31}$/.test(requestedEffort)) {
@@ -925,7 +933,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
     if (appServer) {
       await validateEffortForModel(requestedModel, requestedEffort);
-      return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode, reasoningEffort: requestedEffort, networkAccess, onEvent });
+      return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode, reasoningEffort: requestedEffort, collaborationMode, networkAccess, onEvent });
     }
     if (networkAccess === true && safeMode === "read-only") {
       throw makeHttpError("Network-enabled read-only execution requires the Codex App Server. Configure it and retry.", 415);
@@ -1056,13 +1064,15 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       args = ["exec", "--json", "-s", safeMode];
       if (resolvedCwd) args.push("--cd", resolvedCwd);
     }
-    if (requestedModel) args.push("-m", requestedModel);
+    const effectiveCliModel = requestedModel || (record.cliSessionId ? record.session.model : "");
+    if (effectiveCliModel) args.push("-m", effectiveCliModel);
     if (networkAccess === true && safeMode === "workspace-write") {
       args.push("-c", "sandbox_workspace_write.network_access=true");
     }
     if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
     for (const { filePath } of inputImages) args.push("--image", filePath);
-    args.push("--", ...(record.cliSessionId ? [record.cliSessionId] : []), cleanPrompt);
+    const cliPrompt = cleanPrompt || COPILOT_IMAGE_ONLY_PROMPT;
+    args.push("--", ...(record.cliSessionId ? [record.cliSessionId] : []), cliPrompt);
 
     let pendingSave = Promise.resolve();
     const persistRecord = () => {
@@ -1102,9 +1112,18 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
       let child;
       try {
+        const codexEnvExtra = { CODEX_HOME: codexHome };
+        const openaiKey = config.openaiApiKey || process.env.OPENAI_API_KEY;
+        if (openaiKey) codexEnvExtra.OPENAI_API_KEY = String(openaiKey);
+        if (relayDepth !== undefined) codexEnvExtra.HARNESS_HUB_RELAY_DEPTH = String(relayDepth);
+        if (relayChain !== undefined) {
+          codexEnvExtra.HARNESS_HUB_RELAY_CHAIN = Array.isArray(relayChain)
+            ? relayChain.join(",")
+            : String(relayChain);
+        }
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
-          env: sanitizeChildEnv({ CODEX_HOME: codexHome }),
+          env: sanitizeChildEnv(codexEnvExtra),
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -1145,13 +1164,21 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           }).catch(() => {});
         }
         if (evt?.type === "turn.started" || String(evt?.type || "").startsWith("item.")) announceStart();
-        const deltaText =
-          evt?.delta ||
-          evt?.item?.text ||
-          evt?.msg?.message ||
-          (evt?.type === "item.completed" && evt?.item?.type === "agent_message" ? evt.item.text : "");
+        const evtType = String(evt?.type || "");
+        let deltaText = "";
+        if (evt?.item?.type === "agent_message" && typeof evt?.item?.text === "string") {
+          deltaText = evt.item.text;
+        } else if (
+          typeof evt?.delta === "string" &&
+          (!evt?.item?.type || evt.item.type === "agent_message") &&
+          (!evtType || /(?:agent_message|agentMessage|assistant|message)\.delta$/i.test(evtType) || evtType === "agent_message_delta")
+        ) {
+          deltaText = evt.delta;
+        } else if (evtType === "agent_message" && typeof evt?.msg?.message === "string") {
+          deltaText = evt.msg.message;
+        }
         if (deltaText && typeof deltaText === "string") {
-          const piece = evt?.type === "item.completed" && assistantMsg.text.includes(deltaText) ? "" : deltaText;
+          const piece = evtType === "item.completed" && assistantMsg.text.includes(deltaText) ? "" : deltaText;
           if (piece && announcedStart) {
             assistantMsg.text += piece;
             emit({ type: "message.delta", runId: activeKey, harness: "codex", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: piece, text: assistantMsg.text });
@@ -1228,7 +1255,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const interruptTurn = async ({ runId, sessionId, reason } = {}) => {
-    if (appServer) return appServer.interruptTurn({ runId, reason });
+    if (appServer) return appServer.interruptTurn({ runId, sessionId, reason });
     for (const [key, entry] of activeProcs.entries()) {
       if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
         entry.interrupted = true;
@@ -1241,13 +1268,24 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
+    const cleanFile = safeSessionFilename(cleanId);
+    let removedLocal = false;
     try {
-      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), [hubStoreDir]);
+      const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), [hubStoreDir]);
       await fs.unlink(filePath);
-      return { ok: true };
+      removedLocal = true;
     } catch {
-      return { ok: false };
+      // Hub shadow file may not exist for App Server / native sessions
     }
+    if (appServer?.archiveThread) {
+      try {
+        await appServer.archiveThread(cleanId);
+        return { ok: true };
+      } catch {
+        return { ok: removedLocal };
+      }
+    }
+    return { ok: removedLocal };
   };
 
   return {

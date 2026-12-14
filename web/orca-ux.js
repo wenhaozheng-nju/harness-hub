@@ -62,6 +62,8 @@ const FALLBACK_I18N = {
     "orca.queue.runningHint": "Follow-up Queue ({count}) · Auto-sends when turn finishes",
     "orca.queue.paused": "Queue paused",
     "orca.queue.pausedDefault": "Paused after previous turn error",
+    "orca.queue.pausedInterrupted": "Turn was interrupted; queue paused",
+    "orca.queue.sending": "Sending queued message...",
     "orca.queue.resume": "Resume",
     "orca.queue.sendNext": "Send Next",
     "orca.queue.clear": "Clear",
@@ -116,6 +118,8 @@ const FALLBACK_I18N = {
     "orca.queue.runningHint": "后续队列 ({count}) · 本轮结束后自动发送",
     "orca.queue.paused": "队列已暂停",
     "orca.queue.pausedDefault": "上一轮执行异常，已自动暂停队列",
+    "orca.queue.pausedInterrupted": "当前轮次已停止，队列已暂停",
+    "orca.queue.sending": "正在发送队列消息...",
     "orca.queue.resume": "继续发送",
     "orca.queue.sendNext": "发送下一条",
     "orca.queue.clear": "清空",
@@ -1475,8 +1479,27 @@ export function createFollowupQueueController({
     return String(raw || "").trim();
   }
 
-  function resolveBool(fnOrVal) {
-    return typeof fnOrVal === "function" ? Boolean(fnOrVal()) : Boolean(fnOrVal);
+  function isRunningForKey(k) {
+    if (!k) return false;
+    if (typeof isSessionRunning === "function") {
+      if (isSessionRunning.length > 0) return Boolean(isSessionRunning(k));
+      return k === resolveKey() && Boolean(isSessionRunning());
+    }
+    return k === resolveKey() && Boolean(isSessionRunning);
+  }
+
+  function canSteerForKey(k) {
+    if (!k) return false;
+    if (typeof canSteer === "function") {
+      if (canSteer.length > 0) return Boolean(canSteer(k));
+      return k === resolveKey() && Boolean(canSteer());
+    }
+    return k === resolveKey() && Boolean(canSteer);
+  }
+
+  function isSending(key) {
+    const k = resolveKey(key);
+    return Boolean(k && drainingKeys.has(k));
   }
 
   function ensureEntry(key) {
@@ -1545,6 +1568,7 @@ export function createFollowupQueueController({
 
   function remove(idOrIndex, keyOverride) {
     const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return getQueue(k);
     const entry = ensureEntry(k);
     if (!entry) return [];
 
@@ -1573,6 +1597,7 @@ export function createFollowupQueueController({
 
   function move(idOrIndex, directionOrToIndex, keyOverride) {
     const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return getQueue(k);
     const entry = ensureEntry(k);
     if (!entry || entry.items.length < 2) return getQueue(k);
 
@@ -1601,9 +1626,9 @@ export function createFollowupQueueController({
     return getQueue(k);
   }
 
-  function clear(keyOverride) {
+  function clear(keyOverride, { force = false } = {}) {
     const k = resolveKey(keyOverride);
-    if (!k) return;
+    if (!k || (!force && drainingKeys.has(k))) return;
     delete store[k];
     persist();
     render();
@@ -1630,58 +1655,10 @@ export function createFollowupQueueController({
     return true;
   }
 
-  async function drainNext(keyOverride) {
+  async function sendItem(idOrIndex, callback, keyOverride) {
     const k = resolveKey(keyOverride);
     if (!k || drainingKeys.has(k)) return null;
     const entry = store[k];
-    if (!entry || entry.paused || !entry.items.length) return null;
-    if (k === resolveKey() && resolveBool(isSessionRunning)) return null;
-
-    const next = entry.items.shift();
-    cleanupIfEmpty(k);
-    persist();
-    render();
-
-    if (!next) return null;
-    if (typeof onSendNext !== "function") return next;
-
-    drainingKeys.add(k);
-    try {
-      await onSendNext(next, k);
-      return next;
-    } catch (err) {
-      const restored = ensureEntry(k);
-      if (restored) {
-        restored.items.unshift(next);
-        restored.paused = true;
-        restored.pauseReason = String(err?.message || tr("orca.queue.pausedDefault"));
-        persist();
-        render();
-      }
-      return null;
-    } finally {
-      drainingKeys.delete(k);
-    }
-  }
-
-  function resume(keyOverride) {
-    const k = resolveKey(keyOverride);
-    const entry = ensureEntry(k);
-    if (!entry) return [];
-    entry.paused = false;
-    entry.pauseReason = "";
-    cleanupIfEmpty(k);
-    persist();
-    render();
-    if (entry.items.length > 0 && !(k === resolveKey() && resolveBool(isSessionRunning))) {
-      void drainNext(k);
-    }
-    return getQueue(k);
-  }
-
-  async function steerNow(idOrIndex, keyOverride) {
-    const k = resolveKey(keyOverride);
-    const entry = ensureEntry(k);
     if (!entry || !entry.items.length) return null;
 
     const idx = typeof idOrIndex === "number"
@@ -1689,27 +1666,100 @@ export function createFollowupQueueController({
       : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
     if (idx < 0 || idx >= entry.items.length) return null;
 
-    const [item] = entry.items.splice(idx, 1);
-    cleanupIfEmpty(k);
-    persist();
-    render();
+    const item = { ...entry.items[idx] };
+    if (typeof callback !== "function") {
+      entry.items.splice(idx, 1);
+      if (entry.items.length === 0) {
+        entry.paused = false;
+        entry.pauseReason = "";
+      }
+      cleanupIfEmpty(k);
+      persist();
+      render();
+      return item;
+    }
 
-    if (typeof onSteerNow !== "function") return item;
+    drainingKeys.add(k);
+    render();
     try {
-      await onSteerNow(item, k);
+      const result = await callback(item, k);
+      if (result === false) {
+        throw new Error(tr("orca.queue.pausedDefault"));
+      }
+      const cur = store[k];
+      if (cur) {
+        const curIdx = cur.items.findIndex((it) => it.id === item.id);
+        if (curIdx >= 0) cur.items.splice(curIdx, 1);
+        if (cur.items.length === 0) {
+          cur.paused = false;
+          cur.pauseReason = "";
+        }
+        cleanupIfEmpty(k);
+        persist();
+      }
       return item;
     } catch (err) {
-      const restored = ensureEntry(k);
-      if (restored) {
-        restored.items.splice(Math.min(idx, restored.items.length), 0, item);
+      const cur = store[k];
+      if (cur && cur.items.length > 0) {
+        cur.paused = true;
+        cur.pauseReason = String(err?.message || tr("orca.queue.pausedDefault")).trim();
         persist();
-        render();
       }
       throw err;
+    } finally {
+      drainingKeys.delete(k);
+      render();
     }
   }
 
-  function onTurnComplete({ sessionKey, error } = {}) {
+  async function drainNext(keyOverride) {
+    const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return null;
+    const entry = store[k];
+    if (!entry || entry.paused || !entry.items.length) return null;
+    if (isRunningForKey(k)) return null;
+
+    try {
+      return await sendItem(entry.items[0].id, onSendNext, k);
+    } catch {
+      return null;
+    }
+  }
+
+  function resume(keyOverride) {
+    const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return getQueue(k);
+    const entry = ensureEntry(k);
+    if (!entry) return [];
+    entry.paused = false;
+    entry.pauseReason = "";
+    cleanupIfEmpty(k);
+    persist();
+    render();
+    if (entry.items.length > 0 && !isRunningForKey(k)) {
+      void drainNext(k);
+    }
+    return getQueue(k);
+  }
+
+  async function steerNow(idOrIndex, keyOverride) {
+    const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return null;
+    const entry = store[k];
+    if (!entry || !entry.items.length) return null;
+
+    const idx = typeof idOrIndex === "number"
+      ? idOrIndex
+      : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
+    if (idx < 0 || idx >= entry.items.length) return null;
+
+    return sendItem(entry.items[idx].id, onSteerNow, k);
+  }
+
+  function onTurnComplete(arg = {}) {
+    const isStr = typeof arg === "string";
+    const sessionKey = isStr ? arg : arg?.sessionKey;
+    const error = isStr ? null : arg?.error;
     const k = resolveKey(sessionKey);
     if (!k) return null;
     if (error) {
@@ -1722,6 +1772,7 @@ export function createFollowupQueueController({
   const onContainerClick = (event) => {
     const btn = event.target?.closest?.("[data-fq-action]");
     if (!btn || btn.disabled) return;
+    if (drainingKeys.has(resolveKey())) return;
     const action = btn.getAttribute("data-fq-action");
     const idx = Number(btn.getAttribute("data-fq-idx"));
     if (action === "up") move(idx, "up");
@@ -1749,10 +1800,13 @@ export function createFollowupQueueController({
     const lang = getLang();
     const paused = isPaused(k);
     const pauseReason = getPauseReason(k);
-    const running = resolveBool(isSessionRunning);
-    const steerAllowed = running && resolveBool(canSteer) && typeof onSteerNow === "function";
+    const running = isRunningForKey(k);
+    const sending = drainingKeys.has(k);
+    const steerAllowed = running && !sending && canSteerForKey(k) && typeof onSteerNow === "function";
 
-    const statusText = paused
+    const statusText = sending
+      ? tr("orca.queue.sending", null, lang)
+      : paused
       ? tr("orca.queue.paused", null, lang) + (pauseReason ? " · " + compactSingleLine(pauseReason, 72) : "")
       : (running
         ? tr("orca.queue.runningHint", { count: list.length }, lang)
@@ -1760,18 +1814,18 @@ export function createFollowupQueueController({
 
     containerEl.hidden = false;
     containerEl.innerHTML =
-      '<div class="fq-wrap' + (paused ? " is-paused" : "") + '">' +
+      '<div class="fq-wrap' + (paused ? " is-paused" : "") + (sending ? " is-sending" : "") + '">' +
         '<div class="fq-head">' +
-          '<span class="fq-status' + (paused ? " is-paused" : (running ? " is-running" : "")) + '">' +
+          '<span class="fq-status' + (paused ? " is-paused" : (running || sending ? " is-running" : "")) + '">' +
             escapeHtml(statusText) +
           "</span>" +
           '<div class="fq-head-actions">' +
             (paused || !running
-              ? '<button type="button" class="btn btn-primary btn-xs" data-fq-action="resume">' +
+              ? '<button type="button" class="btn btn-primary btn-xs" data-fq-action="resume"' + (sending ? " disabled" : "") + ">" +
                   escapeHtml(paused ? tr("orca.queue.resume", null, lang) : tr("orca.queue.sendNext", null, lang)) +
                 "</button>"
               : "") +
-            '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="clear">' +
+            '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="clear"' + (sending ? " disabled" : "") + ">" +
               escapeHtml(tr("orca.queue.clear", null, lang)) +
             "</button>" +
           "</div>" +
@@ -1792,12 +1846,13 @@ export function createFollowupQueueController({
                       "</button>"
                     : "") +
                   '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="up" data-fq-idx="' + idx + '"' +
-                    (idx === 0 ? " disabled" : "") +
+                    (sending || idx === 0 ? " disabled" : "") +
                     ' aria-label="' + escapeHtml(tr("orca.queue.moveUp", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.moveUp", null, lang)) + '">↑</button>' +
                   '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="down" data-fq-idx="' + idx + '"' +
-                    (idx === list.length - 1 ? " disabled" : "") +
+                    (sending || idx === list.length - 1 ? " disabled" : "") +
                     ' aria-label="' + escapeHtml(tr("orca.queue.moveDown", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.moveDown", null, lang)) + '">↓</button>' +
                   '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="remove" data-fq-idx="' + idx + '"' +
+                    (sending ? " disabled" : "") +
                     ' aria-label="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '">✕</button>' +
                 "</div>" +
               "</div>";
@@ -1823,6 +1878,8 @@ export function createFollowupQueueController({
     clearImages,
     pauseOnError,
     resume,
+    sendItem,
+    isSending,
     drainNext,
     onTurnComplete,
     steerNow,
