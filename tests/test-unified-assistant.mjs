@@ -459,7 +459,12 @@ function mockAssistantView({ apiFetch, workerModels = [] }) {
   const saved = new Map(["document", "HTMLSelectElement", "requestAnimationFrame"].map((key) => [
     key, Object.getOwnPropertyDescriptor(globalThis, key),
   ]));
-  const focused = { getElementById: () => null, activeElement: null };
+  const focused = {
+    getElementById: () => null,
+    activeElement: null,
+    getSelection() { return this.selection; },
+    addEventListener(type, cb) { this[type] = cb; },
+  };
   class Select {}
   globalThis.document = focused;
   globalThis.HTMLSelectElement = Select;
@@ -489,6 +494,92 @@ function mockAssistantView({ apiFetch, workerModels = [] }) {
   };
   return { view, stream, master: nodes.get("#astMasterModelSelect"), Select, focused, errors, restore };
 }
+
+await test("transcript keeps mouse and touch selections through live updates and refreshes when selection clears", async () => {
+  const firstTurn = {
+    id: "turn", status: "worker_running", userPrompt: "Text to copy",
+    dispatches: [{ attempt: 1, harness: "codex", status: "running" }],
+  };
+  const firstThread = { id: "first", turns: [firstTurn] };
+  const secondThread = { id: "second", turns: [{ id: "turn2", status: "completed", userPrompt: "Second thread" }] };
+  const app = mockAssistantView({ apiFetch: async (url) =>
+    url.startsWith("/api/assistant/state?")
+      ? { ok: true, activeThread: structuredClone(firstThread) }
+      : { thread: structuredClone(secondThread) },
+  });
+  try {
+    await app.view.activate();
+    const progress = (progressText) => app.view.handleSseEvent({
+      type: "assistant.dispatch.progress", threadId: firstThread.id, turnId: firstTurn.id,
+      attempt: 1, dispatch: { ...firstTurn.dispatches[0], progressText },
+    });
+    const select = (intersectsTranscript) => ({
+      isCollapsed: false, rangeCount: 1,
+      getRangeAt: () => ({ intersectsNode: (node) => intersectsTranscript && node === app.stream }),
+      removeAllRanges: () => { app.focused.selection = null; },
+    });
+    app.stream.pointerdown({ isPrimary: true, button: 0, pointerId: 1 });
+    progress("Update during selection gesture");
+    assert.doesNotMatch(app.stream.innerHTML, /Update during selection gesture/);
+
+    app.focused.selection = select(true);
+    app.focused.pointerup({ type: "pointerup", pointerId: 1 });
+    await new Promise(setImmediate);
+    progress("Latest live update");
+    assert.doesNotMatch(app.stream.innerHTML, /Latest live update/);
+    assert.match(app.stream.innerHTML, /Text to copy/);
+
+    app.focused.selection = select(false);
+    app.focused.selectionchange();
+    assert.match(app.stream.innerHTML, /Latest live update/);
+    assert.doesNotMatch(app.stream.innerHTML, /Update during selection gesture/);
+
+    app.stream.pointerdown({ isPrimary: true, button: 0, pointerId: 2 });
+    progress("Update while holding before touch selection");
+    assert.doesNotMatch(app.stream.innerHTML, /Update while holding before touch selection/);
+    app.focused.pointercancel({ type: "pointercancel", pointerId: 2 });
+    await new Promise(setImmediate);
+    assert.match(app.stream.innerHTML, /Update while holding before touch selection/);
+
+    app.focused.selection = select(true);
+    await app.view.openThread(secondThread.id);
+    assert.equal(app.focused.selection, null);
+    assert.match(app.stream.innerHTML, /Second thread/);
+  } finally {
+    app.restore();
+  }
+});
+
+await test("assistant copy buttons send visible idle conversation text to the clipboard", async () => {
+  const turn = {
+    id: "turn", status: "completed", userPrompt: "Question\nsecond line", assistantReply: "**Reply**",
+    dispatches: [{ attempt: 1, replyPreview: "Output", acceptance: {
+      verdict: "failed", summary: "Review", unmetGaps: ["Remaining task"],
+    } }],
+  };
+  const app = mockAssistantView({ apiFetch: async () => ({ ok: true, activeThread: { id: "thread", turns: [turn] } }) });
+  const copied = [];
+  const priorNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true, value: { clipboard: { writeText: async (text) => { copied.push(text); } } },
+  });
+  try {
+    await app.view.activate();
+    for (const field of ["prompt", "reply", "preview", "acceptance"]) {
+      assert.match(app.stream.innerHTML, new RegExp(`data-ast-copy="${field}"`));
+      const button = {
+        dataset: { astCopy: field, copyAttempt: "1" },
+        closest: () => ({ dataset: { turnId: turn.id } }),
+      };
+      await app.stream.click({ target: { closest: () => button } });
+    }
+    assert.deepEqual(copied, ["Question\nsecond line", "**Reply**", "Output", "Review\nRemaining task"]);
+  } finally {
+    if (priorNavigator) Object.defineProperty(globalThis, "navigator", priorNavigator);
+    else delete globalThis.navigator;
+    app.restore();
+  }
+});
 
 await test("custom retry keeps the full model list and focused picker through live updates and a failed send", async () => {
   const workerModels = Array.from({ length: 34 }, (_, index) => ({ id: "worker-" + index }));

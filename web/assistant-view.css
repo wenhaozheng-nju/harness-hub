@@ -424,6 +424,24 @@
   gap: 20px;
 }
 
+.ast-turn,
+.ast-composer-input {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.ast-copy-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.ast-copy-text {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .ast-welcome {
   max-width: 780px;
   margin: 24px auto 12px;

@@ -678,7 +678,7 @@ await test("Assistant isolates live dispatches and keeps confirmation edits and 
   const container = { querySelector: (id) => nodes.get(id), querySelectorAll: () => [], hidden: false };
   const priorDocument = globalThis.document;
   const priorSelect = globalThis.HTMLSelectElement;
-  globalThis.document = { getElementById: () => null };
+  globalThis.document = { getElementById: () => null, addEventListener: noop };
   globalThis.HTMLSelectElement = class {};
   try {
     const ctrl = createAssistantViewController({

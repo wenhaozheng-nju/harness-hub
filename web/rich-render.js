@@ -1735,19 +1735,26 @@ export async function copyTextToClipboard(text) {
     } catch {}
   }
   if (typeof document !== "undefined") {
+    const previousFocus = document.activeElement;
+    const area = document.createElement("textarea");
     try {
-      const area = document.createElement("textarea");
       area.value = value;
       area.setAttribute("readonly", "");
       area.style.position = "fixed";
+      area.style.top = "0";
       area.style.opacity = "0";
       area.style.pointerEvents = "none";
       document.body.appendChild(area);
+      area.focus({ preventScroll: true });
       area.select();
-      const ok = document.execCommand("copy");
+      area.setSelectionRange(0, value.length);
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
       area.remove();
-      return Boolean(ok);
-    } catch {}
+      previousFocus?.focus?.({ preventScroll: true });
+    }
   }
   return false;
 }

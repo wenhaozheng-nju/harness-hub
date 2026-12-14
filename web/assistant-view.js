@@ -1,7 +1,7 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
-import { bindRichMediaHandlers, escapeHtml, hydrateMermaidBlocks, renderMarkdown, renderMessageImagesHtml, shortenHomePath } from "./rich-render.js";
+import { bindRichMediaHandlers, copyTextToClipboard, escapeHtml, hydrateMermaidBlocks, renderMarkdown, renderMessageImagesHtml, shortenHomePath } from "./rich-render.js";
 
 function fmtElapsed(startMs, endMs) {
   const s = Number(startMs || 0);
@@ -118,6 +118,7 @@ export function createAssistantViewController({
     conversationHtml: null,
     renderedThreadId: "",
     pendingConversationRender: null,
+    transcriptPointerId: null,
   };
 
   function getEl(id) {
@@ -350,6 +351,10 @@ export function createAssistantViewController({
     return ast.preferencesSave;
   }
 
+  function flushConversationRender() {
+    if (ast.pendingConversationRender) renderConversation(ast.pendingConversationRender);
+  }
+
   function bindStaticEvents() {
     getEl("astDrawerBackdrop")?.addEventListener("click", () => setDrawerOpen(false));
     getEl("astBtnMobileDrawer")?.addEventListener("click", () => toggleDrawer());
@@ -438,10 +443,22 @@ export function createAssistantViewController({
     stream?.addEventListener("focusout", (e) => {
       const form = e.target.closest(".ast-override-form");
       if (!ast.pendingConversationRender || !form || form.contains(e.relatedTarget)) return;
-      requestAnimationFrame(() => {
-        if (ast.pendingConversationRender) renderConversation(ast.pendingConversationRender);
-      });
+      requestAnimationFrame(flushConversationRender);
     });
+    if (stream) {
+      stream.addEventListener("pointerdown", (e) => {
+        if (e.isPrimary && e.button === 0) ast.transcriptPointerId = e.pointerId;
+      });
+      const releasePointer = (e) => {
+        if (ast.transcriptPointerId === null || (e.type !== "blur" && e.pointerId !== ast.transcriptPointerId)) return;
+        ast.transcriptPointerId = null;
+        if (ast.pendingConversationRender) requestAnimationFrame(flushConversationRender);
+      };
+      document.addEventListener("pointerup", releasePointer);
+      document.addEventListener("pointercancel", releasePointer);
+      document.defaultView?.addEventListener("blur", releasePointer);
+      document.addEventListener("selectionchange", flushConversationRender);
+    }
   }
 
   async function submitPrompt(overrideText = "") {
@@ -661,6 +678,20 @@ export function createAssistantViewController({
   async function onStreamClick(e) {
     const btn = e.target.closest("button");
     if (!btn) return;
+
+    const copyField = btn.dataset.astCopy;
+    if (copyField) {
+      const turnId = btn.closest(".ast-turn")?.dataset.turnId;
+      const turn = ast.activeThread?.turns?.find((item) => item.id === turnId);
+      const dispatch = turn?.dispatches?.find((item) => String(item.attempt) === btn.dataset.copyAttempt);
+      const text = copyField === "prompt" ? turn?.userPrompt :
+        copyField === "reply" ? turn?.assistantReply :
+        copyField === "preview" ? dispatch?.replyPreview :
+        [dispatch?.acceptance?.summary, ...(dispatch?.acceptance?.unmetGaps || [])].filter(Boolean).join("\n");
+      const copied = text && await copyTextToClipboard(text);
+      showToast?.(t(copied ? "chat.copied" : "chat.copyFailed"));
+      return;
+    }
 
     const starterText = btn.dataset.starterPrompt;
     if (starterText) {
@@ -1059,6 +1090,11 @@ export function createAssistantViewController({
     );
   }
 
+  function renderCopyButton(field, label, attempt) {
+    return '<div class="ast-copy-actions"><button type="button" class="ast-btn-sm ast-copy-text" data-ast-copy="' + field + '"' +
+      (attempt == null ? "" : ' data-copy-attempt="' + escapeHtml(attempt) + '"') + ">" + escapeHtml(t(label)) + "</button></div>";
+  }
+
   function renderTurnHtml(turn, liveDispatches) {
     const spec = findMasterSpec(turn.masterModelUsed || turn.masterModelRequested);
     const masterLabel = spec ? modelDisplayName(spec) : turn.masterModelUsed || t("assistant.title");
@@ -1082,7 +1118,8 @@ export function createAssistantViewController({
     }
 
     if (turn.assistantReply) {
-      parts.push('<div class="ast-master-reply markdown-body">' + renderMarkdown(turn.assistantReply) + "</div>");
+      parts.push('<div class="ast-master-reply markdown-body">' + renderMarkdown(turn.assistantReply) +
+        renderCopyButton("reply", "chat.copyReply") + "</div>");
     }
 
     const r = turn.routing;
@@ -1243,6 +1280,7 @@ export function createAssistantViewController({
           "</summary>" +
           '<div class="ast-reply-preview markdown-body">' +
           renderMarkdown(d.replyPreview) +
+          renderCopyButton("preview", "assistant.copyOutput", d.attempt) +
           "</div></details>"
         : "";
 
@@ -1358,6 +1396,7 @@ export function createAssistantViewController({
           escapeHtml(a.summary) +
           "</div>" +
           gapsHtml +
+          renderCopyButton("acceptance", "assistant.copyReview", d.attempt) +
           escHtml +
           "</div>";
       } else if (turn.status === "verifying" && d === turn.dispatches[turn.dispatches.length - 1]) {
@@ -1428,7 +1467,8 @@ export function createAssistantViewController({
       escapeHtml(turn.id) +
       '">' +
       '  <div class="ast-user-row"><div class="ast-user-bubble">' +
-      (turn.userPrompt ? "<div>" + escapeHtml(turn.userPrompt) + "</div>" : "") +
+      (turn.userPrompt ? "<div>" + escapeHtml(turn.userPrompt) + "</div>" +
+        renderCopyButton("prompt", "assistant.copyPrompt") : "") +
       renderMessageImagesHtml(turn.images || [], { lang: getLang() }) +
       "</div></div>" +
       '  <div class="ast-assistant-block">' +
@@ -1508,19 +1548,27 @@ export function createAssistantViewController({
     const stream = getEl("astStream");
     if (!stream) return;
 
+    const selection = document.getSelection?.();
+    const selectingText = selection && !selection.isCollapsed && selection.rangeCount > 0 &&
+      selection.getRangeAt(0).intersectsNode(stream);
+    if (ast.renderedThreadId !== ast.activeThreadId) {
+      ast.transcriptPointerId = null;
+      if (selectingText) selection.removeAllRanges();
+    } else {
+      const focused = document.activeElement;
+      const editingOverride = focused instanceof HTMLSelectElement &&
+        focused.closest(".ast-override-form") && stream.contains(focused);
+      // Replacing transcript nodes cancels browser text selections and native selectors.
+      if (ast.transcriptPointerId !== null || selectingText || editingOverride) {
+        ast.pendingConversationRender = { scrollBottom, preserveScroll };
+        return;
+      }
+    }
     const wasBottom = isNearBottom(vp);
     const prevTop = vp ? vp.scrollTop : 0;
-
     const turns = ast.activeThread?.turns || [];
     const liveDispatches = getThreadLiveDispatches(turns, getLiveSession);
     const html = turns.length ? turns.map((turn) => renderTurnHtml(turn, liveDispatches)).join("") : renderWelcomeHtml();
-    const focused = document.activeElement;
-    // Applying a live update while the override form is focused would replace its native select.
-    if (html !== ast.conversationHtml && ast.renderedThreadId === ast.activeThreadId &&
-        focused instanceof HTMLSelectElement && focused.closest(".ast-override-form") && stream.contains(focused)) {
-      ast.pendingConversationRender = { scrollBottom, preserveScroll };
-      return;
-    }
     ast.pendingConversationRender = null;
     ast.renderedThreadId = ast.activeThreadId;
     if (html !== ast.conversationHtml) {
