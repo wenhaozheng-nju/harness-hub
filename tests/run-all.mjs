@@ -8,6 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const SUITES = [
   { name: "input-images", file: "test-input-images.mjs" },
+  { name: "assistant-wire-and-routing", file: "test-assistant-wire-and-routing.mjs" },
   { name: "security-auth", file: "test-security-auth.mjs" },
   { name: "discovery", file: "test-discovery.mjs" },
   { name: "unified-memory", file: "test-unified-memory.mjs" },

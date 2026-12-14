@@ -966,6 +966,7 @@
 
 .ast-composer-input {
   flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   color: var(--text);
@@ -977,6 +978,26 @@
   max-height: 160px;
   outline: none;
 }
+
+.ast-image-btn {
+  display: grid;
+  place-items: center;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.ast-image-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ast-image-btn:disabled { opacity: 0.5; cursor: default; }
 
 .ast-send-btn {
   flex-shrink: 0;
@@ -1096,6 +1117,8 @@
   .ast-composer-input {
     font-size: 16px;
   }
+
+  .ast-image-btn { min-width: 44px; min-height: 44px; }
 
   .ast-composer-foot {
     display: none;

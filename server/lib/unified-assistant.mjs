@@ -5,6 +5,17 @@ import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs"
 import { toPlainPreview } from "./sanitize.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 import { isBlockedSystemPath } from "./security.mjs";
+import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
+import { explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject } from "./assistant-task-intent.mjs";
+
+const HUB_REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+
+function isHubWorkspace(cwd) {
+  const candidate = normalizePathKey(cwd);
+  const root = normalizePathKey(HUB_REPO_ROOT);
+  return Boolean(candidate && root && (candidate === root || candidate.startsWith(root + "/") ||
+    /(?:^|\/)harness-hub(?:\/|$)/i.test(candidate)));
+}
 
 const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
@@ -16,6 +27,16 @@ function workerPromptWithLinks(text, userPrompt, lang) {
 
 function promptTitle(text, limit) {
   return toPlainPreview(redactHttpUrls(text), limit);
+}
+
+function assistantImageAdapters(adapters, turn, requested = turn.requestedHarness) {
+  if (!turn.images?.length) return adapters;
+  const ready = adapters.filter((a) =>
+    a?.available && a.supportsImageInput === true && (!requested || a.id === requested));
+  if (ready.length) return ready;
+  throw Object.assign(new Error(L(turn.lang,
+    "No selected online harness can receive images. Choose a compatible harness.",
+    "当前没有可接收图片的在线目标引擎，请切换到支持图片的引擎。")), { statusCode: 415 });
 }
 
 const DEFAULT_PREFERENCES = Object.freeze({
@@ -240,10 +261,7 @@ export function inferTaskProfile(prompt) {
       text
     );
 
-  const wantsReadOnly =
-    /(?:read-only|readonly|do not edit|don't edit|only inspect|只读|不要改|仅排查|只分析)/i.test(
-      text
-    );
+  const wantsReadOnly = inspectTaskIntent(text).readOnly;
 
   let inferredDifficulty = "medium";
   if (
@@ -468,7 +486,8 @@ function pickBestModelForHarness(harness, modelsByHarness, difficulty) {
   };
 }
 
-function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "") {
+function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "", explicit = false) {
+  const permitsHub = explicit || refersToAssistantProject(prompt);
   const list = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
   const cleaned = safeTrim(rawCwd);
   if (cleaned) {
@@ -480,12 +499,12 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "") {
           path.basename(w).toLowerCase() === cleaned.toLowerCase() ||
           path.basename(w).toLowerCase() === path.basename(cleaned).toLowerCase()
       );
-    if (exact) {
+    if (exact && (permitsHub || !isHubWorkspace(exact))) {
       return { cwd: exact, projectName: path.basename(exact) || exact };
     }
     try {
       if (
-        !isBlockedSystemPath(cleaned) &&
+        (permitsHub || !isHubWorkspace(cleaned)) && !isBlockedSystemPath(cleaned) &&
         fs.existsSync(cleaned) &&
         fs.statSync(cleaned).isDirectory()
       ) {
@@ -495,17 +514,13 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "") {
   }
 
   if (prompt && list.length > 0) {
-    const lower = prompt.toLowerCase();
     const hit = list.find((w) => {
       const base = path.basename(w).toLowerCase();
-      return base.length >= 2 && lower.includes(base);
+      return (permitsHub || !isHubWorkspace(w)) && namesWorkspace(prompt, base);
     });
     if (hit) return { cwd: hit, projectName: path.basename(hit) || hit };
   }
 
-  if (list.length > 0) {
-    return { cwd: list[0], projectName: path.basename(list[0]) || list[0] };
-  }
   return { cwd: "", projectName: "" };
 }
 
@@ -673,10 +688,13 @@ export function validateAndNormalizeRoutingDecision({
   workspaces = [],
   telemetry = {},
   candidates = [],
+  explicitWorkspace = false,
+  explicitMode = false,
   lang = "en",
 }) {
   const adjustments = [];
   const profile = inferTaskProfile(prompt);
+  const intent = inspectTaskIntent(prompt);
   const d = rawDecision && typeof rawDecision === "object" ? rawDecision : {};
   const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
   const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
@@ -765,9 +783,12 @@ export function validateAndNormalizeRoutingDecision({
 
   if (action === "continue_session") {
     const reqSid = safeTrim(d.targetSessionId);
+    const eligibleCandidates = candidates.filter((candidate) =>
+      explicitWorkspace || !isHubWorkspace(candidate.cwd) || refersToAssistantProject(prompt) ||
+      (candidate.linkedToCurrentAssistantThread && explicitlyContinuesLinkedWork(prompt)));
     targetSession =
-      candidates.find((c) => c.sessionId === reqSid && (!harness || c.harness === harness)) ||
-      candidates.find((c) => c.sessionId === reqSid) ||
+      eligibleCandidates.find((c) => c.sessionId === reqSid && (!harness || c.harness === harness)) ||
+      eligibleCandidates.find((c) => c.sessionId === reqSid) ||
       null;
     if (!targetSession) {
       action = "create_session";
@@ -835,7 +856,7 @@ export function validateAndNormalizeRoutingDecision({
           projectName:
             targetSession.projectName || (targetSession.cwd ? path.basename(targetSession.cwd) : ""),
         }
-      : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt);
+      : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt, explicitWorkspace);
 
   const availModels = normalizeModelList(modelsByHarness?.[harness]);
   const reqModel = safeTrim(d.model);
@@ -920,10 +941,13 @@ export function validateAndNormalizeRoutingDecision({
   }
 
   const adapterDesc = adapterById.get(harness);
-  const supportedModes = Array.isArray(adapterDesc?.modes)
-    ? adapterDesc.modes.map((m) => m.id || m)
+  const advertisedModes = adapterDesc?.safeModes || adapterDesc?.modes;
+  const supportedModes = Array.isArray(advertisedModes)
+    ? advertisedModes.map((m) => m.id || m)
     : [];
   let mode = safeTrim(d.mode);
+  if (!explicitMode && !intent.explicitlyFull && ["danger-full-access", "bypassPermissions", "full"].includes(mode)) mode = "";
+  if (intent.readOnly && !explicitMode && supportedModes.includes("read-only")) mode = "read-only";
   if (mode && supportedModes.length > 0 && !supportedModes.includes(mode)) {
     mode = "";
   }
@@ -973,6 +997,7 @@ export function validateAndNormalizeRoutingDecision({
     model: finalModel,
     reasoningEffort: finalEffort,
     mode,
+    ...(harness === "codex" && mode === "read-only" && intent.network ? { networkAccess: true } : {}),
     targetSessionId: action === "continue_session" ? targetSession?.sessionId || "" : "",
     targetSessionTitle: action === "continue_session" ? targetSession?.title || "" : "",
     contextMatchReason: safeTrim(d.contextMatchReason, 320),
@@ -1161,6 +1186,7 @@ function buildRoutingMessages({
   workspaces,
   telemetry,
   candidates,
+  imageCount = 0,
   lang,
 }) {
   const recentTurns = (thread?.turns || [])
@@ -1269,6 +1295,9 @@ function buildRoutingMessages({
     "",
     "[Current User Request]",
     prompt,
+    imageCount ? L(lang,
+      `The user attached ${imageCount} image(s). Dispatch them to a vision-capable worker. Do not answer from image contents you cannot see.`,
+      `用户附带了 ${imageCount} 张图片。请选择可接收图片的执行引擎，避免对未见图片作出回答。`) : "",
   ].join("\n");
 
   return [
@@ -1357,6 +1386,7 @@ export async function discoverMasterProviders({
         id: pid,
         provider: "openai-compat",
         baseUrl: String(p.baseUrl).replace(/\/+$/, ""),
+        wireApi: normalizeMasterWire(p.wireApi, p.baseUrl),
         apiKey: String(p.apiKey || ""),
         model: String(p.model),
         label: String(p.label || p.model),
@@ -1374,6 +1404,7 @@ export async function discoverMasterProviders({
       id: "openai-compat:" + primaryModel,
       provider: "openai-compat",
       baseUrl: primaryBase,
+      wireApi: normalizeMasterWire(assistantConfig.wireApi, primaryBase),
       apiKey: String(assistantConfig.apiKey || ""),
       model: primaryModel,
       label: "OpenAI-Compatible · " + primaryModel,
@@ -1386,9 +1417,7 @@ export async function discoverMasterProviders({
     try {
       const headers = {};
       if (assistantConfig.apiKey) headers.Authorization = "Bearer " + assistantConfig.apiKey;
-      const modelsUrl = primaryBase.endsWith("/v1")
-        ? primaryBase + "/models"
-        : primaryBase + "/v1/models";
+      const modelsUrl = masterEndpoint(primaryBase, "models");
       const res = await fetchImpl(modelsUrl, { method: "GET", headers, signal: ctrl.signal });
       clearTimeout(timer);
       health.customEndpoint.ok = res.ok;
@@ -1402,6 +1431,7 @@ export async function discoverMasterProviders({
               id: "openai-compat:" + item.id,
               provider: "openai-compat",
               baseUrl: primaryBase,
+              wireApi: normalizeMasterWire(assistantConfig.wireApi, primaryBase),
               apiKey: String(assistantConfig.apiKey || ""),
               model: String(item.id),
               label: "OpenAI-Compatible · " + item.id,
@@ -1468,7 +1498,7 @@ export async function discoverMasterProviders({
     badgeZh: "零配置 · 离线与 Demo 可用",
   });
 
-  const publicModels = models.map(({ apiKey: _secret, ...rest }) => rest);
+  const publicModels = models.map(({ apiKey: _secret, baseUrl: _endpoint, ...rest }) => rest);
   return { models, publicModels, health };
 }
 
@@ -1481,11 +1511,7 @@ export async function defaultCallMasterLlm({
   if (!spec || spec.provider === "builtin" || !spec.baseUrl) {
     throw new Error("No external LLM endpoint configured for selected master model");
   }
-  const url = spec.baseUrl.endsWith("/chat/completions")
-    ? spec.baseUrl
-    : spec.baseUrl.endsWith("/v1")
-    ? spec.baseUrl + "/chat/completions"
-    : spec.baseUrl + "/v1/chat/completions";
+  const { url, payload, readText } = buildMasterRequest(spec, messages, 2000);
 
   const headers = { "Content-Type": "application/json" };
   if (spec.apiKey) headers.Authorization = "Bearer " + spec.apiKey;
@@ -1497,13 +1523,7 @@ export async function defaultCallMasterLlm({
       method: "POST",
       headers,
       signal: ctrl.signal,
-      body: JSON.stringify({
-        model: spec.model,
-        stream: false,
-        temperature: 0.15,
-        max_tokens: 2000,
-        messages,
-      }),
+      body: JSON.stringify(payload),
     });
     clearTimeout(timer);
     const rawText = await res.text();
@@ -1511,7 +1531,7 @@ export async function defaultCallMasterLlm({
       throw new Error(spec.label + " HTTP " + res.status + ": " + rawText.slice(0, 200));
     }
     const parsed = JSON.parse(rawText);
-    const content = String(parsed?.choices?.[0]?.message?.content || "").trim();
+    const content = readText(parsed);
     if (!content) throw new Error(spec.label + " returned empty content");
     return {
       text: content,
@@ -1532,6 +1552,9 @@ export function createUnifiedAssistantManager({
   listSessions,
   getSessionDetail,
   launchSessionTurn,
+  prepareTurnImages,
+  loadTurnImages,
+  removeTurnImages,
   interruptRun,
   broadcastEvent,
   callMasterLlm = defaultCallMasterLlm,
@@ -1544,6 +1567,7 @@ export function createUnifiedAssistantManager({
   };
 
   const trackedRuns = new Map();
+  const confirmingTurns = new Set();
   const lastProgressBroadcastMs = new Map();
   let cachedProviders = null;
   let cachedProvidersAt = 0;
@@ -1584,18 +1608,32 @@ export function createUnifiedAssistantManager({
     }
   }
 
-  function saveStore() {
+  function saveStore({ requirePersistence = false } = {}) {
     if (!stateFile) return;
     try {
+      const pruned = [];
       store.threads.sort((a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0));
-      if (store.threads.length > MAX_THREADS) store.threads = store.threads.slice(0, MAX_THREADS);
-      for (const th of store.threads) {
-        if (Array.isArray(th.turns) && th.turns.length > MAX_TURNS_PER_THREAD) {
-          th.turns = th.turns.slice(-MAX_TURNS_PER_THREAD);
-        }
+      for (const th of store.threads.slice(MAX_THREADS)) {
+        for (const turn of th.turns || []) if (turn.images?.length) pruned.push([th.id, turn]);
       }
-      writeJsonAtomic(stateFile, store);
-    } catch {}
+      const threads = store.threads.slice(0, MAX_THREADS).map((th) => {
+        const turns = th.turns || [];
+        for (const turn of turns.slice(0, -MAX_TURNS_PER_THREAD)) {
+          if (turn.images?.length) pruned.push([th.id, turn]);
+        }
+        return { ...th, turns: turns.slice(-MAX_TURNS_PER_THREAD) };
+      });
+      writeJsonAtomic(stateFile, { ...store, threads });
+      store.threads.length = Math.min(store.threads.length, MAX_THREADS);
+      store.threads.forEach((th, index) => { th.turns = threads[index].turns; });
+      for (const [threadId, turn] of pruned) {
+        try { removeTurnImages?.(turn.images, { threadId, turnId: turn.id }); } catch {}
+      }
+    } catch (error) {
+      if (requirePersistence) {
+        throw Object.assign(new Error("Could not save assistant conversation / 无法保存统一助手对话"), { statusCode: 507, cause: error });
+      }
+    }
   }
 
   loadStore();
@@ -1700,9 +1738,9 @@ export function createUnifiedAssistantManager({
     return store.threads.find((t) => t.id === threadId) || null;
   }
 
-  function createThread({ title = "" } = {}) {
+  function newThreadRecord(title) {
     const now = nowMs();
-    const th = {
+    return {
       id: "ast_" + crypto.randomUUID().slice(0, 12),
       title: safeTrim(title, 60) || "",
       createdAtMs: now,
@@ -1710,6 +1748,10 @@ export function createUnifiedAssistantManager({
       linkedSessions: [],
       turns: [],
     };
+  }
+
+  function createThread({ title = "" } = {}) {
+    const th = newThreadRecord(title);
     store.threads.unshift(th);
     saveStore();
     emit("assistant.thread.updated", { thread: summarizeThread(th) });
@@ -1732,8 +1774,15 @@ export function createUnifiedAssistantManager({
   function deleteThread(threadId) {
     const idx = store.threads.findIndex((t) => t.id === threadId);
     if (idx < 0) return false;
-    store.threads.splice(idx, 1);
-    saveStore();
+    const [thread] = store.threads.splice(idx, 1);
+    const attachedTurns = (thread.turns || []).filter((turn) => turn.images?.length);
+    try {
+      saveStore({ requirePersistence: attachedTurns.length > 0 });
+    } catch (error) {
+      store.threads.splice(idx, 0, thread);
+      throw error;
+    }
+    for (const turn of attachedTurns) removeTurnImages?.(turn.images, { threadId, turnId: turn.id });
     emit("assistant.thread.deleted", { threadId });
     return true;
   }
@@ -1846,6 +1895,7 @@ export function createUnifiedAssistantManager({
       prompt: workerPromptWithLinks(routing.promptToWorker || turn.userPrompt, turn.userPrompt, lang),
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
+      ...(routing.networkAccess ? { networkAccess: true } : {}),
       ...(routing.reasoningEffort ? { reasoningEffort: routing.reasoningEffort } : {}),
       ...(isContinue
         ? { sessionId: routing.targetSessionId }
@@ -1854,6 +1904,15 @@ export function createUnifiedAssistantManager({
             ...(routing.titleForNewSession ? { title: routing.titleForNewSession } : {}),
           }),
     };
+    if (turn.images?.length) {
+      const ctx = await getRuntimeContext();
+      assistantImageAdapters(ctx.adapters || [], turn, routing.harness);
+      const images = loadTurnImages?.(turn.images, { threadId: th.id, turnId: turn.id });
+      if (!Array.isArray(images) || images.length !== turn.images.length) {
+        throw Object.assign(new Error(L(lang, "Original images are unavailable.", "原图不可用，请重新添加图片。")), { statusCode: 410 });
+      }
+      body.images = images;
+    }
 
     turn.status = "dispatching";
     turn.updatedAtMs = nowMs();
@@ -2063,11 +2122,16 @@ export function createUnifiedAssistantManager({
       .then(() => getRuntimeContext())
       .catch(() => ({ adapters: [], models: {}, workspaces: [] }));
 
+    const compatibleAdapters = turn.images?.length
+      ? (ctx.adapters || []).filter((adapter) =>
+        adapter?.available && adapter.supportsImageInput === true
+        && (!turn.requestedHarness || adapter.id === turn.requestedHarness))
+      : ctx.adapters || [];
     const backup = buildDefaultEscalationBackup({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
       currentEffort: dispatch.reasoningEffort,
-      adapters: ctx.adapters || [],
+      adapters: compatibleAdapters,
       modelsByHarness: ctx.models || {},
       failureKind: dispatch.status === "error" ? "runtime_error" : "reasoning_gap",
       lang,
@@ -2260,6 +2324,8 @@ export function createUnifiedAssistantManager({
       dispatch.acceptance?.verdict === "failed" &&
       dispatch.acceptance?.shouldEscalate &&
       dispatch.acceptance?.escalationPlan &&
+      (!turn.images?.length || compatibleAdapters.some((adapter) =>
+        adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
       dispatch.attempt <= MAX_AUTO_ESCALATIONS;
 
     if (canAutoEscalate) {
@@ -2386,7 +2452,7 @@ export function createUnifiedAssistantManager({
         listSessions({ limit: 150 }).catch(() => []),
         ensureProviders({ force: false }),
       ]);
-      const adapters = ctx.adapters || [];
+      const adapters = assistantImageAdapters(ctx.adapters || [], turn);
       const modelsByHarness = ctx.models || {};
       const workspaces = ctx.workspaces || [];
       const telemetry = extractTelemetrySnapshot(ctx);
@@ -2395,7 +2461,9 @@ export function createUnifiedAssistantManager({
       const availableSet = new Set(adapters.filter((a) => a && a.available).map((a) => a.id));
       const ranked = rankExistingSessions({
         prompt: turn.userPrompt,
-        sessions,
+        sessions: refersToAssistantProject(turn.userPrompt) ? sessions : sessions.filter((session) =>
+          !isHubWorkspace(session.cwd) || (explicitlyContinuesLinkedWork(turn.userPrompt) &&
+            th.linkedSessions.some((linked) => linked.harness === session.harness && linked.sessionId === session.id))),
         thread: th,
         availableHarnessIds: availableSet,
         limit: 16,
@@ -2413,6 +2481,7 @@ export function createUnifiedAssistantManager({
           workspaces,
           telemetry,
           candidates: enriched,
+          imageCount: turn.images?.length || 0,
           lang,
         });
         try {
@@ -2451,6 +2520,15 @@ export function createUnifiedAssistantManager({
         });
       }
 
+      if (turn.images?.length) {
+        rawDecision = {
+          ...rawDecision,
+          action: rawDecision.action === "direct_reply" ? "create_session" : rawDecision.action,
+          assistantReply: "",
+          directAnswer: "",
+          promptToWorker: turn.userPrompt,
+        };
+      }
       const normalized = validateAndNormalizeRoutingDecision({
         rawDecision,
         prompt: turn.userPrompt,
@@ -2461,11 +2539,12 @@ export function createUnifiedAssistantManager({
         candidates: enriched,
         lang,
       });
+      if (turn.images?.length) normalized.promptToWorker = turn.userPrompt;
 
       turn.routing = normalized;
       turn.assistantReply = normalized.assistantReply;
       if (!th.titleLocked && th.turns.length === 1) {
-        th.title = normalized.titleForNewSession || promptTitle(turn.userPrompt, 32);
+        th.title = normalized.titleForNewSession || promptTitle(turn.userPrompt, 32) || th.title;
       }
 
       if (normalized.action === "direct_reply") {
@@ -2502,31 +2581,47 @@ export function createUnifiedAssistantManager({
 
   function submitUserMessage(threadId, body = {}) {
     const prompt = safeTrim(body.prompt, 16000);
-    if (!prompt) {
+    if (body.images !== undefined && !Array.isArray(body.images)) {
+      throw Object.assign(new Error("Invalid image attachments / 图片数据无效"), { statusCode: 400 });
+    }
+    const hasImages = Boolean(body.images?.length);
+    if (!prompt && !hasImages) {
       const err = new Error("Prompt is required");
       err.statusCode = 400;
       throw err;
     }
     const lang = isZh(body.lang) ? "zh" : "en";
-    let th = threadId ? getThread(threadId) : null;
-    if (!th) th = createThread({ title: promptTitle(prompt, 32) });
+    const existing = threadId ? getThread(threadId) : null;
+    const title = promptTitle(prompt, 32) || L(lang, "Image message", "图片消息");
+    const th = existing || newThreadRecord(title);
 
     const masterModel = safeTrim(body.masterModel) || store.preferences.masterModel;
     const dispatchMode =
       body.dispatchMode === "auto" || body.dispatchMode === "plan"
         ? body.dispatchMode
         : store.preferences.dispatchMode;
-    if (typeof body.autoEscalate === "boolean") {
-      store.preferences.autoEscalate = body.autoEscalate;
-    }
-
     const now = nowMs();
+    const id = "turn_" + crypto.randomUUID().slice(0, 12);
+    const owner = { threadId: th.id, turnId: id };
+    const images = hasImages ? prepareTurnImages?.(body.images, { ...owner, text: prompt, createdAtMs: now }) : null;
+    if (hasImages && (!Array.isArray(images) || images.length !== body.images.length || !loadTurnImages)) {
+      removeTurnImages?.(images, owner);
+      throw Object.assign(new Error("Could not save all attached images / 无法保存全部图片"), { statusCode: 507 });
+    }
+    const previousTitle = th.title;
+    const previousUpdated = th.updatedAtMs;
+    const previousAutoEscalate = store.preferences.autoEscalate;
+    if (typeof body.autoEscalate === "boolean") store.preferences.autoEscalate = body.autoEscalate;
     const turn = {
-      id: "turn_" + crypto.randomUUID().slice(0, 12),
+      id,
       lang,
       createdAtMs: now,
       updatedAtMs: now,
       userPrompt: prompt,
+      ...(hasImages ? {
+        images: images.map(({ url, mimeType, bytes, alt }) => ({ url, mimeType, bytes, alt })),
+        ...(body.harness ? { requestedHarness: safeTrim(body.harness, 100) } : {}),
+      } : {}),
       status: "routing",
       masterModelRequested: masterModel,
       masterModelUsed: "",
@@ -2538,12 +2633,23 @@ export function createUnifiedAssistantManager({
       dispatches: [],
       errorText: "",
     };
+    if (!existing) store.threads.unshift(th);
     th.turns.push(turn);
     if (!th.titleLocked && th.turns.length === 1) {
-      th.title = promptTitle(prompt, 32);
+      th.title = title;
     }
     th.updatedAtMs = now;
-    saveStore();
+    try {
+      saveStore({ requirePersistence: hasImages });
+    } catch (error) {
+      th.turns.pop();
+      th.title = previousTitle;
+      th.updatedAtMs = previousUpdated;
+      if (!existing) store.threads = store.threads.filter((item) => item !== th);
+      store.preferences.autoEscalate = previousAutoEscalate;
+      removeTurnImages?.(images, owner);
+      throw error;
+    }
     emit("assistant.turn.updated", { threadId: th.id, turn });
     emit("assistant.thread.updated", { thread: summarizeThread(th) });
 
@@ -2564,6 +2670,11 @@ export function createUnifiedAssistantManager({
       err.statusCode = 404;
       throw err;
     }
+    if (turn.status !== "awaiting_confirm" || confirmingTurns.has(turnId)) {
+      throw Object.assign(new Error("This dispatch has already been confirmed / 此轮已确认或正在确认派活"), { statusCode: 409 });
+    }
+    confirmingTurns.add(turnId);
+    try {
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
     const switchedHarness =
       Boolean(overrides.harness) && overrides.harness !== turn.routing.harness;
@@ -2613,18 +2724,24 @@ export function createUnifiedAssistantManager({
       }
     }
     const normalized = validateAndNormalizeRoutingDecision({
-      rawDecision: mergedRaw,
+      rawDecision: turn.images?.length && mergedRaw.action === "direct_reply"
+        ? { ...mergedRaw, action: "create_session" } : mergedRaw,
       prompt: turn.userPrompt,
-      adapters: ctx.adapters || [],
+      adapters: assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness),
       modelsByHarness: ctx.models || {},
       workspaces: ctx.workspaces || [],
       telemetry: extractTelemetrySnapshot(ctx),
       candidates,
+      explicitWorkspace: overrides.projectCwd !== undefined || overrides.targetSessionId !== undefined,
+      explicitMode: Boolean(overrides.mode),
       lang: turn.lang || "en",
     });
     turn.routing = normalized;
     const dispatch = await executeDispatch(th, turn, normalized);
     return { thread: th, turn, dispatch };
+    } finally {
+      confirmingTurns.delete(turnId);
+    }
   }
 
   async function escalateTurn(threadId, turnId, overrides = {}) {
@@ -2642,13 +2759,16 @@ export function createUnifiedAssistantManager({
     }
     const lang = turn.lang || "en";
     const lastDispatch = (turn.dispatches || [])[turn.dispatches.length - 1] || null;
-    const suggested = lastDispatch?.acceptance?.escalationPlan || null;
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
+    const escalationAdapters = assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness);
+    const suggestedPlan = lastDispatch?.acceptance?.escalationPlan;
+    const suggested = !turn.images?.length || escalationAdapters.some((adapter) => adapter.id === suggestedPlan?.harness)
+      ? suggestedPlan : null;
     const fallback = buildDefaultEscalationBackup({
       currentHarness: lastDispatch?.harness || turn.routing?.harness || "demo",
       currentModel: lastDispatch?.model || turn.routing?.model || "",
       currentEffort: lastDispatch?.reasoningEffort || turn.routing?.reasoningEffort || "",
-      adapters: ctx.adapters || [],
+      adapters: escalationAdapters,
       modelsByHarness: ctx.models || {},
       failureKind: lastDispatch?.status === "error" ? "runtime_error" : "reasoning_gap",
       lang,
@@ -2662,7 +2782,8 @@ export function createUnifiedAssistantManager({
         turn.routing?.projectCwd ||
         "",
       ctx.workspaces || [],
-      turn.userPrompt
+      turn.userPrompt,
+      overrides.projectCwd !== undefined
     );
     const targetModel = safeTrim(overrides.model) || suggested?.model || fallback.model;
     const targetEffort =

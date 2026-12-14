@@ -1,6 +1,7 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
 import { bindComposerEnter } from "./composer-enter.js";
-import { escapeHtml, hydrateMermaidBlocks, renderMarkdown, shortenHomePath } from "./rich-render.js";
+import { mountComposerImages } from "./composer-images.js";
+import { bindRichMediaHandlers, escapeHtml, hydrateMermaidBlocks, renderMarkdown, renderMessageImagesHtml, shortenHomePath } from "./rich-render.js";
 
 function fmtElapsed(startMs, endMs) {
   const s = Number(startMs || 0);
@@ -63,11 +64,49 @@ export function createAssistantViewController({
     threads: [],
     activeThreadId: "",
     activeThread: null,
+    threadSelection: 0,
+    composerImages: null,
+    composerDrafts: new Map(),
+    composerGeneration: 0,
     expandedCustomEscalate: new Set(),
   };
 
   function getEl(id) {
     return containerEl?.querySelector("#" + id) || document.getElementById(id);
+  }
+
+  function composerKey() {
+    return ast.activeThreadId || "new";
+  }
+
+  function resizeComposer(input) {
+    input.style.height = "auto";
+    input.style.height = Math.min(160, Math.max(28, input.scrollHeight)) + "px";
+  }
+
+  function renderComposerDraft() {
+    const input = getEl("astComposerInput");
+    const draft = ast.composerDrafts.get(composerKey()) || "";
+    if (input && input.value !== draft) {
+      input.value = draft;
+      resizeComposer(input);
+    }
+    ast.composerImages?.update();
+  }
+
+  function selectThread(threadId, thread) {
+    ast.activeThread = thread;
+    if (ast.activeThreadId === threadId) return;
+    ast.activeThreadId = threadId;
+    ast.threadSelection += 1;
+    renderComposerDraft();
+  }
+
+  function clearComposerDrafts() {
+    ast.composerGeneration += 1;
+    ast.composerDrafts.clear();
+    ast.composerImages?.clearAll();
+    renderComposerDraft();
   }
 
   function updateTopbarBadge() {
@@ -128,7 +167,7 @@ export function createAssistantViewController({
             updatedAtMs: th.updatedAtMs,
             turnCount: turns.length,
             linkedSessionCount: (th.linkedSessions || []).length,
-            preview: lastTurn ? String(lastTurn.userPrompt || "").slice(0, 80) : "",
+            preview: lastTurn ? String(lastTurn.userPrompt || (lastTurn.images?.length ? t("composer.imageMessage") : "")).slice(0, 80) : "",
             status: turns.some(
               (tr) =>
                 tr.status === "routing" ||
@@ -190,7 +229,12 @@ export function createAssistantViewController({
       "  </div>",
       '  <div class="ast-composer-wrap">',
       '    <form class="ast-composer-form" id="astComposerForm">',
+      '      <div class="composer-image-previews" id="astImagePreviews" hidden></div>',
+      '      <input type="file" id="astImageInput" multiple hidden>',
       '      <div class="ast-composer-box">',
+      '        <button type="button" class="ast-image-btn composer-image-button" id="astBtnImage">',
+      '          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>',
+      '        </button>',
       '        <textarea class="ast-composer-input" id="astComposerInput" rows="1" enterkeyhint="send"></textarea>',
       '        <button type="submit" class="ast-send-btn" id="astBtnSend"></button>',
       "      </div>",
@@ -219,8 +263,7 @@ export function createAssistantViewController({
           body: JSON.stringify({}),
         });
         if (res?.thread) {
-          ast.activeThreadId = res.thread.id;
-          ast.activeThread = res.thread;
+          selectThread(res.thread.id, res.thread);
           upsertThreadSummary(res.thread);
           renderAll({ scrollBottom: true });
           syncBrowserHash?.({ view: "assistant", id: res.thread.id });
@@ -286,9 +329,21 @@ export function createAssistantViewController({
 
     const ta = getEl("astComposerInput");
     const form = getEl("astComposerForm");
+    ast.composerImages = mountComposerImages({
+      button: getEl("astBtnImage"),
+      input: getEl("astImageInput"),
+      previews: getEl("astImagePreviews"),
+      textarea: ta,
+      dropTarget: form,
+      getKey: composerKey,
+      getSupport: () => !ast.loaded || getKnownAdapters().some(isImageAdapter),
+      unsupportedMessage: () => t("assistant.imagesUnsupported"),
+      notify: (message) => showToast?.(message, "error"),
+    });
     ta?.addEventListener("input", () => {
-      ta.style.height = "auto";
-      ta.style.height = Math.min(160, Math.max(28, ta.scrollHeight)) + "px";
+      resizeComposer(ta);
+      if (ta.value) ast.composerDrafts.set(composerKey(), ta.value);
+      else ast.composerDrafts.delete(composerKey());
     });
     bindComposerEnter(ta, form);
     form?.addEventListener("submit", async (e) => {
@@ -297,46 +352,76 @@ export function createAssistantViewController({
     });
 
     const stream = getEl("astStream");
+    bindRichMediaHandlers(stream);
     stream?.addEventListener("click", onStreamClick);
     stream?.addEventListener("change", onStreamChange);
   }
 
   async function submitPrompt(overrideText = "") {
     const ta = getEl("astComposerInput");
-    const prompt = String(overrideText || ta?.value || "").trim();
-    if (!prompt || ast.sending) return;
+    const draft = ta?.value || "";
+    const prompt = (overrideText || draft).trim();
+    const pending = ast.composerImages.snapshot();
+    if (ast.sending) return;
+    if (overrideText && (draft.trim() || pending.entries.length)) {
+      showToast?.(t("assistant.composerDraftPending"));
+      ta?.focus();
+      return;
+    }
+    if (!prompt && !pending.entries.length) return;
+    if (pending.entries.length && ast.loaded && !getKnownAdapters().some(isImageAdapter)) {
+      showToast?.(t("assistant.imagesUnsupported"), "error");
+      return;
+    }
+    const selection = ast.threadSelection;
+    const generation = ast.composerGeneration;
+    const { masterModel, dispatchMode, autoEscalate } = ast.preferences;
+    const lang = getLang();
     ast.sending = true;
     const sendBtn = getEl("astBtnSend");
     if (sendBtn) sendBtn.disabled = true;
-    if (ta && !overrideText) {
-      ta.value = "";
-      ta.style.height = "auto";
-    }
+    ast.composerImages.setBusy(true);
     try {
-      const targetId = ast.activeThreadId || "new";
-      const res = await apiFetch("/api/assistant/threads/" + encodeURIComponent(targetId) + "/messages", {
+      const images = pending.entries.length ? await ast.composerImages.encode(pending) : [];
+      if (generation !== ast.composerGeneration) return;
+      const res = await apiFetch("/api/assistant/threads/" + encodeURIComponent(pending.key) + "/messages", {
         method: "POST",
         body: JSON.stringify({
           prompt,
-          masterModel: ast.preferences.masterModel,
-          dispatchMode: ast.preferences.dispatchMode,
-          autoEscalate: ast.preferences.autoEscalate,
-          lang: getLang(),
+          masterModel,
+          dispatchMode,
+          autoEscalate,
+          lang,
+          ...(images.length ? { images } : {}),
         }),
       });
+      if (generation !== ast.composerGeneration) return;
+      if (!overrideText) {
+        ast.composerImages.clear(pending);
+        if ((ast.composerDrafts.get(pending.key) || "") === draft) ast.composerDrafts.delete(pending.key);
+      }
+      renderComposerDraft();
       if (res?.thread) {
-        ast.activeThreadId = res.thread.id;
-        ast.activeThread = res.thread;
         upsertThreadSummary(res.thread);
+        if (selection !== ast.threadSelection && res.thread.id !== ast.activeThreadId) {
+          renderThreadList();
+          return;
+        }
+        if (res.thread.id !== pending.key && ast.composerDrafts.has(pending.key)) {
+          ast.composerDrafts.set(res.thread.id, ast.composerDrafts.get(pending.key));
+          ast.composerDrafts.delete(pending.key);
+        }
+        selectThread(res.thread.id, res.thread);
+        renderComposerDraft();
         syncBrowserHash?.({ view: "assistant", id: res.thread.id });
         renderAll({ scrollBottom: true });
       }
     } catch (err) {
-      showToast?.(err?.message || String(err), "error");
-      if (ta && !overrideText) ta.value = prompt;
+      if (generation === ast.composerGeneration) showToast?.(err?.message || String(err), "error");
     } finally {
       ast.sending = false;
       if (sendBtn) sendBtn.disabled = false;
+      ast.composerImages.setBusy(false);
     }
   }
 
@@ -345,8 +430,11 @@ export function createAssistantViewController({
     return live.length ? live : ast.adapters || [];
   }
 
-  function buildHarnessOptionsHtml(selected) {
-    const list = getKnownAdapters();
+  function isImageAdapter(adapter) {
+    return adapter.available && adapter.supportsImageInput === true;
+  }
+
+  function buildHarnessOptionsHtml(selected, list = getKnownAdapters()) {
     if (!list.length) {
       return '<option value="' + escapeHtml(selected || "demo") + '">' + escapeHtml(selected || "demo") + "</option>";
     }
@@ -709,11 +797,12 @@ export function createAssistantViewController({
             await apiFetch("/api/assistant/threads/" + encodeURIComponent(delId), {
               method: "DELETE",
             });
+            ast.composerDrafts.delete(delId);
+            ast.composerImages.clearKey(delId);
             ast.threads = ast.threads.filter((x) => x.id !== delId);
             if (ast.activeThreadId === delId) {
-              ast.activeThreadId = ast.threads[0]?.id || "";
-              ast.activeThread = null;
-              if (ast.activeThreadId) await openThread(ast.activeThreadId, { syncHash: true });
+              selectThread("", null);
+              if (ast.threads[0]?.id) await openThread(ast.threads[0].id, { syncHash: true });
               else renderAll();
             } else {
               renderThreadList();
@@ -826,16 +915,26 @@ export function createAssistantViewController({
     }
     const keysEl = getEl("astComposerKeys");
     if (keysEl) keysEl.textContent = t("assistant.composerKeys");
+    ast.composerImages?.update();
   }
 
-  function renderOverrideFormHtml({ turnId, actionName, buttonLabel, harness, projectCwd, model, effort }) {
+  function renderOverrideFormHtml({ turnId, actionName, buttonLabel, harness, projectCwd, model, effort, hasImages }) {
+    const adapters = getKnownAdapters();
+    const choices = hasImages ? adapters.filter(isImageAdapter) : adapters;
+    if (hasImages && !choices.length) {
+      return '<div class="ast-error-box">' + escapeHtml(t("assistant.imagesUnsupported")) + "</div>";
+    }
+    if (hasImages && !choices.some((adapter) => adapter.id === harness)) {
+      harness = choices[0].id;
+      model = "";
+    }
     return (
       '<div class="ast-override-form">' +
       '  <div class="ast-override-grid">' +
       '    <div class="ast-field"><label>' +
       escapeHtml(t("assistant.fieldHarness")) +
       '</label><select data-override-field="harness">' +
-      buildHarnessOptionsHtml(harness) +
+      buildHarnessOptionsHtml(harness, choices) +
       "</select></div>" +
       '    <div class="ast-field"><label>' +
       escapeHtml(t("assistant.fieldWorkspace")) +
@@ -870,6 +969,7 @@ export function createAssistantViewController({
     const spec = findMasterSpec(turn.masterModelUsed || turn.masterModelRequested);
     const masterLabel = spec ? modelDisplayName(spec) : turn.masterModelUsed || t("assistant.title");
     const parts = [];
+    const hasImages = Boolean(turn.images?.length);
 
     if (turn.status === "routing") {
       parts.push(
@@ -967,6 +1067,7 @@ export function createAssistantViewController({
               projectCwd: r.projectCwd || "",
               model: r.model || "",
               effort: r.reasoningEffort || "",
+              hasImages,
             })
           : "";
 
@@ -1110,6 +1211,7 @@ export function createAssistantViewController({
               projectCwd: plan?.projectCwd || d.cwd || "",
               model: plan?.model || d.model || "",
               effort: plan?.reasoningEffort || "high",
+              hasImages,
             });
           }
         } else if (isLast) {
@@ -1135,6 +1237,7 @@ export function createAssistantViewController({
                   projectCwd: d.cwd || "",
                   model: d.model || "",
                   effort: "max",
+                  hasImages,
                 })
               : "");
         }
@@ -1221,7 +1324,8 @@ export function createAssistantViewController({
       escapeHtml(turn.id) +
       '">' +
       '  <div class="ast-user-row"><div class="ast-user-bubble">' +
-      escapeHtml(turn.userPrompt) +
+      (turn.userPrompt ? "<div>" + escapeHtml(turn.userPrompt) + "</div>" : "") +
+      renderMessageImagesHtml(turn.images || [], { lang: getLang() }) +
       "</div></div>" +
       '  <div class="ast-assistant-block">' +
       '    <div class="ast-master-head">' +
@@ -1332,14 +1436,20 @@ export function createAssistantViewController({
   async function openThread(threadId, { syncHash = false } = {}) {
     if (!threadId) return;
     mountScaffold();
-    ast.activeThreadId = threadId;
+    if (ast.activeThreadId !== threadId) {
+      selectThread(threadId, null);
+      renderAll();
+    }
+    const selection = ast.threadSelection;
     if (syncHash) syncBrowserHash?.({ view: "assistant", id: threadId });
     try {
       const res = await apiFetch("/api/assistant/threads/" + encodeURIComponent(threadId));
       if (res?.thread) {
-        ast.activeThread = res.thread;
         upsertThreadSummary(res.thread);
-        renderAll({ scrollBottom: true });
+        if (selection === ast.threadSelection) {
+          selectThread(threadId, res.thread);
+          renderAll({ scrollBottom: true });
+        }
       }
     } catch (err) {
       showToast?.(err?.message || String(err), "error");
@@ -1354,6 +1464,7 @@ export function createAssistantViewController({
       return;
     }
     ast.loading = true;
+    const selection = ast.threadSelection;
     try {
       const q = new URLSearchParams();
       if (threadId || ast.activeThreadId) q.set("threadId", threadId || ast.activeThreadId);
@@ -1367,11 +1478,9 @@ export function createAssistantViewController({
         if (res.telemetry) ast.telemetry = res.telemetry;
         if (Array.isArray(res.adapters)) ast.adapters = res.adapters;
         if (Array.isArray(res.threads)) ast.threads = res.threads;
-        if (res.activeThread) {
-          ast.activeThread = res.activeThread;
-          ast.activeThreadId = res.activeThread.id;
-        } else if (!ast.activeThreadId && ast.threads[0]) {
-          ast.activeThreadId = ast.threads[0].id;
+        if (selection === ast.threadSelection) {
+          if (res.activeThread) selectThread(res.activeThread.id, res.activeThread);
+          else if (!ast.activeThreadId && ast.threads[0]) selectThread(ast.threads[0].id, null);
         }
         ast.loaded = true;
         renderAll({ scrollBottom: !force });
@@ -1403,11 +1512,13 @@ export function createAssistantViewController({
     }
     if (evt.type === "assistant.thread.deleted" && evt.threadId) {
       ast.threads = ast.threads.filter((x) => x.id !== evt.threadId);
+      ast.composerDrafts.delete(evt.threadId);
+      ast.composerImages?.clearKey(evt.threadId);
       updateTopbarBadge();
       if (ast.mounted) {
         if (ast.activeThreadId === evt.threadId) {
-          ast.activeThreadId = ast.threads[0]?.id || "";
-          ast.activeThread = null;
+          selectThread("", null);
+          if (ast.threads[0]?.id) void openThread(ast.threads[0].id, { syncHash: true });
         }
         renderAll({ preserveScroll: true });
       }
@@ -1447,6 +1558,7 @@ export function createAssistantViewController({
     render: () => renderAll({ preserveScroll: true }),
     handleSseEvent,
     toggleDrawer,
+    clearComposerDrafts,
   };
 }
 

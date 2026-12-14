@@ -144,7 +144,8 @@ export function loadConfig(overrides = {}) {
   )
     .trim()
     .toLowerCase();
-  const mode = rawMode === "node" ? "node" : "hub";
+  const localOnly = parseBool(overrides.localOnly ?? env.HARNESS_HUB_LOCAL_ONLY ?? fileCfg.localOnly, false);
+  const mode = rawMode === "node" && !localOnly ? "node" : "hub";
 
   const lanExplicit = parseBool(
     overrides.lan ?? env.HARNESS_HUB_LAN ?? fileCfg.lan,
@@ -153,7 +154,9 @@ export function loadConfig(overrides = {}) {
 
   const rawHost = overrides.host ?? env.HARNESS_HUB_HOST ?? fileCfg.host;
   let host;
-  if (lanExplicit && !overrides.host) {
+  if (localOnly) {
+    host = DEFAULT_HOST;
+  } else if (lanExplicit && !overrides.host) {
     host = "0.0.0.0";
   } else if (rawHost && String(rawHost).trim()) {
     host = String(rawHost).trim();
@@ -164,7 +167,7 @@ export function loadConfig(overrides = {}) {
   }
 
   const isNonLoopbackBind = !isLoopbackAddress(host);
-  const lan = lanExplicit || isNonLoopbackBind;
+  const lan = !localOnly && (lanExplicit || isNonLoopbackBind);
 
   const rawPort =
     overrides.port !== undefined
@@ -179,7 +182,7 @@ export function loadConfig(overrides = {}) {
 
   const demo = parseBool(overrides.demo ?? env.HARNESS_HUB_DEMO ?? fileCfg.demo, false);
   const noMdnsFlag = parseBool(overrides.noMdns ?? env.HARNESS_HUB_NO_MDNS, false);
-  const mdns = noMdnsFlag
+  const mdns = localOnly || noMdnsFlag
     ? false
     : parseBool(overrides.mdns ?? env.HARNESS_HUB_MDNS ?? fileCfg.mdns, true);
 
@@ -265,6 +268,7 @@ export function loadConfig(overrides = {}) {
   };
 
   const assistantCfg = {
+    wireApi: String(overrides.assistantWireApi ?? env.HARNESS_HUB_ASSISTANT_WIRE_API ?? fileCfg.assistant?.wireApi ?? "").trim(),
     baseUrl: String(
       overrides.assistantBaseUrl ??
         env.HARNESS_HUB_ASSISTANT_BASE_URL ??
@@ -356,6 +360,7 @@ export function loadConfig(overrides = {}) {
       overrides.antigravityNative ?? env.HARNESS_HUB_ANTIGRAVITY_NATIVE ?? fileCfg.antigravityNative
     ),
     host,
+    localOnly,
     port,
     lan,
     mode,
@@ -373,7 +378,7 @@ export function loadConfig(overrides = {}) {
     workspaces,
     allowedRoots,
     getLanUrls(portOverride) {
-      return getLanUrls(portOverride ?? cfg.port);
+      return localOnly ? [] : getLanUrls(portOverride ?? cfg.port);
     },
   };
   return cfg;

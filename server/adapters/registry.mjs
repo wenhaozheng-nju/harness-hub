@@ -1,3 +1,4 @@
+import path from "node:path";
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
 import { acceptsInputImages } from "../lib/input-images.mjs";
 import { createAntigravityDesktopCatalog } from "../lib/antigravity-desktop.mjs";
@@ -19,10 +20,13 @@ export { formatRemoteHarnessId, parseRemoteHarnessId };
 
 export function createAdapterRegistry({ config = {}, discovery, interactions } = {}) {
   const localAdapters = new Map();
+  const executionConfig = config.dataDir && config.allowedRoots?.length
+    ? { ...config, allowedRoots: [...config.allowedRoots, path.join(config.dataDir, "assistant-workspace")] }
+    : config;
   // Node endpoints need an explicit token before they can attach to desktop-owned sessions.
   const nativeConfig = config.mode === "node" && !config.nodeToken
-    ? { ...config, codexAppServerUrl: "", claudeNativeAttach: false }
-    : config;
+    ? { ...executionConfig, codexAppServerUrl: "", claudeNativeAttach: false }
+    : executionConfig;
   const enableAntigravity = config.antigravityNative && !config.demo && config.mode !== "node";
   const listAntigravityModels = config.antigravityQuota && !config.demo && !enableAntigravity
     ? createAntigravityDesktopCatalog()
@@ -31,10 +35,10 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   const demoAdapter = createDemoAdapter({ config, enabled: Boolean(config.demo) });
   const codexAdapter = createCodexAdapter({ config: nativeConfig, discovery, interactions });
   const claudeAdapter = createClaudeAdapter({ config: nativeConfig, discovery, interactions });
-  const copilotAdapter = createCopilotAdapter({ config, discovery, interactions });
-  const geminiAdapter = createGeminiAdapter({ config, discovery, interactions });
-  const openclawAdapter = createOpenClawAdapter({ config, discovery, interactions });
-  const ollamaAdapter = createOllamaAdapter({ config, discovery, interactions });
+  const copilotAdapter = createCopilotAdapter({ config: executionConfig, discovery, interactions });
+  const geminiAdapter = createGeminiAdapter({ config: executionConfig, discovery, interactions });
+  const openclawAdapter = createOpenClawAdapter({ config: executionConfig, discovery, interactions });
+  const ollamaAdapter = createOllamaAdapter({ config: executionConfig, discovery, interactions });
 
   if (config.demo) {
     localAdapters.set("demo", demoAdapter);
@@ -45,7 +49,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   localAdapters.set("gemini", geminiAdapter);
   localAdapters.set("openclaw", openclawAdapter);
   localAdapters.set("ollama", ollamaAdapter);
-  if (enableAntigravity) localAdapters.set("antigravity", createAntigravityAdapter({ config, discovery }));
+  if (enableAntigravity) localAdapters.set("antigravity", createAntigravityAdapter({ config: executionConfig, discovery }));
   if (!config.demo) {
     localAdapters.set("demo", demoAdapter);
   }
@@ -229,8 +233,8 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
 
     let safeCwd = params.cwd;
     const allowedCwdRoots =
-      Array.isArray(config.allowedRoots) && config.allowedRoots.length > 0
-        ? config.allowedRoots
+      Array.isArray(executionConfig.allowedRoots) && executionConfig.allowedRoots.length > 0
+        ? executionConfig.allowedRoots
         : config.workspaces;
     if (
       safeCwd &&
@@ -292,12 +296,38 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return adapter.deleteSession(cleanId);
   };
 
+  const watchSession = (harness, sessionId, notify) => {
+    const adapter = getAdapter(harness);
+    return adapter?.watchSession?.(safeSessionId(sessionId), notify) || (() => {});
+  };
+
+  const steerTurn = async (harness, params) => {
+    const adapter = getAdapter(harness);
+    if (!adapter?.steerTurn) {
+      throw Object.assign(new Error("This harness cannot steer an active turn"), { statusCode: 409 });
+    }
+    return adapter.steerTurn({
+      ...params,
+      sessionId: safeSessionId(params.sessionId),
+      expectedTurnId: safeSessionId(params.expectedTurnId),
+    });
+  };
+
+  const renameSession = async (harness, sessionId, title) => {
+    const adapter = getAdapter(harness);
+    if (!adapter?.renameSession) return { ok: false, unsupported: true };
+    return adapter.renameSession(safeSessionId(sessionId), title);
+  };
+
   return {
     listAdapters,
     getAdapter,
     listModels,
     listSessions,
     getSessionDetail,
+    watchSession,
+    steerTurn,
+    renameSession,
     startTurn,
     interruptTurn,
     deleteSession

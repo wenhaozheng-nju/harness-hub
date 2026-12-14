@@ -130,6 +130,56 @@ test("Copilot rejects images before launching a CLI without noninteractive attac
   await assert.rejects(fs.stat(receipt), { code: "ENOENT" });
 });
 
+test("Copilot uses read-only SQLite summaries with targeted native resume and explicit permissions", async (t) => {
+  const { root, cli, writeCli, readLaunch, release } = await fixture(t);
+  const state = path.join(root, "session-state");
+  const report = path.join(root, "launch.json");
+  const indexedId = "4561248a-64de-4801-8c80-55cab8fab880";
+  const dbPath = path.join(root, "session-store.db");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, cwd TEXT, repository TEXT, summary TEXT, created_at TEXT, updated_at TEXT);
+      CREATE TABLE turns (session_id TEXT, turn_index INTEGER, user_message TEXT, assistant_response TEXT, timestamp TEXT);`);
+    db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)").run(indexedId, root, "fixture", "SQLite native session", "2025-01-01T04:35:00Z", "2025-01-01T04:35:01Z");
+    db.prepare("INSERT INTO turns VALUES (?, ?, ?, ?, ?)").run(indexedId, 1, "Native input", "Native answer", "2025-01-01T04:35:01Z");
+  } finally { db.close(); }
+  const dbBefore = await fs.readFile(dbPath);
+  const recentJsonl = path.join(state, "jsonl-only", "events.jsonl");
+  await fs.mkdir(path.dirname(recentJsonl), { recursive: true });
+  await fs.writeFile(recentJsonl, JSON.stringify({ type: "user.message", data: { content: "Still visible before indexing" } }) + "\n");
+  await writeCli("  --session-id <id>\n  --sandbox\n  --deny-tool <tools>\n  --name <name>", `
+writeFileAtomicSync(${JSON.stringify(report)}, JSON.stringify(args));
+`);
+  const adapter = createCopilotAdapter({ config: { stateDir: root, copilotStateDir: state, copilotBin: cli } });
+  assert.equal(adapter.getDescriptor().defaultMode, "sandbox");
+  assert.ok(adapter.getDescriptor().safeModes.includes("full"));
+  const listed = await adapter.listSessions({ search: "SQLite native" });
+  assert.equal(listed[0].nativeSessionId, indexedId);
+  assert.equal(listed[0].preview, "Native answer");
+  assert.ok((await adapter.listSessions()).some((row) => row.id === "jsonl-only"));
+  assert.deepEqual((await adapter.getSessionDetail(indexedId)).messages.map(({ text }) => text), ["Native input", "Native answer"]);
+  await assert.rejects(adapter.startTurn({ cwd: root, prompt: "Invalid effort", reasoningEffort: "maximum" }), { statusCode: 400 });
+  await release();
+  const resumed = await adapter.startTurn({ sessionId: indexedId, prompt: "Native follow-up", mode: "full", reasoningEffort: "xhigh" });
+  assert.equal(resumed.sessionId, indexedId);
+  const full = await readLaunch(report);
+  assert.ok(full.includes("--resume=" + indexedId));
+  assert.ok(full.includes("--allow-all"));
+  assert.ok(!full.includes("--sandbox"));
+  assert.equal(full[full.indexOf("--reasoning-effort") + 1], "xhigh");
+  await adapter.startTurn({ cwd: root, prompt: "Default session", title: "Native fixture title" });
+  const normal = await readLaunch(report);
+  assert.ok(normal.includes("--sandbox"));
+  assert.ok(!normal.includes("--allow-all"));
+  assert.ok(normal.includes("--name=Native fixture title"));
+  await adapter.startTurn({ cwd: root, prompt: "Read-only session", mode: "read-only" });
+  const readOnly = await readLaunch(report);
+  assert.ok(readOnly.includes("--sandbox"));
+  assert.ok(readOnly.includes("--deny-tool=write"));
+  assert.ok(readOnly.includes("--deny-tool=shell"));
+  assert.deepEqual(await fs.readFile(dbPath), dbBefore);
+});
+
 test("OpenClaw uses one Gateway session key and reads live native input without mutating SQLite", async (t) => {
   const { root, cli, writeCli, readLaunch, release } = await fixture(t);
   const openclawHome = path.join(root, "openclaw");

@@ -28,7 +28,7 @@ function readData(file) {
   });
 }
 
-export function mountComposerImages({ button, input, previews, textarea, dropTarget, getKey, getSupport, notify }) {
+export function mountComposerImages({ button, input, previews, textarea, dropTarget, getKey, getSupport, unsupportedMessage = () => t("composer.imagesUnsupported"), notify }) {
   const drafts = new Map();
   const doc = button.ownerDocument;
   let busy = false;
@@ -43,7 +43,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
     const unsupported = getSupport() === false;
     const lang = getLang();
     button.disabled = busy || entries.length >= MAX_IMAGES;
-    button.title = t(unsupported ? "composer.imagesUnsupported" : "composer.addImages");
+    button.title = unsupported ? unsupportedMessage() : t("composer.addImages");
     button.setAttribute("aria-label", button.title);
     previews.hidden = entries.length === 0;
     if (renderedLang === lang && renderedBusy === busy && entries.length === renderedEntries.length &&
@@ -76,7 +76,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
   function add(files) {
     if (busy || files.length === 0) return;
     if (getSupport() === false) {
-      notify(t("composer.imagesUnsupported"));
+      notify(unsupportedMessage());
       return;
     }
     const key = getKey();
@@ -136,7 +136,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
   }
 
   button.addEventListener("click", () => {
-    if (getSupport() === false) notify(t("composer.imagesUnsupported"));
+    if (getSupport() === false) notify(unsupportedMessage());
     else input.click();
   });
   input.addEventListener("change", () => {
@@ -188,6 +188,9 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
     update,
     snapshot,
     clear,
+    clearKey(key) {
+      clear({ key, entries: drafts.get(key) || [] });
+    },
     clearAll() {
       for (const entries of drafts.values()) {
         for (const entry of entries) URL.revokeObjectURL(entry.previewUrl);

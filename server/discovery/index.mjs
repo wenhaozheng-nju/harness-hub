@@ -20,6 +20,7 @@ export function createDiscoveryService(config = {}) {
     return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 18788;
   };
   const mode = config.mode === "node" ? "node" : "hub";
+  const localOnly = config.localOnly === true;
   const instanceName = String(config.instanceName || config.name || os.hostname()).trim() || "harness-hub";
   const mdnsEnabled = config.mdns !== false && config.noMdns !== true;
 
@@ -40,7 +41,7 @@ export function createDiscoveryService(config = {}) {
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
-    lanUrls: getLanUrls(getPort()),
+    lanUrls: localOnly ? [] : getLanUrls(getPort()),
     mode,
     instanceName,
     nodeId: lan.nodeId
@@ -65,7 +66,7 @@ export function createDiscoveryService(config = {}) {
       description: { ...(a.description || {}) },
       capabilities: [...(a.capabilities || [])]
     })),
-    lanPeers: lan.getLanPeers(),
+    lanPeers: localOnly ? [] : lan.getLanPeers(),
     mdns: mdns ? mdns.getStatus() : { enabled: mdnsEnabled, available: false, fallbackReason: null }
   });
 
@@ -103,7 +104,7 @@ export function createDiscoveryService(config = {}) {
         const [nextHarnesses, nextApps] = await Promise.all([
           discoverLocalHarnesses(config),
           discoverApps(config, customApps),
-          lan.refreshNodesHealth()
+          localOnly ? Promise.resolve() : lan.refreshNodesHealth()
         ]);
         localHarnesses = nextHarnesses;
         apps = nextApps;
@@ -165,6 +166,7 @@ export function createDiscoveryService(config = {}) {
   };
 
   const connectLanNode = async (opts) => {
+    if (localOnly) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
     await ensureInit();
     const res = await lan.connectLanNode(opts);
     if (res.ok) emitChange();
@@ -172,6 +174,7 @@ export function createDiscoveryService(config = {}) {
   };
 
   const addManualNode = async (opts) => {
+    if (localOnly) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
     await ensureInit();
     const res = await lan.addManualNode(opts);
     if (res.ok) emitChange();
@@ -228,8 +231,8 @@ export function createDiscoveryService(config = {}) {
     discoverAll,
     getSnapshot,
     getBeacon,
-    getConnectedNodes: () => lan.getConnectedNodes(),
-    getLanNodes: () => lan.getLanPeers(),
+    getConnectedNodes: () => localOnly ? [] : lan.getConnectedNodes(),
+    getLanNodes: () => localOnly ? [] : lan.getLanPeers(),
     getLanNodeSecret: (nodeId) => lan.getLanNodeSecret(nodeId),
     connectLanNode,
     removeLanNode,

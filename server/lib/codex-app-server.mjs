@@ -17,6 +17,10 @@ const MAX_PRE_START_EVENTS = 512;
 const MAX_PRE_START_BYTES = 1024 * 1024;
 const MAX_STREAM_TEXT = 256 * 1024;
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_WATCHED_THREADS = 16;
+const MAX_WATCH_MESSAGES = 40;
+const MAX_WATCH_MESSAGE_TEXT = 64 * 1024;
+const WATCH_RECONNECT_DELAYS = [1000, 5000, 20_000, 60_000];
 
 function httpError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
@@ -31,7 +35,7 @@ function endpointFor(value) {
   return url.href;
 }
 
-async function connect(config, onNotification = () => {}) {
+async function connect(config, onNotification = () => {}, { passive = false } = {}) {
   const endpoint = endpointFor(config.codexAppServerUrl);
   const headers = {};
   if (config.codexAppServerTokenFile) {
@@ -102,6 +106,7 @@ async function connect(config, onNotification = () => {}) {
     let message;
     try { message = JSON.parse(data); } catch { return; }
     if (message?.id != null && typeof message.method === "string") {
+      if (passive) return;
       // The daemon may ask even with the non-interactive approval policy. Fail the
       // request explicitly. Never grant permissions or invent a user response.
       if (ws.readyState === WebSocket.OPEN) {
@@ -182,6 +187,16 @@ function nativeStatus(thread) {
   return thread.archived ? "archived" : "idle";
 }
 
+function nativeActiveTurnId(thread) {
+  return thread.activeTurnId || thread.turns?.findLast((turn) => turn.status === "inProgress")?.id || null;
+}
+
+function codexInput(prompt, inputImages) {
+  const input = prompt ? [{ type: "text", text: prompt, text_elements: [] }] : [];
+  for (const { filePath } of inputImages) input.push({ type: "localImage", path: filePath });
+  return input;
+}
+
 function sessionFromThread(thread, previous = {}) {
   const id = safeSessionId(thread.id);
   return {
@@ -192,6 +207,8 @@ function sessionFromThread(thread, previous = {}) {
     preview: toPlainPreview(thread.preview || previous.preview, 140),
     cwd: stripWinVerbatimPrefix(thread.cwd || previous.cwd || ""),
     model: thread.model || previous.model || "",
+    ...(thread.reasoningEffort || previous.reasoningEffort
+      ? { reasoningEffort: thread.reasoningEffort || previous.reasoningEffort } : {}),
     status: nativeStatus(thread),
     createdAtMs: Number(thread.createdAt) * 1000 || previous.createdAtMs || Date.now(),
     updatedAtMs: Number(thread.updatedAt) * 1000 || previous.updatedAtMs || Date.now(),
@@ -206,11 +223,145 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
   const activeByThread = new Map();
   const activeByRun = new Map();
   const pendingThreads = new Set();
+  const watchedThreads = new Map();
 
   function requireWorkspace(cwd) {
     const cleaned = stripWinVerbatimPrefix(expandUserPath(typeof cwd === "string" ? cwd : ""));
     if (!cleaned || !path.isAbsolute(cleaned)) throw httpError("Codex session has no valid workspace", 409);
     return config.allowedRoots?.length ? assertPathUnderRoots(cleaned, config.allowedRoots) : canonicalizeExistingPath(cleaned);
+  }
+
+  async function readThread(client, threadId, includeTurns = true) {
+    let result;
+    let pageTurns = false;
+    try {
+      result = await client.call("thread/read", { threadId, includeTurns });
+    } catch (error) {
+      if (!includeTurns || ![-32601, -32602].includes(error.rpcCode) || !/list.turns|turns.list/i.test(error.message)) throw error;
+      result = await client.call("thread/read", { threadId, includeTurns: false });
+      pageTurns = true;
+    }
+    const thread = result?.thread;
+    if (thread?.id !== threadId) throw httpError("Codex session not found", 404);
+    requireWorkspace(thread.cwd);
+    if (pageTurns) {
+      const page = await client.call("thread/turns/list", { threadId, limit: 200, itemsView: "full" });
+      return { ...thread, turns: Array.isArray(page?.data) ? [...page.data].reverse() : [] };
+    }
+    return thread;
+  }
+
+  function watchSession(id, notify) {
+    let disposable = null;
+    let stopped = false;
+    void Promise.resolve().then(() => resolveNativeId(id)).then((threadId) => {
+      if (stopped) return;
+      let watch = watchedThreads.get(threadId);
+      if (!watch && watchedThreads.size >= MAX_WATCHED_THREADS) return;
+      if (!watch) {
+        watch = {
+          threadId,
+          listeners: new Set(),
+          messages: new Map(),
+          turnId: null,
+          client: null,
+          stopped: false,
+          ready: false,
+        };
+        watchedThreads.set(threadId, watch);
+        void runWatch(watch);
+      }
+      const listener = () => notify();
+      watch.listeners.add(listener);
+      disposable = () => {
+        watch.listeners.delete(listener);
+        if (watch.listeners.size) return;
+        watch.stopped = true;
+        clearTimeout(watch.notifyTimer);
+        clearTimeout(watch.reconnectTimer);
+        watch.client?.close();
+        watchedThreads.delete(threadId);
+      };
+    }).catch(() => {});
+    return () => {
+      stopped = true;
+      disposable?.();
+    };
+  }
+
+  function scheduleWatchNotice(watch) {
+    if (watch.stopped || watch.notifyTimer) return;
+    watch.notifyTimer = setTimeout(() => {
+      watch.notifyTimer = null;
+      for (const listener of watch.listeners) {
+        try { listener(); } catch { /* An SSE client may have closed. */ }
+      }
+    }, 350);
+    watch.notifyTimer.unref?.();
+  }
+
+  function recordWatchEvent(watch, method, params) {
+    if (watch.stopped || !watch.ready || params.threadId !== watch.threadId) return;
+    const turnId = params.turnId || params.turn?.id;
+    if (method === "turn/started" && turnId) {
+      if (watch.turnId !== turnId) watch.messages.clear();
+      watch.turnId = turnId;
+    } else if (method === "turn/completed" && turnId === watch.turnId) {
+      for (const message of watch.messages.values()) message.status = "completed";
+    } else if (["item/started", "item/completed", "item/agentMessage/delta"].includes(method)) {
+      if (!turnId || (watch.turnId && turnId !== watch.turnId)) return;
+      watch.turnId = turnId;
+      let message;
+      if (method === "item/agentMessage/delta" && typeof params.delta === "string" && typeof params.itemId === "string") {
+        const previous = watch.messages.get(params.itemId);
+        message = {
+          id: params.itemId, role: "assistant", status: "running",
+          text: ((previous?.text || "") + params.delta).slice(0, MAX_WATCH_MESSAGE_TEXT),
+          createdAtMs: previous?.createdAtMs || Date.now(),
+        };
+      } else if (params.item) {
+        message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
+        if (message) {
+          const previous = watch.messages.get(message.id);
+          message.text = (message.text || previous?.text || "").slice(0, MAX_WATCH_MESSAGE_TEXT);
+        }
+      }
+      if (message) {
+        watch.messages.set(message.id, message);
+        while (watch.messages.size > MAX_WATCH_MESSAGES) watch.messages.delete(watch.messages.keys().next().value);
+      }
+    } else if (!["thread/status/changed", "thread/name/updated", "thread/settings/updated", "turn/completed"].includes(method)) {
+      return;
+    }
+    scheduleWatchNotice(watch);
+  }
+
+  async function runWatch(watch, attempt = 0) {
+    let client;
+    try {
+      client = await connectClient(config, (method, params) => recordWatchEvent(watch, method, params), { passive: true });
+      if (watch.stopped) return;
+      watch.client = client;
+      if (await readArchived(watch.threadId)) return;
+      const thread = await readThread(client, watch.threadId);
+      if (watch.stopped) return;
+      const currentTurn = nativeActiveTurnId(thread);
+      if (currentTurn && watch.turnId !== currentTurn) watch.messages.clear();
+      watch.turnId = currentTurn || watch.turnId;
+      watch.ready = true;
+      await client.call("thread/resume", { threadId: watch.threadId, excludeTurns: true });
+      scheduleWatchNotice(watch);
+      await client.unexpectedClose;
+    } catch { /* An observation never retries a mutation. */ }
+    finally {
+      watch.ready = false;
+      client?.close();
+      watch.client = null;
+    }
+    if (watch.stopped || attempt >= WATCH_RECONNECT_DELAYS.length) return;
+    scheduleWatchNotice(watch);
+    watch.reconnectTimer = setTimeout(() => void runWatch(watch, attempt + 1), WATCH_RECONNECT_DELAYS[attempt]);
+    watch.reconnectTimer.unref?.();
   }
 
   async function listSessions({ search = "", limit = 80 } = {}) {
@@ -243,15 +394,9 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     const threadId = await resolveNativeId(id);
     const client = await connectClient(config);
     try {
-      const result = await client.call("thread/read", { threadId, includeTurns: true }).catch((error) => {
-        if (error.rpcCode !== -32601 || !/list.turns/i.test(error.message)) throw error;
-        // A newly registered thread may advertise its identity before its turn list is ready.
-        return client.call("thread/read", { threadId, includeTurns: false });
-      });
-      const thread = result?.thread;
-      if (thread?.id !== threadId) throw httpError("Codex session not found", 404);
-      requireWorkspace(thread.cwd);
+      const thread = await readThread(client, threadId);
       const live = activeByThread.get(threadId);
+      const watched = watchedThreads.get(threadId);
       const session = sessionFromThread(thread, live?.session);
       if (await readArchived(threadId)) {
         session.status = "archived";
@@ -267,13 +412,13 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
           if (message) messages.set(message.id, { ...message, turnId: turn.id });
         }
       }
-      for (const message of live?.messages.values() || []) {
+      const stream = live || watched;
+      for (const message of stream?.messages.values() || []) {
         if (!messages.has(message.id) || messages.get(message.id).text.length <= message.text.length) {
-          messages.set(message.id, { ...message, turnId: live.turnId });
+          messages.set(message.id, { ...message, turnId: stream.turnId });
         }
       }
-      const activeTurnId = live?.turnId || thread.activeTurnId ||
-        lastTurns.findLast((turn) => turn.status === "inProgress")?.id || null;
+      const activeTurnId = live?.turnId || nativeActiveTurnId(thread);
       return {
         session,
         messages: [...messages.values()].slice(-Math.max(1, Math.min(200, Number(limit) || 200))),
@@ -284,13 +429,52 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     } finally { client.close(); }
   }
 
-  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, onEvent }) {
+  async function steerTurn({ sessionId, expectedTurnId, prompt, inputImages = [] }) {
+    const threadId = await resolveNativeId(sessionId);
+    const exactTurnId = safeSessionId(expectedTurnId);
+    const input = codexInput(String(prompt || "").trim(), inputImages);
+    if (!input.length) throw httpError("Prompt is required", 400);
+    if (await readArchived(threadId)) throw httpError("Codex session is archived", 409);
+    const client = await connectClient(config, undefined, { passive: true });
+    try {
+      const thread = await readThread(client, threadId);
+      const activeTurn = nativeActiveTurnId(thread) || activeByThread.get(threadId)?.turnId;
+      if (activeTurn !== exactTurnId) throw httpError("Codex active turn changed. Refresh and retry.", 409);
+      const result = await client.call("turn/steer", { threadId, expectedTurnId: exactTurnId, input });
+      if (result?.turnId !== exactTurnId) throw httpError("Codex returned an unverified steer result", 502);
+      return { sessionId: threadId, turnId: exactTurnId };
+    } finally { client.close(); }
+  }
+
+  async function renameSession(id, title) {
+    const threadId = await resolveNativeId(id);
+    const clean = String(title || "").trim().slice(0, 80);
+    if (!clean) throw httpError("Codex session title is required", 400);
+    const client = await connectClient(config, undefined, { passive: true });
+    try {
+      await readThread(client, threadId, false);
+      await client.call("thread/name/set", { threadId, name: clean });
+      const thread = await readThread(client, threadId, false);
+      if (thread.name !== clean) throw httpError("Codex did not read back the requested title", 502);
+      return { ok: true, title: clean };
+    } finally { client.close(); }
+  }
+
+  async function listModels() {
+    const client = await connectClient(config);
+    try { return await client.call("model/list", {}); }
+    finally { client.close(); }
+  }
+
+  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, networkAccess, onEvent }) {
     const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
     const effort = String(reasoningEffort || "").trim().toLowerCase();
     if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
-    const safeMode = mode === "read-only" ? "read-only" : "workspace-write";
+    const safeMode = ["read-only", "danger-full-access"].includes(mode) ? mode : "workspace-write";
+    const sandboxPolicy = safeMode === "danger-full-access" ? { type: "dangerFullAccess" }
+      : { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: networkAccess === true };
     const key = runId || crypto.randomUUID();
     let threadId = sessionId ? await resolveNativeId(sessionId) : "";
     const lockedThread = threadId;
@@ -388,19 +572,20 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       activeByThread.set(threadId, run);
       activeByRun.set(key, run);
       requestSent = true;
-      const input = cleanPrompt ? [{ type: "text", text: cleanPrompt, text_elements: [] }] : [];
-      for (const { filePath } of inputImages) input.push({ type: "localImage", path: filePath });
+      const input = codexInput(cleanPrompt, inputImages);
       const result = await client.call("turn/start", {
         threadId,
         clientUserMessageId: crypto.randomUUID(),
         input,
         cwd: workingDir,
         approvalPolicy: "never",
-        sandboxPolicy: { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: false },
+        sandboxPolicy,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
       });
       run.turnId = safeSessionId(result?.turn?.id);
+      if (model) session.model = model;
+      if (effort) session.reasoningEffort = effort;
       emit({ type: "turn.started", session, model: session.model, mode: safeMode });
       emit({ type: "session.updated", session });
       for (const [method, params] of queued) onNotification(method, params);
@@ -457,5 +642,5 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     return { ok: true };
   }
 
-  return { listSessions, getSessionDetail, startTurn, interruptTurn };
+  return { listModels, listSessions, getSessionDetail, watchSession, steerTurn, renameSession, startTurn, interruptTurn };
 }

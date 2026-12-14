@@ -112,6 +112,12 @@ let modalCleanup = null;
 let launchImages = null;
 let chatImages = null;
 let chatSubmitInFlight = false;
+let sessionSelection = 0;
+let focusedRefreshTimer;
+let focusedRefreshInFlight = false;
+let focusedRefreshAgain = false;
+let lastFocusKey = "";
+let focusRequest = Promise.resolve();
 
 function readStorage(key, fallback = "") {
   try {
@@ -150,6 +156,7 @@ function saveDraft(key, text) {
 function clearSensitiveLocalState() {
   launchImages?.clearAll();
   chatImages?.clearAll();
+  assistantView.clearComposerDrafts();
   followupQueue.clearImages();
   for (const key of SENSITIVE_STORAGE_KEYS) {
     try { localStorage.removeItem(key); } catch {}
@@ -368,7 +375,7 @@ function renderLightbox() {
 
 function openImageLightbox(clickedEl) {
   if (!clickedEl) return;
-  const scope = clickedEl.closest("#chatMessages, #viewMemory, #viewSkills, #modalBody") || document;
+  const scope = clickedEl.closest("#chatMessages, #viewAssistant, #viewMemory, #viewSkills, #modalBody") || document;
   const nodes = Array.from(scope.querySelectorAll("[data-lightbox-src]")).filter((n) => !n.classList.contains("is-error"));
   const items = [];
   let activeIdx = 0;
@@ -596,8 +603,7 @@ const diffDrawer = createDiffDrawerController({
         sessionId: s.id,
         cwd: s.cwd || "",
         prompt: clean,
-        model: $("chatModelSelect")?.value || s.model || "",
-        mode: $("chatModeSelect")?.value || ""
+        ...readChatTurnControls(s),
       });
     } else if (state.selectedLaunchHarness) {
       switchView("workspace");
@@ -690,6 +696,7 @@ const skillsView = createSkillsViewController({
     if (modelSelect && modelId) {
       populateModelSelect(modelSelect, state.selectedLaunchHarness, modelId);
       modelSelect.value = modelId;
+      populateEffortSelect(false);
     }
     const promptEl = $("lpPromptInput");
     if (promptEl) promptEl.focus();
@@ -783,6 +790,7 @@ function handleAssistApplyOption(action, isChat) {
     const sel = $(isChat ? "chatModeSelect" : "lpModeSelect");
     if (sel && Array.from(sel.options).some((o) => o.value === val)) {
       sel.value = val;
+      sel.dispatchEvent(new Event("change"));
       showToast(val);
     }
     return;
@@ -791,14 +799,16 @@ function handleAssistApplyOption(action, isChat) {
     const sel = $(isChat ? "chatModelSelect" : "lpModelSelect");
     if (sel && Array.from(sel.options).some((o) => o.value === val)) {
       sel.value = val;
+      sel.dispatchEvent(new Event("change"));
       showToast(val);
     }
     return;
   }
   if (key === "effort" || key === "thinking") {
-    const sel = $("lpEffortSelect");
+    const sel = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
     if (sel && Array.from(sel.options).some((o) => o.value === val)) {
       sel.value = val;
+      sel.dispatchEvent(new Event("change"));
       showToast(val);
     }
   }
@@ -808,7 +818,7 @@ function handleAssistOpenPicker(target, isChat) {
   const tName = String(target || "").toLowerCase();
   if (tName === "model") $(isChat ? "chatModelSelect" : "lpModelSelect")?.focus();
   else if (tName === "mode" || tName === "policy") $(isChat ? "chatModeSelect" : "lpModeSelect")?.focus();
-  else if (tName === "effort") $("lpEffortSelect")?.focus();
+  else if (tName === "effort") $(isChat ? "chatEffortSelect" : "lpEffortSelect")?.focus();
   else if (tName === "group" && state.activeSession) openAssignGroupModal(state.activeSession.harness, state.activeSession.id);
 }
 
@@ -875,6 +885,7 @@ async function sendQueuedMessage(item, key, steer = false) {
     images: item.images,
     model: item.overrides?.model ?? (session === active ? $("chatModelSelect")?.value || session.model || "" : session.model || ""),
     mode: item.overrides?.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
+    effort: item.overrides?.effort ?? "",
     keepFocus: true
   });
   if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
@@ -911,6 +922,7 @@ function syncBrowserHash(route) {
 
 function switchView(viewName, { syncHash = true } = {}) {
   state.view = viewName;
+  reportFocus();
   document.body?.classList?.toggle("view-assistant-active", viewName === "assistant");
   for (const btn of document.querySelectorAll("[data-view-tab]")) {
     const active = btn.getAttribute("data-view-tab") === viewName;
@@ -1031,10 +1043,41 @@ function populateModeSelect(selectEl, harnessId, currentMode = "") {
   const modes = Array.isArray(adapter?.safeModes) && adapter.safeModes.length
     ? adapter.safeModes
     : [adapter?.defaultMode || "workspace-write"];
-  const selectedMode = currentMode || adapter?.defaultMode || modes[0];
+  const selectedMode = modes.includes(currentMode) ? currentMode : adapter?.defaultMode || modes[0];
   selectEl.innerHTML = modes
     .map((m) => '<option value="' + escapeHtml(m) + '"' + (m === selectedMode ? " selected" : "") + ">" + escapeHtml(m) + "</option>")
     .join("");
+}
+
+function populateEffortSelect(isChat, selectedEffort = "") {
+  const select = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
+  if (!select) return;
+  const session = isChat ? state.activeSession : null;
+  const harness = isChat ? session?.harness : state.selectedLaunchHarness;
+  const modelId = $(isChat ? "chatModelSelect" : "lpModelSelect")?.value;
+  const models = getAdapterModels(harness);
+  const model = models.find((entry) => entry?.id === modelId) || (!modelId ? models.find((entry) => entry?.default) : null);
+  const efforts = Array.isArray(model?.efforts) ? model.efforts :
+    getAdapter(harness)?.reasoningEfforts || [];
+  const nativeEffort = session?.model === modelId ? session?.reasoningEffort : model?.defaultEffort;
+  const fallbackLabel = t("launchpad.effortDefault") + (nativeEffort ? " · " + nativeEffort : "");
+  select.innerHTML = '<option value="">' + escapeHtml(fallbackLabel) + "</option>" + efforts.map((effort) => {
+    const key = "launchpad.effort" + effort[0].toUpperCase() + effort.slice(1);
+    const label = t(key);
+    return '<option value="' + escapeHtml(effort) + '">' + escapeHtml(label === key ? effort : label) + "</option>";
+  }).join("");
+  select.value = efforts.includes(selectedEffort) ? selectedEffort : "";
+  select.disabled = efforts.length === 0;
+  if (isChat) select.hidden = efforts.length === 0 && !nativeEffort;
+}
+
+function readChatTurnControls(session) {
+  const model = $("chatModelSelect")?.value || "";
+  return {
+    model: session.harness === "codex" && model === session.model ? "" : model || (session.harness === "codex" ? "" : session.model),
+    mode: $("chatModeSelect")?.value || "",
+    effort: $("chatEffortSelect")?.value || "",
+  };
 }
 
 function buildExternalHandoffContext(appName) {
@@ -1222,6 +1265,7 @@ function renderRail() {
 }
 
 function renderWorkspaceStage() {
+  reportFocus();
   const lp = $("launchpadStage");
   const chat = $("chatStage");
   if (!lp || !chat) return;
@@ -1273,6 +1317,7 @@ function renderLaunchpad() {
 
   populateModelSelect($("lpModelSelect"), state.selectedLaunchHarness);
   populateModeSelect($("lpModeSelect"), state.selectedLaunchHarness);
+  populateEffortSelect(false);
 
   const startersEl = $("lpStarters");
   if (startersEl) {
@@ -1339,8 +1384,20 @@ function renderChatHeader() {
         : "");
   }
 
-  populateModelSelect($("chatModelSelect"), s.harness, s.model || "");
-  populateModeSelect($("chatModeSelect"), s.harness);
+  const modelSelect = $("chatModelSelect");
+  const modeSelect = $("chatModeSelect");
+  const key = sessionKeyOf(s);
+  const isSameSession = modelSelect?.dataset.sessionKey === key;
+  const chosenModel = isSameSession ? modelSelect.dataset.override : "";
+  const chosenEffort = isSameSession ? $("chatEffortSelect")?.value : "";
+  const chosenMode = isSameSession ? modeSelect?.value : "";
+  populateModelSelect(modelSelect, s.harness, chosenModel || s.model || "");
+  if (modelSelect) {
+    modelSelect.dataset.sessionKey = key;
+    modelSelect.dataset.override = chosenModel || "";
+  }
+  populateModeSelect(modeSelect, s.harness, chosenMode);
+  populateEffortSelect(true, chosenEffort);
 }
 
 function renderChatLineage() {
@@ -1482,10 +1539,11 @@ function renderChatComposerState() {
     input.disabled = !state.activeCanReply;
   }
   const isRunning = Boolean(state.activeRunId) || s.status === "running";
-  if (stopBtn) stopBtn.hidden = !isRunning;
+  const canSteer = Boolean(activeSteeringTurn());
+  if (stopBtn) stopBtn.hidden = !state.activeRunId;
   if (sendBtn) {
     sendBtn.disabled = !state.activeCanReply || chatSubmitInFlight;
-    sendBtn.textContent = isRunning ? t("chat.enqueuedBtn") : t("chat.send");
+    sendBtn.textContent = canSteer ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
   }
   followupQueue.render();
 }
@@ -1711,6 +1769,7 @@ function openGlobalInteractionsModal() {
 /* Session Operations */
 async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   if (!harness || !sessionId) return;
+  const selection = ++sessionSelection;
   if (window.innerWidth <= 1024) setDrawerOpen(false);
   switchView("workspace", { syncHash: false });
 
@@ -1718,6 +1777,8 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   state.activeSession = existing || { harness, id: sessionId, title: sessionId, status: "idle" };
   state.activeMessages = [];
   state.activeRunId = null;
+  state.activeTurnId = null;
+  state.activeCanReply = false;
   state.unseenScrollCount = 0;
   attentionCtrl.markRead(sessionKeyOf(harness, sessionId));
   if (syncHash) {
@@ -1732,6 +1793,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
       apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId)),
       apiFetch("/api/cross-harness/links").catch(() => ({ links: [] }))
     ]);
+    if (selection !== sessionSelection || !isActiveSession(harness, sessionId)) return;
     state.activeSession = detail?.session || state.activeSession;
     state.activeMessages = Array.isArray(detail?.messages) ? detail.messages : [];
     state.activeCanReply = detail?.canReply !== false;
@@ -1745,22 +1807,105 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
       autoGrowTextarea(input);
     }
 
-    reportFocus(harness, sessionId);
     renderRail();
     renderWorkspaceStage();
     scrollChatToBottom(true);
   } catch (err) {
-    showToast(err?.message || String(err), "error");
+    if (selection === sessionSelection && isActiveSession(harness, sessionId)) {
+      showToast(err?.message || String(err), "error");
+    }
   }
 }
 
-async function reportFocus(harness, sessionId) {
+function isActiveSession(harness, sessionId) {
+  return state.activeSession?.harness === harness && state.activeSession?.id === sessionId;
+}
+
+function activeSteeringTurn() {
+  const session = state.activeSession;
+  if (session?.status !== "running" || !state.activeCanReply || !getAdapter(session.harness)?.supportsTurnSteering) return null;
+  return state.activeTurnId;
+}
+
+function reportFocus() {
+  if (!state.auth.authenticated || !sseClientId.startsWith("sse_")) return;
+  const session = state.view === "workspace" && document.visibilityState !== "hidden" ? state.activeSession : null;
+  const focus = { clientId: sseClientId, harness: session?.harness || "", sessionId: session?.id || "" };
+  const key = JSON.stringify(focus);
+  if (lastFocusKey === key) return;
+  lastFocusKey = key;
+  focusRequest = focusRequest.then(() => apiFetch("/api/events/focus", {
+    method: "POST",
+    body: key,
+  })).catch(() => {
+    if (lastFocusKey === key) lastFocusKey = "";
+  });
+}
+
+function scheduleFocusedRefresh() {
+  if (focusedRefreshInFlight) {
+    focusedRefreshAgain = true;
+    return;
+  }
+  if (focusedRefreshTimer) return;
+  focusedRefreshTimer = setTimeout(() => {
+    focusedRefreshTimer = null;
+    void refreshFocusedSession();
+  }, 450);
+}
+
+async function refreshFocusedSession() {
+  const active = state.activeSession;
+  if (!active || state.view !== "workspace" || document.visibilityState === "hidden" || state.activeRunId) return;
+  const selection = sessionSelection;
+  const { harness, id } = active;
+  focusedRefreshInFlight = true;
   try {
-    await apiFetch("/api/events/focus", {
-      method: "POST",
-      body: JSON.stringify({ clientId: sseClientId, harness: harness || "", sessionId: sessionId || "" })
+    const detail = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id));
+    if (!detail?.session || selection !== sessionSelection || !isActiveSession(harness, id) || state.activeRunId) return;
+    const wasRunning = state.activeSession.status === "running";
+    state.activeSession = detail.session;
+    state.activeMessages = Array.isArray(detail.messages) ? detail.messages : [];
+    state.activeCanReply = detail.canReply !== false;
+    state.activeTurnId = detail.activeTurnId || null;
+    upsertSessionSummary(detail.session);
+    renderChatHeader();
+    renderChatMessages();
+    renderChatComposerState();
+    renderRail();
+    if (wasRunning && detail.session.status === "idle") {
+      void followupQueue.onTurnComplete();
+    } else if (wasRunning && detail.session.status === "error") {
+      followupQueue.pauseOnError(t("status.error"));
+    }
+  } catch { /* The next focused event or reconnect can refresh the session. */ }
+  finally {
+    focusedRefreshInFlight = false;
+    if (focusedRefreshAgain) {
+      focusedRefreshAgain = false;
+      scheduleFocusedRefresh();
+    }
+  }
+}
+
+async function steerActiveTurn(session, expectedTurnId, prompt, images) {
+  const result = await apiFetch("/api/sessions/" + encodeURIComponent(session.harness) + "/" + encodeURIComponent(session.id) + "/steer", {
+    method: "POST",
+    body: JSON.stringify({ expectedTurnId, prompt, ...(images.length ? { images } : {}) }),
+  });
+  if (!isActiveSession(session.harness, session.id)) return;
+  const uploaded = result?.images || [];
+  const alreadyShown = uploaded.length && state.activeMessages.some((message) =>
+    message.images?.some((image) => uploaded.some((input) => input.url === image.url)));
+  if (uploaded.length && !alreadyShown) {
+    state.activeMessages.push({
+      id: "steered-image-" + Date.now(),
+      role: "user", text: prompt, turnId: expectedTurnId, images: uploaded,
+      createdAtMs: Date.now(),
     });
-  } catch {}
+    renderChatMessages();
+  }
+  scheduleFocusedRefresh();
 }
 
 async function sendMessage({
@@ -1898,13 +2043,15 @@ function openRenameSessionModal(harness, sessionId) {
         const title = String(input?.value || "").trim();
         if (!title) return;
         try {
-          await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
+          const res = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
             method: "PATCH",
             body: JSON.stringify({ title })
           });
-          s.title = title;
+          const confirmedTitle = res?.session?.title || res?.meta?.title || res?.title || title;
+          s.title = confirmedTitle;
+          upsertSessionSummary({ harness, id: sessionId, title: confirmedTitle });
           if (state.activeSession && state.activeSession.harness === harness && state.activeSession.id === sessionId) {
-            state.activeSession.title = title;
+            state.activeSession.title = confirmedTitle;
             renderChatHeader();
           }
           renderRail();
@@ -2336,9 +2483,7 @@ function handleSsePayload(evt) {
     }
     if (evt.clientId) {
       sseClientId = String(evt.clientId);
-      if (state.activeSession) {
-        reportFocus(state.activeSession.harness, state.activeSession.id);
-      }
+      reportFocus();
     }
     return;
   }
@@ -2352,6 +2497,11 @@ function handleSsePayload(evt) {
     state.activeSession &&
     evt.harness === state.activeSession.harness &&
     evt.sessionId === state.activeSession.id;
+
+  if (type === "session.native.updated") {
+    if (isCurrentSession) scheduleFocusedRefresh();
+    return;
+  }
 
   if (type === "turn.started") {
     upsertSessionSummary({
@@ -2505,12 +2655,12 @@ function handleSsePayload(evt) {
         ...(evt.meta.groupId !== undefined ? { groupId: evt.meta.groupId } : {})
       });
     }
-    if (isCurrentSession && (evt.session?.nativeSessionId || evt.meta?.title)) {
+    if (isCurrentSession && (evt.session?.nativeSessionId || evt.session?.title || evt.meta?.title)) {
       if (evt.session?.nativeSessionId) {
-        const { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId } = evt.session;
-        Object.assign(state.activeSession, { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId });
+        const { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand } = evt.session;
+        Object.assign(state.activeSession, { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand });
       }
-      if (evt.meta?.title) state.activeSession.title = evt.meta.title;
+      if (evt.session?.title || evt.meta?.title) state.activeSession.title = evt.session?.title || evt.meta.title;
       renderChatHeader();
     }
     renderRail();
@@ -2559,9 +2709,6 @@ function connectSse() {
     sseBackoffMs = 1000;
     state.sseStatus = "live";
     renderSseStatus();
-    if (state.activeSession) {
-      reportFocus(state.activeSession.harness, state.activeSession.id);
-    }
   };
 
   es.onmessage = (e) => {
@@ -2641,7 +2788,11 @@ function bindEvents() {
     const client = clients[session.nativeClient] || session.nativeClient;
     const showId = (session.nativeClient === "openclaw" && session.sessionKey) || session.nativeSessionId;
     const hasAttachCommand = session.nativeClient === "claude-code" && /^[a-f0-9]{8}$/i.test(session.nativeAttachId || "");
-    const copyValue = hasAttachCommand ? "claude attach " + session.nativeAttachId : showId;
+    const isUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(showId);
+    const desktopCommand = isUuid && session.nativeClient === "claude-code" && session.nativeDesktopCommand
+      ? "claude --desktop --resume " + showId : "";
+    const copilotCommand = isUuid && session.nativeClient === "copilot" ? "copilot --resume=" + showId : "";
+    const copyValue = hasAttachCommand ? "claude attach " + session.nativeAttachId : desktopCommand || copilotCommand || showId;
     openModal({
       title: t("chat.nativeSession"),
       subtitle: t(session.nativeResumeMode === "shared" ? "chat.nativeShared" : "chat.nativeAfterTurn", { client }),
@@ -2824,6 +2975,11 @@ function bindEvents() {
     state.selectedLaunchHarness = card.getAttribute("data-select-adapter") || "";
     renderLaunchpad();
   });
+  $("lpModelSelect")?.addEventListener("change", () => populateEffortSelect(false));
+  $("chatModelSelect")?.addEventListener("change", (event) => {
+    event.target.dataset.override = event.target.value;
+    populateEffortSelect(true);
+  });
 
   $("lpStarters")?.addEventListener("click", (e) => {
     const card = e.target.closest("[data-use-starter]");
@@ -2911,7 +3067,6 @@ function bindEvents() {
   // Chat Stage
   $("btnBackLaunchpad")?.addEventListener("click", () => {
     state.activeSession = null;
-    reportFocus("", "");
     syncBrowserHash({ view: "workspace" });
     renderRail();
     renderWorkspaceStage();
@@ -3053,8 +3208,8 @@ function bindEvents() {
     const pending = chatImages.snapshot();
     if (!prompt && !pending.entries.length) return;
     const key = sessionKeyOf(s);
-    const model = $("chatModelSelect")?.value || s.model || "";
-    const mode = $("chatModeSelect")?.value || "";
+    const steerTurnId = activeSteeringTurn();
+    const controls = readChatTurnControls(s);
     chatSubmitInFlight = true;
     chatImages.setBusy(true);
     renderChatComposerState();
@@ -3063,11 +3218,13 @@ function bindEvents() {
       const stillActive = state.activeSession && sessionKeyOf(state.activeSession) === key;
       const isRunning = stillActive ? Boolean(state.activeRunId) || state.activeSession.status === "running" :
         state.sessions.some((session) => sessionKeyOf(session) === key && session.status === "running");
-      if (isRunning) {
-        followupQueue.enqueue(images.length ? { text: prompt, images, overrides: { model, mode } } : prompt, null, key);
+      if (steerTurnId) {
+        await steerActiveTurn(s, steerTurnId, prompt, images);
+      } else if (isRunning) {
+        followupQueue.enqueue({ text: prompt, images, overrides: controls }, null, key);
         showToast(t(images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
       } else {
-        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, model, mode, images, keepFocus: true });
+        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, ...controls, images, keepFocus: true });
         if (!sent) return;
       }
       chatImages.clear(pending);
@@ -3138,6 +3295,7 @@ function bindEvents() {
 
   // Wake / visibility / online SSE recovery (critical for iOS Safari / PWA resume)
   document.addEventListener("visibilitychange", () => {
+    reportFocus();
     if (document.visibilityState === "visible" && state.auth.authenticated && !eventSource) {
       connectSse();
     }

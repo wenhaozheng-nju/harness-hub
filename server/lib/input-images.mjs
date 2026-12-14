@@ -135,19 +135,22 @@ export function createInputImageStore(root) {
         return {
           inputImages,
           display,
-          commit({ harness, sessionId, turnId, messageId, text, nativeText, createdAtMs }) {
+          commit({ harness, sessionId, turnId, messageId, text, nativeText, createdAtMs, requirePersistence = false }) {
             if (!sessionId || !records.has(id)) return;
             const record = { harness, sessionId, turnId, id: messageId, text, nativeText, createdAtMs, images: display };
-            records.set(id, record);
             const temp = path.join(directory, "message.tmp");
             try {
               fs.writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
               fs.renameSync(temp, path.join(directory, "message.json"));
             } catch (error) {
+              if (requirePersistence) {
+                throw httpError("Could not save uploaded images / 无法保存上传图片", 507);
+              }
               // The provider already accepted the turn. Keep the image readable
               // in this process and allow the next update to retry persistence.
               console.error("[harness-hub] Could not persist uploaded image history:", error.code || "storage error");
             }
+            records.set(id, record);
           },
           discard() {
             if (!records.has(id) || records.get(id)) return;
@@ -174,9 +177,25 @@ export function createInputImageStore(root) {
       }
     },
 
-    removeSession(harness, sessionId) {
+    loadTurnImages(refs, { harness, sessionId, turnId }) {
+      if (!Array.isArray(refs) || !refs.length) return [];
+      const first = String(refs[0]?.url || "").match(INPUT_IMAGE_ROUTE);
+      const record = first ? records.get(first[1]) : null;
+      const unavailable = () => httpError("Original images are unavailable. Attach them again / 原图不可用，请重新添加图片。", 410);
+      if (record?.harness !== harness || record.sessionId !== sessionId || record.turnId !== turnId ||
+          refs.length !== record.images.length) throw unavailable();
+      return refs.map((ref, index) => {
+        const image = record.images[index];
+        if (image.url !== ref?.url) throw unavailable();
+        const original = this.read(first[1], image.url.split("/").at(-1));
+        if (!original) throw unavailable();
+        return { name: image.alt, mimeType: original.mimeType, data: original.buffer.toString("base64") };
+      });
+    },
+
+    removeSession(harness, sessionId, turnId = "") {
       for (const [id, record] of records) {
-        if (record?.harness !== harness || record.sessionId !== sessionId) continue;
+        if (record?.harness !== harness || record.sessionId !== sessionId || (turnId && record.turnId !== turnId)) continue;
         fs.rmSync(path.join(root, id), { recursive: true, force: true });
         bytes -= record.images.reduce((sum, image) => sum + image.bytes, 0);
         records.delete(id);

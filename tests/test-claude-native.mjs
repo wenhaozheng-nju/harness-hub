@@ -103,13 +103,14 @@ test("Claude background mode rejects new image turns before spawning", async (t)
 
 test("Claude background start binds the daemon UUID before emitting turn.started", async (t) => {
   const f = await fixture(t, { attach: true });
-  const run = waitForStart(f.adapter, { cwd: f.workDir, prompt: "Start the synthetic task" });
+  const run = waitForStart(f.adapter, { cwd: f.workDir, prompt: "Start the synthetic task", reasoningEffort: "high" });
   const start = await run.started;
   const detail = await f.adapter.getSessionDetail(nativeId);
   assert.equal(detail.session.id, start.sessionId);
   assert.equal(detail.session.nativeSessionId, nativeId);
   assert.equal(detail.session.nativeAttachId, attachId);
   assert.equal(detail.session.nativeResumeMode, "shared");
+  assert.equal(detail.session.nativeDesktopCommand, undefined);
   assert.equal(detail.activeTurnId, start.turnId);
   assert.equal(detail.canReply, false);
   await assert.rejects(f.adapter.startTurn({ sessionId: nativeId, prompt: "Competing Hub resume" }), { statusCode: 409 });
@@ -128,6 +129,9 @@ test("Claude background start binds the daemon UUID before emitting turn.started
   assert.equal((await f.adapter.listSessions()).length, 1);
   const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.equal(invocations.filter((args) => args[0] === "--bg").length, 1);
+  const background = invocations.find((args) => args[0] === "--bg");
+  assert.equal(background[background.indexOf("--permission-mode") + 1], "default");
+  assert.equal(background[background.indexOf("--effort") + 1], "high");
   assert.equal(invocations.some((args) => args.includes("--resume")), false);
 });
 
@@ -138,11 +142,27 @@ test("print mode binds the intended native UUID and refuses concurrent Hub resum
   const before = await f.adapter.getSessionDetail(start.sessionId);
   assert.match(before.session.nativeSessionId, /^[a-f0-9-]{36}$/);
   assert.equal(before.session.nativeResumeMode, "after-turn");
+  assert.equal(before.session.nativeDesktopCommand, "claude --desktop --resume " + before.session.nativeSessionId);
   await assert.rejects(f.adapter.startTurn({ sessionId: before.session.nativeSessionId, prompt: "Concurrent" }), { statusCode: 409 });
   await fs.writeFile(f.releaseFile, "");
   assert.equal((await run.done).reply, "Synthetic response.");
   const first = JSON.parse((await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/)[0]);
   assert.equal(first[first.indexOf("--session-id") + 1], before.session.nativeSessionId);
+  assert.equal(first[first.indexOf("--permission-mode") + 1], "default");
+});
+
+test("Claude print mode passes explicit bypassPermissions and reasoning effort without changing the default", async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.adapter.getDescriptor().defaultMode, "default");
+  assert.ok(f.adapter.getDescriptor().safeModes.includes("bypassPermissions"));
+  await assert.rejects(f.adapter.startTurn({ cwd: f.workDir, prompt: "Invalid effort", reasoningEffort: "maximum" }), { statusCode: 400 });
+  await fs.writeFile(f.releaseFile, "");
+  const result = await f.adapter.startTurn({ cwd: f.workDir, prompt: "Synthetic task", title: "Synthetic title", mode: "bypassPermissions", reasoningEffort: "xhigh" });
+  const args = JSON.parse(await fs.readFile(f.invocationFile, "utf8"));
+  assert.equal(args[args.indexOf("--permission-mode") + 1], "bypassPermissions");
+  assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
+  assert.equal(args[args.indexOf("--name") + 1], "Synthetic title");
+  assert.equal((await f.adapter.getSessionDetail(result.sessionId)).session.reasoningEffort, "xhigh");
 });
 
 test("a live native Claude session is never resumed in another CLI process", async (t) => {

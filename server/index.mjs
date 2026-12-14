@@ -405,6 +405,24 @@ export async function createHubServer(opts = {}) {
   });
   const inputImageStore = createInputImageStore(path.join(config.dataDir, "user-images"));
   let activeImageRequests = 0;
+  async function withImageTurnBody(req, handle) {
+    const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
+    const contentLength = Number(req.headers["content-length"]);
+    const largeRequest = isJson && (!Number.isFinite(contentLength) || contentLength > MAX_JSON_BODY_BYTES);
+    if (largeRequest && activeImageRequests >= 4) {
+      throw makeHttpError("Too many concurrent send requests / 发送请求较多，请稍后重试", 429);
+    }
+    if (largeRequest) activeImageRequests++;
+    try {
+      const body = await readJsonBody(req, largeRequest ? MAX_IMAGE_REQUEST_BYTES : undefined, largeRequest ? 60_000 : 0);
+      if (body.images !== undefined && (!isJson || !auth.verifySameOrigin(req).ok)) {
+        throw makeHttpError("Upload images from the current Hub / 请从当前工作台上传图片", 403);
+      }
+      return await handle(body);
+    } finally {
+      if (largeRequest) activeImageRequests--;
+    }
+  }
 
   function getTelemetryHomes() {
     return {
@@ -602,6 +620,7 @@ export async function createHubServer(opts = {}) {
     const client = sseClients.get(clientId);
     if (!client) return;
     sseClients.delete(clientId);
+    client.stopWatching?.();
     if (client.heartbeat) clearInterval(client.heartbeat);
     try {
       if (destroy) client.res.destroy();
@@ -683,11 +702,11 @@ export async function createHubServer(opts = {}) {
     return Boolean(adapter?.getDescriptor?.()?.remote);
   }
 
-  async function runAdapterTurn(harness, body, { localOnly = false } = {}) {
+  async function runAdapterTurn(harness, body, { localOnly = false, fromAssistant = false } = {}) {
     const cleanHarness = safeHarnessId(harness);
     const remoteTarget = isRemoteHarness(cleanHarness);
     if (closed) throw makeHttpError("Hub is shutting down", 503);
-    if (localOnly && remoteTarget) {
+    if ((localOnly || config.localOnly) && remoteTarget) {
       throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
     }
 
@@ -720,6 +739,9 @@ export async function createHubServer(opts = {}) {
     if (!remoteTarget) {
       if (effectiveCwd) {
         effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
+      } else if (!cleanSessionId && fromAssistant) {
+        effectiveCwd = path.join(config.dataDir, "assistant-workspace");
+        fs.mkdirSync(effectiveCwd, { recursive: true, mode: 0o700 });
       } else if (!cleanSessionId && config.workspaces.length > 0) {
         effectiveCwd = config.workspaces[0];
       }
@@ -861,6 +883,7 @@ export async function createHubServer(opts = {}) {
         ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim().slice(0, 120) } : {}),
         model: effectiveModel,
         mode: effectiveMode,
+        ...(body.networkAccess === true && cleanHarness === "codex" ? { networkAccess: true } : {}),
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(effectiveThinking ? { thinking: effectiveThinking } : {}),
         ...(effectiveCollaborationMode ? { collaborationMode: effectiveCollaborationMode } : {}),
@@ -981,7 +1004,25 @@ export async function createHubServer(opts = {}) {
     },
     listSessions: async (q) => decorateSessionList(await adapters.listSessions(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
-    launchSessionTurn: async (harness, body) => runAdapterTurn(harness, body),
+    launchSessionTurn: async (harness, body) => runAdapterTurn(harness, body, { fromAssistant: true }),
+    prepareTurnImages: (images, { threadId, turnId, text, createdAtMs }) => {
+      const upload = inputImageStore.stage(decodeInputImages(images));
+      if (!upload) return [];
+      try {
+        upload.commit({
+          harness: "assistant", sessionId: threadId, turnId, messageId: turnId,
+          text, createdAtMs, requirePersistence: true,
+        });
+        return upload.display;
+      } catch (error) {
+        upload.discard();
+        throw error;
+      }
+    },
+    loadTurnImages: (refs, { threadId, turnId }) =>
+      inputImageStore.loadTurnImages(refs, { harness: "assistant", sessionId: threadId, turnId }),
+    removeTurnImages: (_refs, { threadId, turnId }) =>
+      inputImageStore.removeSession("assistant", threadId, turnId),
     interruptRun: async (runId) => interruptActiveRunById(runId),
     broadcastEvent: (evt) => broadcastEvent(evt),
     ...(typeof opts.callMasterLlm === "function" ? { callMasterLlm: opts.callMasterLlm } : {}),
@@ -1138,6 +1179,11 @@ export async function createHubServer(opts = {}) {
         return;
       }
       const pathname = url.pathname;
+      if (config.localOnly && (!isLoopbackAddress(url.hostname) ||
+          req.headers["x-forwarded-for"] || req.headers.forwarded)) {
+        sendJson(res, 403, { ok: false, error: "This Hub is running in local-only mode" });
+        return;
+      }
 
       // 1. Public API routes
       if (method === "GET" && pathname === "/healthz") {
@@ -1596,30 +1642,44 @@ export async function createHubServer(opts = {}) {
       const sendMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/send$/);
       if (method === "POST" && sendMatch) {
         const harness = safeDecodeSegment(sendMatch[1]);
-        const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
-        const contentLength = Number(req.headers["content-length"]);
-        const largeRequest = isJson && (!Number.isFinite(contentLength) || contentLength > MAX_JSON_BODY_BYTES);
-        if (largeRequest && activeImageRequests >= 4) {
-          throw makeHttpError("Too many concurrent send requests / 发送请求较多，请稍后重试", 429);
-        }
-        if (largeRequest) activeImageRequests++;
-        try {
-          const body = await readJsonBody(req, largeRequest ? MAX_IMAGE_REQUEST_BYTES : undefined, largeRequest ? 60_000 : 0);
-          if (body.images !== undefined && (!isJson || req.headers["sec-fetch-site"] === "cross-site")) {
-            throw makeHttpError("Upload images from the current Hub / 请从当前工作台上传图片", 403);
+        const { started, images } = await withImageTurnBody(req, (body) => runAdapterTurn(harness, body));
+        sendJson(res, 200, {
+          ok: true,
+          runId: started.runId,
+          sessionId: started.sessionId,
+          turnId: started.turnId,
+          harness: started.harness,
+          ...(images ? { images } : {}),
+        });
+        return;
+      }
+
+      const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/steer$/);
+      if (method === "POST" && steerMatch) {
+        const harness = safeHarnessId(safeDecodeSegment(steerMatch[1]));
+        const sessionId = safeSessionId(safeDecodeSegment(steerMatch[2]));
+        const result = await withImageTurnBody(req, async (body) => {
+          const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
+          const prompt = String(body.prompt || "").trim();
+          const images = decodeInputImages(body.images);
+          if (!prompt && !images.length) throw makeHttpError("Prompt is required", 400);
+          if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
+          const upload = inputImageStore.stage(images);
+          try {
+            const steered = await adapters.steerTurn(harness, {
+              sessionId, expectedTurnId, prompt, ...(upload ? { inputImages: upload.inputImages } : {}),
+            });
+            upload?.commit({
+              harness, sessionId: steered.sessionId || sessionId, messageId: "steer-" + crypto.randomUUID(),
+              text: prompt, createdAtMs: Date.now(),
+            });
+            return { ok: true, ...steered, ...(upload ? { images: upload.display } : {}) };
+          } catch (error) {
+            upload?.discard();
+            throw error;
           }
-          const { started, images } = await runAdapterTurn(harness, body);
-          sendJson(res, 200, {
-            ok: true,
-            runId: started.runId,
-            sessionId: started.sessionId,
-            turnId: started.turnId,
-            harness: started.harness,
-            ...(images ? { images } : {}),
-          });
-        } finally {
-          if (largeRequest) activeImageRequests--;
-        }
+        });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -1641,13 +1701,19 @@ export async function createHubServer(opts = {}) {
 
         if (method === "PATCH") {
           const body = await readJsonBody(req);
+          const title = typeof body.title === "string" ? body.title.trim().slice(0, 80) : body.title;
+          let native;
+          if (typeof title === "string" && title) {
+            native = await adapters.renameSession?.(harness, sid, title);
+          }
           const meta = sessionMeta.setSessionOrg(harness, sid, {
-            title: body.title,
+            title: native?.ok ? "" : title,
             pinned: body.pinned,
             groupId: body.groupId,
           });
-          broadcastEvent({ type: "session.updated", harness, sessionId: sid, meta });
-          sendJson(res, 200, { ok: true, meta });
+          const updatedMeta = native?.ok ? { ...meta, title: native.title || title } : meta;
+          broadcastEvent({ type: "session.updated", harness, sessionId: sid, meta: updatedMeta });
+          sendJson(res, 200, { ok: true, meta: updatedMeta, ...(native ? { nativeSynced: native.ok === true } : {}) });
           return;
         }
 
@@ -1682,12 +1748,21 @@ export async function createHubServer(opts = {}) {
         const body = await readJsonBody(req);
         const clientId = String(body.clientId || "").trim();
         const client = clientId ? sseClients.get(clientId) : null;
-        if (client) {
-          client.focus = {
-            harness: String(body.harness || ""),
-            sessionId: String(body.sessionId || ""),
-            updatedAtMs: Date.now(),
-          };
+        if (client && !client.nodeScope) {
+          const harness = body.harness ? safeHarnessId(String(body.harness)) : "";
+          const sessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : "";
+          if (harness !== client.focus?.harness || sessionId !== client.focus?.sessionId) {
+            client.stopWatching?.();
+            client.focus = { harness, sessionId, updatedAtMs: Date.now() };
+            const focus = client.focus;
+            client.stopWatching = harness && sessionId
+              ? adapters.watchSession?.(harness, sessionId, () => {
+                if (sseClients.get(clientId)?.focus !== focus) return;
+                const payload = JSON.stringify({ type: "session.native.updated", harness, sessionId });
+                writeSseFrame(clientId, "event: message\ndata: " + payload + "\n\n");
+              })
+              : null;
+          }
         }
         sendJson(res, 200, { ok: true });
         return;
@@ -1825,11 +1900,9 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && astMsgMatch) {
         const rawTid = safeDecodeSegment(astMsgMatch[1]);
         const tid = rawTid === "new" ? "" : safeSessionId(rawTid);
-        const body = await readJsonBody(req);
-        const { thread, turn } = unifiedAssistant.submitUserMessage(tid, {
-          ...(body || {}),
-          lang: body?.lang || config.lang,
-        });
+        const { thread, turn } = await withImageTurnBody(req, (body) =>
+          unifiedAssistant.submitUserMessage(tid, { ...body, lang: body.lang || config.lang })
+        );
         sendJson(res, 200, { ok: true, threadId: thread.id, thread, turn });
         return;
       }

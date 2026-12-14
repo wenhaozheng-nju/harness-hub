@@ -62,6 +62,7 @@ function flagsToConfigOverrides(flags) {
   if (flags.host !== undefined) overrides.host = String(flags.host);
   if (flags.port !== undefined) overrides.port = Number(flags.port);
   if (flags.lan) overrides.lan = true;
+  if (flags["local-only"]) overrides.localOnly = true;
   if (flags.mode !== undefined) overrides.mode = String(flags.mode);
   if (flags.demo) overrides.demo = true;
   if (flags.name !== undefined) overrides.instanceName = String(flags.name);

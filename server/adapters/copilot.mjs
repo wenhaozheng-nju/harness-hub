@@ -20,9 +20,46 @@ import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
-const SAFE_MODES = Object.freeze(["read-only", "sandbox"]);
+const SAFE_MODES = Object.freeze(["read-only", "sandbox", "full"]);
+const REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const MAX_EVENTS_BYTES = 1_500_000;
+const MAX_INDEXED_SESSIONS = 300;
 const PLAIN_STREAM_COPILOT_BINS = new Set();
+const INDEXED_SESSION_COLUMNS = `s.id, s.cwd, s.repository, s.summary, s.created_at, s.updated_at,
+  (SELECT substr(t.user_message, 1, 2000) FROM turns t WHERE t.session_id = s.id
+    AND t.user_message != '' ORDER BY t.turn_index DESC LIMIT 1) AS last_user,
+  (SELECT substr(t.assistant_response, 1, 2000) FROM turns t WHERE t.session_id = s.id
+    AND t.assistant_response != '' ORDER BY t.turn_index DESC LIMIT 1) AS last_assistant`;
+
+function nativeTimeMs(value, fallback = 0) {
+  const text = String(value || "");
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(text) ? text.replace(" ", "T") + "Z" : text;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function indexedSession(row, turns = []) {
+  const sid = safeSessionId(row.id);
+  const updatedAtMs = nativeTimeMs(row.updated_at);
+  const createdAtMs = nativeTimeMs(row.created_at, updatedAtMs);
+  const messages = [];
+  for (const turn of turns) {
+    for (const [role, content] of [["user", turn.user_message], ["assistant", turn.assistant_response]]) {
+      const text = sanitizeMessageText(String(content || ""), { role }).trim();
+      if (text) messages.push({ id: `copilot-${turn.turn_index}-${role}`, role, text, status: "completed", createdAtMs: nativeTimeMs(turn.timestamp, updatedAtMs) });
+    }
+  }
+  const preview = sanitizeMessageText(String(row.last_assistant || row.last_user || row.summary || ""), { role: row.last_assistant ? "assistant" : "user" });
+  return {
+    session: {
+      id: sid, nativeSessionId: sid, nativeClient: "copilot", nativeResumeMode: "after-turn", harness: "copilot",
+      title: toPlainPreview(sanitizeMessageText(String(row.summary || row.last_user || row.repository || ""), { role: "user" }), 72) || `Copilot ${sid.slice(0, 12)}`,
+      preview: toPlainPreview(preview, 140), cwd: stripWinVerbatimPrefix(String(row.cwd || "")),
+      model: "", status: "idle", createdAtMs, updatedAtMs,
+    },
+    messages,
+  };
+}
 
 async function hasShebang(filePath) {
   let handle;
@@ -69,6 +106,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
   let title = "";
   let cwd = "";
   let model = "claude-sonnet-4.5";
+  let selectedModel = "";
+  let reasoningEffort = "";
   let updatedAtMs = Math.floor(stat.mtimeMs || Date.now());
   let createdAtMs = Math.floor(stat.birthtimeMs || updatedAtMs);
 
@@ -87,6 +126,13 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     }
     if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
+    if (evt.type === "session.start" || evt.type === "session.resume" ||
+      (evt.type === "session.model_change" && evt.data?.source !== "agent")) {
+      selectedModel = String(evt.data?.selectedModel || evt.data?.newModel || evt.data?.model || selectedModel);
+      reasoningEffort = String(evt.data?.reasoningEffort || reasoningEffort);
+    } else if (evt.type === "session.auto_mode_resolved" && (!selectedModel || selectedModel === "auto")) {
+      selectedModel = String(evt.data?.chosenModel || selectedModel);
+    }
 
     if (evt.type === "user.message" && evt.data?.content) {
       const text = sanitizeMessageText(String(evt.data.content), { role: "user" }).trim();
@@ -121,7 +167,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       title: title || `Copilot ${sessionId.slice(0, 12)}`,
       preview: toPlainPreview(last?.text || "", 140),
       cwd: cwd || process.cwd(),
-      model,
+      model: selectedModel || model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       status: "idle",
       createdAtMs,
       updatedAtMs
@@ -190,6 +237,8 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
     preview,
     cwd: nativeIsFresher && nativeSession.cwd ? nativeSession.cwd : (hubSession.cwd || nativeSession.cwd || process.cwd()),
     model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "claude-sonnet-4.5"),
+    reasoningEffort: nativeIsFresher && nativeSession.reasoningEffort
+      ? nativeSession.reasoningEffort : (hubSession.reasoningEffort || nativeSession.reasoningEffort),
     status: isRunning
       ? "running"
       : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
@@ -213,12 +262,17 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const copilotStateDir =
     config.copilotStateDir ||
     path.join(config.copilotHome || process.env.COPILOT_HOME || path.join(home, ".copilot"), "session-state");
+  const copilotDbRoot = config.copilotHome || path.dirname(copilotStateDir);
+  const copilotDbPath = path.join(copilotDbRoot, "session-store.db");
   const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "copilot");
   const allowedRoots = [copilotStateDir, hubStoreDir];
   const activeProcs = new Map();
   const probeSessionIdFlag = createCliFlagProbe([], "--session-id");
   const probeAttachmentFlag = createCliFlagProbe([], "--attachment");
+  const probeSandboxFlag = createCliFlagProbe([], "--sandbox");
+  const probeDenyToolFlag = createCliFlagProbe([], "--deny-tool");
+  const probeNameFlag = createCliFlagProbe([], "--name");
   const supportsSessionId = async (binary) => {
     if (/\.(?:mjs|cjs|js)$/i.test(binary) && !(await hasShebang(binary))) return false;
     return probeSessionIdFlag(binary);
@@ -250,6 +304,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       remote: false,
       safeModes: [...SAFE_MODES],
       defaultMode: "sandbox",
+      reasoningEfforts: [...REASONING_EFFORTS],
       supportsStreaming: true,
       supportsSessions: true,
       icon: "copilot"
@@ -265,19 +320,42 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
-  const readNativeSessionById = async (nativeId) => {
+  const readNativeIndex = async (reader) => {
+    let db;
     try {
-      const sid = safeSessionId(nativeId);
-      const eventsPath = assertPathUnderRoots(path.join(copilotStateDir, sid, "events.jsonl"), allowedRoots);
-      const stat = await fs.stat(eventsPath);
-      const text = await readBoundedText(eventsPath);
-      return { sid, eventsPath, data: parseCopilotEvents(text, sid, stat) };
+      const dbPath = assertPathUnderRoots(copilotDbPath, [copilotDbRoot]);
+      if (!(await fs.stat(dbPath)).isFile()) return null;
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
+      return reader(db);
     } catch {
       return null;
+    } finally {
+      db?.close();
     }
   };
 
-  const scanLocalSessions = async () => {
+  const readNativeSessionById = async (nativeId) => {
+    let sid;
+    try {
+      sid = safeSessionId(nativeId);
+      const eventsPath = assertPathUnderRoots(path.join(copilotStateDir, sid, "events.jsonl"), allowedRoots);
+      const stat = await fs.stat(eventsPath);
+      const text = await readBoundedText(eventsPath);
+      const data = parseCopilotEvents(text, sid, stat);
+      if (data.messages.length) return { sid, eventsPath, data };
+    } catch {}
+    if (!sid) return null;
+    return readNativeIndex((db) => {
+      const row = db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s WHERE s.id = ?`).get(sid);
+      if (!row) return null;
+      const turns = db.prepare(`SELECT turn_index, user_message, assistant_response, timestamp FROM turns
+        WHERE session_id = ? ORDER BY turn_index DESC LIMIT 250`).all(sid).reverse();
+      return { sid, data: indexedSession(row, turns) };
+    });
+  };
+
+  const scanLocalSessions = async ({ targetId = "" } = {}) => {
     const map = new Map();
     const aliasToCanonical = new Map();
     try {
@@ -293,8 +371,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
               kind: "hub",
               filePath: full,
               rawHubData: parsed,
-              data: parsed,
-              nativeMatched: false
+              data: parsed
             });
             if (typeof parsed.cliSessionId === "string" && parsed.cliSessionId.trim()) {
               aliasToCanonical.set(parsed.cliSessionId.trim(), canonicalId);
@@ -314,15 +391,43 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     for (const { record, sessionId, nativeSessionId } of activeProcs.values()) {
       if (!record) continue;
       const current = structuredClone(record);
-      map.set(sessionId, { kind: "hub", rawHubData: current, data: current, nativeMatched: false });
+      map.set(sessionId, { kind: "hub", rawHubData: current, data: current });
       if (nativeSessionId) aliasToCanonical.set(nativeSessionId, sessionId);
+    }
+
+    const addNative = ({ sid, eventsPath, data }) => {
+      const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
+      const existing = canonicalId ? map.get(canonicalId) : null;
+      if (existing?.kind === "hub") {
+        existing.data = mergeHubWithNative(existing.rawHubData, data, {
+          nativeId: sid, isRunning: isHubRecordRunning(existing.rawHubData),
+        });
+        aliasToCanonical.set(sid, canonicalId);
+      } else if (!map.has(sid)) {
+        map.set(sid, { kind: "native", filePath: eventsPath, data });
+      }
+    };
+
+    if (targetId) {
+      const lookupId = map.get(targetId)?.data.cliSessionId || targetId;
+      const session = await readNativeSessionById(lookupId);
+      if (session) addNative(session);
+      return { map, aliasToCanonical };
+    }
+
+    const index = await readNativeIndex((db) => ({
+      knownIds: new Set(db.prepare("SELECT id FROM sessions").all().map(({ id }) => id)),
+      rows: db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s ORDER BY s.updated_at DESC LIMIT ?`).all(MAX_INDEXED_SESSIONS),
+    }));
+    for (const row of index?.rows || []) {
+      try { addNative({ sid: row.id, data: indexedSession(row) }); } catch {}
     }
 
     try {
       const dirs = await fs.readdir(copilotStateDir, { withFileTypes: true });
       const candidates = [];
       for (const dir of dirs) {
-        if (!dir.isDirectory()) continue;
+        if (!dir.isDirectory() || index?.knownIds.has(dir.name)) continue;
         try {
           const sid = safeSessionId(dir.name);
           const eventsPath = assertPathUnderRoots(path.join(copilotStateDir, sid, "events.jsonl"), allowedRoots);
@@ -336,19 +441,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       for (const { sid, eventsPath, stat } of candidates.slice(0, 60)) {
         try {
           const text = await readBoundedText(eventsPath);
-          const parsed = parseCopilotEvents(text, sid, stat);
-          const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
-          const existing = canonicalId ? map.get(canonicalId) : null;
-          if (existing?.kind === "hub") {
-            existing.data = mergeHubWithNative(existing.rawHubData, parsed, {
-              nativeId: sid,
-              isRunning: isHubRecordRunning(existing.rawHubData)
-            });
-            existing.nativeMatched = true;
-            aliasToCanonical.set(sid, canonicalId);
-          } else if (!map.has(sid)) {
-            map.set(sid, { kind: "native", filePath: eventsPath, data: parsed });
-          }
+          addNative({ sid, eventsPath, data: parseCopilotEvents(text, sid, stat) });
         } catch {
           // ignore invalid or missing events file
         }
@@ -370,7 +463,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         (s) =>
           s.title.toLowerCase().includes(q) ||
           s.preview.toLowerCase().includes(q) ||
-          s.cwd.toLowerCase().includes(q)
+          s.cwd.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
       );
     }
     list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -380,25 +473,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
-    const { map, aliasToCanonical } = await scanLocalSessions();
+    const { map, aliasToCanonical } = await scanLocalSessions({ targetId: cleanId });
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
-    let found = canonicalId ? map.get(canonicalId) : null;
-    if (found?.kind === "hub" && !found.nativeMatched) {
-      const lookupNativeId = found.data.cliSessionId || found.data.session.id;
-      const directNative = await readNativeSessionById(lookupNativeId);
-      if (directNative) {
-        found.data = mergeHubWithNative(found.rawHubData, directNative.data, {
-          nativeId: directNative.sid,
-          isRunning: isHubRecordRunning(found.rawHubData)
-        });
-        found.nativeMatched = true;
-      }
-    } else if (!found) {
-      const directNative = await readNativeSessionById(cleanId);
-      if (directNative) {
-        found = { kind: "native", filePath: directNative.eventsPath, data: directNative.data };
-      }
-    }
+    const found = canonicalId ? map.get(canonicalId) : null;
     if (!found) {
       const err = new Error(`Copilot session not found: ${cleanId}`);
       err.statusCode = 404;
@@ -415,7 +492,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, title, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -438,6 +515,18 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeMode = resolveSafeMode(mode);
+    const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
+    const effort = rawEffort === "auto" || rawEffort === "default" ? "" : rawEffort;
+    if (effort && !REASONING_EFFORTS.includes(effort)) {
+      throw Object.assign(new Error("Invalid Copilot reasoning effort"), { statusCode: 400 });
+    }
+    const canProbeFlags = !/\.(?:mjs|cjs|js)$/i.test(binPath) || await hasShebang(binPath);
+    const nativeTitle = typeof title === "string" ? title.trim().slice(0, 64) : "";
+    const [useSandbox, restrictTools, nameNewSession] = await Promise.all([
+      canProbeFlags && safeMode !== "full" && probeSandboxFlag(binPath),
+      canProbeFlags && safeMode === "read-only" && probeDenyToolFlag(binPath),
+      canProbeFlags && !sessionId && nativeTitle && probeNameFlag(binPath),
+    ]);
     const requestedModel = model ? String(model).trim() : "";
     const newNativeId =
       !sessionId && !PLAIN_STREAM_COPILOT_BINS.has(binPath) && (await supportsSessionId(binPath))
@@ -451,25 +540,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     let record;
     if (sessionId) {
       if (hasActiveProcForSession(sid)) throw Object.assign(new Error("Copilot session already has an active Hub turn"), { statusCode: 409 });
-      const { map, aliasToCanonical } = await scanLocalSessions();
+      const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sid });
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
-      let found = canonicalId ? map.get(canonicalId) : null;
-      if (found?.kind === "hub" && !found.nativeMatched) {
-        const lookupNativeId = found.data.cliSessionId || found.data.session.id;
-        const directNative = await readNativeSessionById(lookupNativeId);
-        if (directNative) {
-          found.data = mergeHubWithNative(found.rawHubData, directNative.data, {
-            nativeId: directNative.sid,
-            isRunning: isHubRecordRunning(found.rawHubData)
-          });
-          found.nativeMatched = true;
-        }
-      } else if (!found) {
-        const directNative = await readNativeSessionById(sid);
-        if (directNative) {
-          found = { kind: "native", filePath: directNative.eventsPath, data: directNative.data };
-        }
-      }
+      const found = canonicalId ? map.get(canonicalId) : null;
       if (found) {
         if (found.kind === "hub") {
           sid = found.data.session.id;
@@ -506,7 +579,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         session: {
           id: sid,
           harness: "copilot",
-          title: cleanPrompt.slice(0, 64),
+          title: nativeTitle || cleanPrompt.slice(0, 64),
           preview: cleanPrompt.slice(0, 120),
           cwd: resolvedCwd,
           model: resolvedModel,
@@ -539,6 +612,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
+    if (effort) record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
     const buildCopilotArgs = (useJsonFormat) => {
@@ -547,11 +621,16 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       const a = useJsonFormat
         ? ["-p", cliPrompt, "--output-format", "json", "--stream", "on"]
         : ["-p", cliPrompt, "-s", "--no-color", "--stream", "on"];
+      if (safeMode === "full") a.push("--allow-all");
+      if (useSandbox) a.push("--sandbox");
+      if (restrictTools) a.push("--deny-tool=write", "--deny-tool=shell");
+      if (effort) a.push("--reasoning-effort", effort);
       if (requestedModel || !sessionId) {
         if (resolvedModel) a.push("--model", resolvedModel);
       }
       if (newNativeId && useJsonFormat) a.push(`--session-id=${newNativeId}`);
       else if (record.cliSessionId) a.push(`--resume=${safeSessionId(record.cliSessionId)}`);
+      if (nameNewSession) a.push(`--name=${nativeTitle}`);
       for (const { filePath } of inputImages) a.push(`--attachment=${filePath}`);
       return a;
     };
@@ -566,8 +645,15 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     };
 
     const copilotEnvExtra = {};
+    if (config.copilotHome) copilotEnvExtra.COPILOT_HOME = config.copilotHome;
     if (process.env.COPILOT_GITHUB_TOKEN) {
       copilotEnvExtra.COPILOT_GITHUB_TOKEN = process.env.COPILOT_GITHUB_TOKEN;
+    }
+    const copilotEnv = sanitizeChildEnv(copilotEnvExtra);
+    if (safeMode !== "full") {
+      for (const key of Object.keys(copilotEnv)) {
+        if (key.toUpperCase() === "COPILOT_ALLOW_ALL") delete copilotEnv[key];
+      }
     }
 
     let announcedStart = false;
@@ -583,6 +669,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}),
         model: resolvedModel,
         mode: safeMode,
+        ...(effort ? { reasoningEffort: effort } : {}),
         timestampMs: now
       });
       emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...userMsg } });
@@ -608,7 +695,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         try {
           child = spawnCli(binPath, buildCopilotArgs(useJsonFormat), {
             cwd: resolvedCwd,
-            env: sanitizeChildEnv(copilotEnvExtra),
+            env: copilotEnv,
             stdio: ["ignore", "pipe", "pipe"],
             windowsHide: true
           });

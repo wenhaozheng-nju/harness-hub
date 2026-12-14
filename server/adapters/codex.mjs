@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
 } from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
+  isLoopbackAddress,
   safeSessionId,
   sanitizeChildEnv,
   scrubSecrets
@@ -21,6 +23,9 @@ import { createCodexAppServer } from "../lib/codex-app-server.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
+const FULL_ACCESS_MODE = "danger-full-access";
+const MAX_MODEL_CACHE_BYTES = 8 * 1024 * 1024;
+const MODEL_CATALOG_TTL_MS = 30_000;
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
 const MAX_SCANNED_THREADS = 200;
@@ -65,6 +70,28 @@ const PUBLIC_CODEX_MODELS = Object.freeze([
   { id: "o4-mini", label: "o4-mini", provider: "openai" },
   { id: "o3", label: "o3", provider: "openai" }
 ]);
+
+function parseNativeModelCatalog(items) {
+  if (!Array.isArray(items)) return [];
+  return items.filter((model) => !model?.hidden && model?.visibility !== "hide")
+    .map((model) => {
+      const id = String(model?.model || model?.slug || model?.id || "").trim();
+      const rawLevels = model?.supportedReasoningEfforts ?? model?.supported_reasoning_levels;
+      const efforts = Array.isArray(rawLevels)
+        ? [...new Set(rawLevels.map((level) => String(level?.reasoningEffort || level?.effort || level || "").trim())
+          .filter((level) => /^[a-z][a-z0-9_-]{0,31}$/.test(level)))]: undefined;
+      const defaultEffort = model?.defaultReasoningEffort || model?.default_reasoning_level;
+      return {
+        id,
+        label: model?.displayName || model?.display_name || id,
+        provider: "openai",
+        ...(model?.isDefault ? { default: true } : {}),
+        ...(efforts ? { efforts } : {}),
+        ...(efforts?.includes(defaultEffort) ? { defaultEffort } : {}),
+      };
+    })
+    .filter((model) => model.id);
+}
 
 function rolloutTail(buffer, truncated) {
   const text = buffer.toString("utf8");
@@ -155,6 +182,7 @@ function parseCodexRollout(rawText, fileInfo) {
   let sessionId = path.basename(fileInfo.path).replace(/\.jsonl(?:\.zst)?$/i, "").replace(/^rollout-/, "");
   let cwd = "";
   let model = "gpt-5-codex";
+  let reasoningEffort = "";
   let title = "";
   let createdAtMs = Math.floor(fileInfo.birthtimeMs || fileInfo.mtimeMs || Date.now());
   let updatedAtMs = Math.floor(fileInfo.mtimeMs || Date.now());
@@ -179,6 +207,8 @@ function parseCodexRollout(rawText, fileInfo) {
     } else if (obj.type === "turn_context" && obj.payload) {
       if (obj.payload.cwd) cwd = stripWinVerbatimPrefix(String(obj.payload.cwd));
       if (obj.payload.model) model = String(obj.payload.model);
+      reasoningEffort = String(obj.payload.effort || obj.payload.reasoning_effort ||
+        obj.payload.collaboration_mode?.settings?.reasoning_effort || reasoningEffort);
     } else if (obj.type === "response_item" && obj.payload) {
       const p = obj.payload;
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
@@ -232,6 +262,7 @@ function parseCodexRollout(rawText, fileInfo) {
       preview: toPlainPreview(lastMsg?.text || "", 140),
       cwd: cwd || process.cwd(),
       model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       status: "idle",
       createdAtMs,
       updatedAtMs
@@ -297,6 +328,9 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
     preview,
     cwd: nativeIsFresher && nativeSession.cwd ? nativeSession.cwd : (hubSession.cwd || nativeSession.cwd || process.cwd()),
     model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "gpt-5-codex"),
+    reasoningEffort: nativeIsFresher
+      ? nativeSession.reasoningEffort || hubSession.reasoningEffort
+      : hubSession.reasoningEffort || nativeSession.reasoningEffort,
     status: isRunning
       ? "running"
       : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
@@ -329,6 +363,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
   const compressedCache = new Map();
+  const rolloutWatches = new Map();
+  const canUseFullAccess = !config.demo && (isLoopbackAddress(config.host ?? "127.0.0.1") ||
+    (config.codexAllowFullAccess ?? (process.env.HARNESS_HUB_CODEX_ALLOW_FULL_ACCESS === "1")) === true);
+  let modelCatalog = { until: 0, promise: null };
   const appServer = config.codexAppServerUrl && !config.demo ? createCodexAppServer({
     config,
     resolveNativeId: async (id) => {
@@ -342,7 +380,15 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     readArchived: async (id) => (await readArchivedThreadIds([id])).has(id),
   }) : null;
 
-  const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "workspace-write");
+  const resolveSafeMode = (mode) => {
+    if (mode === FULL_ACCESS_MODE) {
+      if (!canUseFullAccess) {
+        throw makeHttpError("Codex full access requires a loopback Hub or explicit host opt-in", 403);
+      }
+      return mode;
+    }
+    return SAFE_MODES.includes(mode) ? mode : "workspace-write";
+  };
 
   const readArchivedThreadIds = async (ids) => {
     const archivedIds = new Set();
@@ -397,32 +443,72 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       available: Boolean(appServer || info?.available),
       running: Boolean(info?.running),
       remote: false,
-      safeModes: [...SAFE_MODES],
+      safeModes: canUseFullAccess ? [...SAFE_MODES, FULL_ACCESS_MODE] : [...SAFE_MODES],
       defaultMode: "workspace-write",
       supportsStreaming: true,
       supportsSessions: true,
+      supportsTurnSteering: Boolean(appServer),
       icon: "terminal"
     };
   };
 
-  const listModels = async () => {
-    const list = PUBLIC_CODEX_MODELS.map((m) => ({ ...m }));
-    try {
-      const raw = await fs.readFile(path.join(codexHome, "config.toml"), "utf8");
-      const match = raw.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
-      if (match && match[1]) {
-        const cfgModel = match[1].trim();
-        const index = list.findIndex((m) => m.id === cfgModel);
-        const configured = index < 0
-          ? { id: cfgModel, label: `${cfgModel} (configured)`, provider: "openai" }
-          : list.splice(index, 1)[0];
-        for (const entry of list) delete entry.default;
-        list.unshift({ ...configured, default: true });
-      }
-    } catch {
-      // ignore missing config.toml
+  const loadModelCatalog = async () => {
+    const fallback = () => PUBLIC_CODEX_MODELS.map((model) => ({ ...model }));
+    if (config.demo) return fallback();
+    const nativeConfigPromise = fs.readFile(path.join(codexHome, "config.toml"), "utf8").catch(() => "");
+    const [cachedModels, liveModels, nativeConfig] = await Promise.all([
+      nativeConfigPromise.then(async (nativeConfig) => {
+        const settings = nativeConfig.split(/^\s*\[/m, 1)[0];
+        const configuredCatalog = settings.match(/^\s*model_catalog_json\s*=\s*["']([^"'\r\n]+)["']/m)?.[1];
+        const byId = new Map();
+        for (const file of ["models_cache.json", "model_catalog.compat.json", configuredCatalog].filter(Boolean)) {
+          try {
+            const cachePath = assertPathUnderRoots(path.resolve(codexHome, file), [codexHome]);
+            const stat = await fs.stat(cachePath);
+            if (!stat.isFile() || stat.size > MAX_MODEL_CACHE_BYTES) continue;
+            for (const model of parseNativeModelCatalog(JSON.parse(await fs.readFile(cachePath, "utf8")).models)) {
+              byId.set(model.id, model);
+            }
+          } catch {}
+        }
+        return [...byId.values()];
+      }),
+      Promise.resolve().then(() => appServer?.listModels?.()).then((items) => parseNativeModelCatalog(items?.data || items)).catch(() => []),
+      nativeConfigPromise,
+    ]);
+    const byId = new Map(cachedModels.map((model) => [model.id, model]));
+    const list = liveModels.length ? liveModels.map((model) => ({ ...byId.get(model.id), ...model }))
+      : cachedModels.length ? cachedModels : fallback();
+    const settings = nativeConfig.split(/^\s*\[/m, 1)[0];
+    const cfgModel = settings.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m)?.[1]?.trim();
+    const cfgEffort = settings.match(/^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m)?.[1]?.trim();
+    if (cfgModel) {
+      const index = list.findIndex((model) => model.id === cfgModel);
+      const configured = index < 0
+        ? { id: cfgModel, label: `${cfgModel} (configured)`, provider: "openai" }
+        : list.splice(index, 1)[0];
+      for (const model of list) delete model.default;
+      list.unshift({ ...configured, default: true,
+        ...(configured.efforts?.includes(cfgEffort) ? { defaultEffort: cfgEffort } : {}),
+      });
     }
     return list;
+  };
+
+  const listModels = () => {
+    const now = Date.now();
+    if (!modelCatalog.promise || modelCatalog.until <= now) {
+      modelCatalog = { until: now + MODEL_CATALOG_TTL_MS, promise: loadModelCatalog() };
+    }
+    return modelCatalog.promise;
+  };
+
+  const validateEffortForModel = async (model, effort) => {
+    if (!model || !effort) return;
+    const levels = (await listModels()).find((entry) => entry.id === model)?.efforts;
+    if (Array.isArray(levels) && !levels.includes(effort)) {
+      throw makeHttpError(`Codex model ${model} does not advertise reasoning effort ${effort}`, 400);
+    }
   };
 
   const saveHubSession = async (record) => {
@@ -464,6 +550,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         "first_user_message",
         "cwd",
         "model",
+        "reasoning_effort",
         "created_at",
         "created_at_ms",
         "updated_at",
@@ -511,6 +598,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           preview,
           cwd: stripWinVerbatimPrefix(String(row.cwd || "").trim()) || process.cwd(),
           model: String(row.model || "").trim() || "gpt-5-codex",
+          ...(row.reasoning_effort ? { reasoningEffort: String(row.reasoning_effort).trim() } : {}),
           status: row.archived ? "archived" : "idle",
           createdAtMs,
           updatedAtMs,
@@ -561,6 +649,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         // the bounded rollout tail no longer includes its opening metadata.
         if (dbSession) {
           parsed.session.id = dbSession.id;
+          if (!parsed.session.reasoningEffort && dbSession.reasoningEffort) {
+            parsed.session.reasoningEffort = dbSession.reasoningEffort;
+          }
           if (dbSession.tokensUsed !== undefined) parsed.session.tokensUsed = dbSession.tokensUsed;
           if (dbSession.pinned) parsed.session.pinned = true;
           if (dbSession.archived) {
@@ -738,6 +829,20 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         activeTurnId: active.record.session.status === "running" ? active.turnId : null,
       };
     }
+    const observed = rolloutWatches.get(cleanId);
+    if (observed?.directRollout) {
+      const current = await readRolloutFromPath(observed.filePath, observed.sqliteSession);
+      if (current?.session.id === cleanId) {
+        const archived = (await readArchivedThreadIds([cleanId])).has(cleanId);
+        return {
+          session: archived ? { ...cliSessionSummary(current), archived: true, status: "archived" } : cliSessionSummary(current),
+          messages: current.messages.slice(-maxLimit),
+          artifacts: [],
+          canReply: !archived,
+          activeTurnId: null,
+        };
+      }
+    }
     const { map, aliasToCanonical } = await scanLocalRollouts(cleanId);
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
     const found = canonicalId ? map.get(canonicalId) : null;
@@ -765,8 +870,66 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, onEvent } = {}) => {
-    if (appServer) return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode, reasoningEffort, onEvent });
+  function watchSession(id, notify) {
+    if (appServer) return appServer.watchSession(id, notify);
+    const cleanId = safeSessionId(id);
+    let active = true;
+    let entry = rolloutWatches.get(cleanId);
+    if (!entry && rolloutWatches.size >= 16) return () => {};
+    if (!entry) {
+      entry = { listeners: new Set(), filePath: "", directRollout: false };
+      rolloutWatches.set(cleanId, entry);
+      void (async () => {
+        const { map, aliasToCanonical } = await scanLocalRollouts(cleanId);
+        if (rolloutWatches.get(cleanId) !== entry) return;
+        const found = map.get(cleanId) || map.get(aliasToCanonical.get(cleanId));
+        if (found?.kind === "hub" && findActiveCliSession(cleanId)) return;
+        const candidate = found?.kind === "rollout" ? found.filePath : found?.rolloutPath || found?.sqliteRolloutPath;
+        if (!candidate) return;
+        const file = assertPathUnderRoots(candidate, allowedRoots);
+        entry.watcher = watch(file, { persistent: false }, () => {
+          if (entry.timer) return;
+          entry.timer = setTimeout(() => {
+            entry.timer = null;
+            for (const listener of entry.listeners) {
+              try { listener(); } catch { /* The focused SSE stream may have closed. */ }
+            }
+          }, 1200);
+          entry.timer.unref?.();
+        });
+        entry.watcher.on("error", () => entry.watcher.close());
+        entry.filePath = file;
+        entry.directRollout = found.kind !== "hub";
+        entry.sqliteSession = found.data.session;
+      })().catch(() => {});
+    }
+    const listener = () => notify();
+    entry.listeners.add(listener);
+    return () => {
+      if (!active) return;
+      active = false;
+      entry.listeners.delete(listener);
+      if (entry.listeners.size) return;
+      clearTimeout(entry.timer);
+      entry.watcher?.close();
+      rolloutWatches.delete(cleanId);
+    };
+  }
+
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, networkAccess, onEvent } = {}) => {
+    const safeMode = resolveSafeMode(mode);
+    const requestedModel = String(model || "").trim();
+    const requestedEffort = String(reasoningEffort || "").trim().toLowerCase();
+    if (requestedEffort && !/^[a-z][a-z0-9_-]{0,31}$/.test(requestedEffort)) {
+      throw makeHttpError("Invalid Codex reasoning effort", 400);
+    }
+    if (appServer) {
+      await validateEffortForModel(requestedModel, requestedEffort);
+      return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode, reasoningEffort: requestedEffort, networkAccess, onEvent });
+    }
+    if (networkAccess === true && safeMode === "read-only") {
+      throw makeHttpError("Network-enabled read-only execution requires the Codex App Server. Configure it and retry.", 415);
+    }
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -780,12 +943,6 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       throw makeHttpError("Codex CLI is not installed on PATH", 503);
     }
 
-    const safeMode = resolveSafeMode(mode);
-    const requestedModel = String(model || "").trim();
-    const effort = String(reasoningEffort || "").trim().toLowerCase();
-    if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) {
-      throw makeHttpError("Invalid Codex reasoning effort", 400);
-    }
     let sid = sessionId ? safeSessionId(sessionId) : `codex_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -841,6 +998,10 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       }
     }
     const resolvedModel = requestedModel || record?.session.model || (await listModels())[0].id;
+    await validateEffortForModel(resolvedModel, requestedEffort);
+    const previousEffort = record?.session.reasoningEffort;
+    const effort = requestedEffort || (record?.session.model === resolvedModel &&
+      /^[a-z][a-z0-9_-]{0,31}$/.test(previousEffort || "") ? previousEffort : "");
     if (!record) {
       record = {
         session: {
@@ -896,6 +1057,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       if (resolvedCwd) args.push("--cd", resolvedCwd);
     }
     if (requestedModel) args.push("-m", requestedModel);
+    if (networkAccess === true && safeMode === "workspace-write") {
+      args.push("-c", "sandbox_workspace_write.network_access=true");
+    }
     if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
     for (const { filePath } of inputImages) args.push("--image", filePath);
     args.push("--", ...(record.cliSessionId ? [record.cliSessionId] : []), cleanPrompt);
@@ -1093,6 +1257,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     listModels,
     listSessions,
     getSessionDetail,
+    watchSession,
+    ...(appServer ? { steerTurn: appServer.steerTurn, renameSession: appServer.renameSession } : {}),
     startTurn,
     interruptTurn,
     deleteSession

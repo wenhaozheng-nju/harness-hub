@@ -11,7 +11,7 @@ const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, archived = false } = {}) {
+function daemon({ loseAck = false, archived = false, sandboxType = "readOnly" } = {}) {
   const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
   const clients = new Set();
   const calls = [];
@@ -24,11 +24,12 @@ function daemon({ loseAck = false, archived = false } = {}) {
     thread.status = { type: "idle" };
     broadcast("turn/completed", { threadId, turn: structuredClone(turn) });
   }
-  async function connectClient(_config, listener = () => {}) {
+  async function connectClient(_config, listener = () => {}, { passive = false } = {}) {
     clients.add(listener);
     return {
       async call(method, params = {}) {
-        calls.push({ method, params });
+        calls.push({ method, params, passive });
+        if (method === "model/list") return { data: [{ model: "fixture-native-model", supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }, { reasoningEffort: "ultra" }] }] };
         if (method === "thread/start") {
           assert.equal(params.ephemeral, false);
           assert.equal(params.approvalPolicy, "never");
@@ -39,9 +40,15 @@ function daemon({ loseAck = false, archived = false } = {}) {
           assert.equal(params.threadId, threadId);
           return { thread: structuredClone(thread) };
         }
+        if (method === "thread/name/set") {
+          assert.equal(params.threadId, threadId);
+          thread.name = params.name;
+          broadcast("thread/name/updated", { threadId, threadName: params.name });
+          return {};
+        }
         if (method === "turn/start") {
           assert.equal(params.threadId, threadId);
-          assert.equal(params.sandboxPolicy.type, "readOnly");
+          assert.equal(params.sandboxPolicy.type, sandboxType);
           assert.equal(params.approvalPolicy, "never");
           const turn = { id: turnId, status: "inProgress", items: [{
             id: "fixture-user", type: "userMessage", content: params.input,
@@ -80,8 +87,54 @@ function daemon({ loseAck = false, archived = false } = {}) {
       readArchived: async () => archived,
     }),
     connectClient, finish, broadcast, calls,
+    clientCount: () => clients.size,
   };
 }
+
+test("native App Server carries advertised extra-high effort and explicitly chosen full access", async () => {
+  const app = daemon({ sandboxType: "dangerFullAccess" });
+  const { data } = await app.service.listModels();
+  assert.deepEqual(data[0].supportedReasoningEfforts.map(({ reasoningEffort }) => reasoningEffort), ["xhigh", "ultra"]);
+  const events = new EventEmitter();
+  const starting = once(events, "started");
+  const pending = app.service.startTurn({
+    cwd: workspace, prompt: "Fixture policy", mode: "danger-full-access", reasoningEffort: "xhigh",
+    onEvent(event) { if (event.type === "turn.started") events.emit("started", event); },
+  });
+  const [started] = await starting;
+  assert.equal(started.session.reasoningEffort, "xhigh");
+  app.finish();
+  await pending;
+  const thread = app.calls.find(({ method }) => method === "thread/start").params;
+  const turn = app.calls.find(({ method }) => method === "turn/start").params;
+  assert.equal(thread.sandbox, "danger-full-access");
+  assert.deepEqual(turn.sandboxPolicy, { type: "dangerFullAccess" });
+  assert.equal(turn.effort, "xhigh");
+});
+
+test("Codex CLI reads only advertised levels and does not expose a LAN full mode without opt-in", async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-cli-models-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  await writeFile(path.join(tmp, "config.toml"), 'model = "fixture-codex"\nmodel_reasoning_effort = "ultra"\n');
+  await writeFile(path.join(tmp, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "fixture-codex", supported_reasoning_levels: [{ effort: "low" }, { effort: "xhigh" }, { effort: "ultra" }] },
+    { slug: "fixture-limited", supported_reasoning_levels: [{ effort: "low" }] },
+    { slug: "fixture-hidden", visibility: "hide" },
+  ] }));
+  await writeFile(path.join(tmp, "model_catalog.compat.json"), JSON.stringify({ models: [
+    { slug: "fixture-compat", supported_reasoning_levels: [{ effort: "ultra" }] },
+  ] }));
+  const local = createCodexAdapter({ config: { codexHome: tmp, host: "127.0.0.1" } });
+  assert.equal(local.getDescriptor().defaultMode, "workspace-write");
+  assert.ok(local.getDescriptor().safeModes.includes("danger-full-access"));
+  assert.deepEqual((await local.listModels()).map(({ id, efforts, defaultEffort }) => [id, efforts, defaultEffort]), [
+    ["fixture-codex", ["low", "xhigh", "ultra"], "ultra"], ["fixture-limited", ["low"], undefined],
+    ["fixture-compat", ["ultra"], undefined],
+  ]);
+  const lan = createCodexAdapter({ config: { codexHome: tmp, host: "0.0.0.0", codexAllowFullAccess: false } });
+  assert.ok(!lan.getDescriptor().safeModes.includes("danger-full-access"));
+  await assert.rejects(lan.startTurn({ mode: "danger-full-access", prompt: "Fixture blocked" }), { statusCode: 403 });
+});
 
 test("a native client reads and steers the Hub's active Codex turn and no second turn is launched", async () => {
   const app = daemon();
@@ -126,6 +179,49 @@ test("a native client reads and steers the Hub's active Codex turn and no second
   assert.equal(seen.at(-1).type, "turn.completed");
   assert.equal(app.calls.filter(({ method }) => method === "turn/start").length, 1);
   native.close();
+});
+
+test("focused Codex clients follow a native turn, steer its exact ID, and see native rename", async () => {
+  const app = daemon();
+  const native = await app.connectClient();
+  const watched = new EventEmitter();
+  const dispose = app.service.watchSession(threadId, () => watched.emit("change"));
+  const deadline = AbortSignal.timeout(2500);
+  const initialNotice = once(watched, "change", { signal: deadline });
+  const keepAlive = setTimeout(() => {}, 2500);
+  try {
+    await initialNotice;
+    await native.call("turn/start", {
+      threadId, approvalPolicy: "never", sandboxPolicy: { type: "readOnly" },
+      input: [{ type: "text", text: "Externally started" }],
+    });
+    const notice = once(watched, "change", { signal: deadline });
+    app.broadcast("item/agentMessage/delta", { threadId, turnId, itemId: "native-live", delta: "External reply" });
+    app.broadcast("item/agentMessage/delta", { threadId: "other-thread", turnId, itemId: "leak", delta: "Hidden" });
+    await notice;
+    const active = await app.service.getSessionDetail(threadId);
+    assert.equal(active.activeTurnId, turnId);
+    assert.equal(active.messages.find((item) => item.id === "native-live")?.text, "External reply");
+    assert.equal(active.messages.some((item) => item.id === "leak"), false);
+    await assert.rejects(app.service.steerTurn({ sessionId: threadId, expectedTurnId: "wrong-turn", prompt: "Ignore" }), { statusCode: 409 });
+    assert.deepEqual(await app.service.steerTurn({
+      sessionId: threadId, expectedTurnId: turnId, prompt: "Refine the external turn",
+    }), { sessionId: threadId, turnId });
+    assert.deepEqual(await app.service.renameSession(threadId, "Renamed from Hub"), { ok: true, title: "Renamed from Hub" });
+    assert.equal((await native.call("thread/read", { threadId })).thread.name, "Renamed from Hub");
+    await native.call("thread/name/set", { threadId, name: "Renamed from native client" });
+    assert.equal((await app.service.getSessionDetail(threadId)).session.title, "Renamed from native client");
+    app.finish();
+    assert.equal((await app.service.getSessionDetail(threadId)).activeTurnId, null);
+    assert.deepEqual(app.calls.filter(({ method }) => method === "turn/steer").map(({ params, passive }) => [params.expectedTurnId, passive]), [[turnId, true]]);
+    assert.equal(app.calls.filter(({ method }) => method === "turn/start").length, 1);
+    assert.ok(app.calls.some(({ method, passive }) => method === "thread/resume" && passive));
+  } finally {
+    clearTimeout(keepAlive);
+    dispose();
+    native.close();
+  }
+  assert.equal(app.clientCount(), 0);
 });
 
 test("Codex does not retry an uncertain accepted turn or dispatch to an archived session", async () => {
@@ -200,7 +296,7 @@ finish();
   try {
     const events = new EventEmitter();
     const start = once(events, "started");
-    pending = adapter.startTurn({ runId: "local-cli-run", cwd: tmp, inputImages: [{ filePath }], onEvent(event) {
+    pending = adapter.startTurn({ runId: "local-cli-run", cwd: tmp, reasoningEffort: "ultra", inputImages: [{ filePath }], onEvent(event) {
       if (event.type === "turn.started") events.emit("started", event);
     } });
     const [started] = await Promise.race([start, pending.then(() => { throw new Error("CLI fixture exited before start"); })]);
@@ -212,11 +308,15 @@ finish();
       { statusCode: 409 });
     await writeFile(marker, "done");
     assert.equal((await pending).reply, "CLI fixture complete.");
-    assert.equal((await adapter.startTurn({ sessionId: started.sessionId, cwd: tmp, prompt: "Resume", inputImages: [{ filePath }] })).reply,
+    assert.equal((await adapter.startTurn({ sessionId: started.sessionId, cwd: tmp, prompt: "Resume", mode: "danger-full-access", inputImages: [{ filePath }] })).reply,
       "CLI fixture complete.");
     const [createArgs, resumeArgs] = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
     assert.deepEqual(createArgs.slice(-4), ["--image", filePath, "--", ""]);
+    assert.deepEqual(createArgs.slice(0, 4), ["exec", "--json", "-s", "workspace-write"]);
+    assert.ok(createArgs.includes('model_reasoning_effort="ultra"'));
     assert.deepEqual(resumeArgs.slice(0, 2), ["exec", "resume"]);
+    assert.ok(resumeArgs.includes('sandbox_mode="danger-full-access"'));
+    assert.ok(resumeArgs.includes('model_reasoning_effort="ultra"'));
     assert.deepEqual(resumeArgs.slice(-5), ["--image", filePath, "--", key, "Resume"]);
   } finally {
     await adapter.interruptTurn({ runId: "local-cli-run" });

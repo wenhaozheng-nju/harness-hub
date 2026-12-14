@@ -181,3 +181,98 @@ test("Hub API sends a fixture image, protects the original and reloads the histo
   assert.equal((await fetch(hub.url + sessionRoute, { method: "DELETE", headers: { cookie } })).status, 200);
   assert.equal((await fetch(hub.url + url, { headers: { cookie } })).status, 404);
 });
+
+test("Unified Assistant passes original images to new and continued child sessions after reload", async (t) => {
+  const { createHubServer } = await import("../server/index.mjs");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "hub-assistant-images-"));
+  const nativeId = "fixture-native-codex";
+  const captured = [];
+  let hub;
+  let cookie;
+  t.after(async () => {
+    await hub?.stop();
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+  const descriptor = { id: "codex", name: "Codex", available: true, supportsImageInput: true };
+  const adapters = {
+    getAdapter: (id) => id === "codex" ? { supportsImageInput: true, getDescriptor: () => descriptor } : null,
+    listAdapters: () => [descriptor],
+    listModels: async () => ({ codex: [{ id: "fixture-vision" }] }),
+    listSessions: async () => captured.length ? [{ id: nativeId, harness: "codex", title: "Synthetic fixture",
+      cwd: temp, status: "idle", updatedAtMs: Date.now() }] : [],
+    async startTurn(harness, { inputImages, sessionId, onEvent }) {
+      assert.equal(harness, "codex");
+      captured.push({ sessionId, images: inputImages.map((image) => fs.readFileSync(image.filePath).toString("base64")) });
+      const turnId = "fixture-turn-" + captured.length;
+      onEvent({ type: "turn.started", sessionId: nativeId, turnId });
+      return { sessionId: nativeId, turnId, reply: "The fixture image was received successfully." };
+    },
+    async getSessionDetail() {
+      return { session: { id: nativeId, harness: "codex", title: "Synthetic fixture", cwd: temp }, messages: [] };
+    },
+  };
+  const password = "synthetic-assistant-sign-in";
+  async function connect() {
+    hub = await createHubServer({
+      host: "127.0.0.1", port: 0, authRequired: true, password, noMdns: true,
+      dataDir: path.join(temp, "data"), memoryDir: path.join(temp, "memory"), workspaces: [temp],
+      assistant: { baseUrl: "" }, adapters,
+    });
+    const login = await fetch(hub.url + "/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: hub.url },
+      body: JSON.stringify({ username: "admin", password }),
+    });
+    assert.equal(login.status, 200);
+    cookie = login.headers.get("set-cookie").split(";")[0];
+  }
+  async function request(route, data, authenticated = true) {
+    return fetch(hub.url + route, {
+      method: data ? "POST" : "GET",
+      headers: {
+        ...(authenticated ? { cookie } : {}),
+        ...(data ? { "content-type": "application/json", origin: hub.url } : {}),
+      },
+      ...(data ? { body: JSON.stringify(data) } : {}),
+    });
+  }
+  async function plan(route, prompt, images) {
+    const response = await request(route, { prompt, images, masterModel: "builtin:heuristic", dispatchMode: "plan" });
+    assert.equal(response.status, 200, await response.clone().text());
+    const result = await response.json();
+    assert.equal(result.turn.images.length, images.length);
+    assert.ok(!JSON.stringify(result).includes(png.data));
+    const threadRoute = "/api/assistant/threads/" + result.threadId;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const current = (await (await request(threadRoute)).json()).thread.turns.at(-1);
+      if (current.status === "awaiting_confirm") return { ...result, threadRoute };
+      if (current.status === "error") assert.fail(current.errorText);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.fail("Assistant image routing did not become ready");
+  }
+  await connect();
+  const firstUrl = "/api/assistant/threads/new/messages";
+  assert.equal((await request(firstUrl, { images: [png] }, false)).status, 401);
+  const first = await plan(firstUrl, "", [png]);
+  const imageUrl = first.turn.images[0].url;
+  assert.equal((await request(imageUrl, null, false)).status, 401);
+  await hub.stop();
+  await connect();
+  const reloaded = (await (await request(first.threadRoute)).json()).thread;
+  assert.deepEqual(reloaded.turns[0].images, first.turn.images);
+  assert.equal(Buffer.from(await (await request(imageUrl)).arrayBuffer()).toString("base64"), png.data);
+  const confirmPath = first.threadRoute + "/turns/" + first.turn.id + "/confirm";
+  const responses = await Promise.all([request(confirmPath, {}), request(confirmPath, {})]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [200, 409]);
+  assert.deepEqual(captured[0], { sessionId: undefined, images: [png.data] });
+
+  const second = await plan(first.threadRoute + "/messages", "Continue this synthetic fixture", [png, png]);
+  const continued = await request(second.threadRoute + "/turns/" + second.turn.id + "/confirm",
+    { action: "continue_session", harness: "codex", targetSessionId: nativeId });
+  assert.equal(continued.status, 200, await continued.clone().text());
+  assert.equal((await continued.json()).dispatch.action, "continue_session");
+  assert.deepEqual(captured[1], { sessionId: nativeId, images: [png.data, png.data] });
+  assert.equal((await fetch(hub.url + first.threadRoute, { method: "DELETE", headers: { cookie } })).status, 200);
+  assert.equal((await request(imageUrl)).status, 404);
+});

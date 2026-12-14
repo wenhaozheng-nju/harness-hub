@@ -21,7 +21,8 @@ import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
-const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits"]);
+const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits", "bypassPermissions"]);
+const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
 const NATIVE_AGENT_ID = /^[a-f0-9]{8}$/i;
@@ -290,6 +291,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       nativeResumeMode: record.backgroundId ? "shared" : "after-turn",
     } : {}),
     ...(NATIVE_AGENT_ID.test(record.backgroundId || "") ? { nativeAttachId: record.backgroundId } : {}),
+    ...(NATIVE_SESSION_ID.test(record.cliSessionId || "") && !record.backgroundId
+      ? { nativeDesktopCommand: "claude --desktop --resume " + record.cliSessionId }
+      : {}),
   });
 
   const getDiscovered = () =>
@@ -306,6 +310,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       remote: false,
       safeModes: [...SAFE_MODES],
       defaultMode: "default",
+      reasoningEfforts: [...REASONING_EFFORTS],
       supportsStreaming: true,
       supportsSessions: true,
       icon: "claude"
@@ -484,7 +489,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, title, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, title, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -510,6 +515,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeMode = resolveSafeMode(mode);
+    const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
+    const effort = rawEffort === "auto" || rawEffort === "default" ? "" : rawEffort;
+    if (effort && !REASONING_EFFORTS.includes(effort)) throw claudeError("Invalid Claude Code reasoning effort", 400);
     const requestedModel = model ? String(model).trim() : "";
     let sid = sessionId ? safeSessionId(sessionId) : `claude_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
@@ -621,6 +629,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
+    if (effort) record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
     let pendingSave = Promise.resolve();
@@ -634,7 +643,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     };
 
     const announce = () => {
-      emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
+      emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId,
+        model: resolvedModel, mode: safeMode, ...(effort ? { reasoningEffort: effort } : {}), timestampMs: now });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });
@@ -665,6 +675,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       let announced = false;
       try {
         const launchArgs = ["--bg", "--permission-mode", safeMode, "--model", resolvedModel];
+        if (effort) launchArgs.push("--effort", effort);
         if (title) launchArgs.push("--name", String(title).slice(0, 64));
         // Background mode owns the conversation; do not generate or replace its UUID.
         const { stdout } = await execCliFile(binPath, [...launchArgs, "--", cleanPrompt], {
@@ -733,6 +744,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
 
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", safeMode];
+    if (effort) args.push("--effort", effort);
     if (requestedModel || !record.cliSessionId) {
       if (resolvedModel) args.push("--model", resolvedModel);
     }
@@ -740,6 +752,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     else {
       bindNativeId(crypto.randomUUID());
       args.push("--session-id", record.cliSessionId);
+      if (title) args.push("--name", String(title).trim().slice(0, 64));
     }
     let inputLine = "";
     if (inputImages.length) {
