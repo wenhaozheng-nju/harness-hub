@@ -20,6 +20,7 @@ const SUITES = [
   { name: "gemini-native", file: "test-gemini-native.mjs" },
   { name: "antigravity-native", file: "test-native-antigravity.mjs" },
   { name: "copilot-openclaw-native", file: "test-native-copilot-openclaw.mjs" },
+  { name: "copilot-desktop-extension", file: "test-copilot-desktop-extension.mjs" },
   { name: "antigravity-quota", file: "test-antigravity-quota.mjs" },
   { name: "antigravity-desktop", file: "test-antigravity-desktop.mjs" },
   { name: "muse", file: "test-muse.mjs" },

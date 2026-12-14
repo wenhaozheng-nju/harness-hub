@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { watch } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,8 +10,113 @@ import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 import { createOpenClawAdapter } from "../server/adapters/openclaw.mjs";
 import { createAdapterRegistry } from "../server/adapters/registry.mjs";
 import { createHubServer } from "../server/index.mjs";
+import { createCopilotDesktopSteerer } from "../server/lib/copilot-desktop-steering.mjs";
 
 const PLATFORM_MOD_URL = new URL("../server/lib/platform.mjs", import.meta.url).href;
+
+test("Copilot Desktop steering binds to the same native UUID and turn without retrying", async () => {
+  const sessionId = "531ea791-9d4c-42ea-b96a-c873cc56f0b3";
+  const turnId = "desktop:fixture-turn";
+  const request = { sessionId, expectedTurnId: turnId, prompt: "Continue the original turn." };
+  const calls = [];
+  let release;
+  const steer = createCopilotDesktopSteerer({
+    copilotHome: "/fixture",
+    available: () => true,
+    getActiveTurn: async (id) => id === sessionId ? turnId : null,
+    async dispatch(params) {
+      calls.push(params);
+      await new Promise((resolve) => { release = resolve; });
+      return { ok: true };
+    },
+  });
+  await assert.rejects(steer({ ...request, expectedTurnId: "desktop:stale" }), { code: "COPILOT_DESKTOP_TURN_CHANGED" });
+  await assert.rejects(steer({ ...request, inputImages: [{}] }), { statusCode: 415 });
+  const sending = steer(request);
+  await assert.rejects(steer(request), { code: "COPILOT_DESKTOP_STEER_BUSY" });
+  release();
+  assert.deepEqual(await sending, { sessionId, turnId, steered: true });
+  assert.deepEqual(calls, [{ sessionId, turnId, prompt: request.prompt, copilotHome: "/fixture" }]);
+});
+
+test("Copilot Desktop steering advertises and uses the exact session's private socket", { skip: process.platform === "win32" }, async (t) => {
+  const root = await fs.mkdtemp("/tmp/hh-steer-");
+  let hub;
+  const sessionId = "531ea791-9d4c-42ea-b96a-c873cc56f0b3";
+  const otherId = "f1a19036-5259-4c7f-b652-d054b1e06dd8";
+  const turn = "desktop:fixture-turn";
+  const socketDir = path.join(root, ".hub-steer");
+  const stateDir = path.join(root, "session-state");
+  const received = [];
+  const socketServer = net.createServer((socket) => {
+    let request = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      request += chunk;
+      if (!request.includes("\n")) return;
+      received.push(JSON.parse(request.split("\n", 1)[0]));
+      socket.end('{"ok":true,"messageId":"fixture-message"}\n');
+    });
+  });
+  t.after(async () => {
+    await hub?.stop();
+    await new Promise((resolve) => socketServer.close(resolve));
+    await fs.rm(root, { force: true, recursive: true });
+  });
+  await fs.mkdir(socketDir, { mode: 0o700 });
+  const desktop = new DatabaseSync(path.join(root, "data.db"));
+  desktop.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY, is_running INT, was_interrupted INT, updated_at TEXT)");
+  try {
+    for (const id of [sessionId, otherId]) {
+      const folder = path.join(stateDir, id);
+      await fs.mkdir(folder, { recursive: true });
+      const timestamp = new Date(Date.now() - 1500).toISOString();
+      await fs.writeFile(path.join(folder, "events.jsonl"), JSON.stringify({
+        type: "user.message", data: { interactionId: "fixture-turn", content: "Native work" }, timestamp,
+      }) + "\n");
+      desktop.prepare("INSERT INTO sessions VALUES (?, 1, 0, ?)").run(id, timestamp);
+    }
+  } finally {
+    desktop.close();
+  }
+  await new Promise((resolve, reject) => {
+    socketServer.once("error", reject);
+    socketServer.listen(path.join(socketDir, sessionId + "." + process.pid + ".sock"), resolve);
+  });
+  const config = { stateDir: root, copilotStateDir: stateDir };
+  hub = await createHubServer({
+    host: "127.0.0.1", port: 0, noMdns: true, localOnly: true, dataDir: path.join(root, "hub"), workspaces: [root],
+    memory: {}, discovery: {}, adapters: createAdapterRegistry({ config, discovery: {} }),
+  });
+  const sessionUrl = (id) => hub.url + "/api/sessions/copilot/" + id;
+  assert.equal((await fetch(sessionUrl(sessionId)).then((res) => res.json())).canSteer, true);
+  assert.equal((await fetch(sessionUrl(otherId)).then((res) => res.json())).canSteer, false);
+  const steer = (id, expectedTurnId) => fetch(sessionUrl(id) + "/steer", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: hub.url },
+    body: JSON.stringify({ expectedTurnId, prompt: "Continue the original turn." }),
+  });
+  assert.equal((await steer(otherId, turn)).status, 503);
+  assert.equal((await steer(sessionId, "desktop:old-turn")).status, 409);
+  const accepted = await steer(sessionId, turn);
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(await accepted.json(), { ok: true, sessionId, turnId: turn, steered: true });
+
+  const alias = "fixture-hub-session";
+  const hubSessions = path.join(root, "sessions", "copilot");
+  await fs.mkdir(hubSessions, { recursive: true });
+  await fs.writeFile(path.join(hubSessions, alias + ".json"), JSON.stringify({
+    cliSessionId: sessionId,
+    session: { id: alias, harness: "copilot", title: "Hub alias", cwd: root, status: "idle" },
+    messages: [],
+  }));
+  assert.equal((await fetch(sessionUrl(alias)).then((res) => res.json())).canSteer, true);
+  const acceptedAlias = await steer(alias, turn);
+  assert.equal(acceptedAlias.status, 200);
+  assert.deepEqual(await acceptedAlias.json(), { ok: true, sessionId: alias, turnId: turn, steered: true });
+  const expected = { sessionId, turnId: turn, prompt: "Continue the original turn." };
+  assert.deepEqual(received, [expected, expected]);
+});
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-native-"));

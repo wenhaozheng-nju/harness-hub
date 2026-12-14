@@ -1,0 +1,115 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const MAX_PROMPT_BYTES = 16 * 1024;
+const defaultCopilotHome = () => process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
+const unavailable = {
+  ok: false,
+  statusCode: 503,
+  code: "COPILOT_DESKTOP_STEER_UNAVAILABLE",
+  error: "此 Copilot App 会话还未连接 Hub 引导扩展，请在 App 内重新打开该会话。",
+};
+const unconfirmed = {
+  ok: false,
+  statusCode: 502,
+  code: "COPILOT_DESKTOP_STEER_UNCONFIRMED",
+  error: "Copilot App 未确认提交，请先核对原生会话再重试。",
+};
+
+function requestEndpoint(socketName, request) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketName);
+    let response = "";
+    let sent = false;
+    socket.setEncoding("utf8");
+    socket.setTimeout(8000, () => socket.destroy());
+    socket.on("error", () => {});
+    socket.once("connect", () => {
+      sent = true;
+      socket.write(JSON.stringify(request) + "\n");
+    });
+    socket.on("data", (chunk) => {
+      response += chunk;
+      if (response.length > 8192) {
+        socket.destroy();
+        return;
+      }
+      if (!response.includes("\n")) return;
+      try {
+        resolve(JSON.parse(response.split("\n", 1)[0]));
+      } catch {
+        resolve(unconfirmed);
+      }
+      socket.destroy();
+    });
+    socket.once("close", () => resolve(sent ? unconfirmed : null));
+  });
+}
+
+function sessionEndpoints(sessionId, copilotHome) {
+  if (!SESSION_ID.test(sessionId || "") || typeof process.getuid !== "function") return [];
+  const directory = path.join(copilotHome, ".hub-steer");
+  try {
+    const socketDirectory = fs.lstatSync(directory);
+    if (!socketDirectory.isDirectory() || socketDirectory.uid !== process.getuid() ||
+        (socketDirectory.mode & 0o077) !== 0) return [];
+    const offset = sessionId.length + 1;
+    return fs.readdirSync(directory).flatMap((name) => {
+      if (!name.startsWith(sessionId.toLowerCase() + ".") || !/^\d+\.sock$/.test(name.slice(offset))) return [];
+      const socketName = path.join(directory, name);
+      try {
+        const entry = fs.lstatSync(socketName);
+        if (!entry.isSocket() || entry.uid !== process.getuid()) return [];
+        process.kill(Number(name.slice(offset, -5)), 0);
+        return [socketName];
+      } catch {
+        return [];
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function hasDesktopSteerEndpoint(sessionId, copilotHome = defaultCopilotHome()) {
+  return sessionEndpoints(sessionId, copilotHome).length > 0;
+}
+
+export async function dispatchDesktopSteer({ sessionId, turnId, prompt, copilotHome = defaultCopilotHome() }) {
+  let changed;
+  for (const socketName of sessionEndpoints(sessionId, copilotHome)) {
+    const reply = await requestEndpoint(socketName, { sessionId: sessionId.toLowerCase(), turnId, prompt });
+    if (reply?.code === "COPILOT_DESKTOP_TURN_CHANGED") changed = reply;
+    else if (reply) return reply;
+  }
+  return changed || unavailable;
+}
+
+async function main() {
+  const [action, sessionId, turnId] = process.argv.slice(2);
+  if (action !== "--send" || !SESSION_ID.test(sessionId || "") || !turnId?.startsWith("desktop:") ||
+      turnId.length > 100) return unavailable;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    size += chunk.length;
+    if (size > MAX_PROMPT_BYTES) {
+      return { ok: false, code: "COPILOT_DESKTOP_STEER_INVALID", error: "Copilot App 引导文字超过 16 KiB。" };
+    }
+    chunks.push(chunk);
+  }
+  const prompt = Buffer.concat(chunks).toString("utf8").trim();
+  if (!prompt) {
+    return { ok: false, code: "COPILOT_DESKTOP_STEER_INVALID", error: "请输入 Copilot App 引导文字。" };
+  }
+  return dispatchDesktopSteer({ sessionId, turnId, prompt });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  console.log(JSON.stringify(await main().catch(() => unconfirmed)));
+}

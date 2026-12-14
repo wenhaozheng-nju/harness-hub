@@ -1755,12 +1755,21 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && steerMatch) {
         const harness = safeHarnessId(safeDecodeSegment(steerMatch[1]));
         const sessionId = safeSessionId(safeDecodeSegment(steerMatch[2]));
+        if (harness === "copilot") {
+          const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
+          if (!isJson || isRelayCli || !auth.verifySameOrigin(req).ok) {
+            throw makeHttpError("Copilot Desktop steering requires a same-origin JSON request", 403);
+          }
+        }
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
           const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
           const prompt = String(body.prompt || "").trim();
           assertTurnImageSupport(harness, decodedImages, isRemoteHarness(harness));
           if (!prompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
           if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
+          if (harness === "copilot" && decodedImages.length) {
+            throw Object.assign(makeHttpError("Copilot Desktop steering accepts text only", 415), { code: "COPILOT_DESKTOP_STEER_TEXT_ONLY" });
+          }
           const upload = inputImageStore.stage(decodedImages);
           try {
             const steered = await adapters.steerTurn(harness, {
@@ -2585,6 +2594,7 @@ export async function createHubServer(opts = {}) {
         ok: false,
         error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
         ...(err?.code === "COPILOT_DESKTOP_BUSY" ? { code: err.code, activeTurnId: err.activeTurnId } : {}),
+        ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") || err?.code === "COPILOT_DESKTOP_TURN_CHANGED" ? { code: err.code } : {}),
       });
     }
   }

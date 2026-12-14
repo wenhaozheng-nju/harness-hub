@@ -492,9 +492,13 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
   const state = { activeSession: session, activeNativeTurnDetail: nativeTurn, activeCanReply: true, sessions: [session] };
   const input = { value: "" };
   const sent = [];
+  const steering = [];
   const storage = new Map();
   let busyReply;
   let deferred;
+  let canSteer = false;
+  let steerError;
+  let attachments = [];
   let refreshes = 0;
   const queue = createFollowupQueueController({
     isSessionRunning: (k) => k === key && state.activeSession.status === "running",
@@ -511,8 +515,8 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
     $: (id) => id === "chatComposerForm" ? form : input,
     state,
     chatSubmitInFlight: false,
-    chatImages: { snapshot: () => ({ entries: [] }), encode: async () => [], setBusy() {}, clear() {} },
-    activeSteeringTurn: () => null,
+    chatImages: { snapshot: () => ({ entries: attachments }), encode: async () => attachments, setBusy() {}, clear() {} },
+    activeSteeringTurn: () => canSteer ? nativeTurn.activeTurnId : null,
     sessionKeyOf: ({ harness, id }) => harness + ":" + id,
     readChatTurnControls: () => ({ model: "selected-model", effort: "high" }),
     renderChatComposerState() {},
@@ -520,7 +524,10 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
       if (busyReply) throw Object.assign(new Error("Desktop busy"), { code: "COPILOT_DESKTOP_BUSY", activeTurnId: busyReply });
       assert.fail("running Copilot prompt was sent directly");
     },
-    steerActiveTurn: () => assert.fail("running Copilot prompt was interrupted or steered"),
+    steerActiveTurn: async (target, turnId, text, images) => {
+      if (steerError) throw steerError;
+      steering.push({ target, turnId, text, images });
+    },
     isActiveSession: () => true,
     scheduleFocusedRefresh: () => { refreshes++; },
     followupQueue: queue,
@@ -537,10 +544,29 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
     assert.equal(input.value, "");
     assert.equal(savedDraft, "");
   }
+  canSteer = true;
   await enqueue("original follow-up", "btnChatSend");
   await enqueue("urgent follow-up", "btnChatQueueFirst");
   assert.deepEqual(queue.getQueue(key).map(item => item.text), ["urgent follow-up", "original follow-up"]);
   assert.deepEqual(sent, []);
+  assert.deepEqual(steering, []);
+
+  input.value = "Keep this draft";
+  steerError = new Error("Desktop did not confirm");
+  await submit({ preventDefault() {}, submitter: { id: "btnChatSteer" } });
+  assert.equal(input.value, "Keep this draft");
+  steerError = null;
+  attachments = [{ name: "fixture.png" }];
+  await submit({ preventDefault() {}, submitter: { id: "btnChatSteer" } });
+  assert.equal(input.value, "Keep this draft");
+  assert.deepEqual(steering, []);
+  attachments = [];
+  await enqueue("Guide the same native turn", "btnChatSteer");
+  assert.equal(steering[0].target, session);
+  assert.equal(steering[0].turnId, nativeTurn.activeTurnId);
+  assert.equal(steering[0].text, "Guide the same native turn");
+  assert.equal(steering[0].images.length, 0);
+  assert.deepEqual(queue.getQueue(key).map(item => item.text), ["urgent follow-up", "original follow-up"]);
   session.status = "idle";
   const end = { session, terminalTurnStatus: "completed", terminalTurnEndedAtMs: Date.now() };
   await queue.reconcileNativeTurn(key, { ...end, terminalTurnId: "desktop:previous" });
@@ -576,6 +602,30 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
   deferred = null;
   await queue.reconcileNativeTurn(key, resolved);
   assert.equal(sent.at(-1).text, "stale view follow-up");
+  assert.equal(queue.getCount(key), 0);
+});
+
+await test("Copilot Desktop retains native completion while a queued message is steering", async () => {
+  const { createFollowupQueueController } = await import("../web/orca-ux.js");
+  const key = "copilot:fixture";
+  const turn = "desktop:fixture-turn";
+  const sent = [];
+  let acknowledge;
+  let running = true;
+  const queue = createFollowupQueueController({
+    storage: { getItem() {}, setItem() {} },
+    isSessionRunning: (candidate) => candidate === key && running,
+    onSteerNow: () => new Promise(resolve => { acknowledge = resolve; }),
+    onSendNext: (item) => { sent.push(item.text); return true; },
+  });
+  for (const text of ["apply now", "next turn"]) queue.enqueue({ text, waitForNative: true, afterTurnId: turn }, null, key);
+  const steering = queue.steerNow(0, key);
+  running = false;
+  await queue.reconcileNativeTurn(key, { session: { status: "idle" }, terminalTurnId: turn, terminalTurnStatus: "completed" });
+  assert.deepEqual(sent, []);
+  acknowledge({ nativeSteer: true, desktopTurnId: turn });
+  await steering;
+  assert.deepEqual(sent, ["next turn"]);
   assert.equal(queue.getCount(key), 0);
 });
 

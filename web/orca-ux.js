@@ -1498,10 +1498,10 @@ export function createFollowupQueueController({
     return k === resolveKey() && Boolean(isSessionRunning);
   }
 
-  function canSteerForKey(k) {
+  function canSteerForKey(k, item) {
     if (!k) return false;
     if (typeof canSteer === "function") {
-      if (canSteer.length > 0) return Boolean(canSteer(k));
+      if (canSteer.length > 0) return Boolean(canSteer(k, item));
       return k === resolveKey() && Boolean(canSteer());
     }
     return k === resolveKey() && Boolean(canSteer);
@@ -1698,6 +1698,7 @@ export function createFollowupQueueController({
     drainingKeys.set(k, pending);
     entry.inFlightId = item.id;
     let replayCompletion = false;
+    let replayNativeCompletion;
     try {
       if (!persist()) throw new Error(tr("orca.queue.saveFailed"));
       render();
@@ -1725,6 +1726,9 @@ export function createFollowupQueueController({
         persist();
         replayCompletion = (pending.completed && result?.nativeSteer === true) ||
           pending.completedRuns.has(result?.runId);
+        if (result?.desktopTurnId === pending.nativeCompletion?.terminalTurnId) {
+          replayNativeCompletion = pending.nativeCompletion;
+        }
       }
       return item;
     } catch (err) {
@@ -1739,7 +1743,8 @@ export function createFollowupQueueController({
     } finally {
       drainingKeys.delete(k);
       render();
-      if (replayCompletion) void drainNext(k);
+      if (replayNativeCompletion) void reconcileNativeTurn(k, replayNativeCompletion);
+      else if (replayCompletion) void drainNext(k);
     }
   }
 
@@ -1831,9 +1836,14 @@ export function createFollowupQueueController({
     }
     const { terminalTurnId, terminalTurnStatus, terminalTurnEndedAtMs } = detail;
     const next = entry.items[0];
-    if (detail.session?.status !== "idle" || isRunningForKey(k) || drainingKeys.has(k) || entry.paused || !next.waitForNative ||
+    if (detail.session?.status !== "idle" || isRunningForKey(k) || entry.paused || !next.waitForNative ||
         !terminalTurnId || !["completed", "interrupted"].includes(terminalTurnStatus) || entry.lastNativeTurnId === terminalTurnId ||
         (next.afterTurnId ? next.afterTurnId !== terminalTurnId : !(terminalTurnEndedAtMs >= next.createdAtMs))) return;
+    const pending = drainingKeys.get(k);
+    if (pending) {
+      if (pending.steer) pending.nativeCompletion = detail;
+      return;
+    }
     entry.lastNativeTurnId = terminalTurnId;
     return onTurnComplete({ sessionKey: k, error: terminalTurnStatus === "interrupted" ? tr("orca.queue.pausedInterrupted") : "" });
   }
@@ -1910,7 +1920,7 @@ export function createFollowupQueueController({
                 '<span class="fq-idx">#' + (idx + 1) + "</span>" +
                 '<span class="fq-text" title="' + escapeHtml(label) + '">' + escapeHtml(compactSingleLine(label, 160)) + "</span>" +
                 '<div class="fq-item-actions">' +
-                  (steerAllowed
+                  (steerAllowed && canSteerForKey(k, item)
                     ? '<button type="button" class="btn btn-secondary btn-xs fq-btn-steer" data-fq-action="steer" data-fq-idx="' + idx + '" title="' + escapeHtml(tr("orca.queue.steerTitle", null, lang)) + '">' +
                         escapeHtml(tr("orca.queue.steer", null, lang)) +
                       "</button>"

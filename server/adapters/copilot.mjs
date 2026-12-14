@@ -20,6 +20,8 @@ import {
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
+import { createCopilotDesktopSteerer } from "../lib/copilot-desktop-steering.mjs";
+import { hasDesktopSteerEndpoint } from "../../bin/copilot-desktop-steer.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
@@ -286,6 +288,8 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const hubStoreDir = path.join(stateDir, "sessions", "copilot");
   const allowedRoots = [copilotStateDir, hubStoreDir];
   const activeProcs = new Map();
+  const desktopSteeringAvailable = (sessionId) =>
+    !config.demo && config.mode !== "node" && hasDesktopSteerEndpoint(sessionId, copilotDbRoot);
   const probeSessionIdFlag = createCliFlagProbe([], "--session-id");
   const probeAttachmentFlag = createCliFlagProbe([], "--attachment");
   const probeSandboxFlag = createCliFlagProbe([], "--sandbox");
@@ -556,6 +560,8 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     const active = activeForSession(cleanId);
     const { desktop, desktopTurn } = found;
     const externalRunning = !active && Boolean(desktop?.is_running);
+    const activeDesktopTurnId = externalRunning ? getRunningDesktopTurnId(desktop, desktopTurn) : null;
+    const nativeSessionId = found.data.cliSessionId || found.data.session.nativeSessionId || cleanId;
     const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
     return {
       session: found.data.cliSessionId
@@ -564,14 +570,34 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       messages: (found.data.messages || []).slice(-maxLimit),
       artifacts: [],
       canReply: true,
-      activeTurnId: active?.turnId || getRunningDesktopTurnId(desktop, desktopTurn),
-      ...(externalRunning ? { externalTurn: true } : {}),
+      activeTurnId: active?.turnId || activeDesktopTurnId,
+      ...(externalRunning ? { externalTurn: true, canSteer: Boolean(activeDesktopTurnId && desktopSteeringAvailable(nativeSessionId)) } : {}),
       ...(!active && desktop && !externalRunning && desktopTurn && endedAtMs ? {
         terminalTurnId: desktopTurn.id,
         terminalTurnStatus: desktop.was_interrupted || desktopTurn.interrupted ? "interrupted" : "completed",
         terminalTurnEndedAtMs: endedAtMs,
       } : {}),
     };
+  };
+
+  const steerDesktopTurn = createCopilotDesktopSteerer({
+    copilotHome: copilotDbRoot,
+    available: desktopSteeringAvailable,
+    async getActiveTurn(sessionId) {
+      const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sessionId });
+      const found = map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
+      if (!found || hasActiveProcForSession(sessionId)) return null;
+      return getRunningDesktopTurnId(found.desktop, found.desktopTurn);
+    },
+  });
+
+  const steerTurn = async (request) => {
+    const sessionId = safeSessionId(request.sessionId);
+    const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sessionId });
+    const found = map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
+    const nativeSessionId = found?.data.cliSessionId || found?.data.session.nativeSessionId || sessionId;
+    const result = await steerDesktopTurn({ ...request, sessionId: nativeSessionId });
+    return { ...result, sessionId };
   };
 
   function watchSession(id, notify) {
@@ -1071,6 +1097,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     getSessionDetail,
     watchSession,
     startTurn,
+    steerTurn,
     interruptTurn,
     deleteSession
   };

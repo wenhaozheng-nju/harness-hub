@@ -220,7 +220,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
       artifacts: Array.isArray(detail.artifacts) ? detail.artifacts : [],
       canReply: Boolean(detail.canReply ?? true),
       activeTurnId: detail.activeTurnId || null,
-      ...(detail.externalTurn ? { externalTurn: true } : {}),
+      ...(detail.externalTurn ? { externalTurn: true, canSteer: detail.canSteer === true } : {}),
       ...(detail.terminalTurnId ? {
         terminalTurnId: detail.terminalTurnId,
         terminalTurnStatus: detail.terminalTurnStatus,

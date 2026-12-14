@@ -930,7 +930,13 @@ async function sendQueuedMessage(item, key, steer = false) {
     ? active
     : state.sessions.find((entry) => sessionKeyOf(entry) === key);
   if (!session) throw new Error(t("chat.readOnly"));
-  if (steer && session.harness === "copilot") return false;
+  if (steer && session.harness === "copilot") {
+    const turnId = session === active ? activeSteeringTurn() : null;
+    if (!turnId) throw new Error(t("chat.steerChanged"));
+    if (item.images?.length) throw new Error(t("chat.steerTextOnly"));
+    await steerActiveTurn(session, turnId, item.text, []);
+    return { nativeSteer: true, desktopTurnId: turnId };
+  }
 
   if (steer && getAdapter(session.harness)?.supportsTurnSteering) {
     const steerTurnId = (session === active ? state.activeTurnId : "") || session.activeTurnId || "";
@@ -981,7 +987,11 @@ const followupQueue = createFollowupQueueController({
   containerEl: $("followupQueueBar"),
   getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
   isSessionRunning: (key) => isSessionRunningByKey(key),
-  canSteer: (key) => state.activeSession?.harness !== "copilot" && isSessionRunningByKey(key),
+  canSteer: (key, item) => {
+    if (state.activeSession?.harness !== "copilot") return isSessionRunningByKey(key);
+    return !chatSubmitInFlight && key === sessionKeyOf(state.activeSession) &&
+      !item?.images?.length && Boolean(activeSteeringTurn());
+  },
   onRender({ key, count, sending }) {
     const first = $("btnChatQueueFirst");
     if (!first) return;
@@ -1631,6 +1641,7 @@ function renderChatMessages() {
 function renderChatComposerState() {
   const input = $("chatInput");
   const sendBtn = $("btnChatSend");
+  const steerBtn = $("btnChatSteer");
   const stopBtn = $("btnChatStop");
   const s = state.activeSession;
   if (!s) return;
@@ -1646,9 +1657,13 @@ function renderChatComposerState() {
   const isRunning = Boolean(state.activeRunId) || s.status === "running";
   const canSteer = Boolean(activeSteeringTurn());
   if (stopBtn) stopBtn.hidden = !state.activeRunId;
+  if (steerBtn) {
+    steerBtn.hidden = s.harness !== "copilot" || !canSteer;
+    steerBtn.disabled = chatSubmitInFlight || followupQueue.isSending(sessionKeyOf(s));
+  }
   if (sendBtn) {
     sendBtn.disabled = !state.activeCanReply || chatSubmitInFlight;
-    sendBtn.textContent = canSteer ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
+    sendBtn.textContent = canSteer && s.harness !== "copilot" ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
   }
   followupQueue.render();
 }
@@ -1931,7 +1946,13 @@ function isActiveSession(harness, sessionId) {
 
 function activeSteeringTurn() {
   const session = state.activeSession;
-  if (session?.status !== "running" || !state.activeCanReply || !getAdapter(session.harness)?.supportsTurnSteering) return null;
+  if (session?.status !== "running" || !state.activeCanReply) return null;
+  if (session.harness === "copilot") {
+    const detail = state.activeNativeTurnDetail;
+    return detail?.canSteer && detail.session?.id === session.id && detail.activeTurnId?.startsWith("desktop:")
+      ? detail.activeTurnId : null;
+  }
+  if (!getAdapter(session.harness)?.supportsTurnSteering) return null;
   return state.activeTurnId;
 }
 
@@ -2005,7 +2026,22 @@ async function steerActiveTurn(session, expectedTurnId, prompt, images) {
   const result = await apiFetch("/api/sessions/" + encodeURIComponent(session.harness) + "/" + encodeURIComponent(session.id) + "/steer", {
     method: "POST",
     body: JSON.stringify({ expectedTurnId, prompt, ...(images.length ? { images } : {}) }),
+  }).catch((error) => {
+    if (session.harness === "copilot") {
+      const messageKey = {
+        COPILOT_DESKTOP_TURN_CHANGED: "chat.steerChanged",
+        COPILOT_DESKTOP_STEER_TEXT_ONLY: "chat.steerTextOnly",
+        COPILOT_DESKTOP_STEER_UNAVAILABLE: "chat.steerUnavailable",
+        COPILOT_DESKTOP_STEER_UNCONFIRMED: "chat.steerUnconfirmed",
+        COPILOT_DESKTOP_STEER_BUSY: "chat.steerBusy",
+      }[error.code];
+      if (messageKey) error.message = t(messageKey);
+    }
+    throw error;
   });
+  if (session.harness === "copilot" && (result?.steered !== true || result.turnId !== expectedTurnId)) {
+    throw new Error(t("chat.steerUnconfirmed"));
+  }
   if (!isActiveSession(session.harness, session.id)) return;
   const uploaded = result?.images || [];
   const alreadyShown = uploaded.length && state.activeMessages.some((message) =>
@@ -2019,6 +2055,7 @@ async function steerActiveTurn(session, expectedTurnId, prompt, images) {
     renderChatMessages();
   }
   scheduleFocusedRefresh();
+  if (session.harness === "copilot") showToast(t("chat.steeredFeedback"));
 }
 
 async function sendMessage({
@@ -3435,9 +3472,14 @@ function bindEvents() {
     if (!prompt && !pending.entries.length) return;
     const key = sessionKeyOf(s);
     const queueFirst = s.harness === "copilot" && e.submitter?.id === "btnChatQueueFirst";
+    const desktopSteer = s.harness === "copilot" && e.submitter?.id === "btnChatSteer";
     const before = state.activeNativeTurnDetail;
-    const steerTurnId = activeSteeringTurn();
+    const steerTurnId = s.harness !== "copilot" || desktopSteer ? activeSteeringTurn() : null;
     const controls = readChatTurnControls(s);
+    if (desktopSteer && (!steerTurnId || pending.entries.length || followupQueue.isSending(key))) {
+      showToast(t(pending.entries.length ? "chat.steerTextOnly" : "chat.steerChanged"), "error");
+      return;
+    }
     chatSubmitInFlight = true;
     chatImages.setBusy(true);
     renderChatComposerState();

@@ -538,6 +538,8 @@ test("Hub routes preserve interactive slash priority and enforce the send/steer 
         ? { supportsImageInput: () => true, getDescriptor: () => ({ id: "codex", label: "Codex", remote: false }) }
         : id === "openclaw"
         ? { supportsImageInput: false, getDescriptor: () => ({ id: "openclaw", label: "OpenClaw", remote: false }) }
+        : id === "copilot"
+        ? { supportsImageInput: true, getDescriptor: () => ({ id: "copilot", label: "Copilot", remote: false }) }
         : null,
     async startTurn(harness, params) {
       capturedStarts.push({ harness, params });
@@ -556,6 +558,7 @@ test("Hub routes preserve interactive slash priority and enforce the send/steer 
     },
     async steerTurn(harness, params) {
       capturedSteers.push({ harness, params });
+      if (harness === "copilot") return { sessionId: params.sessionId, turnId: params.expectedTurnId, steered: true };
       return { sessionId: "s-route", turnId: "t-route" };
     },
     async interruptTurn() {
@@ -626,6 +629,22 @@ test("Hub routes preserve interactive slash priority and enforce the send/steer 
   const textSteer = await steer({ prompt: "Next step", _decodedImages: [{ name: "fixture metadata" }] });
   assert.equal(textSteer.status, 200);
   assert.equal(capturedSteers[1].params.inputImages, undefined);
+
+  const nativeId = "531ea791-9d4c-42ea-b96a-c873cc56f0b3";
+  const desktopTurn = "desktop:fixture-turn";
+  const steerCopilot = (body, origin = hub.url) => fetch(hub.url + "/api/sessions/copilot/" + nativeId + "/steer", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin },
+    body: JSON.stringify({ expectedTurnId: desktopTurn, prompt: "Use the same native turn", ...body }),
+  });
+  assert.equal((await steerCopilot({}, "https://example.invalid")).status, 403);
+  assert.equal((await steerCopilot({ images: [PNG_1X1] })).status, 415);
+  assert.equal(capturedSteers.length, 2);
+  const nativeSteer = await steerCopilot({});
+  assert.equal(nativeSteer.status, 200);
+  assert.deepEqual(await nativeSteer.json(), { ok: true, steered: true, sessionId: nativeId, turnId: desktopTurn });
+  assert.equal(capturedSteers[2].params.expectedTurnId, desktopTurn);
+  assert.equal(capturedStarts.length, 1, "Copilot steering cannot launch another Hub run");
 
   // Orphan interaction is cleared when turn completes
   assert.equal(interactions.list().length, 1);
