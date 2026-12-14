@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -91,6 +91,7 @@ test("a native client reads and steers the Hub's active Codex turn and no second
   const started = once(events, "started");
   const pending = app.service.startTurn({
     runId: "fixture-run", cwd: workspace, prompt: "Start the fixture job.", mode: "read-only",
+    inputImages: [{ filePath: path.join(workspace, "synthetic.png") }],
     onEvent(event) {
       seen.push(event);
       if (event.type === "turn.started") events.emit("started", event);
@@ -102,6 +103,10 @@ test("a native client reads and steers the Hub's active Codex turn and no second
   assert.equal((await app.service.listSessions())[0].id, threadId);
   const read = await native.call("thread/read", { threadId, includeTurns: true });
   assert.equal(read.thread.turns.at(-1).id, turnId);
+  assert.deepEqual(read.thread.turns[0].items[0].content, [
+    { type: "text", text: "Start the fixture job.", text_elements: [] },
+    { type: "localImage", path: path.join(workspace, "synthetic.png") },
+  ]);
   await assert.rejects(app.service.startTurn({ runId: "other-hub-run", sessionId: threadId, prompt: "Second turn" }),
     { statusCode: 409 });
   await assert.rejects(app.service.startTurn({ runId: "native-id-reuse", sessionId: threadId, prompt: "Another turn" }),
@@ -167,11 +172,14 @@ test("Codex CLI publishes the real session ID before exit and prevents an overla
   const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-cli-binding-"));
   const script = path.join(tmp, "codex-fixture");
   const marker = path.join(tmp, "continue");
+  const trace = path.join(tmp, "args.jsonl");
+  const filePath = path.join(tmp, "synthetic.png");
   const key = "cli-binding-fixture";
   await writeFile(script, `#!${process.execPath}
 const fs = require("node:fs");
 const directory = ${JSON.stringify(tmp)};
 const marker = ${JSON.stringify(marker)};
+fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv.slice(2)) + "\\n");
 let finished = false;
 let poll;
 const finish = () => {
@@ -192,7 +200,7 @@ finish();
   try {
     const events = new EventEmitter();
     const start = once(events, "started");
-    pending = adapter.startTurn({ runId: "local-cli-run", cwd: tmp, prompt: "Keep the fixture running.", onEvent(event) {
+    pending = adapter.startTurn({ runId: "local-cli-run", cwd: tmp, inputImages: [{ filePath }], onEvent(event) {
       if (event.type === "turn.started") events.emit("started", event);
     } });
     const [started] = await Promise.race([start, pending.then(() => { throw new Error("CLI fixture exited before start"); })]);
@@ -204,6 +212,12 @@ finish();
       { statusCode: 409 });
     await writeFile(marker, "done");
     assert.equal((await pending).reply, "CLI fixture complete.");
+    assert.equal((await adapter.startTurn({ sessionId: started.sessionId, cwd: tmp, prompt: "Resume", inputImages: [{ filePath }] })).reply,
+      "CLI fixture complete.");
+    const [createArgs, resumeArgs] = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(createArgs.slice(-4), ["--image", filePath, "--", ""]);
+    assert.deepEqual(resumeArgs.slice(0, 2), ["exec", "resume"]);
+    assert.deepEqual(resumeArgs.slice(-5), ["--image", filePath, "--", key, "Resume"]);
   } finally {
     await adapter.interruptTurn({ runId: "local-cli-run" });
     await pending?.catch(() => {});

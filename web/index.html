@@ -171,8 +171,13 @@
                 <div class="composer-box-wrap">
                   <div class="assist-popover" id="lpAssistPopover" hidden></div>
                   <textarea class="composer-textarea" id="lpPromptInput" rows="3" data-i18n-placeholder="launchpad.promptPlaceholder" placeholder="Describe a task, ask a question, or type / for commands and @ for files..."></textarea>
+                  <div class="composer-image-previews" id="lpImagePreviews" hidden></div>
+                  <input type="file" id="lpImageInput" multiple hidden>
                   <div class="composer-toolbar">
                     <div class="composer-toolbar-left">
+                      <button type="button" class="assist-trigger-btn composer-image-button" id="lpImageBtn" title="Add images" aria-label="Add images">
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
+                      </button>
                       <button type="button" class="assist-trigger-btn" id="lpSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
                       <button type="button" class="assist-trigger-btn" id="lpAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
                       <button type="button" class="assist-trigger-btn" id="lpSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>
@@ -252,7 +257,12 @@
             <form class="composer-dock" id="chatComposerForm">
               <div class="composer-box-wrap">
                 <div class="assist-popover" id="chatAssistPopover" hidden></div>
+                <div class="composer-image-previews" id="chatImagePreviews" hidden></div>
+                <input type="file" id="chatImageInput" multiple hidden>
                 <div class="composer-input-row">
+                  <button type="button" class="assist-trigger-btn composer-image-button" id="chatImageBtn" title="Add images" aria-label="Add images">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
+                  </button>
                   <button type="button" class="assist-trigger-btn" id="chatSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
                   <button type="button" class="assist-trigger-btn" id="chatAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
                   <button type="button" class="assist-trigger-btn" id="chatSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>

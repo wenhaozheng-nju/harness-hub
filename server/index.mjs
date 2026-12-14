@@ -28,6 +28,14 @@ import {
 } from "./lib/cross-harness.mjs";
 import { createInteractionStore } from "./lib/interactions.mjs";
 import { createMediaStore } from "./lib/media-store.mjs";
+import {
+  acceptsInputImages,
+  COPILOT_IMAGE_ONLY_PROMPT,
+  createInputImageStore,
+  decodeInputImages,
+  INPUT_IMAGE_ROUTE,
+  MAX_IMAGE_REQUEST_BYTES,
+} from "./lib/input-images.mjs";
 import { generateQr } from "./lib/qr.mjs";
 import { createQuickCommandsStore } from "./lib/quick-commands.mjs";
 import {
@@ -124,25 +132,34 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES, deadlineMs = 0) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     let aborted = false;
+    const fail = (error) => {
+      if (aborted) return;
+      aborted = true;
+      clearTimeout(deadline);
+      chunks.length = 0;
+      reject(error);
+    };
+    const deadline = deadlineMs
+      ? setTimeout(() => fail(makeHttpError("Upload timed out / 图片上传超时", 408)), deadlineMs)
+      : null;
 
     req.on("data", (chunk) => {
       if (aborted) return;
       total += chunk.length;
-      if (total > MAX_JSON_BODY_BYTES) {
-        aborted = true;
-        reject(makeHttpError("Request body exceeds 2 MB limit", 413));
-        req.resume();
+      if (total > maxBytes) {
+        fail(makeHttpError("Request body exceeds the allowed size / 请求体超过大小限制", 413));
         return;
       }
       chunks.push(chunk);
     });
 
     req.on("end", () => {
+      clearTimeout(deadline);
       if (aborted) return;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
@@ -161,9 +178,7 @@ async function readJsonBody(req) {
       }
     });
 
-    req.on("error", (err) => {
-      if (!aborted) reject(err);
-    });
+    req.on("error", fail);
   });
 }
 
@@ -388,6 +403,8 @@ export async function createHubServer(opts = {}) {
     dataDir: config.dataDir,
     allowedRoots: config.allowedRoots,
   });
+  const inputImageStore = createInputImageStore(path.join(config.dataDir, "user-images"));
+  let activeImageRequests = 0;
 
   function getTelemetryHomes() {
     return {
@@ -674,8 +691,18 @@ export async function createHubServer(opts = {}) {
       throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
     }
 
+    const adapter = adapters.getAdapter?.(cleanHarness);
+    if (Array.isArray(body.images) && body.images.length &&
+        (remoteTarget || localOnly || !acceptsInputImages(adapter))) {
+      const label = adapter?.getDescriptor?.()?.label || cleanHarness;
+      throw makeHttpError(
+        label + ": image input is unavailable through this connection. Remove the images or switch harnesses. / 当前连接暂不支持图片，请移除图片或切换引擎。",
+        415
+      );
+    }
+    const decodedImages = decodeInputImages(body.images);
     const rawPrompt = String(body.prompt || "").trim();
-    if (!rawPrompt) throw makeHttpError("Prompt is required", 400);
+    if (!rawPrompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
 
     const parsedDirectives = parseInlineSlashDirectives(cleanHarness, rawPrompt);
     let effectivePrompt = parsedDirectives.prompt;
@@ -707,6 +734,7 @@ export async function createHubServer(opts = {}) {
     if (closed) throw makeHttpError("Hub is shutting down", 503);
 
     const runId = "run_" + crypto.randomBytes(6).toString("hex");
+    const upload = inputImageStore.stage(decodedImages);
     const runRecord = {
       runId,
       harness: cleanHarness,
@@ -743,6 +771,18 @@ export async function createHubServer(opts = {}) {
       };
     });
 
+    const recordInputImages = () => {
+      if (!upload || !runRecord.sessionId) return;
+      upload.commit({
+        harness: cleanHarness,
+        sessionId: runRecord.sessionId,
+        turnId: runRecord.turnId,
+        messageId: "user-" + runId,
+        text: rawPrompt,
+        nativeText: cleanHarness === "copilot" && !rawPrompt ? COPILOT_IMAGE_ONLY_PROMPT : undefined,
+        createdAtMs: runRecord.startedAtMs,
+      });
+    };
     const onEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
       const evtType = String(evt.type || "");
@@ -801,6 +841,7 @@ export async function createHubServer(opts = {}) {
       });
 
       if (evtType === "turn.started" && runRecord.sessionId) {
+        recordInputImages();
         resolveStarted({
           runId,
           harness: cleanHarness,
@@ -816,6 +857,7 @@ export async function createHubServer(opts = {}) {
         sessionId: cleanSessionId,
         cwd: effectiveCwd,
         prompt: effectivePrompt,
+        ...(upload ? { inputImages: upload.inputImages } : {}),
         ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim().slice(0, 120) } : {}),
         model: effectiveModel,
         mode: effectiveMode,
@@ -831,6 +873,7 @@ export async function createHubServer(opts = {}) {
     turnPromise.then(
       (result) => {
         if (result?.detached) {
+          upload?.discard();
           const error = makeHttpError("Hub stopped observing the native turn", 503);
           rejectStarted(error);
           return;
@@ -840,6 +883,8 @@ export async function createHubServer(opts = {}) {
         const finalReply = typeof result?.reply === "string" ? result.reply : runRecord.reply;
         runRecord.sessionId = finalSessionId;
         runRecord.turnId = finalTurnId;
+        if (finalSessionId) recordInputImages();
+        else upload?.discard();
         runRecord.reply = finalReply;
         if (!runRecord.terminalEmitted) runRecord.status = "completed";
         runRecord.completedAtMs = Date.now();
@@ -865,6 +910,7 @@ export async function createHubServer(opts = {}) {
         }
       },
       (err) => {
+        upload?.discard();
         if (!runRecord.terminalEmitted) runRecord.status = "error";
         if (err?.requiresNativeReview) runRecord.requiresNativeReview = true;
         if (runRecord.status === "error") runRecord.error = err?.message || "Turn execution failed";
@@ -890,7 +936,7 @@ export async function createHubServer(opts = {}) {
         title: body.title.trim().slice(0, 120),
       });
     }
-    return { started, turnPromise, runRecord };
+    return { started, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
   }
 
   async function interruptActiveRunById(runId, reason) {
@@ -1381,6 +1427,18 @@ export async function createHubServer(opts = {}) {
         return;
       }
 
+      const inputImageMatch = pathname.match(INPUT_IMAGE_ROUTE);
+      if ((method === "GET" || method === "HEAD") && inputImageMatch) {
+        const image = inputImageStore.read(inputImageMatch[1], inputImageMatch[2]);
+        if (!image) {
+          sendJson(res, 404, { ok: false, error: "Uploaded image not found" });
+          return;
+        }
+        res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+        mediaStore.sendMediaResponse(req, res, { ...image, cacheControl: "private, no-store" });
+        return;
+      }
+
       // Safe local media routes (strictly authenticated and confined to allowedRoots)
       const mediaBlobMatch = pathname.match(/^\/api\/media\/blob\/([^/]+)$/);
       if ((method === "GET" || method === "HEAD") && mediaBlobMatch) {
@@ -1538,15 +1596,30 @@ export async function createHubServer(opts = {}) {
       const sendMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/send$/);
       if (method === "POST" && sendMatch) {
         const harness = safeDecodeSegment(sendMatch[1]);
-        const body = await readJsonBody(req);
-        const { started } = await runAdapterTurn(harness, body);
-        sendJson(res, 200, {
-          ok: true,
-          runId: started.runId,
-          sessionId: started.sessionId,
-          turnId: started.turnId,
-          harness: started.harness,
-        });
+        const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
+        const contentLength = Number(req.headers["content-length"]);
+        const largeRequest = isJson && (!Number.isFinite(contentLength) || contentLength > MAX_JSON_BODY_BYTES);
+        if (largeRequest && activeImageRequests >= 4) {
+          throw makeHttpError("Too many concurrent send requests / 发送请求较多，请稍后重试", 429);
+        }
+        if (largeRequest) activeImageRequests++;
+        try {
+          const body = await readJsonBody(req, largeRequest ? MAX_IMAGE_REQUEST_BYTES : undefined, largeRequest ? 60_000 : 0);
+          if (body.images !== undefined && (!isJson || req.headers["sec-fetch-site"] === "cross-site")) {
+            throw makeHttpError("Upload images from the current Hub / 请从当前工作台上传图片", 403);
+          }
+          const { started, images } = await runAdapterTurn(harness, body);
+          sendJson(res, 200, {
+            ok: true,
+            runId: started.runId,
+            sessionId: started.sessionId,
+            turnId: started.turnId,
+            harness: started.harness,
+            ...(images ? { images } : {}),
+          });
+        } finally {
+          if (largeRequest) activeImageRequests--;
+        }
         return;
       }
 
@@ -1561,7 +1634,7 @@ export async function createHubServer(opts = {}) {
           sendJson(res, 200, {
             ...detail,
             session: decorateSingleSession(detail.session),
-            messages: sanitizeMessagesForResponse(detail.messages),
+            messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, Math.max(1, limit))),
           });
           return;
         }
@@ -1580,6 +1653,7 @@ export async function createHubServer(opts = {}) {
 
         if (method === "DELETE") {
           const result = await adapters.deleteSession(harness, sid);
+          if (result?.ok !== false) inputImageStore.removeSession(harness, sid);
           sessionMeta.removeSessionOrg(harness, sid);
           interactions.resolveBySession(harness, sid, { reason: "session_deleted" });
           broadcastEvent({ type: "session.deleted", harness, sessionId: sid });

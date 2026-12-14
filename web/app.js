@@ -31,6 +31,7 @@ import {
 } from "./session-groups.js";
 import { createComposerAssistController } from "./composer-assist.js";
 import { bindComposerEnter } from "./composer-enter.js";
+import { mountComposerImages } from "./composer-images.js";
 import { createDiffDrawerController } from "./diff-drawer.js";
 import { createDiscoveryViewController } from "./discovery-view.js";
 import { createSkillsViewController } from "./skills-view.js";
@@ -108,6 +109,9 @@ let sseBackoffMs = 1000;
 let bootstrapRefreshTimer = null;
 let bootstrapRefreshInFlight = false;
 let modalCleanup = null;
+let launchImages = null;
+let chatImages = null;
+let chatSubmitInFlight = false;
 
 function readStorage(key, fallback = "") {
   try {
@@ -144,6 +148,9 @@ function saveDraft(key, text) {
 }
 
 function clearSensitiveLocalState() {
+  launchImages?.clearAll();
+  chatImages?.clearAll();
+  followupQueue.clearImages();
   for (const key of SENSITIVE_STORAGE_KEYS) {
     try { localStorage.removeItem(key); } catch {}
   }
@@ -853,38 +860,33 @@ const attentionCtrl = createAttentionController({
   }
 });
 
+async function sendQueuedMessage(item, key, steer = false) {
+  const active = state.activeSession;
+  const session = active && sessionKeyOf(active) === key
+    ? active
+    : state.sessions.find((item) => sessionKeyOf(item) === key);
+  if (!session) throw new Error(t("chat.readOnly"));
+  if (steer && session === active && state.activeRunId) await interruptActiveRun();
+  const sent = await sendMessage({
+    harness: session.harness,
+    sessionId: session.id,
+    cwd: session.cwd || "",
+    prompt: item.text,
+    images: item.images,
+    model: item.overrides?.model ?? (session === active ? $("chatModelSelect")?.value || session.model || "" : session.model || ""),
+    mode: item.overrides?.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
+    keepFocus: true
+  });
+  if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
+}
+
 const followupQueue = createFollowupQueueController({
   containerEl: $("followupQueueBar"),
   getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
   isSessionRunning: () => Boolean(state.activeRunId || state.activeSession?.status === "running"),
   canSteer: () => Boolean(state.activeRunId || state.activeSession?.status === "running"),
-  async onSendNext(item) {
-    const s = state.activeSession;
-    if (!s || !item?.text) return;
-    await sendMessage({
-      harness: s.harness,
-      sessionId: s.id,
-      cwd: s.cwd || "",
-      prompt: item.text,
-      model: $("chatModelSelect")?.value || s.model || "",
-      mode: $("chatModeSelect")?.value || ""
-    });
-  },
-  async onSteerNow(item) {
-    const s = state.activeSession;
-    if (!s || !item?.text) return;
-    if (state.activeRunId) {
-      await interruptActiveRun();
-    }
-    await sendMessage({
-      harness: s.harness,
-      sessionId: s.id,
-      cwd: s.cwd || "",
-      prompt: item.text,
-      model: $("chatModelSelect")?.value || s.model || "",
-      mode: $("chatModeSelect")?.value || ""
-    });
-  }
+  onSendNext: (item, key) => sendQueuedMessage(item, key),
+  onSteerNow: (item, key) => sendQueuedMessage(item, key, true)
 });
 
 const lpPromptHistory = createPromptHistoryController({ storageKey: "harness_hub_prompt_history_lp_v1" });
@@ -1243,6 +1245,7 @@ function renderLaunchpad() {
   const empty = $("launchpadEmpty");
   const form = $("launchpadForm");
   if (!grid) return;
+  launchImages?.update();
 
   const available = state.adapters.filter((a) => a.available);
   if (empty) empty.hidden = available.length > 0;
@@ -1469,6 +1472,7 @@ function renderChatComposerState() {
   const stopBtn = $("btnChatStop");
   const s = state.activeSession;
   if (!s) return;
+  chatImages?.update();
 
   const adapter = getAdapter(s.harness);
   if (input) {
@@ -1480,7 +1484,7 @@ function renderChatComposerState() {
   const isRunning = Boolean(state.activeRunId) || s.status === "running";
   if (stopBtn) stopBtn.hidden = !isRunning;
   if (sendBtn) {
-    sendBtn.disabled = !state.activeCanReply;
+    sendBtn.disabled = !state.activeCanReply || chatSubmitInFlight;
     sendBtn.textContent = isRunning ? t("chat.enqueuedBtn") : t("chat.send");
   }
   followupQueue.render();
@@ -1759,9 +1763,11 @@ async function reportFocus(harness, sessionId) {
   } catch {}
 }
 
-async function sendMessage({ harness, sessionId = "", cwd = "", prompt, model = "", mode = "", effort = "", title = "" }) {
+async function sendMessage({
+  harness, sessionId = "", cwd = "", prompt, model = "", mode = "", effort = "", title = "", images, keepFocus = false
+}) {
   const cleanPrompt = String(prompt || "").trim();
-  if (!cleanPrompt || !harness) return;
+  if ((!cleanPrompt && !images?.length) || !harness) return false;
   try {
     const res = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/send", {
       method: "POST",
@@ -1772,18 +1778,26 @@ async function sendMessage({ harness, sessionId = "", cwd = "", prompt, model = 
         model: model || undefined,
         mode: mode || undefined,
         reasoningEffort: effort || undefined,
-        title: title || undefined
+        title: title || undefined,
+        ...(images?.length ? { images } : {})
       })
     });
     const nextSessionId = res?.sessionId || sessionId;
+    const activeMatches = state.activeSession?.id === nextSessionId && state.activeSession?.harness === harness;
+    if (keepFocus && !activeMatches) {
+      upsertSessionSummary({ id: nextSessionId, harness, status: "running", updatedAtMs: Date.now() });
+      renderRail();
+      return true;
+    }
     state.activeRunId = res?.runId || null;
 
-    if (!state.activeSession || state.activeSession.id !== nextSessionId || state.activeSession.harness !== harness) {
+    if (!activeMatches) {
+      const summaryText = cleanPrompt || t("composer.imageMessage");
       const summary = {
         id: nextSessionId,
         harness,
-        title: cleanPrompt.slice(0, 64),
-        preview: cleanPrompt.slice(0, 120),
+        title: title || summaryText.slice(0, 64),
+        preview: summaryText.slice(0, 120),
         cwd,
         model,
         status: "running",
@@ -1801,8 +1815,26 @@ async function sendMessage({ harness, sessionId = "", cwd = "", prompt, model = 
       renderChatHeader();
       renderChatComposerState();
     }
+    if (state.activeSession?.id === nextSessionId && state.activeSession?.harness === harness && res?.images?.length) {
+      const sentUrls = res.images.map((image) => image.url);
+      const exists = state.activeMessages.some((message) =>
+        message.role === "user" && message.images?.some((image) => sentUrls.includes(image.url))
+      );
+      if (!exists) {
+        state.activeMessages.push({
+          id: "image-message-" + (res.runId || Date.now()),
+          role: "user",
+          text: cleanPrompt,
+          images: res.images,
+          createdAtMs: Date.now()
+        });
+        renderChatMessages();
+      }
+    }
+    return true;
   } catch (err) {
     showToast(t("chat.sendFailed", { error: err?.message || String(err) }), "error");
+    return false;
   }
 }
 
@@ -2822,21 +2854,58 @@ function bindEvents() {
 
   bindComposerEnter($("lpPromptInput"), $("launchpadForm"), { handleKeyDown: lpAssist.handleKeyDown });
 
+  launchImages = mountComposerImages({
+    button: $("lpImageBtn"),
+    input: $("lpImageInput"),
+    previews: $("lpImagePreviews"),
+    textarea: $("lpPromptInput"),
+    dropTarget: $("launchpadForm"),
+    getKey: () => state.selectedLaunchHarness,
+    getSupport: () => getAdapter(state.selectedLaunchHarness)?.supportsImageInput === true,
+    notify: showToast
+  });
+  chatImages = mountComposerImages({
+    button: $("chatImageBtn"),
+    input: $("chatImageInput"),
+    previews: $("chatImagePreviews"),
+    textarea: $("chatInput"),
+    dropTarget: $("chatComposerForm"),
+    getKey: () => state.activeSession ? sessionKeyOf(state.activeSession) : "",
+    getSupport: () => state.activeCanReply && getAdapter(state.activeSession?.harness)?.supportsImageInput === true,
+    notify: showToast
+  });
+
   $("launchpadForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const promptEl = $("lpPromptInput");
-    const prompt = String(promptEl?.value || "").trim();
-    if (!prompt || !state.selectedLaunchHarness) return;
+    const sendBtn = $("lpSendBtn");
+    const draft = promptEl.value;
+    const prompt = draft.trim();
+    const pending = launchImages.snapshot();
+    const harness = state.selectedLaunchHarness;
+    if ((!prompt && !pending.entries.length) || !harness || sendBtn.disabled) return;
     const cwd = String($("lpCwdInput")?.value || "").trim();
     const model = $("lpModelSelect")?.value || "";
     const mode = $("lpModeSelect")?.value || "";
     const effort = $("lpEffortSelect")?.value || "";
     const titleEl = $("lpTitleInput");
-    const title = String(titleEl?.value || "").trim();
-    lpPromptHistory.push(prompt);
-    promptEl.value = "";
-    if (titleEl) titleEl.value = "";
-    await sendMessage({ harness: state.selectedLaunchHarness, cwd, prompt, model, mode, effort, title });
+    const titleDraft = titleEl.value;
+    sendBtn.disabled = true;
+    launchImages.setBusy(true);
+    try {
+      const images = await launchImages.encode(pending);
+      const sent = await sendMessage({ harness, cwd, prompt, model, mode, effort, title: titleDraft.trim(), images });
+      if (!sent) return;
+      launchImages.clear(pending);
+      if (prompt) lpPromptHistory.push(prompt);
+      if (promptEl.value === draft) promptEl.value = "";
+      if (titleEl.value === titleDraft) titleEl.value = "";
+    } catch (err) {
+      showToast(t("chat.sendFailed", { error: err.message }), "error");
+    } finally {
+      sendBtn.disabled = false;
+      launchImages.setBusy(false);
+    }
   });
 
   // Chat Stage
@@ -2978,27 +3047,43 @@ function bindEvents() {
     e.preventDefault();
     const s = state.activeSession;
     const input = $("chatInput");
-    if (!s || !input) return;
-    const prompt = String(input.value || "").trim();
-    if (!prompt) return;
-    chatPromptHistory.push(prompt);
-    input.value = "";
-    autoGrowTextarea(input);
-    saveDraft(s.harness + ":" + s.id, "");
-    const isRunning = Boolean(state.activeRunId) || s.status === "running";
-    if (isRunning) {
-      followupQueue.enqueue(prompt);
-      showToast(t("chat.queuedFeedback"));
-      return;
+    if (!s || !input || !state.activeCanReply || chatSubmitInFlight) return;
+    const draft = input.value;
+    const prompt = draft.trim();
+    const pending = chatImages.snapshot();
+    if (!prompt && !pending.entries.length) return;
+    const key = sessionKeyOf(s);
+    const model = $("chatModelSelect")?.value || s.model || "";
+    const mode = $("chatModeSelect")?.value || "";
+    chatSubmitInFlight = true;
+    chatImages.setBusy(true);
+    renderChatComposerState();
+    try {
+      const images = await chatImages.encode(pending);
+      const stillActive = state.activeSession && sessionKeyOf(state.activeSession) === key;
+      const isRunning = stillActive ? Boolean(state.activeRunId) || state.activeSession.status === "running" :
+        state.sessions.some((session) => sessionKeyOf(session) === key && session.status === "running");
+      if (isRunning) {
+        followupQueue.enqueue(images.length ? { text: prompt, images, overrides: { model, mode } } : prompt, null, key);
+        showToast(t(images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
+      } else {
+        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, model, mode, images, keepFocus: true });
+        if (!sent) return;
+      }
+      chatImages.clear(pending);
+      if (prompt) chatPromptHistory.push(prompt);
+      if (state.activeSession && sessionKeyOf(state.activeSession) === key && input.value === draft) {
+        input.value = "";
+        autoGrowTextarea(input);
+        saveDraft(key, "");
+      }
+    } catch (err) {
+      showToast(t("chat.sendFailed", { error: err.message }), "error");
+    } finally {
+      chatSubmitInFlight = false;
+      chatImages.setBusy(false);
+      renderChatComposerState();
     }
-    await sendMessage({
-      harness: s.harness,
-      sessionId: s.id,
-      cwd: s.cwd || "",
-      prompt,
-      model: $("chatModelSelect")?.value || s.model || "",
-      mode: $("chatModeSelect")?.value || ""
-    });
   });
 
   // Modal close handlers

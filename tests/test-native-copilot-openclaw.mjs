@@ -85,7 +85,8 @@ test("Copilot prebinds the official native UUID while the CLI owns its transcrip
   const { root, cli, writeCli, readLaunch, release } = await fixture(t);
   const state = path.join(root, "copilot-state");
   const launchedFile = path.join(root, "launched.json");
-  await writeCli("    --session-id <id>   Set the native session UUID", `
+  const inputImages = ["first.png", "second.jpg"].map(name => ({ filePath: path.join(root, name) }));
+  await writeCli("    --session-id <id>   Set the native session UUID\n    --attachment <path>", `
 const id = args.find((item) => item.startsWith("--session-id="))?.split("=")[1];
 const nativeDir = path.join(${JSON.stringify(state)}, id);
 fs.mkdirSync(nativeDir, { recursive: true });
@@ -93,17 +94,20 @@ fs.writeFileSync(path.join(nativeDir, "events.jsonl"), JSON.stringify(
   { type: "user.message", data: { content: "Native prompt", cwd: root } }
 ) + "\\n");
 console.log(JSON.stringify({ type: "session.start", data: { sessionId: id } }));
+console.log(JSON.stringify({ type: "user.message", data: { content: "Echoed input" } }));
 writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
 `);
   const adapter = createCopilotAdapter({ config: { stateDir: root, copilotStateDir: state, copilotBin: cli } });
   const events = [];
-  const run = adapter.startTurn({ cwd: root, prompt: "Native prompt", onEvent: (event) => events.push(event) });
+  const run = adapter.startTurn({ cwd: root, inputImages, onEvent: (event) => events.push(event) });
   try {
     const args = await readLaunch(launchedFile);
     const started = events.find((event) => event.type === "turn.started");
     assert.match(started.nativeSessionId, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/);
     assert.equal(started.sessionId, started.nativeSessionId);
     assert.ok(args.includes("--session-id=" + started.nativeSessionId));
+    assert.deepEqual(args.slice(-2), inputImages.map(({ filePath }) => `--attachment=${filePath}`));
+    assert.deepEqual(args.slice(0, 2), ["-p", "Please describe the attached images."]);
     const detail = await adapter.getSessionDetail(started.nativeSessionId);
     assert.equal(detail.activeTurnId, started.turnId);
     assert.equal(detail.session.status, "running");
@@ -112,8 +116,18 @@ writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
       (error) => error.statusCode === 409);
   } finally {
     await release();
-    await run;
+    assert.ok(!(await run).reply.includes("Echoed input"));
   }
+});
+
+test("Copilot rejects images before launching a CLI without noninteractive attachments", async (t) => {
+  const { root, cli, writeCli } = await fixture(t);
+  const receipt = path.join(root, "receipt");
+  await writeCli("    --session-id <id>", `fs.writeFileSync(${JSON.stringify(receipt)}, "unexpected");`);
+  const adapter = createCopilotAdapter({ config: { stateDir: root, copilotBin: cli } });
+  await assert.rejects(adapter.startTurn({ cwd: root, inputImages: [{ filePath: path.join(root, "synthetic.png") }] }),
+    { statusCode: 415 });
+  await assert.rejects(fs.stat(receipt), { code: "ENOENT" });
 });
 
 test("OpenClaw uses one Gateway session key and reads live native input without mutating SQLite", async (t) => {

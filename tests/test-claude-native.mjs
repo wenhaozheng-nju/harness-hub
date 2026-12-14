@@ -17,6 +17,7 @@ async function fixture(t, { attach = false } = {}) {
   const transcript = path.join(claudeHome, "projects", "sample-workspace", nativeId + ".jsonl");
   const agentState = path.join(tmp, "agent.json");
   const invocationFile = path.join(tmp, "invocations.jsonl");
+  const imageInputFile = path.join(tmp, "image-input.jsonl");
   const releaseFile = path.join(tmp, "release");
   t.after(async () => {
     await fs.writeFile(releaseFile, "").catch(() => {});
@@ -33,6 +34,7 @@ const release = ${JSON.stringify(releaseFile)};
 const sessionId = ${JSON.stringify(nativeId)};
 const shortId = ${JSON.stringify(attachId)};
 const transcript = ${JSON.stringify(transcript)};
+if (args.includes("--help")) { console.log("    --input-format <format>"); process.exit(0); }
 fs.appendFileSync(trace, JSON.stringify(args) + "\\n");
 if (args[0] === "agents") {
   process.stdout.write(fs.existsSync(state) ? fs.readFileSync(state, "utf8") : "[]");
@@ -43,6 +45,7 @@ if (args[0] === "agents") {
   }) + "\\n");
   console.log("backgrounded · " + shortId + "\\n  claude attach " + shortId);
 } else {
+  if (args.includes("--input-format")) fs.writeFileSync(${JSON.stringify(imageInputFile)}, fs.readFileSync(0));
   const chosen = args[args.indexOf("--session-id") + 1];
   console.log(JSON.stringify({ type: "system", subtype: "init", session_id: chosen }));
   const interval = setInterval(() => {
@@ -56,7 +59,7 @@ if (args[0] === "agents") {
     stateDir: path.join(tmp, "state"), claudeHome, claudeBin: cli,
     claudeNativeAttach: attach, claudeNativePollMs: 20,
   } });
-  return { adapter, claudeHome, workDir, transcript, agentState, invocationFile, releaseFile };
+  return { adapter, claudeHome, workDir, transcript, agentState, invocationFile, imageInputFile, releaseFile };
 }
 
 function waitForStart(adapter, params) {
@@ -72,6 +75,31 @@ function waitForStart(adapter, params) {
     done.then(() => { throw new Error("Claude run ended before emitting turn.started"); }),
   ]), done, events };
 }
+
+test("Claude print mode passes image-only content as a user message on stdin", async (t) => {
+  const f = await fixture(t);
+  await fs.writeFile(f.releaseFile, "");
+  const inputImages = [{ mimeType: "image/png", data: "c3ludGhldGlj" }];
+  const run = waitForStart(f.adapter, { cwd: f.workDir, inputImages });
+  const started = await run.started;
+  assert.equal((await run.done).reply, "Synthetic response.");
+  const input = JSON.parse(await fs.readFile(f.imageInputFile, "utf8"));
+  const detail = await f.adapter.getSessionDetail(started.sessionId);
+  assert.equal(input.session_id, detail.session.nativeSessionId);
+  assert.deepEqual(input.message, { role: "user", content: [{
+    type: "image", source: { type: "base64", media_type: "image/png", data: "c3ludGhldGlj" },
+  }] });
+  const args = JSON.parse(await fs.readFile(f.invocationFile, "utf8"));
+  assert.ok(args.includes("stream-json"));
+  assert.ok(!args.includes(inputImages[0].data));
+});
+
+test("Claude background mode rejects new image turns before spawning", async (t) => {
+  const f = await fixture(t, { attach: true });
+  await assert.rejects(f.adapter.startTurn({ cwd: f.workDir, inputImages: [{ mimeType: "image/png", data: "c3ludGhldGlj" }] }),
+    { statusCode: 415, message: /background sessions/ });
+  await assert.rejects(fs.stat(f.invocationFile), { code: "ENOENT" });
+});
 
 test("Claude background start binds the daemon UUID before emitting turn.started", async (t) => {
   const f = await fixture(t, { attach: true });

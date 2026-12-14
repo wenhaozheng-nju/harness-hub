@@ -765,11 +765,11 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent } = {}) => {
-    if (appServer) return appServer.startTurn({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent });
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, onEvent } = {}) => {
+    if (appServer) return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode, reasoningEffort, onEvent });
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
-    if (!cleanPrompt) {
+    if (!cleanPrompt && !inputImages.length) {
       throw makeHttpError("Prompt is required", 400);
     }
     const binPath = await findBinaryOnPath(
@@ -897,6 +897,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
     if (requestedModel) args.push("-m", requestedModel);
     if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
+    for (const { filePath } of inputImages) args.push("--image", filePath);
     args.push("--", ...(record.cliSessionId ? [record.cliSessionId] : []), cleanPrompt);
 
     let pendingSave = Promise.resolve();
@@ -1087,6 +1088,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
   return {
     id: "codex",
+    supportsImageInput: true,
     getDescriptor,
     listModels,
     listSessions,

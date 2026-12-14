@@ -264,12 +264,12 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       for (const turn of lastTurns) {
         for (const item of turn.items || []) {
           const message = messageFromItem(item, session.updatedAtMs);
-          if (message) messages.set(message.id, message);
+          if (message) messages.set(message.id, { ...message, turnId: turn.id });
         }
       }
       for (const message of live?.messages.values() || []) {
         if (!messages.has(message.id) || messages.get(message.id).text.length <= message.text.length) {
-          messages.set(message.id, { ...message });
+          messages.set(message.id, { ...message, turnId: live.turnId });
         }
       }
       const activeTurnId = live?.turnId || thread.activeTurnId ||
@@ -284,10 +284,10 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     } finally { client.close(); }
   }
 
-  async function startTurn({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, onEvent }) {
+  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, onEvent }) {
     const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
-    if (!cleanPrompt) throw httpError("Prompt is required", 400);
+    if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
     const effort = String(reasoningEffort || "").trim().toLowerCase();
     if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
     const safeMode = mode === "read-only" ? "read-only" : "workspace-write";
@@ -388,10 +388,12 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       activeByThread.set(threadId, run);
       activeByRun.set(key, run);
       requestSent = true;
+      const input = cleanPrompt ? [{ type: "text", text: cleanPrompt, text_elements: [] }] : [];
+      for (const { filePath } of inputImages) input.push({ type: "localImage", path: filePath });
       const result = await client.call("turn/start", {
         threadId,
         clientUserMessageId: crypto.randomUUID(),
-        input: [{ type: "text", text: cleanPrompt, text_elements: [] }],
+        input,
         cwd: workingDir,
         approvalPolicy: "never",
         sandboxPolicy: { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: false },

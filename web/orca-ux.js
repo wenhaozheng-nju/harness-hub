@@ -1459,7 +1459,12 @@ export function createFollowupQueueController({
 
   function persist() {
     try {
-      storage.setItem(FOLLOWUP_QUEUE_STORAGE_KEY, JSON.stringify(store));
+      const persistable = {};
+      for (const [key, entry] of Object.entries(store)) {
+        const items = (Array.isArray(entry?.items) ? entry.items : []).filter((item) => !item?.images?.length);
+        if (items.length) persistable[key] = { ...entry, items };
+      }
+      storage.setItem(FOLLOWUP_QUEUE_STORAGE_KEY, JSON.stringify(persistable));
     } catch {}
   }
 
@@ -1522,7 +1527,7 @@ export function createFollowupQueueController({
       ? itemOrText
       : (itemOrText?.text ?? itemOrText?.prompt ?? "");
     const text = String(rawText || "").trim();
-    if (!text) return null;
+    if (!text && !itemOrText?.images?.length) return null;
 
     const item = {
       ...(isObj ? itemOrText : {}),
@@ -1600,6 +1605,16 @@ export function createFollowupQueueController({
     const k = resolveKey(keyOverride);
     if (!k) return;
     delete store[k];
+    persist();
+    render();
+  }
+
+  function clearImages() {
+    for (const [key, entry] of Object.entries(store)) {
+      if (!Array.isArray(entry?.items)) continue;
+      entry.items = entry.items.filter((item) => !item?.images?.length);
+      cleanupIfEmpty(key);
+    }
     persist();
     render();
   }
@@ -1763,10 +1778,13 @@ export function createFollowupQueueController({
         "</div>" +
         '<div class="fq-list">' +
           list
-            .map((item, idx) => (
-              '<div class="fq-item" data-fq-id="' + escapeHtml(item.id) + '">' +
+            .map((item, idx) => {
+              const label = item.images?.length
+                ? [item.text, tr("composer.queuedImages", { count: item.images.length }, lang)].filter(Boolean).join(" · ")
+                : item.text;
+              return '<div class="fq-item" data-fq-id="' + escapeHtml(item.id) + '">' +
                 '<span class="fq-idx">#' + (idx + 1) + "</span>" +
-                '<span class="fq-text" title="' + escapeHtml(item.text) + '">' + escapeHtml(compactSingleLine(item.text, 160)) + "</span>" +
+                '<span class="fq-text" title="' + escapeHtml(label) + '">' + escapeHtml(compactSingleLine(label, 160)) + "</span>" +
                 '<div class="fq-item-actions">' +
                   (steerAllowed
                     ? '<button type="button" class="btn btn-secondary btn-xs fq-btn-steer" data-fq-action="steer" data-fq-idx="' + idx + '" title="' + escapeHtml(tr("orca.queue.steerTitle", null, lang)) + '">' +
@@ -1782,8 +1800,8 @@ export function createFollowupQueueController({
                   '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="remove" data-fq-idx="' + idx + '"' +
                     ' aria-label="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '">✕</button>' +
                 "</div>" +
-              "</div>"
-            ))
+              "</div>";
+            })
             .join("") +
         "</div>" +
       "</div>";
@@ -1802,6 +1820,7 @@ export function createFollowupQueueController({
     moveUp: (idOrIndex, keyOverride) => move(idOrIndex, "up", keyOverride),
     moveDown: (idOrIndex, keyOverride) => move(idOrIndex, "down", keyOverride),
     clear,
+    clearImages,
     pauseOnError,
     resume,
     drainNext,

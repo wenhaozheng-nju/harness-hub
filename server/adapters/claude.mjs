@@ -18,6 +18,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits"]);
@@ -269,6 +270,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [claudeProjectsDir, hubStoreDir];
   const activeProcs = new Map();
   const activeSessions = new Map();
+  const probeInputFormatFlag = createCliFlagProbe([], "--input-format");
   const attachEnabled = config.claudeNativeAttach ??
     /^(1|true|yes|on)$/i.test(process.env.HARNESS_HUB_CLAUDE_NATIVE_ATTACH || "");
   const buildChildEnv = () => sanitizeChildEnv(
@@ -482,13 +484,16 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, title, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, title, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
-    if (!cleanPrompt) {
+    if (!cleanPrompt && !inputImages.length) {
       const err = new Error("Prompt is required");
       err.statusCode = 400;
       throw err;
+    }
+    if (inputImages.length && attachEnabled && !sessionId) {
+      throw claudeError("Claude Code background sessions cannot receive images from the Hub. Send them in Claude Code or remove the images.", 415);
     }
 
     const binPath = await findBinaryOnPath(
@@ -499,6 +504,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       const err = new Error("Claude Code CLI is not installed on PATH");
       err.statusCode = 503;
       throw err;
+    }
+    if (inputImages.length && !(await probeInputFormatFlag(binPath))) {
+      throw claudeError("This Claude Code version cannot receive images. Update Claude Code or remove the images.", 415);
     }
 
     const safeMode = resolveSafeMode(mode);
@@ -733,7 +741,19 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       bindNativeId(crypto.randomUUID());
       args.push("--session-id", record.cliSessionId);
     }
-    args.push("--", cleanPrompt);
+    let inputLine = "";
+    if (inputImages.length) {
+      args.push("--input-format", "stream-json");
+      const content = cleanPrompt ? [{ type: "text", text: cleanPrompt }] : [];
+      for (const { mimeType, data } of inputImages) {
+        content.push({ type: "image", source: { type: "base64", media_type: mimeType, data } });
+      }
+      inputLine = JSON.stringify({
+        type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: record.cliSessionId,
+      }) + "\n";
+    } else {
+      args.push("--", cleanPrompt);
+    }
 
     try {
       await persistRecord();
@@ -747,6 +767,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       let stdoutBuf = "";
       let stderrBuf = "";
       let settled = false;
+      let inputError = false;
 
       const handleSpawnError = async (err) => {
         if (settled) return;
@@ -765,7 +786,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
           env: buildChildEnv(),
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: [inputLine ? "pipe" : "ignore", "pipe", "pipe"],
           windowsHide: true
         });
       } catch (err) {
@@ -827,6 +848,11 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
       child.on("error", handleSpawnError);
 
+      if (inputLine) {
+        child.stdin.on("error", () => { inputError = true; });
+        child.stdin.end(inputLine);
+      }
+
       child.once("close", async (code) => {
         if (settled) return;
         settled = true;
@@ -835,6 +861,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
           if (entry.interrupted) resolve(await finish("interrupted"));
           else if (code !== 0) {
             await finish("error", scrubSecrets(stderrBuf.trim() || `claude exited with code ${code}`));
+          } else if (inputError) {
+            await finish("error", "Claude Code stopped before reading the image input.");
           } else resolve(await finish("completed"));
         } catch (error) {
           reject(error);
@@ -884,6 +912,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
   return {
     id: "claude",
+    supportsImageInput: true,
     getDescriptor,
     listModels,
     listSessions,

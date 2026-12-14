@@ -16,6 +16,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
@@ -217,6 +218,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [copilotStateDir, hubStoreDir];
   const activeProcs = new Map();
   const probeSessionIdFlag = createCliFlagProbe([], "--session-id");
+  const probeAttachmentFlag = createCliFlagProbe([], "--attachment");
   const supportsSessionId = async (binary) => {
     if (/\.(?:mjs|cjs|js)$/i.test(binary) && !(await hasShebang(binary))) return false;
     return probeSessionIdFlag(binary);
@@ -413,10 +415,10 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
-    if (!cleanPrompt) {
+    if (!cleanPrompt && !inputImages.length) {
       const err = new Error("Prompt is required");
       err.statusCode = 400;
       throw err;
@@ -430,6 +432,9 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       const err = new Error("Official GitHub Copilot CLI is not installed on PATH");
       err.statusCode = 503;
       throw err;
+    }
+    if (inputImages.length && !(await probeAttachmentFlag(binPath))) {
+      throw Object.assign(new Error("This Copilot CLI version cannot receive images. Update Copilot CLI or remove the images."), { statusCode: 415 });
     }
 
     const safeMode = resolveSafeMode(mode);
@@ -537,14 +542,17 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     record.session.updatedAtMs = turnStartMs;
 
     const buildCopilotArgs = (useJsonFormat) => {
+      // The noninteractive CLI requires text even when attachments are present.
+      const cliPrompt = cleanPrompt || COPILOT_IMAGE_ONLY_PROMPT;
       const a = useJsonFormat
-        ? ["-p", cleanPrompt, "--output-format", "json", "--stream", "on"]
-        : ["-p", cleanPrompt, "-s", "--no-color", "--stream", "on"];
+        ? ["-p", cliPrompt, "--output-format", "json", "--stream", "on"]
+        : ["-p", cliPrompt, "-s", "--no-color", "--stream", "on"];
       if (requestedModel || !sessionId) {
         if (resolvedModel) a.push("--model", resolvedModel);
       }
       if (newNativeId && useJsonFormat) a.push(`--session-id=${newNativeId}`);
       else if (record.cliSessionId) a.push(`--resume=${safeSessionId(record.cliSessionId)}`);
+      for (const { filePath } of inputImages) a.push(`--attachment=${filePath}`);
       return a;
     };
 
@@ -658,6 +666,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
               session: { ...record.session, nativeSessionId: record.cliSessionId }
             });
           }
+          if (obj?.type === "user.message") return;
           const delta = obj?.delta || obj?.data?.deltaContent || obj?.data?.content || obj?.text || "";
           if (typeof delta === "string" && delta) {
             assistantMsg.text += delta;
@@ -768,6 +777,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
 
   return {
     id: "copilot",
+    supportsImageInput: true,
     getDescriptor,
     listModels,
     listSessions,

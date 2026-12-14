@@ -1,4 +1,5 @@
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
+import { acceptsInputImages } from "../lib/input-images.mjs";
 import { createAntigravityDesktopCatalog } from "../lib/antigravity-desktop.mjs";
 import { createAntigravityAdapter } from "./antigravity.mjs";
 import { createClaudeAdapter } from "./claude.mjs";
@@ -119,10 +120,10 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     for (const adapter of localAdapters.values()) {
       const desc = adapter.getDescriptor();
       if (desc.id === "demo" && !config.demo) continue;
-      descriptors.push(desc);
+      descriptors.push({ ...desc, supportsImageInput: acceptsInputImages(adapter) });
     }
     for (const remote of remoteAdapterCache.values()) {
-      descriptors.push(remote.getDescriptor());
+      descriptors.push({ ...remote.getDescriptor(), supportsImageInput: false });
     }
     return descriptors;
   };
