@@ -118,14 +118,18 @@ node bin/harness-hub.mjs start --lan
 On any other machine on your trusted LAN where your harnesses are already signed in and running, start Harness Hub in node mode.
 
 ```bash
+# macOS / Linux
 node bin/harness-hub.mjs start --mode node --name "dev-workstation"
 # or: npm run node-agent
+
+# Windows PowerShell
+node bin/harness-hub.mjs start --mode node --name "windows-workstation"
 ```
 
 - Immediately announces non-sensitive node metadata over UDP multicast mDNS (`_harness-hub._tcp.local`).
 - Your primary Hub discovers the node automatically and marks its remote harnesses and apps ready to use with zero interactive setup ceremony.
 - On networks where multicast mDNS is blocked, click **+ Add LAN Node URL** in the Discovery view (or call `POST /api/discovery/nodes/manual`).
-- In stricter LAN environments, set `HARNESS_HUB_NODE_TOKEN=<shared-secret>` on the node and provide the same token in the Hub config or manual node dialog.
+- In stricter LAN environments, set `HARNESS_HUB_NODE_TOKEN=<shared-secret>` (or `$env:HARNESS_HUB_NODE_TOKEN="<shared-secret>"` in Windows PowerShell) on the node and provide the same token in the Hub config or manual node dialog.
 
 ### 5. Inspect Discovered Harnesses, Apps & LAN Nodes from CLI
 
@@ -255,6 +259,7 @@ Production-ready templates live in `deploy/`:
 - **Docker Compose & Optional Nginx SSE Proxy** — [deploy/docker-compose.yaml](deploy/docker-compose.yaml) and [deploy/nginx.conf.template](deploy/nginx.conf.template) include hardened container settings and unbuffered SSE routing for `/api/events`.
 - **Linux systemd** — [deploy/harness-hub.service.example](deploy/harness-hub.service.example) for background user or system services.
 - **macOS launchd** — [deploy/harness-hub.plist.example](deploy/harness-hub.plist.example) for a native LaunchAgent.
+- **Windows Task Scheduler** — [deploy/harness-hub-task.ps1.example](deploy/harness-hub-task.ps1.example) for registering an automatic logon task via `Register-ScheduledTask`.
 
 ```bash
 # Build and launch a quick containerized demo (sign in as admin / demo)

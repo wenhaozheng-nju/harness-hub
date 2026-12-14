@@ -247,7 +247,7 @@ async function cmdDiscover(flags) {
           snapshot.lanPeers.map((p) => [
             p.nodeId,
             p.name,
-            p.host + ":" + p.port,
+            p.host.includes(":") && !p.host.startsWith("[") ? `[${p.host}]:${p.port}` : `${p.host}:${p.port}`,
             p.online ? t("hub.discover.status.online") : t("hub.discover.status.offline"),
             (p.harnesses || []).join(",") || "-",
           ])
@@ -335,6 +335,8 @@ async function cmdStart(flags) {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  process.once("SIGHUP", shutdown);
+  if (process.platform === "win32") process.once("SIGBREAK", shutdown);
 }
 
 async function main() {

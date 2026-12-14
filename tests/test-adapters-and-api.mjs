@@ -78,6 +78,7 @@ async function collectSseUntil(url, headers, predicate, timeoutMs = 10_000) {
 
 const { createHubServer } = await import("../server/index.mjs");
 const { createAdapterRegistry } = await import("../server/adapters/registry.mjs");
+const { samePath } = await import("../server/lib/platform.mjs");
 const { createCodexAdapter } = await import("../server/adapters/codex.mjs");
 const { createClaudeAdapter } = await import("../server/adapters/claude.mjs");
 const { createCopilotAdapter } = await import("../server/adapters/copilot.mjs");
@@ -1087,7 +1088,10 @@ console.log(JSON.stringify({ type: "assistant.message_delta", sessionId: sid, da
     assert.equal(cxCalls.length, 3);
     assert.deepEqual(cxCalls[0].argv, ["exec", "--json", "-s", "read-only", "--cd", workDir, "-m", "gpt-5-codex", "--", "First Codex turn"]);
     assert.deepEqual(cxCalls[1].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="read-only"', "-c", 'model_reasoning_effort="high"', "--", "codex-native-captured-01", "Second Codex turn"]);
-    assert.equal(cxCalls[1].cwd, fs.realpathSync(workDir));
+    assert.ok(
+      samePath(cxCalls[1].cwd, fs.realpathSync(workDir)),
+      `Expected Codex resume cwd ${cxCalls[1].cwd} to match ${fs.realpathSync(workDir)}`
+    );
     assert.equal(cxCalls[1].codexHome, codexHome);
     assert.deepEqual(cxCalls[2].argv, ["exec", "resume", "--json", "-c", 'sandbox_mode="workspace-write"', "-m", "o3", "--", "codex-native-rollout-99", "Continue native rollout"]);
     const cxNativeDetail = await codex.getSessionDetail("codex-native-rollout-99");

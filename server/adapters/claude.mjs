@@ -1,10 +1,16 @@
-import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
+import {
+  canonicalizeExistingPath,
+  execCliFile,
+  spawnCli,
+  stripWinVerbatimPrefix,
+  terminateChildProcessTree,
+  writeFileAtomic
+} from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -17,7 +23,6 @@ import { findBinaryOnPath } from "../discovery/local.mjs";
 const SAFE_MODES = Object.freeze(["plan", "default", "acceptEdits"]);
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
-const execFileAsync = promisify(execFile);
 const NATIVE_AGENT_ID = /^[a-f0-9]{8}$/i;
 const NATIVE_SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -82,7 +87,7 @@ function extractRealUsageTokens(usage) {
 
 function parseClaudeJsonl(rawText, fileInfo) {
   const messages = [];
-  let sessionId = path.basename(fileInfo.path, ".jsonl");
+  let sessionId = path.basename(fileInfo.path).replace(/\.jsonl$/i, "");
   let cwd = "";
   let model = "sonnet";
   let title = "";
@@ -100,7 +105,7 @@ function parseClaudeJsonl(rawText, fileInfo) {
     }
     if (obj.isSidechain || obj.type === "api-request-blob") continue;
     if (obj.sessionId) sessionId = String(obj.sessionId);
-    if (obj.cwd) cwd = String(obj.cwd);
+    if (obj.cwd) cwd = stripWinVerbatimPrefix(String(obj.cwd));
     const ts = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
     if (Number.isFinite(ts)) {
       if (ts < createdAtMs) createdAtMs = ts;
@@ -259,7 +264,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const claudeHome = config.claudeHome || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const claudeProjectsDir =
     config.claudeProjectsDir || path.join(claudeHome, "projects");
-  const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "claude");
   const allowedRoots = [claudeProjectsDir, hubStoreDir];
   const activeProcs = new Map();
@@ -311,13 +316,11 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
   async function findNativeAgent(binPath, cwd, backgroundId) {
-    const { stdout } = await execFileAsync(binPath, ["agents", "--json", "--all"], {
+    const { stdout } = await execCliFile(binPath, ["agents", "--json", "--all"], {
       cwd, env: buildChildEnv(), timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true,
     });
     const agents = JSON.parse(stdout);
@@ -330,11 +333,11 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     const sessionsDir = path.join(claudeHome, "sessions");
     const files = await fs.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
     for (const file of files) {
-      if (!file.isFile() || !/^\d+\.json$/.test(file.name)) continue;
+      if (!file.isFile() || !/^\d+\.json$/i.test(file.name)) continue;
       try {
         const filePath = assertPathUnderRoots(path.join(sessionsDir, file.name), [sessionsDir]);
         const state = JSON.parse(await readBoundedText(filePath, 32 * 1024));
-        if (state.sessionId !== nativeId || state.pid !== Number(path.basename(file.name, ".json")) ||
+        if (state.sessionId !== nativeId || state.pid !== Number(file.name.replace(/\.json$/i, "")) ||
             !Number.isSafeInteger(state.pid) || state.pid < 1) continue;
         try {
           process.kill(state.pid, 0);
@@ -357,7 +360,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
-        if (!file.endsWith(".json")) continue;
+        if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
@@ -395,7 +398,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         try {
           const entries = await fs.readdir(projPath, { withFileTypes: true });
           for (const entry of entries) {
-            if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+            if (entry.isFile() && /\.jsonl$/i.test(entry.name)) {
               const full = path.join(projPath, entry.name);
               const stat = await fs.stat(full);
               foundFiles.push({ path: full, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.mtimeMs });
@@ -409,7 +412,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       // ~/.claude/projects may not exist
     }
 
-    const preferred = (f) => path.basename(f.path, ".jsonl") === preferredNativeId;
+    const preferred = (f) => path.basename(f.path).replace(/\.jsonl$/i, "") === preferredNativeId;
     foundFiles.sort((a, b) => Number(preferred(b)) - Number(preferred(a)) || b.mtimeMs - a.mtimeMs);
     for (const fileInfo of foundFiles.slice(0, MAX_SCANNED_FILES)) {
       try {
@@ -500,7 +503,6 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
     const safeMode = resolveSafeMode(mode);
     const requestedModel = model ? String(model).trim() : "";
-    let resolvedCwd = cwd ? String(cwd) : process.cwd();
     let sid = sessionId ? safeSessionId(sessionId) : `claude_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -536,12 +538,15 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       if (record.backgroundId) {
         throw claudeError("This conversation is owned by a Claude Code background agent. Continue it with Claude Code Agent view or claude attach.", 409);
       }
-      if (!cwd && record.session.cwd) {
-        resolvedCwd = config.allowedRoots?.length
-          ? assertPathUnderRoots(record.session.cwd, config.allowedRoots)
-          : record.session.cwd;
-      }
     }
+    const rawCwd = cwd
+      ? String(cwd)
+      : record?.session?.cwd
+        ? (config.allowedRoots?.length
+            ? assertPathUnderRoots(record.session.cwd, config.allowedRoots)
+            : record.session.cwd)
+        : (config.workspaces?.[0] || process.cwd());
+    const resolvedCwd = canonicalizeExistingPath(rawCwd) || rawCwd;
     const resolvedModel = requestedModel || record?.session?.model || "sonnet";
     if (!record) {
       record = {
@@ -558,6 +563,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         },
         messages: []
       };
+    } else if (!record.session.cwd) {
+      record.session.cwd = resolvedCwd;
     }
 
     const turnStartMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
@@ -652,7 +659,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         const launchArgs = ["--bg", "--permission-mode", safeMode, "--model", resolvedModel];
         if (title) launchArgs.push("--name", String(title).slice(0, 64));
         // Background mode owns the conversation; do not generate or replace its UUID.
-        const { stdout } = await execFileAsync(binPath, [...launchArgs, "--", cleanPrompt], {
+        const { stdout } = await execCliFile(binPath, [...launchArgs, "--", cleanPrompt], {
           cwd: resolvedCwd, env: buildChildEnv(), timeout: 15_000, maxBuffer: 64 * 1024, windowsHide: true,
         }).catch((error) => {
           // execFile errors include argv (and thus the user's prompt) in their message.
@@ -660,7 +667,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         });
         backgroundId = /^backgrounded[^\r\n]*?\b([a-f0-9]{8})\s*$/im.exec(stdout)?.[1] || "";
         if (!backgroundId) throw claudeError("Claude Code started without a recognizable attachment ID. Check Claude Code Agent view.", 503);
-        entry.stop = () => execFileAsync(binPath, ["stop", backgroundId], {
+        entry.stop = () => execCliFile(binPath, ["stop", backgroundId], {
           cwd: resolvedCwd, env: buildChildEnv(), timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true,
         });
         let agent;
@@ -737,16 +744,37 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     announce();
 
     return new Promise((resolve, reject) => {
-      const child = spawn(binPath, args, {
-        cwd: resolvedCwd,
-        env: buildChildEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
-      });
-      entry.child = child;
-
       let stdoutBuf = "";
       let stderrBuf = "";
+      let settled = false;
+
+      const handleSpawnError = async (err) => {
+        if (settled) return;
+        settled = true;
+        try {
+          await finish("error", scrubSecrets(stderrBuf.trim() || err?.message || "Failed to spawn claude CLI"));
+        } catch (error) {
+          reject(error);
+        } finally {
+          release();
+        }
+      };
+
+      let child;
+      try {
+        child = spawnCli(binPath, args, {
+          cwd: resolvedCwd,
+          env: buildChildEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        });
+      } catch (err) {
+        void handleSpawnError(err);
+        return;
+      }
+      entry.child = child;
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
 
       const handleLine = (line) => {
         if (!line.trim()) return;
@@ -787,24 +815,26 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       };
 
       child.stdout.on("data", (chunk) => {
-        stdoutBuf += chunk.toString("utf8");
+        stdoutBuf += String(chunk);
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() || "";
         for (const line of lines) handleLine(line);
       });
 
       child.stderr.on("data", (chunk) => {
-        if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8");
+        if (stderrBuf.length < 16_384) stderrBuf += String(chunk);
       });
 
-      let spawnError;
-      child.once("error", (error) => { spawnError = error; });
+      child.on("error", handleSpawnError);
+
       child.once("close", async (code) => {
+        if (settled) return;
+        settled = true;
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         try {
           if (entry.interrupted) resolve(await finish("interrupted"));
-          else if (spawnError || code !== 0) {
-            await finish("error", scrubSecrets(stderrBuf.trim() || spawnError?.message || `claude exited with code ${code}`));
+          else if (code !== 0) {
+            await finish("error", scrubSecrets(stderrBuf.trim() || `claude exited with code ${code}`));
           } else resolve(await finish("completed"));
         } catch (error) {
           reject(error);
@@ -836,7 +866,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
     if (!entry.child) return { ok: false };
     entry.interrupted = true;
-    return { ok: entry.child.kill("SIGTERM") };
+    terminateChildProcessTree(entry.child);
+    return { ok: true };
   };
 
   const deleteSession = async (sessionId) => {

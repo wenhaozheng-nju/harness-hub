@@ -28,7 +28,12 @@ await test("ensureInitialized creates clean starter files idempotently with zero
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mem-init-"));
   const memoryDir = path.join(tmpDir, "memory");
   try {
-    const svc = createMemoryService({ memoryDir, workspaces: [tmpDir], skillRoots: [] });
+    const svc = createMemoryService({
+      memoryDir,
+      homeDir: path.join(tmpDir, "home"),
+      workspaces: [tmpDir],
+      skillRoots: [],
+    });
     const first = await svc.ensureInitialized({ withExamples: false });
     assert.equal(first.memoryDir, memoryDir);
     assert.equal(first.initialized, true);
@@ -53,7 +58,12 @@ await test("SIM v2 lifecycle: appendAttempt, secret scrubbing, verifyAttempt, ad
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-mem-sim-"));
   const memoryDir = path.join(tmpDir, "memory");
   try {
-    const svc = createMemoryService({ memoryDir, workspaces: [tmpDir], skillRoots: [] });
+    const svc = createMemoryService({
+      memoryDir,
+      homeDir: path.join(tmpDir, "home"),
+      workspaces: [tmpDir],
+      skillRoots: [],
+    });
     await svc.ensureInitialized({ withExamples: true });
 
     const initialOverview = await svc.getOverview();
@@ -141,6 +151,7 @@ await test("Skills Governance Matrix: SHA-256 hashing, divergence diff, and opt-
   try {
     const svc = createMemoryService({
       memoryDir,
+      homeDir: path.join(tmpDir, "home"),
       workspaces: [tmpDir],
       skillRoots: [
         { id: "codex", label: "Codex Skills", path: rootA, linkable: true },
@@ -195,7 +206,12 @@ await test("Native memory probes and bilingual reflection scanner work locally",
   );
 
   try {
-    const svc = createMemoryService({ memoryDir, workspaces: [wsDir], skillRoots: [] });
+    const svc = createMemoryService({
+      memoryDir,
+      homeDir: path.join(tmpDir, "home"),
+      workspaces: [wsDir],
+      skillRoots: [],
+    });
     await svc.ensureInitialized();
 
     const overview = await svc.getOverview();

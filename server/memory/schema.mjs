@@ -94,7 +94,10 @@ export function splitFileList(rawFiles, extraSecretPatterns = []) {
     if (!s) continue;
     if (s.includes(",")) {
       const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
-      if (parts.length > 1 && parts.every((p) => (p.includes("/") || p.includes(".")) && !p.includes(" "))) {
+      if (
+        parts.length > 1 &&
+        parts.every((p) => (p.includes("/") || p.includes("\\") || p.includes(".")) && !p.includes(" "))
+      ) {
         for (const p of parts) {
           if (!seen.has(p)) {
             seen.add(p);

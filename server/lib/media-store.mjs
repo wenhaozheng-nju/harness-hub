@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { expandUserPath, stripWinVerbatimPrefix } from "./platform.mjs";
 import {
   assertPathUnderRoots,
   isBlockedSystemPath,
@@ -52,7 +54,7 @@ export function getMediaCacheDir(dataDir = "") {
   }
   const baseDataDir =
     (process.env.HARNESS_HUB_DATA_DIR && process.env.HARNESS_HUB_DATA_DIR.trim()) ||
-    path.join(os.homedir(), ".local", "state", "harness-hub");
+    path.join(os.homedir(), ".harness-hub");
   return path.resolve(baseDataDir, "media-cache");
 }
 
@@ -64,7 +66,12 @@ function resolveCacheDirOption(opts = {}) {
 }
 
 export function isWindowsAbsPath(rawPath) {
-  return /^[a-zA-Z]:[\\/]/.test(String(rawPath || "").trim());
+  const s = String(rawPath || "").trim();
+  return (
+    /^[a-zA-Z]:[\\/]/.test(s) ||
+    /^\\\\\?\\/.test(s) ||
+    /^\\\\[^\\]+\\[^\\]+/.test(s)
+  );
 }
 
 export function stripPathDecorators(rawPath) {
@@ -74,14 +81,44 @@ export function stripPathDecorators(rawPath) {
     clean = clean.slice(1, -1).trim();
   }
   if (/^file:\/\//i.test(clean)) {
-    clean = clean.replace(/^file:\/\//i, "");
-    if (/^\/[a-zA-Z]:[\\/]/.test(clean)) {
-      clean = clean.slice(1);
-    }
+    let converted = "";
     try {
-      clean = decodeURIComponent(clean);
-    } catch {}
+      const parsedUrl = new URL(clean);
+      const isRemoteWinDriveOnPosix =
+        process.platform !== "win32" && /^\/[a-zA-Z](?:%3A|:)[\\/]/i.test(parsedUrl.pathname);
+      if (!isRemoteWinDriveOnPosix) {
+        const candidate = fileURLToPath(parsedUrl);
+        converted =
+          process.platform !== "win32" && /^\/[a-zA-Z]:[\\/]/.test(candidate)
+            ? candidate.slice(1)
+            : candidate;
+      }
+    } catch {
+      converted = "";
+    }
+    if (!converted) {
+      let rest = clean.replace(/^file:\/\//i, "");
+      const qInUrl = rest.indexOf("?");
+      if (qInUrl >= 0) rest = rest.slice(0, qInUrl);
+      const hInUrl = rest.indexOf("#");
+      if (hInUrl >= 0) rest = rest.slice(0, hInUrl);
+      if (/^localhost\//i.test(rest)) {
+        rest = rest.slice("localhost".length);
+      }
+      try {
+        rest = decodeURIComponent(rest);
+      } catch {}
+      if (/^\/[a-zA-Z]:[\\/]/.test(rest)) {
+        converted = rest.slice(1);
+      } else if (!rest.startsWith("/") && /^[^/\\]+\/[^/\\]+/.test(rest)) {
+        converted = "\\\\" + rest.replace(/\//g, "\\");
+      } else {
+        converted = rest;
+      }
+    }
+    clean = converted;
   }
+  clean = stripWinVerbatimPrefix(clean);
   const qIdx = clean.indexOf("?");
   if (qIdx > 0 && !/^(?:https?:|data:)/i.test(clean)) {
     clean = clean.slice(0, qIdx);
@@ -94,7 +131,28 @@ export function stripPathDecorators(rawPath) {
   if (colonLine) {
     clean = colonLine[1];
   }
-  return clean.trim();
+  clean = clean.trim();
+  if (process.platform === "win32" && clean && !/^(?:https?:|data:|\/api\/media\/)/i.test(clean)) {
+    const expanded = expandUserPath(clean);
+    if (expanded !== clean) {
+      clean = expanded;
+    } else if ((clean === "/tmp" || clean.startsWith("/tmp/")) && !fs.existsSync(path.win32.resolve(clean))) {
+      const rel = clean.slice(4).replace(/^\/+/, "");
+      const tmpCand = rel ? path.join(os.tmpdir(), rel) : os.tmpdir();
+      if (fs.existsSync(tmpCand)) {
+        clean = tmpCand;
+      }
+    } else {
+      const msysDrive = clean.match(/^\/([a-zA-Z])\/(.+)$/);
+      if (msysDrive && !fs.existsSync(path.win32.resolve(clean))) {
+        const driveCand = path.win32.join(`${msysDrive[1].toUpperCase()}:\\`, msysDrive[2]);
+        if (fs.existsSync(driveCand)) {
+          clean = driveCand;
+        }
+      }
+    }
+  }
+  return clean;
 }
 
 export function getImageExt(rawPath) {
@@ -198,8 +256,43 @@ export function registerInlineImageBuffer(buf, mimeType, opts = {}) {
         crypto.randomBytes(4).toString("hex") +
         ".tmp";
       fs.writeFileSync(tmpPath, buf, { mode: 0o600 });
-      fs.renameSync(tmpPath, fullPath);
-      tmpPath = "";
+      let renameErr = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          fs.renameSync(tmpPath, fullPath);
+          tmpPath = "";
+          renameErr = null;
+          break;
+        } catch (err) {
+          if (fs.existsSync(fullPath)) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {}
+            tmpPath = "";
+            renameErr = null;
+            break;
+          }
+          const code = err?.code;
+          renameErr = err;
+          if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") {
+            throw err;
+          }
+        }
+      }
+      if (renameErr) {
+        if (fs.existsSync(fullPath)) {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+          tmpPath = "";
+        } else {
+          fs.copyFileSync(tmpPath, fullPath);
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {}
+          tmpPath = "";
+        }
+      }
 
       const writes = (writesSincePruneByDir.get(cacheDir) || 0) + 1;
       const pruneEvery = Math.min(8, Math.max(1, Math.floor(maxFiles / 4)));
@@ -221,7 +314,9 @@ export function registerInlineImageBuffer(buf, mimeType, opts = {}) {
         fs.unlinkSync(tmpPath);
       } catch {}
     }
-    return null;
+    if (!fs.existsSync(fullPath)) {
+      return null;
+    }
   }
 
   return {

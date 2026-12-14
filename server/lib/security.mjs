@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expandUserPath, stripWinVerbatimPrefix } from "./platform.mjs";
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,179}$/;
 const SAFE_HARNESS_ID_RE = /^[a-z0-9][a-z0-9._:@-]{0,127}$/;
@@ -28,6 +29,7 @@ const SENSITIVE_BASENAMES = new Set([
   "id_dsa",
   "id_ecdsa",
   "id_ed25519",
+  "hosts.yml",
   "shadow",
   "passwd",
 ]);
@@ -53,7 +55,9 @@ const ALLOWED_ENV_TEMPLATES = new Set([
 const SENSITIVE_DIR_SEGMENTS = new Set([
   ".ssh",
   ".gnupg",
+  "gnupg",
   ".aws",
+  ".azure",
   ".kube",
   "keychains",
 ]);
@@ -88,22 +92,34 @@ function makeHttpError(message, statusCode = 400) {
   return err;
 }
 
+const WIN_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+
 function normalizePathForCompare(p) {
-  return process.platform === "win32" ? p.toLowerCase() : p;
+  const clean = stripWinVerbatimPrefix(p);
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
 }
 
 function safeRealpath(targetPath) {
+  const cleaned = stripWinVerbatimPrefix(targetPath);
   try {
-    return fs.realpathSync(targetPath);
+    const real =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(cleaned)
+        : fs.realpathSync(cleaned);
+    return stripWinVerbatimPrefix(real);
   } catch {
-    return path.resolve(targetPath);
+    return path.resolve(cleaned);
   }
 }
 
 function resolveWithExistingAncestorRealpath(absPath) {
-  const normalized = path.resolve(absPath);
+  const normalized = path.resolve(stripWinVerbatimPrefix(absPath));
   try {
-    return fs.realpathSync(normalized);
+    const real =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(normalized)
+        : fs.realpathSync(normalized);
+    return stripWinVerbatimPrefix(real);
   } catch {
     const tail = [];
     let current = normalized;
@@ -115,8 +131,11 @@ function resolveWithExistingAncestorRealpath(absPath) {
       tail.unshift(path.basename(current));
       current = parent;
       try {
-        const realAncestor = fs.realpathSync(current);
-        return path.join(realAncestor, ...tail);
+        const realAncestor =
+          typeof fs.realpathSync.native === "function"
+            ? fs.realpathSync.native(current)
+            : fs.realpathSync(current);
+        return path.join(stripWinVerbatimPrefix(realAncestor), ...tail);
       } catch {
         // Walk up until an existing ancestor is found.
       }
@@ -125,11 +144,11 @@ function resolveWithExistingAncestorRealpath(absPath) {
 }
 
 function isPathUnderRoot(candidate, root) {
-  const normCand = normalizePathForCompare(candidate);
-  const normRoot = normalizePathForCompare(root);
+  const normCand = normalizePathForCompare(path.resolve(stripWinVerbatimPrefix(candidate)));
+  const normRoot = normalizePathForCompare(path.resolve(stripWinVerbatimPrefix(root)));
   if (normCand === normRoot) return true;
-  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
-  return normCand.startsWith(prefix);
+  const rel = path.relative(normRoot, normCand);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 export function safeEqual(a, b) {
@@ -183,18 +202,22 @@ export function assertPathUnderRoots(targetPath, roots) {
   }
 
   const home = os.homedir();
-  const raw = targetPath.trim();
-  const expanded =
-    raw === "~"
-      ? home
-      : raw.startsWith("~/") || raw.startsWith("~\\")
-      ? path.join(home, raw.slice(2))
-      : raw;
+  const expanded = expandUserPath(targetPath, { homeDir: home });
+  if (process.platform === "win32") {
+    const withoutDrive = expanded.replace(/^[A-Za-z]:/, "");
+    if (withoutDrive.includes(":")) {
+      throw makeHttpError("Invalid filesystem path: NTFS alternate data streams are not allowed", 400);
+    }
+    const parts = withoutDrive.split(/[\\/]+/).filter(Boolean);
+    if (parts.some((seg) => WIN_RESERVED_DEVICE_RE.test(seg.replace(/[. ]+$/, "")))) {
+      throw makeHttpError("Invalid filesystem path: reserved Windows device name", 400);
+    }
+  }
 
   const resolvedTarget = resolveWithExistingAncestorRealpath(expanded);
   const resolvedRoots = roots
     .filter((r) => typeof r === "string" && r.trim())
-    .map((r) => resolveWithExistingAncestorRealpath(r.trim()));
+    .map((r) => resolveWithExistingAncestorRealpath(expandUserPath(r, { homeDir: home })));
 
   const allowed = resolvedRoots.some((root) => isPathUnderRoot(resolvedTarget, root));
   if (!allowed) {
@@ -207,13 +230,33 @@ export function isBlockedSystemPath(targetPath) {
   if (!targetPath || typeof targetPath !== "string") return true;
   const home = safeRealpath(os.homedir());
   const realTarget = resolveWithExistingAncestorRealpath(targetPath);
-  const blocked = [
+  const rawBlocked = [
     path.join(home, ".ssh"),
     path.join(home, ".gnupg"),
     path.join(home, ".aws"),
+    path.join(home, ".azure"),
     path.join(home, ".kube"),
     path.join(home, "Library", "Keychains"),
-  ].map((p) => resolveWithExistingAncestorRealpath(p));
+  ];
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const progData = process.env.ProgramData || "C:\\ProgramData";
+    rawBlocked.push(
+      path.join(appData, "Microsoft", "Credentials"),
+      path.join(localAppData, "Microsoft", "Credentials"),
+      path.join(appData, "Microsoft", "Protect"),
+      path.join(appData, "Microsoft", "Crypto"),
+      path.join(localAppData, "Microsoft", "Vault"),
+      path.join(appData, "gnupg"),
+      path.join(appData, "gcloud"),
+      path.join(appData, "GitHub CLI"),
+      sysRoot,
+      path.join(progData, "ssh")
+    );
+  }
+  const blocked = rawBlocked.map((p) => resolveWithExistingAncestorRealpath(p));
   return blocked.some((b) => isPathUnderRoot(realTarget, b));
 }
 
@@ -257,30 +300,79 @@ export function assertLoopbackUrl(urlStr) {
 
 export function sanitizeChildEnv(extra = {}) {
   const env = {};
+  const isWin = process.platform === "win32";
+  const upperKeyMap = new Map();
+
+  const setEnvKey = (key, val, forceCanonical = false) => {
+    const upper = key.toUpperCase();
+    if (isWin && upperKeyMap.has(upper)) {
+      const prevKey = upperKeyMap.get(upper);
+      if (forceCanonical && prevKey !== key) {
+        delete env[prevKey];
+        upperKeyMap.set(upper, key);
+        env[key] = val;
+        return;
+      }
+      env[prevKey] = val;
+      return;
+    }
+    if (isWin) upperKeyMap.set(upper, key);
+    env[key] = val;
+  };
+
+  const deleteEnvKey = (key) => {
+    if (isWin) {
+      const upper = key.toUpperCase();
+      const prevKey = upperKeyMap.get(upper);
+      if (prevKey !== undefined) {
+        delete env[prevKey];
+        upperKeyMap.delete(upper);
+      }
+    }
+    delete env[key];
+  };
+
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined || value === null) continue;
-    if (STRIPPED_CHILD_ENV_KEYS.has(key)) continue;
+    const upper = key.toUpperCase();
+    if (STRIPPED_CHILD_ENV_KEYS.has(upper)) continue;
     if (/(?:_SECRET|_TOKEN|_API_KEY|_PASSWORD|_PASSWD|_PRIVATE_KEY)$/i.test(key)) continue;
-    env[key] = String(value);
+    if (isWin && upper === "PATH") {
+      setEnvKey("PATH", String(value), true);
+    } else {
+      setEnvKey(key, String(value));
+    }
   }
 
   const loopbackHosts = ["localhost", "127.0.0.1", "[::1]", "::1"];
-  const existingNoProxy = String(env.NO_PROXY || env.no_proxy || "")
+  const rawNoProxyKey = isWin ? upperKeyMap.get("NO_PROXY") : null;
+  const existingNoProxy = String(
+    (rawNoProxyKey ? env[rawNoProxyKey] : "") || env.NO_PROXY || env.no_proxy || ""
+  )
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
   for (const h of loopbackHosts) {
     if (!existingNoProxy.includes(h)) existingNoProxy.push(h);
   }
-  env.NO_PROXY = existingNoProxy.join(",");
-  env.no_proxy = env.NO_PROXY;
+  const mergedNoProxy = existingNoProxy.join(",");
+  if (isWin) {
+    setEnvKey("NO_PROXY", mergedNoProxy, true);
+    if (!upperKeyMap.has("PYTHONUTF8")) setEnvKey("PYTHONUTF8", "1", true);
+    if (!upperKeyMap.has("PYTHONIOENCODING")) setEnvKey("PYTHONIOENCODING", "utf-8", true);
+  } else {
+    env.NO_PROXY = mergedNoProxy;
+    env.no_proxy = mergedNoProxy;
+  }
 
   if (extra && typeof extra === "object") {
     for (const [key, value] of Object.entries(extra)) {
       if (value === undefined || value === null) {
-        delete env[key];
+        deleteEnvKey(key);
+      } else if (isWin && key.toUpperCase() === "PATH") {
+        setEnvKey("PATH", String(value), true);
       } else {
-        env[key] = String(value);
+        setEnvKey(key, String(value), true);
       }
     }
   }
@@ -336,8 +428,14 @@ export function scrubSecrets(text) {
 
 export function isSensitiveFilename(name) {
   if (typeof name !== "string" || !name.trim()) return false;
-  const normalized = name.trim().replace(/\\/g, "/");
-  const segments = normalized.split("/").filter(Boolean);
+  const normalized = stripWinVerbatimPrefix(name.trim()).replace(/\\/g, "/");
+  const withoutDrive = normalized.replace(/^[A-Za-z]:(?=\/|$)/, "");
+  // Any remaining colon indicates an NTFS Alternate Data Stream (e.g. auth.json::$DATA)
+  if (withoutDrive.includes(":")) return true;
+  const rawSegments = withoutDrive.split("/").filter(Boolean);
+  if (rawSegments.length === 0) return false;
+  // Win32 CreateFileW strips trailing dots and spaces from path components
+  const segments = rawSegments.map((seg) => seg.replace(/[. ]+$/, "")).filter(Boolean);
   if (segments.length === 0) return false;
 
   for (const seg of segments.slice(0, -1)) {
@@ -351,7 +449,8 @@ export function isSensitiveFilename(name) {
   if (SENSITIVE_BASENAMES.has(base)) return true;
   if (base.startsWith(".env.")) return true;
   if (base.startsWith("service-account") && base.endsWith(".json")) return true;
-  if (normalized.toLowerCase().endsWith(".docker/config.json")) return true;
+  const cleanJoined = segments.map((s) => s.toLowerCase()).join("/");
+  if (cleanJoined.endsWith(".docker/config.json")) return true;
 
   const ext = path.extname(base);
   if (ext && SENSITIVE_EXTENSIONS.has(ext)) return true;

@@ -1,9 +1,16 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import {
+  canonicalizeExistingPath,
+  samePath,
+  spawnCli,
+  stripWinVerbatimPrefix,
+  terminateChildProcessTree,
+  writeFileAtomic
+} from "../lib/platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertPathUnderRoots,
@@ -49,7 +56,7 @@ function sanitizeStoredMessages(messages) {
 
 export function createGeminiAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
-  const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "gemini");
   const allowedRoots = [hubStoreDir];
   const activeRuns = new Map();
@@ -91,9 +98,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
@@ -101,7 +106,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
-        if (!file.endsWith(".json")) continue;
+        if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
@@ -255,34 +260,52 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   };
 
   const runViaOfficialCli = async ({
-    binPath, record, assistantMsg, activeKey, sid, turnId, model, cwd, prompt, emit, onStarted,
+    binPath, record, assistantMsg, activeKey, sid, turnId, model, safeMode, cwd, prompt, emit, onStarted,
   }) => {
     const expectedId = record.session.nativeSessionId;
-    const args = ["--sandbox", "--output-format", "stream-json", "-m", model, "-p", prompt];
+    const args = ["--output-format", "stream-json", "-m", model, "-p", prompt];
+    if (safeMode === "sandbox" && process.platform !== "win32") {
+      args.unshift("--sandbox");
+    }
     if (expectedId) args.unshift("--resume", expectedId);
 
-    const child = spawn(binPath, args, {
-      cwd,
-      env: sanitizeChildEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
-    });
+    let child;
+    try {
+      const geminiEnvExtra = {};
+      const gKey = config.geminiApiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+      if (gKey) geminiEnvExtra.GEMINI_API_KEY = String(gKey);
+      child = spawnCli(binPath, args, {
+        cwd,
+        env: sanitizeChildEnv(geminiEnvExtra),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (err) {
+      throw sessionError(scrubSecrets(err?.message || "Failed to spawn official gemini CLI"), 502);
+    }
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
     const run = { type: "cli", child, sessionId: sid, interrupted: false };
     activeRuns.set(activeKey, run);
 
     let stderrBuf = "";
     child.stderr.on("data", (chunk) => {
-      if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8").slice(0, 16_384 - stderrBuf.length);
+      if (stderrBuf.length < 16_384) stderrBuf += String(chunk).slice(0, 16_384 - stderrBuf.length);
     });
     let processError;
-    child.once("error", (err) => { processError = err; });
-    const closed = new Promise((resolve) => child.once("close", resolve));
+    const closed = new Promise((resolve) => {
+      child.once("close", resolve);
+      child.once("error", (err) => {
+        processError = err;
+        resolve(null);
+      });
+    });
     let nativeBound = false;
     let initTimedOut = false;
     let result;
     const initTimer = setTimeout(() => {
       initTimedOut = true;
-      child.kill("SIGKILL");
+      terminateChildProcessTree(child);
     }, CLI_INIT_TIMEOUT_MS);
     initTimer.unref();
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -358,7 +381,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
       });
       return { sessionId: sid, turnId, reply: assistantMsg.text };
     } catch (err) {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) terminateChildProcessTree(child);
       await closed;
       const cleanError = sessionError(scrubSecrets(err?.message || "Gemini CLI request failed"), err.statusCode || 502);
       if (nativeBound) {
@@ -408,18 +431,23 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
 
       const safeMode = resolveSafeMode(mode);
       const resolvedModel = String(model || existing?.session?.model || "gemini-2.5-pro").trim();
-      const savedCwd = existing?.session?.cwd;
-      const requestedCwd = backend === "cli" && savedCwd ? savedCwd : cwd || savedCwd ||
-        config.workspaces?.[0] || process.cwd();
-      const resolvedCwd = config.allowedRoots?.length
+      const savedCwd = existing?.session?.cwd ? stripWinVerbatimPrefix(String(existing.session.cwd)) : "";
+      const requestedCwd = stripWinVerbatimPrefix(
+        String(backend === "cli" && savedCwd ? savedCwd : cwd || savedCwd || config.workspaces?.[0] || process.cwd())
+      );
+      const confinedCwd = config.allowedRoots?.length
         ? assertPathUnderRoots(requestedCwd, config.allowedRoots)
         : requestedCwd;
+      const resolvedCwd = canonicalizeExistingPath(confinedCwd) || confinedCwd;
       if (backend === "cli" && savedCwd && cwd) {
+        const cleanSupplied = stripWinVerbatimPrefix(String(cwd));
         const [supplied, original] = await Promise.all([
-          fs.realpath(cwd).catch(() => path.resolve(cwd)),
+          fs.realpath(cleanSupplied).catch(() => path.resolve(cleanSupplied)),
           fs.realpath(resolvedCwd).catch(() => path.resolve(resolvedCwd)),
         ]);
-        if (supplied !== original) throw sessionError("Resume the Gemini CLI session from its original workspace.", 409);
+        if (!samePath(supplied, original)) {
+          throw sessionError("Resume the Gemini CLI session from its original workspace.", 409);
+        }
       }
       const now = Date.now();
       const record = existing || {
@@ -450,12 +478,14 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
         emit({ type: "message.created", runId: activeKey, harness: "gemini", sessionId: sid, message: { ...assistantMsg } });
       };
 
-      const execution = { record, assistantMsg, activeKey, sid, turnId, model: resolvedModel, emit };
+      const execution = { record, assistantMsg, activeKey, sid, turnId, model: resolvedModel, safeMode, emit };
       if (backend === "api") {
         announce();
         return await runViaOfficialApi({ ...execution, apiKey });
       }
-      return await runViaOfficialCli({ ...execution, binPath, cwd: resolvedCwd, prompt: cleanPrompt, onStarted: announce });
+      return await runViaOfficialCli({
+        ...execution, binPath, cwd: resolvedCwd, prompt: cleanPrompt, onStarted: announce,
+      });
     } finally {
       activeSessions.delete(sid);
     }
@@ -468,11 +498,7 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
           entry.controller.abort();
         } else {
           entry.interrupted = true;
-          try {
-            entry.child.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
+          terminateChildProcessTree(entry.child);
         }
         return { ok: true };
       }

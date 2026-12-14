@@ -1,5 +1,5 @@
 import dgram from "node:dgram";
-import os from "node:os";
+import { listRankedLanIpv4Addresses } from "../lib/platform.mjs";
 
 export const MDNS_ADDRESS = "224.0.0.251";
 export const MDNS_PORT = 5353;
@@ -413,33 +413,7 @@ export function extractPeerFromPacket(packet, rinfo = {}, serviceType = SERVICE_
 }
 
 export function pickPrimaryLanIpv4() {
-  const ifaces = os.networkInterfaces();
-  const candidates = [];
-  for (const entries of Object.values(ifaces)) {
-    for (const entry of entries || []) {
-      if (
-        entry.family === "IPv4" &&
-        !entry.internal &&
-        entry.address &&
-        !entry.address.startsWith("169.254.") &&
-        !entry.address.startsWith("198.18.") &&
-        !entry.address.startsWith("198.19.")
-      ) {
-        candidates.push(entry.address);
-      }
-    }
-  }
-  candidates.sort((a, b) => {
-    const score = (ip) => {
-      const [first, second] = ip.split(".").map((n) => Number.parseInt(n, 10));
-      if (first === 10) return 0;
-      if (first === 172 && second >= 16 && second <= 31) return 1;
-      if (first === 192 && second === 168) return 2;
-      return 3;
-    };
-    return score(a) - score(b);
-  });
-  return candidates[0] || "127.0.0.1";
+  return listRankedLanIpv4Addresses()[0] || "127.0.0.1";
 }
 
 export function createMdnsService(opts = {}) {
@@ -456,6 +430,17 @@ export function createMdnsService(opts = {}) {
   let fallbackReason = enabled ? null : "disabled_by_config";
   let timer = null;
 
+  const applyMulticastInterface = (preferredIp = "") => {
+    if (!socket) return;
+    const candidateIp = preferredIp || listRankedLanIpv4Addresses()[0] || "";
+    if (!candidateIp || candidateIp === "127.0.0.1") return;
+    try {
+      socket.setMulticastInterface(candidateIp);
+    } catch {
+      // Ignore multicast interface selection errors on restricted adapters
+    }
+  };
+
   const safeSend = (packet) => {
     if (!socket || !available) return;
     try {
@@ -469,10 +454,12 @@ export function createMdnsService(opts = {}) {
     if (!available || !getAnnouncement) return false;
     const service = getAnnouncement();
     if (!service) return false;
+    const primaryIp = service.host || pickPrimaryLanIpv4();
+    applyMulticastInterface(primaryIp);
     const packet = encodeAnnouncementPacket(
       {
         serviceType,
-        host: service.host || pickPrimaryLanIpv4(),
+        host: primaryIp,
         ...service
       },
       { ttl }
@@ -483,6 +470,7 @@ export function createMdnsService(opts = {}) {
 
   const browse = () => {
     if (!available) return false;
+    applyMulticastInterface();
     const query = encodeQueryPacket(serviceType, DNS_TYPE.PTR);
     safeSend(query);
     return true;
@@ -559,33 +547,35 @@ export function createMdnsService(opts = {}) {
       });
 
       try {
-        socket.bind(MDNS_PORT, () => {
+        socket.bind({ port: MDNS_PORT, address: "0.0.0.0", exclusive: false }, () => {
           try {
             socket.setMulticastTTL(255);
             socket.setMulticastLoopback(true);
+            const eligibleIps = listRankedLanIpv4Addresses();
             let joinedAny = false;
-            try {
-              socket.addMembership(MDNS_ADDRESS);
-              joinedAny = true;
-            } catch {
-              // Try joining per IPv4 interface
+            for (const ip of eligibleIps) {
+              try {
+                socket.addMembership(MDNS_ADDRESS, ip);
+                joinedAny = true;
+              } catch {
+                // Some interfaces may reject multicast membership
+              }
             }
-            const ifaces = os.networkInterfaces();
-            for (const entries of Object.values(ifaces)) {
-              for (const entry of entries || []) {
-                if (entry.family === "IPv4" && !entry.internal && entry.address) {
-                  try {
-                    socket.addMembership(MDNS_ADDRESS, entry.address);
-                    joinedAny = true;
-                  } catch {
-                    // Some interfaces may reject multicast membership
-                  }
-                }
+            if (!joinedAny) {
+              try {
+                socket.addMembership(MDNS_ADDRESS);
+                joinedAny = true;
+              } catch {
+                // Default multicast membership unavailable
               }
             }
             if (!joinedAny) {
               finish(false, "multicast_membership_unavailable");
               return;
+            }
+            const primaryIp = eligibleIps[0] || "";
+            if (primaryIp) {
+              applyMulticastInterface(primaryIp);
             }
             available = true;
             fallbackReason = null;

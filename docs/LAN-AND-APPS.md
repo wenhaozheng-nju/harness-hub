@@ -102,6 +102,7 @@ node bin\harness-hub.mjs start --mode node --name "windows-workstation"
 - The node binds on the LAN interface (default port `18788`), scans its local harnesses and apps, and announces `_harness-hub._tcp.local` via pure-Node `node:dgram` UDP multicast.
 - Your primary Hub detects the node automatically and lists its remote harnesses directly in the Discovery view and Launchpad as **connected and ready**.
 - Zero SSH setup, zero remote shell scripts, and zero manual handshake steps are required on a trusted LAN.
+- To auto-start a Windows node or Hub at user logon, see [deploy/harness-hub-task.ps1.example](../deploy/harness-hub-task.ps1.example) (`Register-ScheduledTask`).
 
 ### Networks Where Multicast Is Blocked (`--no-mdns` & Manual Node URL)
 
@@ -132,8 +133,15 @@ On shared office LANs or multi-user subnets where you want explicit shared-secre
 1. Start the LAN node with `HARNESS_HUB_NODE_TOKEN`:
 
 ```bash
+# Linux / macOS
 HARNESS_HUB_NODE_TOKEN="replace-with-strong-random-secret" \
   node bin/harness-hub.mjs start --mode node --name "office-build-box"
+```
+
+```powershell
+# Windows PowerShell
+$env:HARNESS_HUB_NODE_TOKEN="replace-with-strong-random-secret"
+node bin/harness-hub.mjs start --mode node --name "office-build-box"
 ```
 
 2. Configure the same token on your Hub (via `HARNESS_HUB_NODE_TOKEN` in environment/config, or per-node inside the **+ Add LAN Node URL** dialog / `POST /api/discovery/nodes/manual` `token` field).

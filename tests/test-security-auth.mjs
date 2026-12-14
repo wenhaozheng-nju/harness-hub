@@ -81,15 +81,31 @@ await test("assertPathUnderRoots enforces realpath confinement and blocks symlin
     fs.writeFileSync(insideFile, "ok");
     fs.writeFileSync(outsideFile, "nope");
 
-    const escapeLink = path.join(rootDir, "escape-link");
-    fs.symlinkSync(outsideFile, escapeLink);
-
     const resolved = security.assertPathUnderRoots(insideFile, [rootDir]);
     assert.equal(resolved, fs.realpathSync(insideFile));
 
     assert.throws(() => security.assertPathUnderRoots(outsideFile, [rootDir]));
     assert.throws(() => security.assertPathUnderRoots(path.join(rootDir, "..", "outside", "secret.txt"), [rootDir]));
-    assert.throws(() => security.assertPathUnderRoots(escapeLink, [rootDir]));
+
+    const escapeLink = path.join(rootDir, "escape-link");
+    let fileSymlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideFile, escapeLink);
+      fileSymlinkCreated = true;
+    } catch (err) {
+      if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+        const escapeDirLink = path.join(rootDir, "escape-dir");
+        fs.symlinkSync(path.dirname(outsideFile), escapeDirLink, "junction");
+        assert.throws(() =>
+          security.assertPathUnderRoots(path.join(escapeDirLink, path.basename(outsideFile)), [rootDir])
+        );
+      } else {
+        throw err;
+      }
+    }
+    if (fileSymlinkCreated) {
+      assert.throws(() => security.assertPathUnderRoots(escapeLink, [rootDir]));
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -205,9 +221,11 @@ await test("static audit: zero reverse-proxy or unsafe host-scraping constructs 
     { label: "browser cookie database read", re: /Cookies\.sqlite|Login Data/i },
   ];
 
+  const binaryExtRe = /\.(?:png|jpe?g|gif|mp4|woff2?|ttf|ico|zst)$/i;
   const violations = [];
   for (const relDir of codeDirs) {
     for (const filePath of walkFiles(path.join(REPO_ROOT, relDir))) {
+      if (binaryExtRe.test(filePath)) continue;
       const rel = path.relative(REPO_ROOT, filePath);
       const content = fs.readFileSync(filePath, "utf8");
       for (const rule of forbidden) {
@@ -222,6 +240,7 @@ await test("static audit: zero reverse-proxy or unsafe host-scraping constructs 
 
 await test("static audit: zero hardcoded private home paths or RFC1918 LAN IPs in repo", () => {
   const scanTargets = ["server", "bin", "web", "docs", "deploy", "README.md", "README.zh-CN.md"];
+  const binaryExtRe = /\.(?:png|jpe?g|gif|mp4|woff2?|ttf|ico|zst)$/i;
   const forbidden = [
     { label: "hardcoded macOS user path", re: /\/Users\/[a-zA-Z0-9._-]+\// },
     { label: "hardcoded Windows user path", re: /C:\\Users\\[a-zA-Z0-9._-]+\\/ },
@@ -234,6 +253,7 @@ await test("static audit: zero hardcoded private home paths or RFC1918 LAN IPs i
     const stat = fs.statSync(abs);
     const files = stat.isDirectory() ? walkFiles(abs) : [abs];
     for (const filePath of files) {
+      if (binaryExtRe.test(filePath)) continue;
       const rel = path.relative(REPO_ROOT, filePath);
       const content = fs.readFileSync(filePath, "utf8");
       for (const rule of forbidden) {

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { normalizePathKey, stripWinVerbatimPrefix } from "../lib/platform.mjs";
 import { normalizeDomainName } from "./config.mjs";
 import {
   atomicWriteJson,
@@ -75,6 +76,10 @@ const GENERIC_DIR_SEGMENTS = new Set([
   "var",
   "home",
   "users",
+  "appdata",
+  "local",
+  "roaming",
+  "locallow",
 ]);
 
 function compileCustomFrictionPatterns(customConfig = {}) {
@@ -136,7 +141,7 @@ export function detectFrictionTags(text, customFrictionPatterns = {}) {
 }
 
 export function inferDomainFromPath(rawPath, domainCwdPatterns = {}) {
-  const str = String(rawPath || "").trim();
+  const str = stripWinVerbatimPrefix(String(rawPath || "").trim());
   if (!str) return "general";
   const normalized = str.replace(/\\/g, "/");
 
@@ -155,13 +160,39 @@ export function inferDomainFromPath(rawPath, domainCwdPatterns = {}) {
     }
   }
 
-  const parts = normalized.split("/").filter(Boolean);
-  // Drop filename if path looks like a file
-  if (parts.length > 0 && /\.[a-z0-9]{1,8}$/i.test(parts[parts.length - 1])) {
-    parts.pop();
+  const candidateParts = normalized.split("/").filter(Boolean);
+  if (
+    candidateParts.length > 0 &&
+    /\.(?:md|markdown|jsonl|json|log|txt|sqlite|db|zst)$/i.test(
+      candidateParts[candidateParts.length - 1]
+    )
+  ) {
+    candidateParts.pop();
   }
-  for (let i = parts.length - 1; i >= 0; i -= 1) {
-    const seg = parts[i];
+
+  for (let i = candidateParts.length - 1; i >= 0; i -= 1) {
+    const seg = candidateParts[i];
+    if (/^[a-z]:$/i.test(seg)) continue;
+    if (i > 0 && /^(?:users|home)$/i.test(candidateParts[i - 1])) continue;
+    if (/^(?:[a-z]--|-)?(?:users|home)-[^-]+$/i.test(seg)) continue;
+
+    const winClaudeSlug = seg.match(/^([a-z])--users-[^-]+-(.+)$/i);
+    const posixClaudeSlug = !winClaudeSlug
+      ? seg.match(/^-?(?:users|home)-[^-]+-(.+)$/i)
+      : null;
+    if (winClaudeSlug || posixClaudeSlug) {
+      let rest = winClaudeSlug ? winClaudeSlug[2] : posixClaudeSlug[1];
+      const strippedGenericPrefix = rest.replace(
+        /^(?:projects?|workspaces?|repos?|code|dev|src)-(.+)$/i,
+        "$1"
+      );
+      if (strippedGenericPrefix) rest = strippedGenericPrefix;
+      if (GENERIC_DIR_SEGMENTS.has(rest.toLowerCase()) || rest.startsWith(".")) {
+        continue;
+      }
+      return normalizeDomainName(rest);
+    }
+
     if (GENERIC_DIR_SEGMENTS.has(seg.toLowerCase())) continue;
     if (seg.startsWith(".")) continue;
     return normalizeDomainName(seg);
@@ -281,9 +312,9 @@ function collectLearningFiles({ memoryDir, workspaces = [], homeDir }) {
       if (!ent.isFile() || !ent.name.endsWith(".md") || ent.name === "FEATURE_REQUESTS.md") continue;
       const full = path.join(dir, ent.name);
       try {
-        const rp = fs.realpathSync(full);
-        if (seenReal.has(rp)) continue;
-        seenReal.add(rp);
+        const rpKey = normalizePathKey(fs.realpathSync(full));
+        if (seenReal.has(rpKey)) continue;
+        seenReal.add(rpKey);
         files.push(full);
       } catch {}
     }

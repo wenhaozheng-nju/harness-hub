@@ -1040,7 +1040,13 @@ function buildExternalHandoffContext(appName) {
     const draft = String($("lpPromptInput")?.value || "").trim();
     return {
       hasSession: Boolean(draft),
-      text: draft || ("# Context Handoff -> " + appName + "\n\nWorkspace: " + (state.workspaces[0] || ".") + "\n\nTask:\n")
+      text:
+        draft ||
+        "# Context Handoff -> " +
+          appName +
+          "\n\nWorkspace: " +
+          (shortenHomePath(state.workspaces[0]) || ".") +
+          "\n\nTask:\n"
     };
   }
   const s = state.activeSession;
@@ -1052,7 +1058,7 @@ function buildExternalHandoffContext(appName) {
   const text = [
     "# Harness Hub Context Handoff -> " + appName,
     "- Session: " + (s.title || s.id) + " (" + s.harness + ")",
-    s.cwd ? "- Workspace: " + s.cwd : "",
+    s.cwd ? "- Workspace: " + shortenHomePath(s.cwd) : "",
     s.model ? "- Model: " + s.model : "",
     "",
     recent

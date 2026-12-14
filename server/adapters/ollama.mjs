@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { normalizeOllamaBaseUrl, writeFileAtomic } from "../lib/platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
   assertLoopbackUrl,
@@ -33,20 +34,15 @@ function sanitizeStoredMessages(messages) {
 
 export function createOllamaAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
-  const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "ollama");
   const allowedRoots = [hubStoreDir];
   const activeRuns = new Map();
 
   const resolveEndpoint = () => {
-    const explicitOllama = config.ollamaUrl || process.env.OLLAMA_HOST || "";
+    const explicitOllama = String(config.ollamaUrl || process.env.OLLAMA_HOST || "").trim();
     if (explicitOllama) {
-      const urlStr = /^https?:\/\//i.test(explicitOllama) ? explicitOllama : `http://${explicitOllama}`;
-      const parsed = new URL(urlStr);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        throw new Error("Invalid OLLAMA_HOST protocol");
-      }
-      return { kind: "ollama", baseUrl: parsed.toString().replace(/\/+$/, "") };
+      return { kind: "ollama", baseUrl: normalizeOllamaBaseUrl(explicitOllama) };
     }
     const openaiBase = (config.openaiBaseUrl || process.env.OPENAI_BASE_URL || "").trim();
     if (openaiBase) {
@@ -143,9 +139,7 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
@@ -153,7 +147,7 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
-        if (!file.endsWith(".json")) continue;
+        if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
@@ -217,7 +211,6 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
 
-    const resolvedCwd = cwd ? String(cwd) : process.cwd();
     const sid = sessionId ? safeSessionId(sessionId) : `ollama_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -227,6 +220,7 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     try {
       record = await loadSession(sid);
     } catch {
+      const resolvedCwd = cwd ? String(cwd) : (config.workspaces?.[0] || process.cwd());
       record = {
         session: {
           id: sid,

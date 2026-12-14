@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expandUserPath, normalizePathKey } from "../lib/platform.mjs";
 import { atomicWriteJson, readJsonIfExists } from "./lock-io.mjs";
 
 export const SIM_SCHEMA = "sim.v2";
@@ -109,21 +110,37 @@ export function resolveDefaultUserMemoryDir({
   platform = process.platform,
 } = {}) {
   if (env?.HARNESS_HUB_MEMORY_DIR && String(env.HARNESS_HUB_MEMORY_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_HUB_MEMORY_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_HUB_MEMORY_DIR).trim(), { homeDir, env, platform })
+    );
   }
   if (env?.HARNESS_MEMORY_DIR && String(env.HARNESS_MEMORY_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_MEMORY_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_MEMORY_DIR).trim(), { homeDir, env, platform })
+    );
   }
   if (env?.HARNESS_KB_DIR && String(env.HARNESS_KB_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_KB_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_KB_DIR).trim(), { homeDir, env, platform })
+    );
   }
-  if (platform === "win32" && env?.LOCALAPPDATA) {
-    return path.join(env.LOCALAPPDATA, "harness-hub", "memory");
+  const dotHomeMem = path.join(homeDir, ".harness-hub", "memory");
+  if (fs.existsSync(dotHomeMem)) {
+    return dotHomeMem;
   }
-  if (env?.XDG_DATA_HOME && String(env.XDG_DATA_HOME).trim()) {
-    return path.join(String(env.XDG_DATA_HOME).trim(), "harness-hub", "memory");
+  if (platform === "win32" && env?.LOCALAPPDATA && String(env.LOCALAPPDATA).trim()) {
+    const winLocalMem = path.join(String(env.LOCALAPPDATA).trim(), "harness-hub", "memory");
+    if (fs.existsSync(winLocalMem)) {
+      return winLocalMem;
+    }
   }
-  return path.join(homeDir, ".harness-hub", "memory");
+  if (platform !== "win32" && env?.XDG_DATA_HOME && String(env.XDG_DATA_HOME).trim()) {
+    const xdgMem = path.join(String(env.XDG_DATA_HOME).trim(), "harness-hub", "memory");
+    if (fs.existsSync(xdgMem)) {
+      return xdgMem;
+    }
+  }
+  return dotHomeMem;
 }
 
 export function resolveMemoryDir({
@@ -135,22 +152,34 @@ export function resolveMemoryDir({
   platform = process.platform,
 } = {}) {
   if (memoryDir && String(memoryDir).trim()) {
-    return path.resolve(String(memoryDir).trim());
+    return path.resolve(expandUserPath(String(memoryDir).trim(), { homeDir, env, platform }));
   }
   if (env?.HARNESS_HUB_MEMORY_DIR && String(env.HARNESS_HUB_MEMORY_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_HUB_MEMORY_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_HUB_MEMORY_DIR).trim(), { homeDir, env, platform })
+    );
   }
   if (env?.HARNESS_MEMORY_DIR && String(env.HARNESS_MEMORY_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_MEMORY_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_MEMORY_DIR).trim(), { homeDir, env, platform })
+    );
   }
   if (env?.HARNESS_KB_DIR && String(env.HARNESS_KB_DIR).trim()) {
-    return path.resolve(String(env.HARNESS_KB_DIR).trim());
+    return path.resolve(
+      expandUserPath(String(env.HARNESS_KB_DIR).trim(), { homeDir, env, platform })
+    );
   }
   const candidates = [];
-  if (cwd) candidates.push(path.join(path.resolve(cwd), ".harness-memory"));
+  if (cwd) {
+    const expandedCwd = expandUserPath(String(cwd).trim(), { homeDir, env, platform });
+    if (expandedCwd) candidates.push(path.join(path.resolve(expandedCwd), ".harness-memory"));
+  }
   for (const ws of Array.isArray(workspaces) ? workspaces : []) {
     if (ws && String(ws).trim()) {
-      candidates.push(path.join(path.resolve(String(ws).trim()), ".harness-memory"));
+      const expandedWs = expandUserPath(String(ws).trim(), { homeDir, env, platform });
+      if (expandedWs) {
+        candidates.push(path.join(path.resolve(expandedWs), ".harness-memory"));
+      }
     }
   }
   for (const cand of candidates) {
@@ -168,28 +197,34 @@ export function resolveMemoryDir({
 export function getDefaultSkillRoots({
   homeDir = os.homedir(),
   workspaces = [],
+  env = process.env,
+  platform = process.platform,
 } = {}) {
+  const expandedHome = expandUserPath(homeDir, { homeDir, env, platform }) || homeDir;
   const roots = [
-    { id: "agents", label: "Shared Agents Skills", path: path.join(homeDir, ".agents", "skills"), linkable: true },
-    { id: "codex", label: "Codex Skills", path: path.join(homeDir, ".codex", "skills"), linkable: true },
-    { id: "claude", label: "Claude Code Skills", path: path.join(homeDir, ".claude", "skills"), linkable: true },
-    { id: "copilot", label: "GitHub Copilot Skills", path: path.join(homeDir, ".copilot", "skills"), linkable: true },
-    { id: "gemini", label: "Gemini Skills", path: path.join(homeDir, ".gemini", "skills"), linkable: true },
-    { id: "antigravity", label: "Antigravity Skills", path: path.join(homeDir, ".gemini", "config", "skills"), linkable: true },
-    { id: "openclaw", label: "OpenClaw Workspace Skills", path: path.join(homeDir, ".openclaw", "workspace", "skills"), linkable: false },
+    { id: "agents", label: "Shared Agents Skills", path: path.join(expandedHome, ".agents", "skills"), linkable: true },
+    { id: "codex", label: "Codex Skills", path: path.join(expandedHome, ".codex", "skills"), linkable: true },
+    { id: "claude", label: "Claude Code Skills", path: path.join(expandedHome, ".claude", "skills"), linkable: true },
+    { id: "copilot", label: "GitHub Copilot Skills", path: path.join(expandedHome, ".copilot", "skills"), linkable: true },
+    { id: "gemini", label: "Gemini Skills", path: path.join(expandedHome, ".gemini", "skills"), linkable: true },
+    { id: "antigravity", label: "Antigravity Skills", path: path.join(expandedHome, ".gemini", "config", "skills"), linkable: true },
+    { id: "openclaw", label: "OpenClaw Workspace Skills", path: path.join(expandedHome, ".openclaw", "workspace", "skills"), linkable: false },
   ];
 
-  const seenPaths = new Set(roots.map((r) => path.resolve(r.path)));
+  const seenPaths = new Set(roots.map((r) => normalizePathKey(path.resolve(r.path), platform)));
   for (const ws of Array.isArray(workspaces) ? workspaces : []) {
     if (!ws || !String(ws).trim()) continue;
-    const absWs = path.resolve(String(ws).trim());
+    const expandedWs = expandUserPath(String(ws).trim(), { homeDir: expandedHome, env, platform });
+    if (!expandedWs) continue;
+    const absWs = path.resolve(expandedWs);
     const wsName = path.basename(absWs) || "workspace";
     for (const [sub, suffix] of [[".agents/skills", "agents"], [".claude/skills", "claude"]]) {
       const candidate = path.join(absWs, sub);
       const resolved = path.resolve(candidate);
-      if (seenPaths.has(resolved)) continue;
+      const pathKey = normalizePathKey(resolved, platform);
+      if (seenPaths.has(pathKey)) continue;
       if (fs.existsSync(resolved)) {
-        seenPaths.add(resolved);
+        seenPaths.add(pathKey);
         roots.push({
           id: `workspace:${wsName}:${suffix}`,
           label: `Workspace ${wsName} (${suffix})`,
@@ -208,22 +243,31 @@ export function resolveSkillRoots({
   workspaces = [],
   configuredRoots = [],
   overrideRoots = null,
+  env = process.env,
+  platform = process.platform,
 } = {}) {
   const baseList = Array.isArray(overrideRoots)
     ? overrideRoots
-    : [...getDefaultSkillRoots({ homeDir, workspaces }), ...(Array.isArray(configuredRoots) ? configuredRoots : [])];
+    : [
+        ...getDefaultSkillRoots({ homeDir, workspaces, env, platform }),
+        ...(Array.isArray(configuredRoots) ? configuredRoots : []),
+      ];
 
   const out = [];
   const seenIds = new Set();
+  const seenPaths = new Set();
   for (const item of baseList) {
     if (!item || typeof item !== "object") continue;
     const id = String(item.id || "").trim();
     const rawPath = String(item.path || "").trim();
     if (!id || !rawPath || seenIds.has(id)) continue;
+    const expanded = expandUserPath(rawPath, { homeDir, env, platform });
+    if (!expanded) continue;
+    const absPath = path.resolve(expanded);
+    const pathKey = normalizePathKey(absPath, platform);
+    if (seenPaths.has(pathKey)) continue;
     seenIds.add(id);
-    const absPath = rawPath.startsWith("~/")
-      ? path.join(homeDir, rawPath.slice(2))
-      : path.resolve(rawPath);
+    seenPaths.add(pathKey);
     out.push({
       id,
       label: String(item.label || id),

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { samePath, stripWinVerbatimPrefix, writeFileAtomicSync } from "./platform.mjs";
 
 export const DEFAULT_QUICK_COMMANDS_FILE = path.join(
   os.homedir(),
@@ -113,9 +114,19 @@ function normalizeI18nMap(raw, maxLen) {
 }
 
 function normalizeCwd(raw) {
-  const s = String(raw || "").trim();
-  if (!s || s.startsWith("__")) return "";
-  return s.replace(/[\\/]+$/, "") || s;
+  const cleaned = stripWinVerbatimPrefix(String(raw || "").trim());
+  if (!cleaned || cleaned.startsWith("__")) return "";
+  if (process.platform === "win32") {
+    if (/^[a-zA-Z]:[\\/]*$/.test(cleaned)) {
+      return `${cleaned[0].toUpperCase()}:\\`;
+    }
+    if (/^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.startsWith("\\\\")) {
+      return path.resolve(cleaned);
+    }
+  } else if (cleaned.startsWith("/")) {
+    return path.resolve(cleaned);
+  }
+  return cleaned.replace(/[\\/]+$/, "") || cleaned;
 }
 
 function normalizeHarness(raw) {
@@ -167,10 +178,11 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
 
   function save(list) {
     try {
-      fs.mkdirSync(path.dirname(storeFile), { recursive: true, mode: 0o700 });
-      const tmp = storeFile + ".tmp." + process.pid + "." + Date.now();
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, commands: list }, null, 2) + "\n", { mode: 0o600 });
-      fs.renameSync(tmp, storeFile);
+      writeFileAtomicSync(
+        storeFile,
+        JSON.stringify({ version: 1, commands: list }, null, 2) + "\n",
+        { mode: 0o600, dirMode: 0o700 }
+      );
     } catch {
       // Ignore write failures in read-only test contexts.
     }
@@ -206,15 +218,15 @@ export function createQuickCommandsStore(filePath = DEFAULT_QUICK_COMMANDS_FILE)
     const filterCwd = normalizeCwd(cwd);
     const filterHarness = normalizeHarness(harness);
     const matched = commands.filter((cmd) => {
-      if (filterCwd && cmd.scope === "project" && cmd.cwd !== filterCwd) return false;
+      if (filterCwd && cmd.scope === "project" && !samePath(cmd.cwd, filterCwd)) return false;
       if (filterHarness && cmd.harness && cmd.harness !== filterHarness) return false;
       return true;
     });
     return matched
       .slice()
       .sort((a, b) => {
-        const aProj = filterCwd && a.scope === "project" && a.cwd === filterCwd ? 1 : 0;
-        const bProj = filterCwd && b.scope === "project" && b.cwd === filterCwd ? 1 : 0;
+        const aProj = filterCwd && a.scope === "project" && samePath(a.cwd, filterCwd) ? 1 : 0;
+        const bProj = filterCwd && b.scope === "project" && samePath(b.cwd, filterCwd) ? 1 : 0;
         if (bProj !== aProj) return bProj - aProj;
         return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
       });

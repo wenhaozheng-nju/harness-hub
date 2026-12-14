@@ -4,13 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createClaudeAdapter } from "../server/adapters/claude.mjs";
+import { writeFileAtomic } from "../server/lib/platform.mjs";
 
 const attachId = "e38e6c45";
 const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
 
 async function fixture(t, { attach = false } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
-  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const claudeHome = path.join(tmp, "claude");
   const workDir = path.join(tmp, "work");
   const cli = path.join(tmp, "claude-fixture");
@@ -18,6 +18,10 @@ async function fixture(t, { attach = false } = {}) {
   const agentState = path.join(tmp, "agent.json");
   const invocationFile = path.join(tmp, "invocations.jsonl");
   const releaseFile = path.join(tmp, "release");
+  t.after(async () => {
+    await fs.writeFile(releaseFile, "").catch(() => {});
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   await fs.mkdir(workDir);
   await fs.mkdir(path.dirname(transcript), { recursive: true });
   await fs.writeFile(cli, `#!${process.execPath}
@@ -87,13 +91,14 @@ test("Claude background start binds the daemon UUID before emitting turn.started
     { type: "user", uuid: "u2", message: { role: "user", content: "Native follow-up" } },
     { type: "assistant", uuid: "a2", message: { role: "assistant", content: "Native answer." } },
   ].map((row) => JSON.stringify({ ...row, sessionId: nativeId, cwd: f.workDir }) + "\n").join(""));
-  const nextState = f.agentState + ".next";
-  await fs.writeFile(nextState, JSON.stringify([{ id: attachId, sessionId: nativeId, state: "done", kind: "background" }]));
-  await fs.rename(nextState, f.agentState);
+  await writeFileAtomic(
+    f.agentState,
+    JSON.stringify([{ id: attachId, sessionId: nativeId, state: "done", kind: "background" }])
+  );
   assert.equal((await run.done).reply, "Synthetic original response.");
   assert.equal((await f.adapter.getSessionDetail(start.sessionId)).messages.at(-1).text, "Native answer.");
   assert.equal((await f.adapter.listSessions()).length, 1);
-  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split("\n").map(JSON.parse);
+  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.equal(invocations.filter((args) => args[0] === "--bg").length, 1);
   assert.equal(invocations.some((args) => args.includes("--resume")), false);
 });
@@ -108,7 +113,7 @@ test("print mode binds the intended native UUID and refuses concurrent Hub resum
   await assert.rejects(f.adapter.startTurn({ sessionId: before.session.nativeSessionId, prompt: "Concurrent" }), { statusCode: 409 });
   await fs.writeFile(f.releaseFile, "");
   assert.equal((await run.done).reply, "Synthetic response.");
-  const first = JSON.parse((await fs.readFile(f.invocationFile, "utf8")).trim().split("\n")[0]);
+  const first = JSON.parse((await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/)[0]);
   assert.equal(first[first.indexOf("--session-id") + 1], before.session.nativeSessionId);
 });
 
@@ -132,6 +137,6 @@ test("Hub shutdown detaches its monitor without stopping the native agent", asyn
   assert.deepEqual(await run.done, { sessionId: start.sessionId, turnId: start.turnId, detached: true });
   assert.equal((await f.adapter.getSessionDetail(nativeId)).session.nativeAttachId, attachId);
   assert.equal(run.events.some((event) => ["turn.completed", "turn.interrupted", "turn.error"].includes(event.type)), false);
-  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split("\n").map(JSON.parse);
+  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.equal(invocations.some((args) => args[0] === "stop"), false);
 });

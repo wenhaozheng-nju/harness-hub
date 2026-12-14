@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeFileAtomicSync } from "./platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "./sanitize.mjs";
 import { isLoopbackAddress, safeEqual } from "./security.mjs";
 
@@ -50,10 +51,11 @@ export function ensureRelayToken(filePath = DEFAULT_RELAY_TOKEN_FILE) {
   }
   const token = crypto.randomBytes(32).toString("hex");
   try {
-    fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
-    const tmp = resolved + ".tmp." + process.pid + "." + Date.now();
-    fs.writeFileSync(tmp, token + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, resolved);
+    writeFileAtomicSync(resolved, token + "\n", {
+      mode: 0o600,
+      dirMode: 0o700,
+      restrictAcl: true,
+    });
   } catch {
     // Return generated in-memory token even if directory is read-only.
   }
@@ -113,12 +115,11 @@ export function createLineageStore(filePath = DEFAULT_HANDOFF_FILE) {
 
   function saveToDisk(list) {
     try {
-      fs.mkdirSync(path.dirname(storeFile), { recursive: true, mode: 0o700 });
-      const tmp = storeFile + ".tmp." + process.pid + "." + Date.now();
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, links: list.slice(0, MAX_LINKS) }, null, 2) + "\n", {
-        mode: 0o600,
-      });
-      fs.renameSync(tmp, storeFile);
+      writeFileAtomicSync(
+        storeFile,
+        JSON.stringify({ version: 1, links: list.slice(0, MAX_LINKS) }, null, 2) + "\n",
+        { mode: 0o600, dirMode: 0o700 }
+      );
     } catch {
       // Ignore write failures in read-only test contexts.
     }
@@ -256,7 +257,7 @@ function clampString(str, maxChars) {
 }
 
 export function stripInjectedCrossRefs(text) {
-  let s = String(text || "");
+  let s = String(text || "").replace(/\r\n?/g, "\n");
   if (!s) return "";
   s = s.replace(/<referenced_sessions>[\s\S]*?<\/referenced_sessions>\s*/gi, "");
   for (const marker of ["\n---\n[跨端引用上下文]", "\n---\n[Cross-Harness Referenced Context]"]) {
@@ -270,7 +271,7 @@ export function stripInjectedCrossRefs(text) {
 
 export function stripGiantCodeBlocks(text, maxCodeChars = 900) {
   if (!text) return "";
-  let s = String(text);
+  let s = String(text || "").replace(/\r\n?/g, "\n");
   s = s.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{120,}/g, "[inline image data omitted]");
 
   const closedFenceRe = /^ {0,3}(`{3,}|~{3,})([^\n]*)\n([\s\S]*?)^ {0,3}\1[ \t]*$/gm;

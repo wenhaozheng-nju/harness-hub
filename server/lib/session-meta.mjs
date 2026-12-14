@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { writeFileAtomicSync } from "./platform.mjs";
 
 export const DEFAULT_META_FILE = path.join(os.homedir(), ".harness-hub", "session-meta.json");
 
@@ -86,10 +87,10 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
 
   function save() {
     try {
-      fs.mkdirSync(path.dirname(metaFile), { recursive: true, mode: 0o700 });
-      const tmp = metaFile + ".tmp." + process.pid + "." + Date.now();
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-      fs.renameSync(tmp, metaFile);
+      writeFileAtomicSync(metaFile, JSON.stringify(state, null, 2) + "\n", {
+        mode: 0o600,
+        dirMode: 0o700,
+      });
     } catch {
       // Ignore write failures in read-only test contexts.
     }

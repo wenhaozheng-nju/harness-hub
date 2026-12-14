@@ -216,6 +216,7 @@ test("shutdown interrupts owned turns and journals only their identifiers", asyn
   await hub.stop();
 
   const receiptsFile = path.join(dataDir, "turn-receipts.json");
+  assert.equal(fs.existsSync(receiptsFile), true);
   assert.deepEqual(JSON.parse(fs.readFileSync(receiptsFile, "utf8")), [{
     runId: ownedRunId,
     harness: "demo",
@@ -224,5 +225,7 @@ test("shutdown interrupts owned turns and journals only their identifiers", asyn
     assistantMessageId: "partial",
     status: "interrupted",
   }]);
-  assert.equal(fs.statSync(receiptsFile).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(receiptsFile).mode & 0o777, 0o600);
+  }
 });

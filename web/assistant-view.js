@@ -1,6 +1,6 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
 import { bindComposerEnter } from "./composer-enter.js";
-import { escapeHtml, hydrateMermaidBlocks, renderMarkdown } from "./rich-render.js";
+import { escapeHtml, hydrateMermaidBlocks, renderMarkdown, shortenHomePath } from "./rich-render.js";
 
 function fmtElapsed(startMs, endMs) {
   const s = Number(startMs || 0);
@@ -364,23 +364,44 @@ export function createAssistantViewController({
       .join("");
   }
 
+  function normalizeWorkspacePathKey(p) {
+    const clean = String(p || "").trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    return /^[A-Za-z]:/.test(clean) ? clean.toLowerCase() : clean;
+  }
+
   function buildWorkspaceOptionsHtml(selectedCwd) {
-    const list = getWorkspaces?.() || [];
+    const rawList = getWorkspaces?.() || [];
+    const list = [];
+    const seenKeys = new Set();
+    for (const rawW of rawList) {
+      const key = normalizeWorkspacePathKey(rawW);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      list.push(rawW);
+    }
+    const selectedKey = normalizeWorkspacePathKey(selectedCwd);
     const opts = [];
-    if (selectedCwd && !list.includes(selectedCwd)) {
-      opts.push('<option value="' + escapeHtml(selectedCwd) + '" selected>' + escapeHtml(selectedCwd) + "</option>");
+    if (selectedCwd && !seenKeys.has(selectedKey)) {
+      opts.push(
+        '<option value="' +
+          escapeHtml(selectedCwd) +
+          '" selected>' +
+          escapeHtml(shortenHomePath(selectedCwd)) +
+          "</option>"
+      );
     }
     if (!list.length && !selectedCwd) {
       opts.push('<option value="">' + escapeHtml(t("rail.noProject")) + "</option>");
     }
     for (const w of list) {
+      const isSelected = Boolean(selectedKey && normalizeWorkspacePathKey(w) === selectedKey);
       opts.push(
         '<option value="' +
           escapeHtml(w) +
           '"' +
-          (w === selectedCwd ? " selected" : "") +
+          (isSelected ? " selected" : "") +
           ">" +
-          escapeHtml(w) +
+          escapeHtml(shortenHomePath(w)) +
           "</option>"
       );
     }

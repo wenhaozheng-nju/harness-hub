@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { listRankedLanIpv4Addresses, writeFileAtomic } from "../lib/platform.mjs";
 
 const MDNS_STALE_MS = 95_000;
 
@@ -17,48 +18,16 @@ function timingSafeTokenMatch(expected, candidate) {
 }
 
 async function atomicWriteJson(filePath, data, mode = 0o600) {
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode });
-  try {
-    await fs.chmod(tmpPath, mode);
-  } catch {
-    // Windows does not enforce POSIX chmod bits
-  }
-  await fs.rename(tmpPath, filePath);
+  await writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n", {
+    mode,
+    dirMode: 0o700,
+    restrictAcl: true
+  });
 }
 
 export function getLanUrls(port = 18788, scheme = "http") {
   const safePort = Number.isInteger(Number(port)) && Number(port) > 0 ? Number(port) : 18788;
-  const ifaces = os.networkInterfaces();
-  const ips = [];
-  for (const entries of Object.values(ifaces)) {
-    for (const entry of entries || []) {
-      if (
-        entry.family === "IPv4" &&
-        !entry.internal &&
-        entry.address &&
-        !entry.address.startsWith("169.254.") &&
-        !entry.address.startsWith("198.18.") &&
-        !entry.address.startsWith("198.19.")
-      ) {
-        ips.push(entry.address);
-      }
-    }
-  }
-  const unique = Array.from(new Set(ips));
-  unique.sort((a, b) => {
-    const score = (ip) => {
-      const [first, second] = ip.split(".").map((n) => Number.parseInt(n, 10));
-      if (first === 10) return 0;
-      if (first === 172 && second >= 16 && second <= 31) return 1;
-      if (first === 192 && second === 168) return 2;
-      return 3;
-    };
-    return score(a) - score(b);
-  });
-  return unique.map((ip) => `${scheme}://${ip}:${safePort}`);
+  return listRankedLanIpv4Addresses().map((ip) => `${scheme}://${ip}:${safePort}`);
 }
 
 function normalizeHost(host) {
@@ -134,7 +103,7 @@ export function extractBearerFromReq(reqOrToken) {
 }
 
 export function createLanRegistry(config = {}) {
-  const stateDir = config.stateDir || config.dataDir || path.join(os.homedir(), ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(os.homedir(), ".harness-hub");
   const identityFile = path.join(stateDir, "node-identity.json");
   const nodesFile = path.join(stateDir, "lan-nodes.json");
 

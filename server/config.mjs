@@ -3,6 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { normalizeLang, resolveLang } from "./lib/cli-i18n.mjs";
+import {
+  expandUserPath,
+  listRankedLanIpv4Addresses,
+  normalizeOllamaBaseUrl,
+  normalizePathKey,
+  splitPathList,
+  writeFileAtomicSync,
+} from "./lib/platform.mjs";
 import { isLoopbackAddress } from "./lib/security.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,34 +51,15 @@ function readJsonConfigFile(filePath) {
 }
 
 export function saveConfigFile(filePath, data) {
-  const resolved = path.resolve(filePath);
-  fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
-  const tmp = resolved + ".tmp." + process.pid + "." + Date.now();
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, resolved);
-  return resolved;
+  const resolved = path.resolve(expandUserPath(filePath));
+  return writeFileAtomicSync(resolved, JSON.stringify(data, null, 2) + "\n", {
+    mode: 0o600,
+    restrictAcl: true,
+  });
 }
 
 export function listLanIpv4Addresses() {
-  const nets = os.networkInterfaces();
-  const preferred = [];
-  const others = [];
-  for (const [ifaceName, addrs] of Object.entries(nets)) {
-    if (!Array.isArray(addrs)) continue;
-    for (const addr of addrs) {
-      if (!addr || addr.family !== "IPv4" || addr.internal) continue;
-      if (!addr.address || addr.address.startsWith("169.254.")) continue;
-      if (addr.address.startsWith("198.18.") || addr.address.startsWith("198.19.")) continue;
-      const lowerName = ifaceName.toLowerCase();
-      const isVirtual = /^(?:docker|br-|veth|utun|tun|tap|vmnet|vbox|tailscale|wg|lo)/.test(lowerName);
-      if (isVirtual) {
-        others.push(addr.address);
-      } else {
-        preferred.push(addr.address);
-      }
-    }
-  }
-  return Array.from(new Set([...preferred, ...others]));
+  return listRankedLanIpv4Addresses();
 }
 
 export function getLanUrls(port = DEFAULT_PORT, protocol = "http") {
@@ -81,19 +70,15 @@ export function getLanUrls(port = DEFAULT_PORT, protocol = "http") {
 function uniqueResolvedPaths(list) {
   const out = [];
   const seen = new Set();
+  const home = os.homedir();
   for (const raw of list) {
     if (typeof raw !== "string" || !raw.trim()) continue;
-    const home = os.homedir();
-    const trimmed = raw.trim();
-    const expanded =
-      trimmed === "~"
-        ? home
-        : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
-        ? path.join(home, trimmed.slice(2))
-        : trimmed;
+    const expanded = expandUserPath(raw, { homeDir: home });
+    if (!expanded) continue;
     const resolved = path.resolve(expanded);
-    if (!seen.has(resolved)) {
-      seen.add(resolved);
+    const key = normalizePathKey(resolved);
+    if (!seen.has(key)) {
+      seen.add(key);
       out.push(resolved);
     }
   }
@@ -102,7 +87,8 @@ function uniqueResolvedPaths(list) {
 
 export function loadConfig(overrides = {}) {
   const env = process.env;
-  const defaultDataDir = path.join(os.homedir(), ".harness-hub");
+  const home = os.homedir();
+  const defaultDataDir = path.join(home, ".harness-hub");
   const explicitConfigPath =
     overrides.configFile ||
     overrides.config ||
@@ -110,21 +96,47 @@ export function loadConfig(overrides = {}) {
     env.HARNESS_HUB_CONFIG_PATH ||
     "";
   const prelimDataDir = path.resolve(
-    overrides.dataDir || env.HARNESS_HUB_DATA_DIR || defaultDataDir
+    expandUserPath(
+      String(overrides.dataDir || env.HARNESS_HUB_DATA_DIR || defaultDataDir),
+      { homeDir: home, env }
+    )
   );
   const configFile = explicitConfigPath
-    ? path.resolve(explicitConfigPath)
+    ? path.resolve(expandUserPath(String(explicitConfigPath), { homeDir: home, env }))
     : path.join(prelimDataDir, "config.json");
   const fileCfg = readJsonConfigFile(configFile);
 
-  const dataDir = path.resolve(
-    overrides.dataDir || fileCfg.dataDir || env.HARNESS_HUB_DATA_DIR || defaultDataDir
+  const hasCustomDataDir = Boolean(
+    overrides.dataDir || fileCfg.dataDir || env.HARNESS_HUB_DATA_DIR
   );
-  const memoryDir = path.resolve(
+  const dataDir = path.resolve(
+    expandUserPath(
+      String(overrides.dataDir || fileCfg.dataDir || env.HARNESS_HUB_DATA_DIR || defaultDataDir),
+      { homeDir: home, env }
+    )
+  );
+  const rawExplicitMemDir =
     overrides.memoryDir ||
-      env.HARNESS_HUB_MEMORY_DIR ||
-      fileCfg.memoryDir ||
-      path.join(dataDir, "memory")
+    env.HARNESS_HUB_MEMORY_DIR ||
+    env.HARNESS_MEMORY_DIR ||
+    env.HARNESS_KB_DIR ||
+    fileCfg.memoryDir ||
+    "";
+  let defaultMemDir = path.join(dataDir, "memory");
+  if (
+    !rawExplicitMemDir &&
+    !hasCustomDataDir &&
+    process.platform === "win32" &&
+    env.LOCALAPPDATA &&
+    !fs.existsSync(defaultMemDir)
+  ) {
+    const winLocalMem = path.join(env.LOCALAPPDATA, "harness-hub", "memory");
+    if (fs.existsSync(winLocalMem)) {
+      defaultMemDir = winLocalMem;
+    }
+  }
+  const memoryDir = path.resolve(
+    expandUserPath(String(rawExplicitMemDir || defaultMemDir), { homeDir: home, env })
   );
 
   const rawMode = String(
@@ -218,10 +230,7 @@ export function loadConfig(overrides = {}) {
     false
   );
 
-  const envWorkspaces = String(env.HARNESS_HUB_WORKSPACES || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const envWorkspaces = splitPathList(env.HARNESS_HUB_WORKSPACES);
   const hasExplicitWorkspaces =
     (Array.isArray(overrides.workspaces) && overrides.workspaces.length > 0) ||
     envWorkspaces.length > 0 ||
@@ -238,7 +247,9 @@ export function loadConfig(overrides = {}) {
     ? uniqueResolvedPaths([...workspaces])
     : uniqueResolvedPaths([...workspaces, os.homedir(), os.tmpdir(), dataDir, memoryDir]);
 
-  const webDir = path.resolve(overrides.webDir || path.join(REPO_ROOT, "web"));
+  const webDir = path.resolve(
+    expandUserPath(String(overrides.webDir || path.join(REPO_ROOT, "web")), { homeDir: home, env })
+  );
 
   const parseAssistantProviders = (raw) => {
     if (Array.isArray(raw)) return raw;
@@ -276,14 +287,19 @@ export function loadConfig(overrides = {}) {
         fileCfg.assistant?.model ??
         ""
     ).trim(),
-    ollamaHost: String(
-      overrides.ollamaHost ??
-        env.OLLAMA_HOST ??
-        fileCfg.assistant?.ollamaHost ??
-        "http://127.0.0.1:11434"
-    )
-      .trim()
-      .replace(/\/+$/, ""),
+    ollamaHost: (() => {
+      const rawOllama = String(
+        overrides.ollamaHost ??
+          env.OLLAMA_HOST ??
+          fileCfg.assistant?.ollamaHost ??
+          "http://127.0.0.1:11434"
+      ).trim();
+      try {
+        return normalizeOllamaBaseUrl(rawOllama) || "http://127.0.0.1:11434";
+      } catch {
+        return rawOllama.replace(/\/+$/, "") || "http://127.0.0.1:11434";
+      }
+    })(),
     providers: parseAssistantProviders(
       overrides.assistantProviders ??
         env.HARNESS_HUB_ASSISTANT_PROVIDERS ??
@@ -312,17 +328,27 @@ export function loadConfig(overrides = {}) {
     codexAppServerUrl: String(
       overrides.codexAppServerUrl ?? env.HARNESS_HUB_CODEX_APP_SERVER_URL ?? fileCfg.codexAppServerUrl ?? ""
     ).trim(),
-    codexAppServerTokenFile: String(
-      overrides.codexAppServerTokenFile ?? env.HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE ??
-      fileCfg.codexAppServerTokenFile ?? ""
-    ).trim(),
+    codexAppServerTokenFile: expandUserPath(
+      String(
+        overrides.codexAppServerTokenFile ??
+          env.HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE ??
+          fileCfg.codexAppServerTokenFile ??
+          ""
+      ),
+      { homeDir: home, env }
+    ),
     claudeNativeAttach: parseBool(
       overrides.claudeNativeAttach ?? env.HARNESS_HUB_CLAUDE_NATIVE_ATTACH ?? fileCfg.claudeNativeAttach
     ),
-    museBrowserosRuntimeFile: String(
-      overrides.museBrowserosRuntimeFile ?? env.HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE ??
-      fileCfg.museBrowserosRuntimeFile ?? ""
-    ).trim(),
+    museBrowserosRuntimeFile: expandUserPath(
+      String(
+        overrides.museBrowserosRuntimeFile ??
+          env.HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE ??
+          fileCfg.museBrowserosRuntimeFile ??
+          ""
+      ),
+      { homeDir: home, env }
+    ),
     antigravityQuota: parseBool(
       overrides.antigravityQuota ?? env.HARNESS_HUB_ANTIGRAVITY_QUOTA ?? fileCfg.antigravityQuota
     ),

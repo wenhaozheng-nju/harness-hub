@@ -58,7 +58,7 @@ node bin/harness-memory.mjs init --with-examples
 1. 显式传入的 `--memory-dir` / `memoryDir` 参数。
 2. 环境变量 `HARNESS_HUB_MEMORY_DIR`、`HARNESS_MEMORY_DIR` 或 `HARNESS_KB_DIR`。
 3. 当前工作目录或已配置工作区下已存在的 `.harness-memory/`。
-4. 默认用户数据目录（`~/.harness-hub/memory`、`$XDG_DATA_HOME/harness-hub/memory`，Windows 为 `%LOCALAPPDATA%\harness-hub\memory`）。
+4. 跨 macOS、Linux 与 Windows 统一的默认用户数据目录 `<home>/.harness-hub/memory`（`~/.harness-hub/memory`）；当 `<home>/.harness-hub/memory` 尚不存在时，自动发现并兼容已存在的 Windows `%LOCALAPPDATA%\harness-hub\memory`（或 Linux/POSIX `$XDG_DATA_HOME/harness-hub/memory`）。
 
 ### 初始化生成的文件结构
 
@@ -112,11 +112,11 @@ node bin/harness-memory.mjs init --with-examples
 - `~/.openclaw/workspace/skills`（默认标记 `linkable: false`）
 - 当前工作区下已存在的 `.agents/skills` 与 `.claude/skills`
 
-`server/memory/skills.mjs` 为每个 Skill 目录计算 **双 SHA-256 哈希**（`SKILL.md` 哈希 + 完整目录树哈希），自动识别一致副本、未软链物理重复与内容分叉，支持通过 `GET /api/skills/:folder` 查看 **LCS 统一 Diff**，并提供安全可控的 **显式确认软链统一**（`POST /api/skills/:folder/link`）：
+`server/memory/skills.mjs` 为每个 Skill 目录计算 **双 SHA-256 哈希**（`SKILL.md` 哈希 + 完整目录树哈希，对 UTF-8 文本文件自动统一 CRLF 换行与 UTF-8 BOM，避免跨平台 Git 检出误报分叉），自动识别一致副本、未软链物理重复与内容分叉，支持通过 `GET /api/skills/:folder` 查看 **LCS 统一 Diff**，并提供安全可控的 **显式确认软链统一**（`POST /api/skills/:folder/link`）：
 
 - 检测到内容分叉时拒绝盲目覆盖。
 - 严格校验真实路径根目录边界（`assertPathUnderRoots`）与 `linkable: true`。
-- 必须由调用方显式传入 `confirm: true` 方可执行软链创建。
+- 必须由调用方显式传入 `confirm: true` 方可执行链接创建（Windows 下默认使用无需管理员权限的 NTFS 目录联接 `junction`，当目标卷不支持联接时自动回退为目录复制）。
 
 ## 本地只读原生记忆探测与复盘扫描
 

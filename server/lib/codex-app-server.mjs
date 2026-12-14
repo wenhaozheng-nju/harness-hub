@@ -2,6 +2,12 @@ import crypto from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import {
+  canonicalizeExistingPath,
+  expandUserPath,
+  samePath,
+  stripWinVerbatimPrefix,
+} from "./platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "./sanitize.mjs";
 import { assertPathUnderRoots, safeSessionId, scrubSecrets } from "./security.mjs";
 
@@ -31,7 +37,8 @@ async function connect(config, onNotification = () => {}) {
   if (config.codexAppServerTokenFile) {
     let token;
     try {
-      const file = await fs.open(config.codexAppServerTokenFile,
+      const tokenPath = expandUserPath(config.codexAppServerTokenFile);
+      const file = await fs.open(tokenPath,
         constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
       try {
         const stat = await file.stat();
@@ -183,7 +190,7 @@ function sessionFromThread(thread, previous = {}) {
     harness: "codex",
     title: toPlainPreview(thread.name || previous.title || thread.preview, 80) || "Codex " + id.slice(0, 12),
     preview: toPlainPreview(thread.preview || previous.preview, 140),
-    cwd: thread.cwd || previous.cwd || "",
+    cwd: stripWinVerbatimPrefix(thread.cwd || previous.cwd || ""),
     model: thread.model || previous.model || "",
     status: nativeStatus(thread),
     createdAtMs: Number(thread.createdAt) * 1000 || previous.createdAtMs || Date.now(),
@@ -201,8 +208,9 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
   const pendingThreads = new Set();
 
   function requireWorkspace(cwd) {
-    if (typeof cwd !== "string" || !path.isAbsolute(cwd)) throw httpError("Codex session has no valid workspace", 409);
-    return config.allowedRoots?.length ? assertPathUnderRoots(cwd, config.allowedRoots) : cwd;
+    const cleaned = stripWinVerbatimPrefix(expandUserPath(typeof cwd === "string" ? cwd : ""));
+    if (!cleaned || !path.isAbsolute(cleaned)) throw httpError("Codex session has no valid workspace", 409);
+    return config.allowedRoots?.length ? assertPathUnderRoots(cleaned, config.allowedRoots) : canonicalizeExistingPath(cleaned);
   }
 
   async function listSessions({ search = "", limit = 80 } = {}) {
@@ -348,7 +356,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         const snapshot = (await client.call("thread/read", { threadId, includeTurns: false }))?.thread;
         if (snapshot?.id !== threadId) throw httpError("Codex session not found", 404);
         workingDir = requireWorkspace(snapshot.cwd);
-        if (cwd && requireWorkspace(cwd) !== workingDir) {
+        if (cwd && !samePath(requireWorkspace(cwd), workingDir)) {
           throw httpError("A shared Codex thread must use its original workspace", 409);
         }
         if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
@@ -368,7 +376,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         threadId = safeSessionId(thread?.id);
       }
       if (thread?.id !== threadId) throw httpError("Codex App Server returned an unexpected thread", 502);
-      if (requireWorkspace(thread.cwd || workingDir) !== workingDir) {
+      if (!samePath(requireWorkspace(thread.cwd || workingDir), workingDir)) {
         throw httpError("Codex App Server changed the thread workspace", 409);
       }
       if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);

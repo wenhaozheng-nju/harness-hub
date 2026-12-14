@@ -4,13 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createGeminiAdapter } from "../server/adapters/gemini.mjs";
+import { samePath } from "../server/lib/platform.mjs";
 
 const NATIVE_ID = "01234567-89ab-4cde-8123-456789abcdef";
 const OTHER_ID = "01234567-89ab-4cde-8123-456789abcdee";
 
-test("Gemini binds the CLI UUID early, serializes Hub writes, and resumes in the original workspace", {
-  skip: process.platform === "win32" ? "Executable CLI fixture uses a shebang" : false,
-}, async () => {
+test("Gemini binds the CLI UUID early, serializes Hub writes, and resumes in the original workspace", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-gemini-native-"));
   const cwd = path.join(tmp, "workspace");
   const alternate = path.join(tmp, "other");
@@ -20,7 +19,7 @@ test("Gemini binds the CLI UUID early, serializes Hub writes, and resumes in the
   let running;
   try {
     await Promise.all([fs.mkdir(cwd), fs.mkdir(alternate)]);
-    await fs.writeFile(bin, `#!/usr/bin/env node
+    await fs.writeFile(bin, `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const prompt = args[args.indexOf("-p") + 1];
@@ -28,14 +27,21 @@ const emit = event => process.stdout.write(JSON.stringify(event) + "\\n");
 fs.appendFileSync("invocations.jsonl", JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
 const id = prompt === "Mismatch fixture" ? ${JSON.stringify(OTHER_ID)} : ${JSON.stringify(NATIVE_ID)};
 if (prompt === "Wait fixture") {
-  const watcher = fs.watch(".", (event, name) => {
-    if (name !== "release") return;
+  let finished = false;
+  let poll;
+  const finish = () => {
+    if (finished || !fs.existsSync("release")) return;
+    finished = true;
+    clearInterval(poll);
     watcher.close();
     emit({ type: "message", role: "assistant", delta: true, content: "First " });
     emit({ type: "message", role: "assistant", delta: true, content: "result" });
     emit({ type: "result", status: "success" });
-  });
+  };
+  const watcher = fs.watch(".", finish);
+  poll = setInterval(finish, 25);
   emit({ type: "init", session_id: id, model: "fixture-model" });
+  finish();
 } else if (prompt === "Unbound fixture") {
   process.stdout.write("Plain output from obsolete CLI\\n");
 } else {
@@ -87,16 +93,16 @@ if (prompt === "Wait fixture") {
     assert.deepEqual(events, []);
     assert.equal((await adapter.listSessions()).length, 1);
     const calls = (await fs.readFile(path.join(cwd, "invocations.jsonl"), "utf8"))
-      .trim().split("\n").map((line) => JSON.parse(line));
+      .trim().split(/\r?\n/).map((line) => JSON.parse(line));
     assert.equal(calls.length, 4);
     assert.ok(calls[0].args.includes("stream-json"));
     assert.ok(!calls[0].args.includes("--resume"));
     assert.deepEqual(calls[1].args.slice(0, 2), ["--resume", NATIVE_ID]);
-    assert.equal(calls[1].cwd, await fs.realpath(cwd));
+    assert.ok(samePath(calls[1].cwd, await fs.realpath(cwd)));
   } finally {
     if (previousKey !== undefined) process.env.GEMINI_API_KEY = previousKey;
     await fs.writeFile(path.join(cwd, "release"), "").catch(() => {});
     await running?.catch(() => {});
-    await fs.rm(tmp, { recursive: true, force: true });
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizePathKey, samePath } from "../lib/platform.mjs";
 import { normalizeHarnessName } from "./config.mjs";
 import { scrubSecrets } from "./lock-io.mjs";
 import { makeHttpError } from "./schema.mjs";
@@ -39,16 +40,44 @@ export function validateSkillFolderName(folder) {
 }
 
 function isPathStrictlyInside(parentDir, candidatePath) {
-  const parent = path.resolve(parentDir);
-  const target = path.resolve(candidatePath);
-  const rel = path.relative(parent, target);
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  const parentKey = normalizePathKey(path.resolve(parentDir));
+  const targetKey = normalizePathKey(path.resolve(candidatePath));
+  if (!parentKey || !targetKey || parentKey === targetKey) return false;
+  const prefix = parentKey.endsWith("/") ? parentKey : parentKey + "/";
+  return targetKey.startsWith(prefix);
+}
+
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function stripLeadingBomAndNormalizeEol(text) {
+  const s = String(text ?? "");
+  const noBom = s.charCodeAt(0) === 0xfeff ? s.slice(1) : s;
+  return noBom.replace(/\r\n/g, "\n");
+}
+
+function normalizeSkillFileBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.includes(0)) {
+    return buf;
+  }
+  try {
+    const decoded = FATAL_UTF8_DECODER.decode(buf);
+    const normalized = stripLeadingBomAndNormalizeEol(decoded);
+    return Buffer.from(normalized, "utf8");
+  } catch {
+    return buf;
+  }
+}
+
+export function computeSkillMdSha256(skillMdPath) {
+  const raw = fs.readFileSync(skillMdPath);
+  const normalized = normalizeSkillFileBuffer(raw);
+  return crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
 }
 
 export function parseSkillFrontmatter(skillMdPath, extraSecretPatterns = []) {
   let text = "";
   try {
-    text = fs.readFileSync(skillMdPath, "utf8");
+    text = stripLeadingBomAndNormalizeEol(fs.readFileSync(skillMdPath, "utf8"));
   } catch {
     return { declaredName: path.basename(path.dirname(skillMdPath)), description: "" };
   }
@@ -81,8 +110,9 @@ function collectFilesSorted(rootRealDir) {
     } catch {
       return;
     }
-    if (visitedDirs.has(realCur)) return;
-    visitedDirs.add(realCur);
+    const realKey = normalizePathKey(realCur);
+    if (visitedDirs.has(realKey)) return;
+    visitedDirs.add(realKey);
 
     let entries = [];
     try {
@@ -121,7 +151,7 @@ export function computeTreeSha256(skillDir) {
   const treeHash = crypto.createHash("sha256");
   for (const f of files) {
     treeHash.update(f.relPath + "|", "utf8");
-    const content = fs.readFileSync(f.fullPath);
+    const content = normalizeSkillFileBuffer(fs.readFileSync(f.fullPath));
     const fileDigest = crypto.createHash("sha256").update(content).digest();
     treeHash.update(fileDigest);
   }
@@ -180,7 +210,7 @@ export function scanSkills(skillRoots = [], { extraSecretPatterns = [] } = {}) {
       let treeDigest = "";
       let fileCount = 0;
       try {
-        mdDigest = crypto.createHash("sha256").update(fs.readFileSync(skillMd)).digest("hex").slice(0, 12);
+        mdDigest = computeSkillMdSha256(skillMd);
         const treeInfo = computeTreeSha256(entryPath);
         treeDigest = treeInfo.treeSha256_12;
         fileCount = treeInfo.fileCount;
@@ -216,7 +246,7 @@ export function scanSkills(skillRoots = [], { extraSecretPatterns = [] } = {}) {
     const realPaths = new Set(
       copies
         .filter((c) => !fs.existsSync(path.join(c.path, ".kb-sandbox-mirror")))
-        .map((c) => c.path)
+        .map((c) => normalizePathKey(c.path))
     );
 
     let status = "same";
@@ -372,7 +402,8 @@ export function getSkillDetail(folder, skillRoots = [], { extraSecretPatterns = 
     let content = "";
     try {
       if (fs.existsSync(mdPath)) {
-        content = scrubSecrets(fs.readFileSync(mdPath, "utf8"), extraSecretPatterns);
+        const rawText = stripLeadingBomAndNormalizeEol(fs.readFileSync(mdPath, "utf8"));
+        content = scrubSecrets(rawText, extraSecretPatterns);
       }
     } catch {
       content = "";
@@ -416,7 +447,14 @@ export function getSkillDetail(folder, skillRoots = [], { extraSecretPatterns = 
   return { skill, copies, diff };
 }
 
-export function linkSkill({ folder, targetRoot, confirm = false, skillRoots = [] } = {}) {
+export function linkSkill({
+  folder,
+  targetRoot,
+  confirm = false,
+  skillRoots = [],
+  platform = process.platform,
+  symlinkImpl = fs.symlinkSync,
+} = {}) {
   if (confirm !== true) {
     return {
       ok: false,
@@ -475,14 +513,14 @@ export function linkSkill({ folder, targetRoot, confirm = false, skillRoots = []
 
   const destDir = path.resolve(targetRootObj.path);
   const targetPath = path.resolve(destDir, cleanFolder);
-  if (!isPathStrictlyInside(destDir, targetPath) || path.dirname(targetPath) !== destDir) {
+  if (!isPathStrictlyInside(destDir, targetPath) || !samePath(path.dirname(targetPath), destDir)) {
     return { ok: false, error: "Path containment check failed for target skill link." };
   }
 
   fs.mkdirSync(destDir, { recursive: true });
   const realDestDir = fs.realpathSync(destDir);
   const realTargetParent = path.dirname(path.join(realDestDir, cleanFolder));
-  if (realTargetParent !== realDestDir) {
+  if (!samePath(realTargetParent, realDestDir)) {
     return { ok: false, error: "Resolved target directory failed containment verification." };
   }
 
@@ -490,7 +528,10 @@ export function linkSkill({ folder, targetRoot, confirm = false, skillRoots = []
     const lstat = fs.lstatSync(targetPath);
     if (lstat.isSymbolicLink()) {
       const existingReal = fs.realpathSync(targetPath);
-      if (existingReal === realSource) {
+      const matchesKnownCopy = (skill.copies || []).some((inst) =>
+        samePath(inst.path || inst.realPath, existingReal)
+      );
+      if (samePath(existingReal, realSource) || matchesKnownCopy) {
         return { ok: true, targetPath, sourcePath: realSource, alreadyLinked: true };
       }
       return { ok: false, error: "Target symlink already points elsewhere: " + existingReal };
@@ -502,9 +543,30 @@ export function linkSkill({ folder, targetRoot, confirm = false, skillRoots = []
     }
   }
 
-  const linkType = process.platform === "win32" ? "junction" : "dir";
-  fs.symlinkSync(realSource, targetPath, linkType);
-  return { ok: true, targetPath, sourcePath: realSource, alreadyLinked: false };
+  const linkType = platform === "win32" ? "junction" : "dir";
+  try {
+    symlinkImpl(realSource, targetPath, linkType);
+    return { ok: true, targetPath, sourcePath: realSource, alreadyLinked: false };
+  } catch (err) {
+    if (
+      platform === "win32" &&
+      (err?.code === "EPERM" ||
+        err?.code === "EACCES" ||
+        err?.code === "EINVAL" ||
+        err?.code === "ENOSYS" ||
+        err?.code === "EXDEV")
+    ) {
+      fs.cpSync(realSource, targetPath, { recursive: true });
+      return {
+        ok: true,
+        targetPath,
+        sourcePath: realSource,
+        alreadyLinked: false,
+        fallback: "copied",
+      };
+    }
+    throw err;
+  }
 }
 
 export function resolveSkillForHarness(item, harnessId) {

@@ -1,10 +1,15 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import {
+  spawnCli,
+  stripWinVerbatimPrefix,
+  terminateChildProcessTree,
+  writeFileAtomic
+} from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -73,7 +78,7 @@ async function readBoundedText(filePath, compressedCache) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) return "";
-    if (filePath.endsWith(".zst")) {
+    if (/\.zst$/i.test(filePath)) {
       if (!decompressZstd || !stat.size || stat.size > MAX_ZST_COMPRESSED_BYTES) return "";
       const key = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
       const cached = compressedCache.get(filePath);
@@ -121,7 +126,7 @@ async function walkJsonlFiles(rootDir, out = [], depth = 0) {
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
       await walkJsonlFiles(full, out, depth + 1);
-    } else if (entry.isFile() && (entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst"))) {
+    } else if (entry.isFile() && /\.jsonl(?:\.zst)?$/i.test(entry.name)) {
       try {
         const stat = await fs.stat(full);
         out.push({ path: full, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.mtimeMs });
@@ -170,9 +175,9 @@ function parseCodexRollout(rawText, fileInfo) {
 
     if (obj.type === "session_meta" && obj.payload) {
       if (obj.payload.id) sessionId = String(obj.payload.id);
-      if (obj.payload.cwd) cwd = String(obj.payload.cwd);
+      if (obj.payload.cwd) cwd = stripWinVerbatimPrefix(String(obj.payload.cwd));
     } else if (obj.type === "turn_context" && obj.payload) {
-      if (obj.payload.cwd) cwd = String(obj.payload.cwd);
+      if (obj.payload.cwd) cwd = stripWinVerbatimPrefix(String(obj.payload.cwd));
       if (obj.payload.model) model = String(obj.payload.model);
     } else if (obj.type === "response_item" && obj.payload) {
       const p = obj.payload;
@@ -319,7 +324,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const home = os.homedir();
   const codexHome = config.codexHome || process.env.CODEX_HOME || path.join(home, ".codex");
   const codexSessionsDir = path.join(codexHome, "sessions");
-  const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "codex");
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
@@ -342,16 +347,12 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const readArchivedThreadIds = async (ids) => {
     const archivedIds = new Set();
     if (!ids.length) return archivedIds;
-    const dbPath = assertPathUnderRoots(path.join(codexHome, "state_5.sqlite"), [codexHome]);
+    let db = null;
     try {
+      const dbPath = assertPathUnderRoots(path.join(codexHome, "state_5.sqlite"), [codexHome]);
       await fs.access(dbPath);
-    } catch (err) {
-      if (err.code === "ENOENT") return archivedIds;
-      throw err;
-    }
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
       if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
         return archivedIds;
       }
@@ -360,8 +361,16 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         if (stmt.get(id)?.archived) archivedIds.add(id);
       }
       return archivedIds;
+    } catch {
+      return archivedIds;
     } finally {
-      db.close();
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore close error
+        }
+      }
     }
   };
 
@@ -400,7 +409,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     const list = PUBLIC_CODEX_MODELS.map((m) => ({ ...m }));
     try {
       const raw = await fs.readFile(path.join(codexHome, "config.toml"), "utf8");
-      const match = raw.match(/^\s*model\s*=\s*["']([^"'\n]+)["']/m);
+      const match = raw.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
       if (match && match[1]) {
         const cfgModel = match[1].trim();
         const index = list.findIndex((m) => m.id === cfgModel);
@@ -420,9 +429,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
   const readCodexStateThreads = async (lookupIds) => {
@@ -439,7 +446,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     let db = null;
     try {
       const { DatabaseSync } = await import("node:sqlite");
-      db = new DatabaseSync(confinedDbPath, { readOnly: true });
+      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 2000 });
       const tableInfo = db.prepare("PRAGMA table_info(threads)").all();
       if (!Array.isArray(tableInfo) || tableInfo.length === 0) {
         return dbMap;
@@ -502,7 +509,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
           harness: "codex",
           title,
           preview,
-          cwd: String(row.cwd || "").trim() || process.cwd(),
+          cwd: stripWinVerbatimPrefix(String(row.cwd || "").trim()) || process.cwd(),
           model: String(row.model || "").trim() || "gpt-5-codex",
           status: row.archived ? "archived" : "idle",
           createdAtMs,
@@ -514,7 +521,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
 
         dbMap.set(safeId, {
           kind: "sqlite",
-          rolloutPath: typeof row.rollout_path === "string" ? row.rollout_path : "",
+          rolloutPath: typeof row.rollout_path === "string" ? stripWinVerbatimPrefix(row.rollout_path.trim()) : "",
           data: { session, messages: [] }
         });
       }
@@ -533,9 +540,12 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   };
 
   const readRolloutFromPath = async (rolloutPath, dbSession = null) => {
-    if (!/\.jsonl(?:\.zst)?$/.test(rolloutPath)) return null;
-    const alternatePath = rolloutPath.endsWith(".zst") ? rolloutPath.slice(0, -4) : `${rolloutPath}.zst`;
-    for (const candidate of [rolloutPath, alternatePath]) {
+    const cleanRolloutPath = stripWinVerbatimPrefix(String(rolloutPath || "").trim());
+    if (!/\.jsonl(?:\.zst)?$/i.test(cleanRolloutPath)) return null;
+    const alternatePath = /\.zst$/i.test(cleanRolloutPath)
+      ? cleanRolloutPath.slice(0, -4)
+      : `${cleanRolloutPath}.zst`;
+    for (const candidate of [cleanRolloutPath, alternatePath]) {
       try {
         const confinedRollout = assertPathUnderRoots(candidate, [codexSessionsDir, codexHome]);
         const stat = await fs.stat(confinedRollout);
@@ -574,7 +584,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
-        if (!file.endsWith(".json")) continue;
+        if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
@@ -820,7 +830,9 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       }
       if (!record?.cliSessionId) throw makeHttpError(`Codex session not found or cannot be resumed: ${sid}`, 404);
     }
-    let resolvedCwd = cwd ? String(cwd) : record?.session.cwd || config.workspaces?.[0] || process.cwd();
+    let resolvedCwd = stripWinVerbatimPrefix(
+      cwd ? String(cwd) : record?.session.cwd || config.workspaces?.[0] || process.cwd()
+    );
     if (config.allowedRoots?.length) resolvedCwd = assertPathUnderRoots(resolvedCwd, config.allowedRoots);
     if (!sessionId && resolvedCwd) {
       const cwdStat = await fs.stat(resolvedCwd).catch(() => null);
@@ -901,18 +913,43 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         reject(makeHttpError("Codex session already has an active Hub turn", 409));
         return;
       }
-      const child = spawn(binPath, args, {
-        cwd: resolvedCwd,
-        env: { ...sanitizeChildEnv(), CODEX_HOME: codexHome },
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
-      });
-      activeProcs.set(activeKey, { child, sessionId: sid, turnId, record, interrupted: false });
 
       let stdoutBuf = "";
       let stderrBuf = "";
       let turnFailure = "";
       let spawnFailed = false;
+
+      const handleSpawnError = async (err) => {
+        if (spawnFailed) return;
+        spawnFailed = true;
+        activeProcs.delete(activeKey);
+        const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
+        if (!announcedStart) {
+          reject(new Error(safeErr));
+          return;
+        }
+        assistantMsg.status = "error";
+        record.session.status = "error";
+        await persistRecord().catch(() => {});
+        emit({ type: "turn.error", runId: activeKey, harness: "codex", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
+        reject(new Error(safeErr));
+      };
+
+      let child;
+      try {
+        child = spawnCli(binPath, args, {
+          cwd: resolvedCwd,
+          env: sanitizeChildEnv({ CODEX_HOME: codexHome }),
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        });
+      } catch (err) {
+        void handleSpawnError(err);
+        return;
+      }
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      activeProcs.set(activeKey, { child, sessionId: sid, turnId, record, interrupted: false });
 
       const handleJsonLine = (line) => {
         if (!line.trim()) return;
@@ -958,29 +995,17 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       };
 
       child.stdout.on("data", (chunk) => {
-        stdoutBuf += chunk.toString("utf8");
+        stdoutBuf += String(chunk);
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() || "";
         for (const line of lines) handleJsonLine(line);
       });
 
       child.stderr.on("data", (chunk) => {
-        if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8");
+        if (stderrBuf.length < 16_384) stderrBuf += String(chunk);
       });
 
-      child.on("error", async (err) => {
-        spawnFailed = true;
-        const safeErr = scrubSecrets(err?.message || "Failed to spawn codex CLI");
-        if (!announcedStart) {
-          reject(new Error(safeErr));
-          return;
-        }
-        assistantMsg.status = "error";
-        record.session.status = "error";
-        await persistRecord().catch(() => {});
-        emit({ type: "turn.error", runId: activeKey, harness: "codex", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-        reject(new Error(safeErr));
-      });
+      child.on("error", handleSpawnError);
 
       child.on("close", async (code) => {
         if (spawnFailed) return;
@@ -1042,11 +1067,7 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     for (const [key, entry] of activeProcs.entries()) {
       if ((runId && key === runId) || (sessionId && entry.sessionId === sessionId)) {
         entry.interrupted = true;
-        try {
-          entry.child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        terminateChildProcessTree(entry.child);
         return { ok: true };
       }
     }

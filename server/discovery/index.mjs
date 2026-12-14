@@ -14,7 +14,7 @@ import { createMdnsService, pickPrimaryLanIpv4 } from "./mdns.mjs";
 const CACHE_TTL_MS = 5000;
 
 export function createDiscoveryService(config = {}) {
-  const stateDir = config.stateDir || config.dataDir || path.join(os.homedir(), ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(os.homedir(), ".harness-hub");
   const getPort = () => {
     const p = Number(config.port);
     return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 18788;

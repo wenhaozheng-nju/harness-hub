@@ -8,47 +8,73 @@ import test from "node:test";
 import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 import { createOpenClawAdapter } from "../server/adapters/openclaw.mjs";
 
+const PLATFORM_MOD_URL = new URL("../server/lib/platform.mjs", import.meta.url).href;
+
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-native-"));
-  t.after(() => fs.rm(root, { force: true, recursive: true }));
   const cli = path.join(root, "fixture.mjs");
   const signalFile = path.join(root, "release");
+  t.after(async () => {
+    await fs.writeFile(signalFile, "").catch(() => {});
+    await fs.rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 50 });
+  });
   async function writeCli(help, body) {
     await fs.writeFile(cli, `#!${process.execPath}
 import fs from "node:fs";
 import path from "node:path";
+import { writeFileAtomicSync } from ${JSON.stringify(PLATFORM_MOD_URL)};
 const root = ${JSON.stringify(root)};
 const release = ${JSON.stringify(signalFile)};
 const args = process.argv.slice(2);
 if (args.includes("--help")) { console.log(${JSON.stringify(help)}); process.exit(0); }
 ${body}
-const finish = () => console.log(JSON.stringify({ reply: "Fixture finished" }));
+let finished = false;
+let poll;
+const finish = (watcher) => {
+  if (finished) return;
+  finished = true;
+  if (poll) clearInterval(poll);
+  if (watcher) watcher.close();
+  console.log(JSON.stringify({ reply: "Fixture finished" }));
+};
 if (fs.existsSync(release)) finish();
 else {
   const watcher = fs.watch(root, () => {
-    if (!fs.existsSync(release)) return;
-    watcher.close();
-    finish();
+    if (fs.existsSync(release)) finish(watcher);
   });
-  if (fs.existsSync(release)) { watcher.close(); finish(); }
+  poll = setInterval(() => {
+    if (fs.existsSync(release)) finish(watcher);
+  }, 25);
+  if (fs.existsSync(release)) finish(watcher);
 }
 `, { mode: 0o700 });
   }
   function readLaunch(file) {
     return new Promise((resolve, reject) => {
-      const end = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(end);
+        clearInterval(poll);
         watcher.close();
+      };
+      const end = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(new Error("Fixture CLI did not start"));
       }, 5000);
       async function read() {
+        if (settled) return;
         try {
           const value = JSON.parse(await fs.readFile(file, "utf8"));
-          clearTimeout(end);
-          watcher.close();
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve(value);
         } catch { /* Wait for the CLI's atomic receipt. */ }
       }
       const watcher = watch(path.dirname(file), read);
+      const poll = setInterval(read, 50);
       void read();
     });
   }
@@ -67,8 +93,7 @@ fs.writeFileSync(path.join(nativeDir, "events.jsonl"), JSON.stringify(
   { type: "user.message", data: { content: "Native prompt", cwd: root } }
 ) + "\\n");
 console.log(JSON.stringify({ type: "session.start", data: { sessionId: id } }));
-fs.writeFileSync(path.join(root, "launch.tmp"), JSON.stringify(args));
-fs.renameSync(path.join(root, "launch.tmp"), ${JSON.stringify(launchedFile)});
+writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
 `);
   const adapter = createCopilotAdapter({ config: { stateDir: root, copilotStateDir: state, copilotBin: cli } });
   const events = [];
@@ -98,6 +123,9 @@ test("OpenClaw uses one Gateway session key and reads live native input without 
   await fs.mkdir(nativeDir, { recursive: true });
   const dbPath = path.join(nativeDir, "openclaw-agent.sqlite");
   const db = new DatabaseSync(dbPath);
+  t.after(() => {
+    try { db.close(); } catch {}
+  });
   db.exec(`CREATE TABLE session_nodes (
       current_session_id TEXT, session_key TEXT, status TEXT, updated_at INTEGER, archived_at INTEGER
     ); CREATE TABLE transcript_events (
@@ -105,13 +133,13 @@ test("OpenClaw uses one Gateway session key and reads live native input without 
     );`);
   const launchedFile = path.join(root, "launched.json");
   await writeCli("  --session-key <key>   Target exact Gateway key", `
-fs.writeFileSync(path.join(root, "launch.tmp"), JSON.stringify(args));
-fs.renameSync(path.join(root, "launch.tmp"), ${JSON.stringify(launchedFile)});
+writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
 `);
   const adapter = createOpenClawAdapter({ config: { stateDir: root, openclawHome, openclawBin: cli } });
   const events = [];
   const run = adapter.startTurn({ cwd: root, prompt: "Original request", onEvent: (event) => events.push(event) });
   let started;
+  let testError;
   try {
     const args = await readLaunch(launchedFile);
     started = events.find((event) => event.type === "turn.started");
@@ -133,9 +161,18 @@ fs.renameSync(path.join(root, "launch.tmp"), ${JSON.stringify(launchedFile)});
     await assert.rejects(adapter.startTurn({ sessionId: "main__gateway-thread", prompt: "Another Hub turn" }),
       (error) => error.statusCode === 409);
     assert.equal((await adapter.listSessions()).length, 1);
+  } catch (err) {
+    testError = err;
   } finally {
-    await release();
-    await run;
-    db.close();
+    await release().catch(() => {});
+    try {
+      await run;
+    } catch (runErr) {
+      if (!testError) testError = runErr;
+    }
+    try {
+      db.close();
+    } catch {}
   }
+  if (testError) throw testError;
 });

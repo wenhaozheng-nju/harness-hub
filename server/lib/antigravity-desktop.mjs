@@ -1,9 +1,15 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { findAntigravityModelQuota, readAntigravityModelQuotas } from "./antigravity-quota.mjs";
+import { expandUserPath, samePath } from "./platform.mjs";
+import { sanitizeChildEnv } from "./security.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const DAEMON_FILE = /^hub_.*\.json$/i;
 const GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
@@ -16,14 +22,16 @@ function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return err?.code === "EPERM";
   }
 }
 
 async function readDaemonDescriptor(file) {
   let handle;
   try {
+    const lst = await fs.lstat(file);
+    if (!lst.isFile() || lst.isSymbolicLink()) return null;
     handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > MAX_DESCRIPTOR_BYTES) return null;
@@ -33,7 +41,7 @@ async function readDaemonDescriptor(file) {
     if (bytesRead > MAX_DESCRIPTOR_BYTES) return null;
     const data = JSON.parse(buffer.toString("utf8", 0, bytesRead));
     const pid = Number(data?.pid);
-    const port = Number(data?.httpPort);
+    const port = Number(data?.httpPort || data?.port);
     const token = data?.csrfToken;
     if (!Number.isInteger(pid) || pid < 1 || !isPidAlive(pid)) return null;
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
@@ -94,14 +102,7 @@ function callDesktopRpc(daemon, rpcPath, body, timeoutMs) {
   });
 }
 
-export async function connectAntigravityDesktop(daemonDir = DEFAULT_DAEMON_DIR) {
-  const daemon = await discoverDaemon(daemonDir);
-  if (!daemon) return null;
-  return (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
-}
-
-export async function readAntigravityModelCatalog(callRpc) {
-  const status = await callRpc(GET_USER_STATUS, {});
+function parseAntigravityModelCatalog(status) {
   const catalog = (status?.userStatus ?? status)?.cascadeModelConfigData;
   return {
     configs: (Array.isArray(catalog?.clientModelConfigs) ? catalog.clientModelConfigs : []).filter((config) =>
@@ -109,6 +110,91 @@ export async function readAntigravityModelCatalog(callRpc) {
     ),
     defaultModel: catalog?.defaultOverrideModelConfig?.modelOrAlias?.model,
   };
+}
+
+function extractCsrfTokenFromCommandLine(cmdLine) {
+  const match = String(cmdLine || "").match(
+    /--csrf_token(?:\s+|=)(?:"([^"\s]+)"|'([^'\s]+)'|([^\s"']+))/i
+  );
+  const token = match ? (match[1] || match[2] || match[3] || "") : "";
+  return /^[\x21-\x7e]{1,512}$/.test(token) ? token : "";
+}
+
+async function runPowerShellJson(script, timeoutMs = 3500) {
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        timeout: timeoutMs,
+        maxBuffer: 512 * 1024,
+        env: sanitizeChildEnv(),
+        windowsHide: true,
+      }
+    );
+    const trimmed = String(stdout || "").trim();
+    if (!trimmed) return [];
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
+  } catch {
+    return [];
+  }
+}
+
+async function discoverWindowsProcessDaemon() {
+  const procs = await runPowerShellJson(
+    "Get-CimInstance Win32_Process -Filter \"Name LIKE 'language_server_windows%.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+  );
+  for (const proc of procs) {
+    const pid = Number(proc?.ProcessId);
+    const token = extractCsrfTokenFromCommandLine(proc?.CommandLine);
+    if (!Number.isInteger(pid) || pid < 1 || !token) continue;
+
+    const conns = await runPowerShellJson(
+      `Get-NetTCPConnection -OwningProcess ${pid} -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress,LocalPort | ConvertTo-Json -Compress`
+    );
+    const ports = [];
+    const seenPorts = new Set();
+    for (const conn of conns) {
+      const addr = String(conn?.LocalAddress || "").trim();
+      if (addr !== "127.0.0.1" && addr !== "0.0.0.0") continue;
+      const port = Number(conn?.LocalPort);
+      if (Number.isInteger(port) && port >= 1 && port <= 65535 && !seenPorts.has(port)) {
+        seenPorts.add(port);
+        if (addr === "127.0.0.1") ports.unshift(port);
+        else ports.push(port);
+      }
+    }
+
+    for (const port of ports) {
+      const candidate = { port, token };
+      const status = await callDesktopRpc(candidate, GET_USER_STATUS, {}, 1200).catch(() => null);
+      if (status && typeof status === "object" && (status.userStatus || status.cascadeModelConfigData)) {
+        return { port, token, prefetchedStatus: status };
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveDaemon(daemonDir = DEFAULT_DAEMON_DIR) {
+  const targetDir = expandUserPath(String(daemonDir || DEFAULT_DAEMON_DIR)) || DEFAULT_DAEMON_DIR;
+  let daemon = await discoverDaemon(targetDir);
+  if (!daemon && process.platform === "win32" && samePath(targetDir, DEFAULT_DAEMON_DIR)) {
+    daemon = await discoverWindowsProcessDaemon();
+  }
+  return daemon;
+}
+
+export async function connectAntigravityDesktop(daemonDir = DEFAULT_DAEMON_DIR) {
+  const daemon = await resolveDaemon(daemonDir);
+  if (!daemon) return null;
+  return (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
+}
+
+export async function readAntigravityModelCatalog(callRpc) {
+  const status = await callRpc(GET_USER_STATUS, {});
+  return parseAntigravityModelCatalog(status);
 }
 
 function modelsFromStatus(configs, quotas) {
@@ -134,11 +220,14 @@ export function createAntigravityDesktopCatalog({
 } = {}) {
   let inFlight;
   async function collect() {
-    const callRpc = await connectAntigravityDesktop(daemonDir);
-    if (!callRpc) return [];
+    const daemon = await resolveDaemon(daemonDir);
+    if (!daemon) return [];
+    const callRpc = (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
     const [status, quota] = await Promise.all([
-      readAntigravityModelCatalog(callRpc).catch(() => ({ configs: [] })),
-      includeQuota ? readAntigravityModelQuotas(callRpc).catch(() => new Map()) : new Map(),
+      daemon.prefetchedStatus
+        ? Promise.resolve(parseAntigravityModelCatalog(daemon.prefetchedStatus))
+        : readAntigravityModelCatalog(callRpc).catch(() => ({ configs: [] })),
+      includeQuota ? readAntigravityModelQuotas(callRpc).catch(() => new Map()) : Promise.resolve(new Map()),
     ]);
     return modelsFromStatus(status.configs, quota);
   }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { expandUserPath, normalizePathKey, samePath } from "../lib/platform.mjs";
 import { readJsonIfExistsSync, readTextIfExistsSync, scrubSecrets } from "./lock-io.mjs";
 
 const WORKSPACE_INSTRUCTION_CANDIDATES = [
@@ -62,32 +63,61 @@ async function openReadOnlySqlite(dbPath) {
   }
 }
 
-function getVscodeCopilotPitfallsPath(homeDir, platform) {
-  const rel = ["User", "globalStorage", "github.copilot-chat", "memory-tool", "memories", "tool-pitfalls.md"];
+function resolveVscodeCodeUserDir(homeDir = os.homedir(), platform = process.platform, env = process.env) {
   if (platform === "darwin") {
-    return path.join(homeDir, "Library", "Application Support", "Code", ...rel);
+    return path.join(homeDir, "Library", "Application Support", "Code", "User");
   }
   if (platform === "win32") {
-    const appData = process.env.APPDATA || path.join(homeDir, "AppData", "Roaming");
-    return path.join(appData, "Code", ...rel);
+    const isDefaultHome = samePath(homeDir, os.homedir(), "win32");
+    const appData = (isDefaultHome && env?.APPDATA) || path.join(homeDir, "AppData", "Roaming");
+    return path.join(appData, "Code", "User");
   }
-  return path.join(homeDir, ".config", "Code", ...rel);
+  return path.join(homeDir, ".config", "Code", "User");
 }
 
-export function probeWorkspaceInstructions(workspaces = [], { extraSecretPatterns = [] } = {}) {
+export function resolveVscodeUserPromptsDir(
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env
+) {
+  return path.join(resolveVscodeCodeUserDir(homeDir, platform, env), "prompts");
+}
+
+function getVscodeCopilotPitfallsPath(
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = process.env
+) {
+  return path.join(
+    resolveVscodeCodeUserDir(homeDir, platform, env),
+    "globalStorage",
+    "github.copilot-chat",
+    "memory-tool",
+    "memories",
+    "tool-pitfalls.md"
+  );
+}
+
+export function probeWorkspaceInstructions(
+  workspaces = [],
+  { extraSecretPatterns = [], homeDir = os.homedir(), env = process.env, platform = process.platform } = {}
+) {
   const found = [];
   const seenPaths = new Set();
   for (const rawWs of Array.isArray(workspaces) ? workspaces : []) {
     if (!rawWs || !String(rawWs).trim()) continue;
-    const absWs = path.resolve(String(rawWs).trim());
+    const expandedWs = expandUserPath(String(rawWs).trim(), { homeDir, env, platform });
+    if (!expandedWs) continue;
+    const absWs = path.resolve(expandedWs);
     if (!fs.existsSync(absWs)) continue;
     for (const cand of WORKSPACE_INSTRUCTION_CANDIDATES) {
       const fullPath = path.join(absWs, cand.file);
-      if (seenPaths.has(fullPath) || !fs.existsSync(fullPath)) continue;
+      const pathKey = normalizePathKey(fullPath, platform);
+      if (seenPaths.has(pathKey) || !fs.existsSync(fullPath)) continue;
       try {
         const st = fs.statSync(fullPath);
         if (!st.isFile()) continue;
-        seenPaths.add(fullPath);
+        seenPaths.add(pathKey);
         found.push({
           workspace: absWs,
           workspaceName: path.basename(absWs) || absWs,
@@ -219,10 +249,10 @@ async function probeGemini(homeDir, extraSecretPatterns) {
   };
 }
 
-async function probeCopilot(homeDir, platform, extraSecretPatterns) {
+async function probeCopilot(homeDir, platform, env, extraSecretPatterns) {
   const copilotDir = path.join(homeDir, ".copilot");
   const instructionsMd = path.join(copilotDir, "copilot-instructions.md");
-  const pitfallsPath = getVscodeCopilotPitfallsPath(homeDir, platform);
+  const pitfallsPath = getVscodeCopilotPitfallsPath(homeDir, platform, env);
   const dbPath = path.join(copilotDir, "session-store.db");
 
   const instructions = safeExcerpt(instructionsMd, 2400, extraSecretPatterns);
@@ -343,17 +373,23 @@ export async function collectNativeMemoriesDetailed({
   homeDir = os.homedir(),
   workspaces = [],
   platform = process.platform,
+  env = process.env,
   extraSecretPatterns = [],
 } = {}) {
   const [codex, claude_code, gemini, copilot, openclaw] = await Promise.all([
     probeCodex(homeDir, extraSecretPatterns),
     probeClaudeCode(homeDir, extraSecretPatterns),
     probeGemini(homeDir, extraSecretPatterns),
-    probeCopilot(homeDir, platform, extraSecretPatterns),
+    probeCopilot(homeDir, platform, env, extraSecretPatterns),
     probeOpenClaw(homeDir, extraSecretPatterns),
   ]);
 
-  const workspaceInstructions = probeWorkspaceInstructions(workspaces, { extraSecretPatterns });
+  const workspaceInstructions = probeWorkspaceInstructions(workspaces, {
+    extraSecretPatterns,
+    homeDir,
+    env,
+    platform,
+  });
   const reflection = memoryDir ? probeReflectionState(memoryDir, extraSecretPatterns) : {
     lastRunAt: "",
     lastWatermarkMs: 0,
@@ -484,7 +520,11 @@ export async function collectNativeMemories(opts = {}) {
       "user:copilot:pitfalls",
       "VS Code Copilot Tool Pitfalls",
       "copilot",
-      getVscodeCopilotPitfallsPath(opts.homeDir || os.homedir(), opts.platform || process.platform),
+      getVscodeCopilotPitfallsPath(
+        opts.homeDir || os.homedir(),
+        opts.platform || process.platform,
+        opts.env || process.env
+      ),
       detailed.copilot.toolPitfalls,
       ""
     );

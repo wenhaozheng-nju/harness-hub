@@ -102,6 +102,7 @@ node bin\harness-hub.mjs start --mode node --name "windows-workstation"
 - 节点自动监听局域网接口（默认端口 `18788`），扫描该机已安装的代理与应用，并通过纯 Node `node:dgram` UDP 多播广播 `_harness-hub._tcp.local`。
 - 主 Hub 自动发现该节点，并在发现面板与启动台中直接显示为**已连接就绪**。
 - 在受信任局域网内无需配置 SSH、无需远端执行脚本，也无需任何人工握手步骤。
+- 如需在 Windows 登录时自动后台启动节点或主 Hub，可使用 [deploy/harness-hub-task.ps1.example](../deploy/harness-hub-task.ps1.example)（`Register-ScheduledTask`）。
 
 ### 多播受限网络回退（`--no-mdns` 与手动添加节点 URL）
 
@@ -132,8 +133,15 @@ curl -X DELETE http://127.0.0.1:18788/api/discovery/nodes/<nodeId>
 1. 启动节点时配置 `HARNESS_HUB_NODE_TOKEN`：
 
 ```bash
+# Linux / macOS
 HARNESS_HUB_NODE_TOKEN="replace-with-strong-random-secret" \
   node bin/harness-hub.mjs start --mode node --name "office-build-box"
+```
+
+```powershell
+# Windows PowerShell
+$env:HARNESS_HUB_NODE_TOKEN="replace-with-strong-random-secret"
+node bin/harness-hub.mjs start --mode node --name "office-build-box"
 ```
 
 2. 在主 Hub 侧设置相同令牌（通过环境变量/配置文件，或在 **+ 添加局域网节点 URL** / `POST /api/discovery/nodes/manual` 的 `token` 字段指定）。

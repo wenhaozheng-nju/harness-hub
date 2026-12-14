@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { writeFileAtomic } from "../lib/platform.mjs";
 import { sanitizeChildEnv } from "../lib/security.mjs";
 import { findBinaryOnPath, pathExists, probeTcpPort } from "./local.mjs";
 
@@ -62,10 +63,16 @@ export const BUILTIN_APP_DEFINITIONS = Object.freeze([
     capabilities: ["desktop-detect", "web-launch", "deep-link", "context-handoff", "mcp"],
     detect: {
       macApps: ["Claude.app"],
-      winPaths: ["Programs/Claude/Claude.exe", "AnthropicClaude/claude.exe"],
+      winLocalAppDataPaths: [
+        "Programs/Claude/Claude.exe",
+        "AnthropicClaude/claude.exe",
+        "Microsoft/WindowsApps/Claude.exe"
+      ],
+      winProgramFilesPaths: ["Claude/Claude.exe"],
       linuxDesktopIds: ["claude-desktop.desktop", "claude.desktop"],
       linuxBins: ["claude-desktop"],
-      processNames: ["claude"]
+      processNames: ["claude"],
+      winRequireInstallForProcess: true
     }
   },
   {
@@ -83,7 +90,10 @@ export const BUILTIN_APP_DEFINITIONS = Object.freeze([
     capabilities: ["desktop-detect", "web-launch", "deep-link", "context-handoff"],
     detect: {
       macApps: ["ChatGPT.app"],
-      winPaths: ["Programs/ChatGPT/ChatGPT.exe"],
+      winLocalAppDataPaths: [
+        "Microsoft/WindowsApps/ChatGPT.exe",
+        "Programs/chatgpt/ChatGPT.exe"
+      ],
       linuxDesktopIds: ["chatgpt.desktop"],
       processNames: ["chatgpt"]
     }
@@ -103,7 +113,8 @@ export const BUILTIN_APP_DEFINITIONS = Object.freeze([
     capabilities: ["desktop-detect", "deep-link", "context-handoff", "mcp"],
     detect: {
       macApps: ["Cursor.app"],
-      winPaths: ["Programs/cursor/Cursor.exe"],
+      winLocalAppDataPaths: ["Programs/cursor/Cursor.exe"],
+      winProgramFilesPaths: ["Cursor/Cursor.exe"],
       linuxDesktopIds: ["cursor.desktop"],
       linuxBins: ["cursor"],
       processNames: ["cursor"]
@@ -124,10 +135,11 @@ export const BUILTIN_APP_DEFINITIONS = Object.freeze([
     capabilities: ["desktop-detect", "local-api", "context-handoff"],
     detect: {
       macApps: ["Ollama.app"],
-      winPaths: ["Programs/Ollama/ollama app.exe", "Programs/Ollama/ollama.exe"],
+      winLocalAppDataPaths: ["Programs/Ollama/ollama app.exe"],
+      winProgramFilesPaths: ["Ollama/ollama app.exe"],
       linuxDesktopIds: ["ollama.desktop"],
       linuxBins: ["ollama"],
-      processNames: ["ollama"],
+      processNames: ["ollama app", "ollama"],
       loopbackPort: 11434
     }
   }
@@ -177,8 +189,8 @@ async function listRunningProcessNames() {
   try {
     if (process.platform === "win32") {
       const { stdout } = await execFileAsync("tasklist", ["/FO", "CSV", "/NH"], {
-        timeout: 800,
-        maxBuffer: 256 * 1024,
+        timeout: 2500,
+        maxBuffer: 1024 * 1024,
         env: sanitizeChildEnv(),
         windowsHide: true
       });
@@ -205,6 +217,17 @@ async function listRunningProcessNames() {
   return names;
 }
 
+async function winExecutableExists(targetPath) {
+  if (!targetPath) return false;
+  try {
+    const lst = await fs.lstat(targetPath);
+    if (lst.isFile() || lst.isSymbolicLink()) return true;
+  } catch {
+    // Fall back to access check for MSIX execution aliases
+  }
+  return pathExists(targetPath);
+}
+
 async function checkAppInstalled(detect = {}) {
   const home = os.homedir();
   const checks = [];
@@ -214,15 +237,31 @@ async function checkAppInstalled(detect = {}) {
       checks.push(pathExists(path.join("/Applications", bundle)));
       checks.push(pathExists(path.join(home, "Applications", bundle)));
     }
-  } else if (process.platform === "win32" && Array.isArray(detect.winPaths)) {
-    const roots = [
-      process.env.LOCALAPPDATA,
+  } else if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    const programFilesRoots = [
       process.env.ProgramFiles,
       process.env["ProgramFiles(x86)"]
     ].filter(Boolean);
-    for (const root of roots) {
-      for (const rel of detect.winPaths) {
-        checks.push(pathExists(path.join(root, rel)));
+
+    for (const rel of detect.winLocalAppDataPaths || []) {
+      if (localAppData) {
+        checks.push(winExecutableExists(path.join(localAppData, rel)));
+      }
+    }
+    for (const rel of detect.winProgramFilesPaths || []) {
+      for (const root of programFilesRoots) {
+        checks.push(winExecutableExists(path.join(root, rel)));
+      }
+    }
+    for (const rel of detect.winPaths || []) {
+      const isUserLocalRel = /^(?:Programs|AnthropicClaude|Microsoft[\\/]WindowsApps)[\\/]/i.test(rel);
+      if (isUserLocalRel) {
+        if (localAppData) checks.push(winExecutableExists(path.join(localAppData, rel)));
+      } else {
+        for (const root of [localAppData, ...programFilesRoots].filter(Boolean)) {
+          checks.push(winExecutableExists(path.join(root, rel)));
+        }
       }
     }
   } else if (process.platform === "linux") {
@@ -320,16 +359,10 @@ function customAppsFilePath(stateDir) {
 }
 
 async function atomicWriteJson(filePath, data, mode = 0o600) {
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode });
-  try {
-    await fs.chmod(tmpPath, mode);
-  } catch {
-    // chmod may be a no-op on Windows
-  }
-  await fs.rename(tmpPath, filePath);
+  await writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n", {
+    mode,
+    dirMode: 0o700
+  });
 }
 
 export async function loadCustomApps(stateDir) {
@@ -386,20 +419,25 @@ export async function discoverApps(config = {}, customApps = []) {
 
   const builtins = await Promise.all(
     BUILTIN_APP_DEFINITIONS.map(async (def) => {
-      const [installed, portAlive] = await Promise.all([
+      const [desktopInstalled, portAlive] = await Promise.all([
         checkAppInstalled(def.detect),
         def.detect?.loopbackPort
           ? probeTcpPort("127.0.0.1", def.detect.loopbackPort, 250)
           : Promise.resolve(false)
       ]);
-      const procRunning = checkProcessRunning(def.detect, runningProcesses);
+      const allowProcMatch =
+        !(process.platform === "win32" && def.detect?.winRequireInstallForProcess && !desktopInstalled);
+      const procRunning = allowProcMatch
+        ? checkProcessRunning(def.detect, runningProcesses)
+        : false;
       const running = Boolean(procRunning || portAlive);
 
       return {
         id: def.id,
         name: def.name,
         kind: def.kind,
-        installed: Boolean(installed || running),
+        installed: Boolean(desktopInstalled || running),
+        desktopInstalled: Boolean(desktopInstalled),
         running,
         ...(def.webUrl ? { webUrl: def.webUrl } : {}),
         ...(def.deepLink ? { deepLink: def.deepLink } : {}),
@@ -437,7 +475,9 @@ export function buildContextHandoff(app, context = {}) {
     lines.push("", "## Next Task", String(context.prompt).trim());
   }
 
-  const openUrl = (app.installed && app.deepLink) ? app.deepLink : (app.webUrl || app.deepLink || "");
+  const hasDesktopApp =
+    app.desktopInstalled !== undefined ? Boolean(app.desktopInstalled) : Boolean(app.installed);
+  const openUrl = (hasDesktopApp && app.deepLink) ? app.deepLink : (app.webUrl || app.deepLink || "");
   return {
     appId: app.id,
     appName: app.name,

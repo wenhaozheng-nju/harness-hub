@@ -14,6 +14,46 @@ const URL_LIKE_RE = /(?:https?|wss?|socks5?):\/\//i;
 
 let sqliteModulePromise = null;
 
+function readCpuTimesSnapshot(cpus = os.cpus()) {
+  let idle = 0;
+  let total = 0;
+  for (const core of cpus || []) {
+    const t = core?.times;
+    if (!t) continue;
+    const coreIdle = Number(t.idle) || 0;
+    const coreTotal =
+      (Number(t.user) || 0) +
+      (Number(t.nice) || 0) +
+      (Number(t.sys) || 0) +
+      coreIdle +
+      (Number(t.irq) || 0);
+    idle += coreIdle;
+    total += coreTotal;
+  }
+  return total > 0 ? { idle, total } : null;
+}
+
+let prevWinCpuSample = process.platform === "win32" ? readCpuTimesSnapshot() : null;
+let lastWinCpuUsedPct = null;
+
+function sampleWindowsCpuUsedPct(cpus) {
+  if (process.platform !== "win32") return null;
+  const current = readCpuTimesSnapshot(cpus);
+  if (!current) return lastWinCpuUsedPct;
+  if (prevWinCpuSample) {
+    const deltaTotal = current.total - prevWinCpuSample.total;
+    const deltaIdle = current.idle - prevWinCpuSample.idle;
+    if (deltaTotal > 0) {
+      const busyRatio = Math.min(1, Math.max(0, (deltaTotal - deltaIdle) / deltaTotal));
+      lastWinCpuUsedPct = roundNum(busyRatio * 100, 1);
+      prevWinCpuSample = current;
+    }
+  } else {
+    prevWinCpuSample = current;
+  }
+  return lastWinCpuUsedPct;
+}
+
 async function loadDatabaseSync() {
   if (!sqliteModulePromise) {
     sqliteModulePromise = import("node:sqlite")
@@ -137,7 +177,6 @@ async function readLinuxAvailableMemBytes(totalBytes) {
 }
 
 export async function collectHostResources() {
-  const cpus = os.cpus() || [];
   const load = os.loadavg() || [0, 0, 0];
   const load1m = roundNum(load[0] ?? 0, 2);
   const load5m = roundNum(load[1] ?? 0, 2);
@@ -158,6 +197,9 @@ export async function collectHostResources() {
       ? fsp.statfs(homeDir).catch(() => null)
       : Promise.resolve(null),
   ]);
+
+  const cpus = os.cpus() || [];
+  const cpuUsedPct = sampleWindowsCpuUsedPct(cpus);
 
   if (refinedMem !== null && Number.isFinite(refinedMem)) {
     freeMemBytes = refinedMem;
@@ -200,6 +242,7 @@ export async function collectHostResources() {
       load1m,
       load5m,
       load15m,
+      ...(cpuUsedPct !== null ? { usedPct: cpuUsedPct } : {}),
     },
     memory: {
       totalBytes: totalMemBytes,
@@ -435,7 +478,7 @@ async function readOpenClawCronFromSqlite(openclawHome) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
     const jobColsRaw = db.prepare("PRAGMA table_info(cron_jobs)").all();
     if (!Array.isArray(jobColsRaw) || jobColsRaw.length === 0) {
       return null;
@@ -609,7 +652,7 @@ async function readCodexUsageRollup(codexHome, nowMs) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
     const colsRaw = db.prepare("PRAGMA table_info(threads)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -695,7 +738,7 @@ async function readCopilotUsageRollup(copilotHome, nowMs) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
     const colsRaw = db.prepare("PRAGMA table_info(assistant_usage_events)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -834,7 +877,7 @@ async function readOpenClawUsageRollup(openclawHome, nowMs) {
 
     let db = null;
     try {
-      db = new DatabaseSync(confinedDbPath, { readOnly: true });
+      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
       const colsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
       if (!Array.isArray(colsRaw) || colsRaw.length === 0) continue;
       const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -1026,11 +1069,64 @@ async function readOpenClawConfigSummary(openclawHome) {
   };
 }
 
+function stripJsonComments(text) {
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (inStr) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < s.length && s[i] !== "\n" && s[i] !== "\r") {
+        i += 1;
+      }
+      if (i < s.length) out += s[i];
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < s.length && !(s[i] === "*" && s[i + 1] === "/")) {
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function parseJsonWithCommentFallback(rawText) {
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    return JSON.parse(stripJsonComments(rawText));
+  }
+}
+
 async function readCopilotConfigSummary(copilotHome) {
   const settingsPath = path.join(copilotHome, "settings.json");
   try {
     const confined = assertPathUnderRoots(settingsPath, [copilotHome]);
-    const parsed = JSON.parse(await fsp.readFile(confined, "utf8"));
+    const raw = await fsp.readFile(confined, "utf8");
+    const parsed = parseJsonWithCommentFallback(raw);
     const model = sanitizeConfigScalar(parsed?.model, 120);
     const enabledPlugins =
       parsed?.enabledPlugins && typeof parsed.enabledPlugins === "object"

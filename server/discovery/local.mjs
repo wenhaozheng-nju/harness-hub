@@ -1,12 +1,15 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import {
+  execCliFile,
+  expandUserPath,
+  getPlatformExtraBinDirs,
+  normalizeOllamaBaseUrl,
+  normalizePathKey
+} from "../lib/platform.mjs";
 import { assertLoopbackUrl, sanitizeChildEnv, scrubSecrets } from "../lib/security.mjs";
-
-const execFileAsync = promisify(execFile);
 
 const VERSION_CACHE = new Map();
 const VERSION_CACHE_TTL_MS = 60_000;
@@ -23,16 +26,10 @@ export async function pathExists(targetPath) {
 
 export async function findBinaryOnPath(binaryName, extraDirs = []) {
   if (!binaryName || typeof binaryName !== "string") return null;
-  if (path.isAbsolute(binaryName)) {
-    return (await pathExists(binaryName)) ? binaryName : null;
-  }
-
   const isWin = process.platform === "win32";
-  const pathEnv = process.env.PATH || "";
-  const searchDirs = [
-    ...pathEnv.split(path.delimiter).filter(Boolean),
-    ...extraDirs.filter(Boolean)
-  ];
+  const home = os.homedir();
+  const cleaned = expandUserPath(binaryName.trim(), { homeDir: home });
+  if (!cleaned) return null;
 
   const extensions = isWin
     ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM")
@@ -41,12 +38,48 @@ export async function findBinaryOnPath(binaryName, extraDirs = []) {
         .filter(Boolean)
     : [""];
 
+  const hasKnownExecExt =
+    !isWin ||
+    extensions.some((ext) => ext && cleaned.toLowerCase().endsWith(ext.toLowerCase())) ||
+    /\.(?:mjs|cjs|js|ps1)$/i.test(cleaned);
+
+  if (path.isAbsolute(cleaned)) {
+    if (!hasKnownExecExt) {
+      for (const ext of extensions) {
+        const cand = cleaned + ext;
+        try {
+          const st = await fs.stat(cand);
+          if (st.isFile()) return cand;
+        } catch {
+          // continue
+        }
+      }
+    }
+    try {
+      const st = await fs.stat(cleaned);
+      return st.isFile() ? cleaned : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const allExtraDirs = getPlatformExtraBinDirs(home, extraDirs);
+  const searchDirs = [
+    ...pathEnv
+      .split(path.delimiter)
+      .map((d) => d.trim().replace(/^"+|"+$/g, ""))
+      .filter(Boolean),
+    ...allExtraDirs.filter(Boolean)
+  ];
+
   const seen = new Set();
   for (const dir of searchDirs) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
+    const key = normalizePathKey(dir);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     for (const ext of extensions) {
-      const candidate = path.join(dir, isWin && !binaryName.includes(".") ? binaryName + ext : binaryName);
+      const candidate = path.join(dir, !hasKnownExecExt ? cleaned + ext : cleaned);
       try {
         await fs.access(candidate, isWin ? fs.constants.F_OK : fs.constants.X_OK);
         const stat = await fs.stat(candidate);
@@ -69,8 +102,8 @@ async function readBinaryVersion(binPath, args = ["--version"]) {
     return cached.version;
   }
   try {
-    const { stdout, stderr } = await execFileAsync(binPath, args, {
-      timeout: 1200,
+    const { stdout, stderr } = await execCliFile(binPath, args, {
+      timeout: process.platform === "win32" ? 3500 : 1200,
       maxBuffer: 64 * 1024,
       env: sanitizeChildEnv(),
       windowsHide: true
@@ -133,7 +166,7 @@ async function readCodexConfigModel(codexHome) {
   try {
     const cfgPath = path.join(codexHome, "config.toml");
     const content = await fs.readFile(cfgPath, "utf8");
-    const match = content.match(/^\s*model\s*=\s*["']([^"'\n]+)["']/m);
+    const match = content.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m);
     return match ? match[1].trim() : null;
   } catch {
     return null;
@@ -211,10 +244,11 @@ async function probeCodex(config = {}) {
 
 async function probeClaude(config = {}) {
   const home = os.homedir();
+  const claudeHome = config.claudeHome || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const extraDirs = [path.join(home, ".local", "bin"), path.join(home, ".claude", "local")];
   const [binPath, hasDir] = await Promise.all([
     findBinaryOnPath(config.claudeBin || process.env.HARNESS_HUB_CLAUDE_BIN || "claude", extraDirs),
-    pathExists(path.join(home, ".claude"))
+    pathExists(claudeHome)
   ]);
   const version = binPath ? await readBinaryVersion(binPath) : undefined;
 
@@ -384,17 +418,27 @@ async function probeOpenClaw(config = {}) {
 
 async function probeOllama(config = {}) {
   const home = os.homedir();
-  const configuredUrl = config.ollamaUrl || process.env.OLLAMA_HOST || "";
-  const ollamaUrl = configuredUrl
-    ? (/^https?:\/\//i.test(configuredUrl) ? configuredUrl : `http://${configuredUrl}`).replace(/\/+$/, "")
-    : "http://127.0.0.1:11434";
+  const configuredUrl = String(config.ollamaUrl || process.env.OLLAMA_HOST || "").trim();
+  let ollamaUrl = "http://127.0.0.1:11434";
+  let isLoopbackTarget = true;
+  if (configuredUrl) {
+    try {
+      ollamaUrl = normalizeOllamaBaseUrl(configuredUrl);
+      const parsed = new URL(ollamaUrl);
+      const h = parsed.hostname.toLowerCase();
+      isLoopbackTarget = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+    } catch {
+      ollamaUrl = (/^https?:\/\//i.test(configuredUrl) ? configuredUrl : `http://${configuredUrl}`).replace(/\/+$/, "");
+      isLoopbackTarget = false;
+    }
+  }
   const openaiBaseUrl = (config.openaiBaseUrl || process.env.OPENAI_BASE_URL || "").replace(/\/+$/, "");
 
   const [binPath, tagsRes] = await Promise.all([
     findBinaryOnPath(config.ollamaBin || "ollama", [path.join(home, ".local", "bin")]),
     fetchJsonSafe(`${ollamaUrl}/api/tags`, {
       timeoutMs: 650,
-      requireLoopback: !configuredUrl
+      requireLoopback: isLoopbackTarget
     })
   ]);
 

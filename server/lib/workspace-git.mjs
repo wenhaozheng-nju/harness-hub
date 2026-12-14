@@ -4,6 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  canonicalizeExistingPath,
+  samePath,
+  stripWinVerbatimPrefix,
+} from "./platform.mjs";
+import {
   assertPathUnderRoots,
   isBlockedSystemPath,
   isSensitiveFilename,
@@ -21,11 +26,7 @@ const MAX_UNTRACKED_PREVIEW_FILES = 5;
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 
 function safeRealpath(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.resolve(p);
-  }
+  return canonicalizeExistingPath(p);
 }
 
 function defaultAllowedRoots() {
@@ -34,11 +35,13 @@ function defaultAllowedRoots() {
 }
 
 function isUnderRoot(target, root) {
-  const normT = process.platform === "win32" ? target.toLowerCase() : target;
-  const normR = process.platform === "win32" ? root.toLowerCase() : root;
-  if (normT === normR) return true;
-  const prefix = normR.endsWith(path.sep) ? normR : normR + path.sep;
-  return normT.startsWith(prefix);
+  const normT = path.resolve(stripWinVerbatimPrefix(target));
+  const normR = path.resolve(stripWinVerbatimPrefix(root));
+  const cmpT = process.platform === "win32" ? normT.toLowerCase() : normT;
+  const cmpR = process.platform === "win32" ? normR.toLowerCase() : normR;
+  if (cmpT === cmpR) return true;
+  const rel = path.relative(cmpR, cmpT);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 export function validateWorkspaceCwd(rawCwd, allowedRoots = defaultAllowedRoots()) {
@@ -82,21 +85,34 @@ function validateRelativeFile(rawFile, repoRoot) {
   if (!isUnderRoot(resolved, repoRoot)) {
     return { ok: false, status: 403, error: "File path escapes repository root" };
   }
+  const realResolved = safeRealpath(resolved);
+  if (!isUnderRoot(realResolved, repoRoot)) {
+    return { ok: false, status: 403, error: "File path escapes repository root" };
+  }
+  if (isSensitiveFilename(realResolved)) {
+    return { ok: false, status: 403, error: "Sensitive file diff preview is blocked" };
+  }
   return { ok: true, file: s };
 }
 
 async function runGit(args, cwd, { timeoutMs = GIT_TIMEOUT_MS, allowExitCodes = [0] } = {}) {
   try {
-    const { stdout, stderr } = await execFileAsync("git", args, {
-      cwd,
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: GIT_MAX_BUFFER,
-      env: sanitizeChildEnv({
-        GIT_TERMINAL_PROMPT: "0",
-        LC_ALL: "C",
-      }),
-    });
+    const { stdout, stderr } = await execFileAsync(
+      "git",
+      ["-c", "core.quotepath=false", ...args],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: GIT_MAX_BUFFER,
+        windowsHide: true,
+        env: sanitizeChildEnv({
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+          LC_ALL: "C",
+        }),
+      }
+    );
     return { ok: true, code: 0, stdout: stdout || "", stderr: stderr || "" };
   } catch (err) {
     const code = typeof err?.code === "number" ? err.code : -1;
@@ -245,7 +261,7 @@ function parseNumstatZ(raw, statsMap) {
 }
 
 function parseWorktrees(raw, currentRepoRootReal) {
-  const blocks = String(raw || "").trim().split(/\n\n+/).filter(Boolean);
+  const blocks = String(raw || "").trim().split(/(?:\r?\n){2,}/).filter(Boolean);
   const out = [];
   for (const block of blocks) {
     let wtPath = "";
@@ -266,10 +282,10 @@ function parseWorktrees(raw, currentRepoRootReal) {
     if (!wtPath) continue;
     const wtReal = safeRealpath(wtPath);
     out.push({
-      path: wtPath,
+      path: wtReal,
       branch: branch || (detached ? "(detached)" : ""),
       head,
-      isCurrent: wtReal === currentRepoRootReal,
+      isCurrent: samePath(wtReal, currentRepoRootReal),
     });
   }
   return out;
@@ -293,6 +309,8 @@ async function diffUntrackedFile(repoRoot, relPath) {
   if (isSensitiveFilename(relPath)) return "";
   const absPath = path.resolve(repoRoot, relPath);
   if (!isUnderRoot(absPath, repoRoot)) return "";
+  const realAbs = safeRealpath(absPath);
+  if (!isUnderRoot(realAbs, repoRoot) || isSensitiveFilename(realAbs)) return "";
   try {
     const st = fs.statSync(absPath);
     if (!st.isFile() || st.size > MAX_DIFF_BYTES) return "";

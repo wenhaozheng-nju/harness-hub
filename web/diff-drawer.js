@@ -349,7 +349,9 @@ export function buildDiffAnnotationPrompt(inputOrAnnotations, langArg = getLang(
   const lines = [header];
   const metaParts = [];
   if (cwd) {
-    metaParts.push(tr("diff.metaWorkspace", "Workspace", "工作区", null, lang) + " `" + cwd + "`");
+    metaParts.push(
+      tr("diff.metaWorkspace", "Workspace", "工作区", null, lang) + " `" + shortenHomePath(cwd) + "`"
+    );
   }
   if (branch) {
     metaParts.push(tr("diff.branch", "Branch", "分支", null, lang) + " `" + branch + "`");
@@ -433,6 +435,13 @@ function annotationAnchorKey(file, line, side) {
   return String(file || "") + "::" + String(line ?? "file") + "::" + String(side || "");
 }
 
+function normalizeUiPath(p) {
+  return String(p || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .replace(/^[A-Za-z]:/, (m) => m.toLowerCase());
+}
+
 export function createDiffDrawerController({
   drawerEl,
   backdropEl,
@@ -487,7 +496,7 @@ export function createDiffDrawerController({
 
   async function loadDiff(cwd, { file = selectedFile } = {}) {
     const nextCwd = String(cwd || currentCwd || "").trim();
-    if (nextCwd && nextCwd !== currentCwd) {
+    if (nextCwd && normalizeUiPath(nextCwd) !== normalizeUiPath(currentCwd)) {
       currentCwd = nextCwd;
       selectedFile = file ? String(file) : "";
       annotations = [];
@@ -537,7 +546,9 @@ export function createDiffDrawerController({
 
   async function open(cwd = "") {
     setDrawerVisible(true);
-    await loadDiff(cwd, { file: cwd && cwd !== currentCwd ? "" : selectedFile });
+    await loadDiff(cwd, {
+      file: cwd && normalizeUiPath(cwd) !== normalizeUiPath(currentCwd) ? "" : selectedFile,
+    });
   }
 
   function getNormalizedFilesList() {
@@ -910,7 +921,9 @@ export function createDiffDrawerController({
               .map((wt) => {
                 const wtPath = typeof wt === "string" ? wt : wt.path || wt.cwd || "";
                 const wtLabel = typeof wt === "string" ? shortenHomePath(wt) : wt.branch || shortenHomePath(wtPath);
-                const active = Boolean(wt?.isCurrent) || (wtPath && wtPath === currentCwd);
+                const active =
+                  Boolean(wt?.isCurrent) ||
+                  Boolean(wtPath && normalizeUiPath(wtPath) === normalizeUiPath(currentCwd));
                 return (
                   '<button type="button" class="chip-btn' +
                   (active ? " is-active" : "") +

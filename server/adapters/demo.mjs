@@ -517,7 +517,7 @@ export function createDemoAdapter({ config = {}, enabled = config.demo !== false
       session.status = "idle";
       session.activeTurnId = null;
       session.updatedAtMs = Date.now();
-      session.preview = assistantMsg.text.replace(/[#>*`\n]+/g, " ").trim().slice(0, 140);
+      session.preview = assistantMsg.text.replace(/[#>*`\r\n]+/g, " ").trim().slice(0, 140);
 
       emit({ type: "message.completed", runId: activeKey, harness: "demo", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", harness: "demo", sessionId: sid, session: toSummary(session) });

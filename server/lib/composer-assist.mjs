@@ -1,16 +1,13 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { execCliFile, normalizePathKey } from "./platform.mjs";
 import {
   assertPathUnderRoots,
   isBlockedSystemPath,
   isSensitiveFilename,
   sanitizeChildEnv,
 } from "./security.mjs";
-
-const execFileAsync = promisify(execFile);
 
 const MAX_SCAN_FILES = 2500;
 const MAX_SCAN_DIRS = 350;
@@ -38,7 +35,17 @@ const SKIP_DIRS = new Set([
   "Pods",
   "DerivedData",
   ".Trash",
+  "$Recycle.Bin",
+  "System Volume Information",
 ]);
+const SKIP_DIRS_LOWER = new Set(Array.from(SKIP_DIRS, (d) => d.toLowerCase()));
+
+function isSkippedDir(name) {
+  if (!name) return false;
+  return process.platform === "win32"
+    ? SKIP_DIRS_LOWER.has(name.toLowerCase())
+    : SKIP_DIRS.has(name);
+}
 
 const RG_FILES_ARGS = [
   "--files",
@@ -138,7 +145,7 @@ function isSafeRelativeEntry(rel) {
   if (isSensitiveFilename(normalized)) return false;
   const parts = normalized.split("/");
   for (const seg of parts) {
-    if (!seg || seg === "." || seg === ".." || SKIP_DIRS.has(seg)) return false;
+    if (!seg || seg === "." || seg === ".." || isSkippedDir(seg)) return false;
   }
   return true;
 }
@@ -148,11 +155,12 @@ function sortPathsShallowFirst(list) {
 }
 
 function cacheWorkspaceScan(resolved, files, dirs) {
-  if (scanCache.size >= MAX_CACHED_CWDS && !scanCache.has(resolved)) {
+  const key = normalizePathKey(resolved) || resolved;
+  if (scanCache.size >= MAX_CACHED_CWDS && !scanCache.has(key)) {
     const oldestKey = scanCache.keys().next().value;
     if (oldestKey) scanCache.delete(oldestKey);
   }
-  scanCache.set(resolved, { ts: Date.now(), files, dirs });
+  scanCache.set(key, { ts: Date.now(), files, dirs });
 }
 
 function parseRgFileLines(stdout) {
@@ -195,7 +203,7 @@ function walkWorkspaceSync(rootDir) {
       if (files.length >= MAX_SCAN_FILES) break;
       const name = entry.name;
       if (!name || name === "." || name === ".." || name === ".DS_Store") continue;
-      if (SKIP_DIRS.has(name)) continue;
+      if (isSkippedDir(name)) continue;
       const relPath = rel ? rel + "/" + name : name;
       if (entry.isDirectory()) {
         if (name.startsWith(".") && name !== ".github" && depth > 0) continue;
@@ -230,7 +238,7 @@ async function walkWorkspaceFallbackAsync(rootDir) {
       if (files.length >= MAX_SCAN_FILES) break;
       const name = entry.name;
       if (!name || name === "." || name === ".." || name === ".DS_Store") continue;
-      if (SKIP_DIRS.has(name)) continue;
+      if (isSkippedDir(name)) continue;
       const relPath = relPrefix ? relPrefix + "/" + name : name;
       if (entry.isDirectory()) {
         if (name.startsWith(".") && name !== ".github" && depth > 0) continue;
@@ -255,7 +263,8 @@ export function scanWorkspaceFiles(rawCwd, allowedRoots = defaultRoots()) {
     return { ok: false, cwd: "", files: [], dirs: [] };
   }
   const resolved = assertPathUnderRoots(rawCwd, allowedRoots);
-  const cached = scanCache.get(resolved);
+  const cacheKey = normalizePathKey(resolved) || resolved;
+  const cached = scanCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
     return { ok: true, cwd: resolved, files: cached.files, dirs: cached.dirs };
   }
@@ -269,23 +278,25 @@ export async function scanWorkspaceFilesAsync(rawCwd, allowedRoots = defaultRoot
     return { ok: false, cwd: "", files: [], dirs: [] };
   }
   const resolved = assertPathUnderRoots(rawCwd, allowedRoots);
-  const cached = scanCache.get(resolved);
+  const cacheKey = normalizePathKey(resolved) || resolved;
+  const cached = scanCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
     return { ok: true, cwd: resolved, files: cached.files, dirs: cached.dirs };
   }
-  const active = scanInFlight.get(resolved);
+  const active = scanInFlight.get(cacheKey);
   if (active) return active;
 
   const job = (async () => {
     let files = [];
     let dirs = [];
     try {
-      const { stdout } = await execFileAsync("rg", RG_FILES_ARGS, {
+      const { stdout } = await execCliFile("rg", RG_FILES_ARGS, {
         cwd: resolved,
         encoding: "utf8",
         timeout: 1800,
         maxBuffer: 2 * 1024 * 1024,
         env: sanitizeChildEnv(),
+        windowsHide: true,
       });
       const parsed = parseRgFileLines(stdout);
       files = parsed.files;
@@ -298,12 +309,12 @@ export async function scanWorkspaceFilesAsync(rawCwd, allowedRoots = defaultRoot
     cacheWorkspaceScan(resolved, files, dirs);
     return { ok: true, cwd: resolved, files, dirs };
   })().finally(() => {
-    if (scanInFlight.get(resolved) === job) {
-      scanInFlight.delete(resolved);
+    if (scanInFlight.get(cacheKey) === job) {
+      scanInFlight.delete(cacheKey);
     }
   });
 
-  scanInFlight.set(resolved, job);
+  scanInFlight.set(cacheKey, job);
   return job;
 }
 
@@ -1634,10 +1645,12 @@ function buildMentionResults({
     for (const rawWs of workspaces) {
       const wsPath = typeof rawWs === "string" ? rawWs : rawWs?.path || "";
       const wsName = typeof rawWs === "object" && rawWs?.name ? rawWs.name : path.basename(wsPath) || wsPath;
-      if (!wsPath || wsPath.startsWith("__") || seen.has(wsPath)) continue;
-      seen.add(wsPath);
+      const wsKey = normalizePathKey(wsPath);
+      if (!wsPath || wsPath.startsWith("__") || !wsKey || seen.has(wsKey)) continue;
+      seen.add(wsKey);
       const score = scoreMatch(query, wsName, wsPath);
       if (score > 0) {
+        const wsToken = /\s/.test(wsPath) ? `@"${wsPath}" ` : `@${wsPath} `;
         candidates.push({
           type: "workspace",
           kind: "workspace",
@@ -1648,7 +1661,7 @@ function buildMentionResults({
           sublabel: wsPath,
           badge: "Workspace",
           badgeI18n: { en: "Workspace", zh: "项目" },
-          insertText: "@" + wsPath + " ",
+          insertText: wsToken,
           score: score - 20,
         });
       }

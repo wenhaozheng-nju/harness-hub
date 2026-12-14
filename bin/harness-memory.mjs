@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { resolveLang as resolveCliLang } from "../server/lib/cli-i18n.mjs";
+import { expandUserPath, splitPathList } from "../server/lib/platform.mjs";
 import { createMemoryService } from "../server/memory/index.mjs";
 
 const BOOLEAN_FLAGS = new Set([
@@ -17,28 +19,8 @@ const BOOLEAN_FLAGS = new Set([
   "h",
 ]);
 
-function normalizeLang(raw) {
-  if (typeof raw !== "string") return "";
-  const clean = raw.trim().toLowerCase().replace(/_/g, "-");
-  if (!clean) return "";
-  if (clean === "zh" || clean.startsWith("zh-") || clean.startsWith("zh.") || clean === "chinese") {
-    return "zh";
-  }
-  if (clean === "en" || clean.startsWith("en-") || clean.startsWith("en.") || clean === "english") {
-    return "en";
-  }
-  return "";
-}
-
 function resolveLang(flagLang, env = process.env) {
-  const fromFlag = normalizeLang(flagLang);
-  if (fromFlag) return fromFlag;
-  const fromHubEnv = normalizeLang(env?.HARNESS_HUB_LANG);
-  if (fromHubEnv) return fromHubEnv;
-  const localeRaw = env?.LC_ALL || env?.LC_MESSAGES || env?.LANG || "";
-  const fromLocale = normalizeLang(localeRaw);
-  if (fromLocale) return fromLocale;
-  return "en";
+  return resolveCliLang({ flagLang, env });
 }
 
 const MESSAGES = {
@@ -443,8 +425,11 @@ async function main(parsed) {
     process.exit(0);
   }
 
-  const memoryDir = flags.dir || flags["memory-dir"] || flags["kb-dir"] || undefined;
-  const workspaces = flags.workspace ? String(flags.workspace).split(",").map((s) => s.trim()).filter(Boolean) : [];
+  const rawMemoryDir = flags.dir || flags["memory-dir"] || flags["kb-dir"] || "";
+  const memoryDir = rawMemoryDir ? expandUserPath(String(rawMemoryDir)) || undefined : undefined;
+  const workspaces = flags.workspace
+    ? splitPathList(String(flags.workspace)).map((s) => expandUserPath(s)).filter(Boolean)
+    : [];
   const service = createMemoryService({ memoryDir, workspaces });
   const asJson = Boolean(flags.json);
 

@@ -172,13 +172,20 @@ test("Codex CLI publishes the real session ID before exit and prevents an overla
 const fs = require("node:fs");
 const directory = ${JSON.stringify(tmp)};
 const marker = ${JSON.stringify(marker)};
-const watcher = fs.watch(directory, () => {
-  if (!fs.existsSync(marker)) return;
+let finished = false;
+let poll;
+const finish = () => {
+  if (finished || !fs.existsSync(marker)) return;
+  finished = true;
+  clearInterval(poll);
   watcher.close();
   console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "CLI fixture complete." } }));
-});
+};
+const watcher = fs.watch(directory, finish);
+poll = setInterval(finish, 25);
 console.log(JSON.stringify({ type: "thread.started", thread_id: ${JSON.stringify(key)} }));
 console.log(JSON.stringify({ type: "turn.started" }));
+finish();
 `, { mode: 0o700 });
   let pending;
   const adapter = createCodexAdapter({ config: { codexBin: script, codexHome: tmp, dataDir: tmp, allowedRoots: [tmp] } });
@@ -200,6 +207,6 @@ console.log(JSON.stringify({ type: "turn.started" }));
   } finally {
     await adapter.interruptTurn({ runId: "local-cli-run" });
     await pending?.catch(() => {});
-    await rm(tmp, { recursive: true, force: true });
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

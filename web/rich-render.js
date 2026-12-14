@@ -60,8 +60,7 @@ export function shortenHomePath(rawPath) {
   if (!value) return "";
   return value
     .replace(/^\/(?:Users|home)\/[^/]+(?=(\/|$))/, "~")
-    .replace(/^[A-Za-z]:\\Users\\[^\\]+(?=(\\|$))/, "~")
-    .replace(/^[A-Za-z]:\/Users\/[^/]+(?=(\/|$))/, "~");
+    .replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+(?=[\\/]|$)/i, "~");
 }
 
 // Strict URL sanitizer: allows only http(s), mailto, fragment #, and safe root/relative paths.
@@ -201,22 +200,17 @@ export function resolveImageUrl(rawTarget, ctx = {}) {
   const cleanNoQuery = copyPath.split(/[?#]/)[0];
   if (!IMAGE_EXT_RE.test(cleanNoQuery)) return null;
 
-  const isLocalLike =
-    isLocalFsPath(val) ||
-    cleanNoQuery.startsWith("./") ||
-    cleanNoQuery.startsWith("../") ||
-    Boolean(ctx?.cwd && !String(ctx.cwd).startsWith("__"));
+  const isExplicitRel = /^\.\.?[\\/]/.test(cleanNoQuery);
+  const hasUsableCwd = Boolean(
+    ctx?.cwd && typeof ctx.cwd === "string" && !ctx.cwd.startsWith("__")
+  );
+  const isLocalLike = isLocalFsPath(val) || isExplicitRel || hasUsableCwd;
 
   if (!isLocalLike) return null;
 
   const qs = new URLSearchParams();
   qs.set("path", cleanNoQuery);
-  if (
-    ctx?.cwd &&
-    typeof ctx.cwd === "string" &&
-    !ctx.cwd.startsWith("__") &&
-    !WINDOWS_ABS_RE.test(cleanNoQuery)
-  ) {
+  if (hasUsableCwd) {
     qs.set("cwd", ctx.cwd);
   }
   if (ctx?.harness) {

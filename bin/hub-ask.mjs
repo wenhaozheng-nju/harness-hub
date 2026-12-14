@@ -4,11 +4,13 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { parseRemoteHarnessId } from "../server/adapters/remote-node.mjs";
 import { createCliTranslator, resolveLang } from "../server/lib/cli-i18n.mjs";
+import { expandUserPath } from "../server/lib/platform.mjs";
 
 const DEFAULT_HUB_URL = process.env.HARNESS_HUB_URL || "http://127.0.0.1:18788";
 const DEFAULT_TOKEN_FILE =
-  process.env.HARNESS_HUB_RELAY_TOKEN_FILE ||
+  expandUserPath(process.env.HARNESS_HUB_RELAY_TOKEN_FILE || "") ||
   path.join(os.homedir(), ".harness-hub", "relay-token");
 
 const VALUE_FLAGS = new Set([
@@ -68,11 +70,30 @@ function parseArgs(argv) {
 
 function readOptionalRelayToken(tokenFile) {
   try {
-    const tok = fs.readFileSync(path.resolve(tokenFile), "utf8").trim();
+    const expanded = expandUserPath(String(tokenFile || ""));
+    if (!expanded) return "";
+    const tok = fs.readFileSync(path.resolve(expanded), "utf8").trim();
     return tok || "";
   } catch {
     return "";
   }
+}
+
+function isRemoteTargetHarness(harnessId) {
+  const clean = String(harnessId || "").trim().toLowerCase();
+  if (!clean) return false;
+  return clean.startsWith("remote:") || clean.startsWith("remote--") || Boolean(parseRemoteHarnessId(clean));
+}
+
+function resolveCliCwd(rawCwd, targetHarness) {
+  if (rawCwd === undefined || rawCwd === null || typeof rawCwd === "boolean") return undefined;
+  const trimmed = String(rawCwd).trim();
+  if (!trimmed) return undefined;
+  if (isRemoteTargetHarness(targetHarness)) {
+    return trimmed;
+  }
+  const expanded = expandUserPath(trimmed);
+  return expanded ? path.resolve(expanded) : undefined;
 }
 
 function requestHubJson({ baseUrl, token, method = "GET", reqPath, body = null, timeoutMs = 120_000, t }) {
@@ -310,7 +331,7 @@ async function main() {
           toSessionId: flags.session || "",
           prompt,
           model: flags.model,
-          cwd: flags.cwd,
+          cwd: resolveCliCwd(flags.cwd, toHarness || flags.harness),
           mode: flags.mode,
           ...(flags.title ? { title: String(flags.title) } : {}),
           ...(flags.context ? { includeSourceContext: true } : {}),
@@ -393,7 +414,7 @@ async function main() {
           includeDiff: Boolean(flags.diff),
           note: flags.note || "",
           title: flags.title || "",
-          cwd: flags.cwd,
+          cwd: resolveCliCwd(flags.cwd, toHarness || flags.harness),
           model: flags.model,
           ...(flags.context ? { includeSourceContext: true } : {}),
           ...(flags.agent ? { agentId: String(flags.agent) } : {}),

@@ -227,14 +227,18 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     }
 
     let safeCwd = params.cwd;
+    const allowedCwdRoots =
+      Array.isArray(config.allowedRoots) && config.allowedRoots.length > 0
+        ? config.allowedRoots
+        : config.workspaces;
     if (
       safeCwd &&
       !adapter.getDescriptor().remote &&
       adapter.id !== "demo" &&
-      Array.isArray(config.workspaces) &&
-      config.workspaces.length > 0
+      Array.isArray(allowedCwdRoots) &&
+      allowedCwdRoots.length > 0
     ) {
-      safeCwd = assertPathUnderRoots(safeCwd, config.workspaces);
+      safeCwd = assertPathUnderRoots(safeCwd, allowedCwdRoots);
     }
 
     const runId = params.runId || `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;

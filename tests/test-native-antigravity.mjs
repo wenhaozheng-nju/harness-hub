@@ -89,7 +89,7 @@ async function fixture(t) {
     pendingPolls.splice(0).forEach((resolve) => resolve());
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    await rm(temp, { recursive: true, force: true });
+    await rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
     adapter,

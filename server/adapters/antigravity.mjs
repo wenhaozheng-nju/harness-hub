@@ -10,6 +10,7 @@ import {
   createAntigravityDesktopCatalog,
   readAntigravityModelCatalog,
 } from "../lib/antigravity-desktop.mjs";
+import { expandUserPath, samePath, stripWinVerbatimPrefix } from "../lib/platform.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
 
@@ -32,7 +33,7 @@ async function readFileTail(filePath, root, limit, tail = false) {
   let handle;
   try {
     const confined = assertPathUnderRoots(filePath, [root]);
-    handle = await fs.open(confined, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    handle = await fs.open(confined, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
     const stat = await handle.stat();
     const { size, uid } = stat;
     if (!stat.isFile() || (typeof process.getuid === "function" && uid !== process.getuid())) return "";
@@ -55,7 +56,7 @@ function workspaceFromSummary(summary) {
   const uri = summary?.workspaces?.[0]?.workspaceFolderAbsoluteUri;
   if (typeof uri !== "string" || !uri.startsWith("file:")) return "";
   try {
-    return fileURLToPath(uri);
+    return stripWinVerbatimPrefix(fileURLToPath(uri));
   } catch {
     return "";
   }
@@ -83,8 +84,8 @@ function publicTitle(text, fallback) {
 export function createAntigravityAdapter({
   config = {},
   discovery,
-  home = config.antigravityHome || path.join(os.homedir(), ".gemini", "antigravity"),
-  projectsDir = config.antigravityProjectsDir || path.join(path.dirname(home), "config", "projects"),
+  home = expandUserPath(config.antigravityHome || "") || path.join(os.homedir(), ".gemini", "antigravity"),
+  projectsDir = expandUserPath(config.antigravityProjectsDir || "") || path.join(path.dirname(home), "config", "projects"),
   connect = () => connectAntigravityDesktop(path.join(home, "daemon")),
   listDesktopModels = createAntigravityDesktopCatalog({
     daemonDir: path.join(home, "daemon"), includeQuota: Boolean(config.antigravityQuota),
@@ -120,8 +121,8 @@ export function createAntigravityAdapter({
     const file = path.join(brain, id, ".system_generated", "logs", "transcript.jsonl");
     const text = await readFileTail(file, brain, MAX_TRANSCRIPT_BYTES, true);
     const steps = new Map();
-    for (const line of text.split("\n")) {
-      if (!line) continue;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
       try {
         const step = JSON.parse(line);
         if (Number.isSafeInteger(step.step_index) && step.step_index >= 0) steps.set(step.step_index, step);
@@ -207,7 +208,8 @@ export function createAntigravityAdapter({
 
   async function registeredProject(cwd) {
     if (!cwd) return "";
-    const resolved = await fs.realpath(cwd).catch(() => "");
+    const expandedCwd = expandUserPath(cwd);
+    const resolved = expandedCwd ? stripWinVerbatimPrefix(await fs.realpath(expandedCwd).catch(() => "")) : "";
     if (!resolved) throw httpError("Antigravity workspace does not exist", 400);
     const files = await fs.readdir(projectsDir, { withFileTypes: true }).catch(() => []);
     for (const file of files) {
@@ -218,8 +220,11 @@ export function createAntigravityAdapter({
         const resources = project.projectResources?.resources || [];
         for (const resource of resources) {
           const uri = resource?.gitFolder?.folderUri || resource?.folderUri;
-          if (uri?.startsWith("file:") && await fs.realpath(fileURLToPath(uri)).catch(() => "") === resolved) {
-            return safeSessionId(project.id);
+          if (uri?.startsWith("file:")) {
+            const resourceReal = stripWinVerbatimPrefix(await fs.realpath(fileURLToPath(uri)).catch(() => ""));
+            if (resourceReal && samePath(resourceReal, resolved)) {
+              return safeSessionId(project.id);
+            }
           }
         }
       } catch {}
@@ -297,7 +302,7 @@ export function createAntigravityAdapter({
       const session = {
         ...buildSummary(id),
         title: sessions.get(id)?.title || effectiveTitle,
-        cwd: sessionId ? sessions.get(id)?.cwd || "" : cwd || "",
+        cwd: sessionId ? sessions.get(id)?.cwd || "" : stripWinVerbatimPrefix(cwd || ""),
         model: selected?.modelId || sessions.get(id)?.model || "",
         status: "running",
         createdAtMs: sessions.get(id)?.createdAtMs || seenAt,

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { writeFileAtomicSync } from "./platform.mjs";
 import { safeEqual } from "./security.mjs";
 
 export const SESSION_COOKIE_NAME = "harness_hub_session";
@@ -123,10 +124,11 @@ export function createAuthManager({
 
   function saveCredentials(record) {
     if (!resolvedAuthFile) return;
-    fs.mkdirSync(path.dirname(resolvedAuthFile), { recursive: true, mode: 0o700 });
-    const tmp = resolvedAuthFile + ".tmp." + process.pid + "." + Date.now();
-    fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, resolvedAuthFile);
+    writeFileAtomicSync(resolvedAuthFile, JSON.stringify(record, null, 2) + "\n", {
+      mode: 0o600,
+      dirMode: 0o700,
+      restrictAcl: true,
+    });
   }
 
   function ensureCredentials({ forcePassword = "" } = {}) {

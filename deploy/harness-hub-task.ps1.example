@@ -1,0 +1,79 @@
+<#
+  Harness Hub — Windows Task Scheduler Registration Example
+
+  Registers a user-level Windows Scheduled Task that launches Harness Hub
+  automatically when you sign in (so your local CLI logins in %USERPROFILE%
+  are available immediately).
+
+  Usage (run in Windows PowerShell):
+    1. Copy this template to a local script:
+         Copy-Item deploy\harness-hub-task.ps1.example deploy\harness-hub-task.ps1
+    2. Register as a local workbench (127.0.0.1:18788):
+         .\deploy\harness-hub-task.ps1 -RepoDir "C:\work\harness-hub"
+    3. Or register as a trusted-LAN peer node:
+         .\deploy\harness-hub-task.ps1 -RepoDir "C:\work\harness-hub" -Mode node -InstanceName $env:COMPUTERNAME
+    4. Manage the scheduled task:
+         Start-ScheduledTask -TaskName "HarnessHub"
+         Get-ScheduledTask -TaskName "HarnessHub" | Get-ScheduledTaskInfo
+         Unregister-ScheduledTask -TaskName "HarnessHub" -Confirm:$false
+#>
+
+[CmdletBinding()]
+param(
+  [string]$TaskName = "HarnessHub",
+  [string]$RepoDir = "$env:USERPROFILE\harness-hub",
+  [ValidateSet("hub", "node")]
+  [string]$Mode = "hub",
+  [string]$BindHost = "",
+  [int]$Port = 18788,
+  [switch]$Lan,
+  [string]$InstanceName = $env:COMPUTERNAME
+)
+
+$ErrorActionPreference = "Stop"
+
+$ResolvedRepoDir = (Resolve-Path -LiteralPath $RepoDir).Path
+$EntryScript = Join-Path $ResolvedRepoDir "bin\harness-hub.mjs"
+if (-not (Test-Path -LiteralPath $EntryScript)) {
+  throw "Harness Hub entrypoint not found at: $EntryScript"
+}
+
+$NodeCmd = Get-Command node -ErrorAction Stop
+$NodeExe = $NodeCmd.Source
+
+$CliArgs = @("`"$EntryScript`"", "start", "--mode", $Mode, "--port", "$Port")
+if ($BindHost) {
+  $CliArgs += @("--host", $BindHost)
+}
+if ($Lan.IsPresent) {
+  $CliArgs += "--lan"
+}
+if ($InstanceName) {
+  $CliArgs += @("--name", "`"$InstanceName`"")
+}
+
+$Action = New-ScheduledTaskAction `
+  -Execute $NodeExe `
+  -Argument ($CliArgs -join " ") `
+  -WorkingDirectory $ResolvedRepoDir
+
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+
+$Settings = New-ScheduledTaskSettingsSet `
+  -AllowStartIfOnBatteries `
+  -DontStopIfGoingOnBatteries `
+  -MultipleInstances IgnoreNew `
+  -ExecutionTimeLimit ([TimeSpan]::Zero) `
+  -RestartCount 3 `
+  -RestartInterval (New-TimeSpan -Minutes 1)
+
+Register-ScheduledTask `
+  -TaskName $TaskName `
+  -Description "Harness Hub — Unified Local & LAN AI Harness Workbench ($Mode mode)" `
+  -Action $Action `
+  -Trigger $Trigger `
+  -Settings $Settings `
+  -Force | Out-Null
+
+Write-Host "Registered Windows Scheduled Task '$TaskName' ($NodeExe $($CliArgs -join ' '))."
+Write-Host "Run 'Start-ScheduledTask -TaskName `"$TaskName`"' to launch it immediately."

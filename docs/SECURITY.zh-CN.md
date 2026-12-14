@@ -16,7 +16,7 @@ Harness Hub 面向本机与受信任局域网的 AI 工程协作场景，以最�
 ### 局域网工作台模式（`--lan` 或非回环 `--host`）
 
 - 一旦绑定非回环地址，系统自动强制启用 `authRequired: true`。
-- 登录密码以加盐 `scrypt` 哈希存储于 `<dataDir>/auth.json`（文件权限 `0o600`）；明文 `HARNESS_HUB_PASSWORD` 仅用于首次引导生成哈希凭据文件。
+- 登录密码以加盐 `scrypt` 哈希存储于 `<dataDir>/auth.json`（POSIX 文件权限 `0o600`；Windows NTFS 卷自动通过 `icacls` 移除继承并收敛为仅当前用户、`SYSTEM` 与 `Administrators` 可访问）；明文 `HARNESS_HUB_PASSWORD` 仅用于首次引导生成哈希凭据文件。
 - `POST /api/auth/login` 成功后签发随机令牌并写入 `HttpOnly`、`SameSite=Lax` Cookie；`POST /api/auth/logout` 在服务端立即吊销会话并清除 Cookie。
 - 所有状态变更类 `/api/*` 请求均校验 `Sec-Fetch-Site`、`Origin` 以及 `Referer` 回退请求头与目标 Host 一致性，防范跨站请求伪造（CSRF）。
 - 在主控模式（`--mode hub`，默认）下，所有 `/api/node/*` 路由均关闭并返回 `404`，确保局域网请求无法绕过 Hub Cookie 登录与同源校验。
@@ -33,11 +33,11 @@ Harness Hub 面向本机与受信任局域网的 AI 工程协作场景，以最�
 | 防护函数 | 安全作用 |
 | --- | --- |
 | `safeSessionId(id)` | 在全部适配器与路由中拒绝路径穿越（`..`、斜杠、空字节）与非法会话 ID。 |
-| `assertPathUnderRoots(targetPath, roots)` | 在执行工作区 Git Diff、`@` 文件补全、`/api/media/file` 读取或 Skill 软链前解析 `realpath`，确保目标严格位于允许根目录内。 |
+| `assertPathUnderRoots(targetPath, roots)` | 在执行工作区 Git Diff、`@` 文件补全、`/api/media/file` 读取或 Skill 软链前解析软链与 Windows 目录联接（`realpath`），拦截 NTFS 备用数据流（ADS）与保留设备名，确保目标严格位于允许根目录内。 |
 | `assertLoopbackUrl(urlStr)` | 将本地守护进程探测严格限制在本机回环地址，防范 SSRF。 |
-| `sanitizeChildEnv(extra)` | 启动本地代理 CLI 子进程前构造干净的环境变量集合，避免无关机密泄露。 |
+| `sanitizeChildEnv(extra)` | 启动本地代理 CLI 子进程前构造干净的环境变量集合（Windows 下支持大小写不敏感的敏感键剥离并保留规范化 `PATH`），避免无关机密泄露。 |
 | `scrubSecrets(text)` | 在持久化统一记忆或输出脱敏日志前自动替换 Bearer 令牌、API Key、私钥头与常见凭据模式。 |
-| `isSensitiveFilename(name)` | 在文件引用与工作区浏览中拦截 `.env*`、私钥、凭据库与令牌文件。 |
+| `isSensitiveFilename(name)` | 在文件引用与工作区浏览中拦截 `.env*`、私钥、凭据库、令牌文件、NTFS 备用数据流（`::$DATA`）及尾部点/空格变体。 |
 
 ## 3. 安全适配器与工作区默认态
 

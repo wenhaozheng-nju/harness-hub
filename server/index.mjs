@@ -2,10 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadConfig } from "./config.mjs";
 import { createMuseSync } from "./adapters/muse.mjs";
+import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
 import { createAuthManager } from "./lib/auth.mjs";
+import {
+  expandUserPath,
+  isDirectModuleRun,
+  writeFileAtomicSync,
+} from "./lib/platform.mjs";
 import {
   getSlashCatalog,
   parseInlineSlashDirectives,
@@ -356,8 +361,11 @@ async function loadDefaultServiceFactories() {
 export async function createHubServer(opts = {}) {
   const config = loadConfig(opts);
   const startedAtMs = Date.now();
-  const museSyncEnabled = config.mode === "hub" && Boolean(config.museBrowserosRuntimeFile);
-  const museSync = createMuseSync({ runtimeFile: config.museBrowserosRuntimeFile });
+  const museRuntimeFile = config.museBrowserosRuntimeFile
+    ? expandUserPath(String(config.museBrowserosRuntimeFile))
+    : "";
+  const museSyncEnabled = config.mode === "hub" && Boolean(museRuntimeFile);
+  const museSync = createMuseSync({ runtimeFile: museRuntimeFile });
 
   const auth = createAuthManager({
     authFile: config.authFile,
@@ -460,12 +468,10 @@ export async function createHubServer(opts = {}) {
   }
 
   function saveRunReceipts() {
-    const tempFile = runJournalFile + "." + crypto.randomBytes(6).toString("hex") + ".tmp";
     try {
-      fs.writeFileSync(tempFile, JSON.stringify([...runReceipts.values()]), { mode: 0o600, flag: "wx" });
-      fs.renameSync(tempFile, runJournalFile);
+      writeFileAtomicSync(runJournalFile, JSON.stringify([...runReceipts.values()]), { mode: 0o600 });
     } catch {
-      try { fs.rmSync(tempFile, { force: true }); } catch {}
+      // Best-effort receipt persistence
     }
   }
 
@@ -650,10 +656,21 @@ export async function createHubServer(opts = {}) {
     return interactions.decorateSession(sanitizeSessionPreview(sessionMeta.decorateSession(session)));
   }
 
+  function isRemoteHarness(harnessId) {
+    const raw = String(harnessId || "").trim().toLowerCase();
+    if (!raw) return false;
+    if (raw.startsWith("remote:") || raw.startsWith("remote--") || Boolean(parseRemoteHarnessId(raw))) {
+      return true;
+    }
+    const adapter = adapters?.getAdapter?.(raw);
+    return Boolean(adapter?.getDescriptor?.()?.remote);
+  }
+
   async function runAdapterTurn(harness, body, { localOnly = false } = {}) {
     const cleanHarness = safeHarnessId(harness);
+    const remoteTarget = isRemoteHarness(cleanHarness);
     if (closed) throw makeHttpError("Hub is shutting down", 503);
-    if (localOnly && cleanHarness.startsWith("remote:")) {
+    if (localOnly && remoteTarget) {
       throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
     }
 
@@ -673,10 +690,12 @@ export async function createHubServer(opts = {}) {
     const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
-    if (effectiveCwd) {
-      effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
-    } else if (config.workspaces.length > 0 && !cleanSessionId) {
-      effectiveCwd = config.workspaces[0];
+    if (!remoteTarget) {
+      if (effectiveCwd) {
+        effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
+      } else if (!cleanSessionId && config.workspaces.length > 0) {
+        effectiveCwd = config.workspaces[0];
+      }
     }
 
     // Expand @session:<harness>:<id> inline references if present
@@ -1189,7 +1208,7 @@ export async function createHubServer(opts = {}) {
           const search = url.searchParams.get("search") || "";
           const limit = Number(url.searchParams.get("limit")) || 80;
           const all = await adapters.listSessions({ harness, search, limit });
-          const localOnly = all.filter((s) => !String(s.harness || "").startsWith("remote:"));
+          const localOnly = all.filter((s) => !isRemoteHarness(s.harness));
           sendJson(res, 200, { sessions: decorateSessionList(localOnly) });
           return;
         }
@@ -1217,7 +1236,7 @@ export async function createHubServer(opts = {}) {
         const nodeSessMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/([^/]+)$/);
         if (method === "GET" && nodeSessMatch) {
           const harness = safeHarnessId(safeDecodeSegment(nodeSessMatch[1]));
-          if (harness.startsWith("remote:")) {
+          if (isRemoteHarness(harness)) {
             sendJson(res, 403, { ok: false, error: "Remote proxy chaining is disabled" });
             return;
           }
@@ -1236,7 +1255,7 @@ export async function createHubServer(opts = {}) {
         if (method === "POST" && nodeIntMatch) {
           const runId = safeSessionId(safeDecodeSegment(nodeIntMatch[1]));
           const run = activeRuns.get(runId);
-          if (run && !run.harness.startsWith("remote:")) await interruptActiveRunById(runId);
+          if (run && !isRemoteHarness(run.harness)) await interruptActiveRunById(runId);
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -1916,11 +1935,17 @@ export async function createHubServer(opts = {}) {
         const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
         const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
         const targetHarness = safeHarnessId(String(body.targetHarness || "demo"));
+        const sourceIsRemote = isRemoteHarness(sourceHarness);
+        const targetIsRemote = isRemoteHarness(targetHarness);
+        const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
         const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
         let diffResult = null;
-        if (body.includeDiff && (body.cwd || sourceDetail?.session?.cwd)) {
+        const previewDiffCwd = !sourceIsRemote
+          ? (explicitCwd && !targetIsRemote ? explicitCwd : sourceDetail?.session?.cwd)
+          : undefined;
+        if (body.includeDiff && !sourceIsRemote && previewDiffCwd) {
           diffResult = await getWorkspaceDiff({
-            cwd: body.cwd || sourceDetail.session.cwd,
+            cwd: previewDiffCwd,
             allowedRoots: config.allowedRoots,
           });
         }
@@ -1945,12 +1970,31 @@ export async function createHubServer(opts = {}) {
         const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
         const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
         const targetHarness = safeHarnessId(String(body.targetHarness || ""));
+        const sourceIsRemote = isRemoteHarness(sourceHarness);
+        const targetIsRemote = isRemoteHarness(targetHarness);
+        const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
         const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
+        const sourceParsed = parseRemoteHarnessId(sourceHarness);
+        const targetParsed = parseRemoteHarnessId(targetHarness);
+        const sameRemoteNode = Boolean(
+          sourceIsRemote &&
+            targetIsRemote &&
+            sourceParsed?.nodeId &&
+            targetParsed?.nodeId &&
+            sourceParsed.nodeId.toLowerCase() === targetParsed.nodeId.toLowerCase()
+        );
+        const targetCwd = explicitCwd
+          ? explicitCwd
+          : targetIsRemote
+            ? (sameRemoteNode ? sourceDetail?.session?.cwd || undefined : undefined)
+            : (!sourceIsRemote ? sourceDetail?.session?.cwd : undefined) || config.workspaces[0];
         let diffResult = null;
-        const targetCwd = body.cwd || sourceDetail?.session?.cwd || config.workspaces[0];
-        if (body.includeDiff && targetCwd) {
+        const diffCwd = !sourceIsRemote
+          ? (explicitCwd && !targetIsRemote ? explicitCwd : sourceDetail?.session?.cwd || config.workspaces[0])
+          : undefined;
+        if (body.includeDiff && !sourceIsRemote && diffCwd) {
           diffResult = await getWorkspaceDiff({
-            cwd: targetCwd,
+            cwd: diffCwd,
             allowedRoots: config.allowedRoots,
           });
         }
@@ -2400,18 +2444,18 @@ export async function createHubServer(opts = {}) {
 
 export const startHubServer = createHubServer;
 
-const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-
-if (isDirectRun) {
+if (isDirectModuleRun(import.meta.url)) {
   const hub = await createHubServer();
   console.log("Harness Hub listening on " + hub.url + " (mode=" + hub.config.mode + ")");
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     await hub.stop();
     process.exit(0);
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  process.once("SIGHUP", shutdown);
+  if (process.platform === "win32") process.once("SIGBREAK", shutdown);
 }

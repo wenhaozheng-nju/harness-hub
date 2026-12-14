@@ -31,6 +31,18 @@ export function resolveLang({ flagLang, configLang, env = process.env } = {}) {
     .trim()
     .toLowerCase();
   if (locale.startsWith("zh")) return "zh";
+  if (locale) return "en";
+
+  if (env === process.env) {
+    try {
+      const sysLocale = String(Intl.DateTimeFormat().resolvedOptions().locale || "")
+        .trim()
+        .toLowerCase();
+      if (sysLocale.startsWith("zh")) return "zh";
+    } catch {
+      // ignore Intl errors
+    }
+  }
 
   return "en";
 }

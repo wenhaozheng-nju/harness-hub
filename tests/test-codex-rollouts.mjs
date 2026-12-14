@@ -9,21 +9,25 @@ import { createCodexAdapter } from "../server/adapters/codex.mjs";
 
 async function createFixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-codex-rollouts-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let db = null;
+  t.after(async () => {
+    try {
+      db?.close();
+    } catch {}
+    await fs.rm(root, { recursive: true, force: true });
+  });
   const codexHome = path.join(root, ".codex");
   const archivedRoot = path.join(codexHome, "archived_sessions");
   await fs.mkdir(archivedRoot, { recursive: true });
-  const db = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
-  t.after(() => db.close());
+  db = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
   db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER)");
   const addThread = (id, file, archived = 1) => db.prepare("INSERT INTO threads VALUES (?, ?, ?)").run(id, file, archived);
   const mockCodexBin = path.join(root, "mock-codex");
-  await fs.writeFile(mockCodexBin, [
-    "#!/bin/sh",
-    "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"race-thread\"}'",
-    "printf '%s\\n' '{\"type\":\"turn.failed\",\"error\":{\"message\":\"Thread race-thread is archived\"}}'",
-    "exit 1"
-  ].join("\n"), { mode: 0o755 });
+  await fs.writeFile(
+    mockCodexBin,
+    `#!${process.execPath}\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"race-thread"}));\nconsole.log(JSON.stringify({type:"turn.failed",error:{message:"Thread race-thread is archived"}}));\nprocess.exit(1);\n`,
+    { mode: 0o755 }
+  );
   const stateDir = path.join(root, "hub");
   const codex = createCodexAdapter({ config: { codexHome, codexBin: mockCodexBin, stateDir, workspaces: [root] } });
   return { archivedRoot, addThread, codex, stateDir };

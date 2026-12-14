@@ -139,7 +139,7 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, reasoningEffort, thinking, agentId, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const peer = resolvePeer();
     const controller = new AbortController();
@@ -264,7 +264,16 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery }) {
         {
           method: "POST",
           headers: buildHeaders(peer, { "Content-Type": "application/json" }),
-          body: JSON.stringify({ sessionId, cwd, prompt, model, mode }),
+          body: JSON.stringify({
+            sessionId,
+            cwd,
+            prompt,
+            model,
+            mode,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...(thinking ? { thinking } : {}),
+            ...(agentId ? { agentId } : {})
+          }),
           signal: AbortSignal.timeout(15_000)
         }
       );

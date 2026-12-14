@@ -148,6 +148,8 @@ function normalizeDocKey(rawName) {
 
 export function createMemoryService(opts = {}) {
   const homeDir = opts.homeDir || os.homedir();
+  const platform = opts.platform || process.platform;
+  const env = opts.env || process.env;
   const workspaces = Array.isArray(opts.workspaces) ? [...opts.workspaces] : [];
   const overrideSkillRoots = Array.isArray(opts.skillRoots) ? opts.skillRoots : null;
   const memoryDir = resolveMemoryDir({
@@ -155,7 +157,8 @@ export function createMemoryService(opts = {}) {
     workspaces,
     cwd: opts.cwd || "",
     homeDir,
-    env: opts.env || process.env,
+    env,
+    platform,
   });
   const dataDir = path.join(memoryDir, "data");
   const stateDir = path.join(memoryDir, "state");
@@ -174,6 +177,8 @@ export function createMemoryService(opts = {}) {
       workspaces,
       configuredRoots: config?.skillRoots || [],
       overrideRoots: overrideSkillRoots,
+      env,
+      platform,
     });
   }
 
@@ -308,6 +313,8 @@ export function createMemoryService(opts = {}) {
       memoryDir,
       homeDir,
       workspaces,
+      platform,
+      env,
       extraSecretPatterns: cfg.customSecretPatterns || [],
     };
     nativeCache.inFlight = Promise.all([

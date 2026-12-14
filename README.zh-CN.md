@@ -118,14 +118,18 @@ node bin/harness-hub.mjs start --lan
 在受信任局域网内的其他主力机上，代理本身已完成登录并正常运行，直接以节点模式启动 Harness Hub。
 
 ```bash
+# macOS / Linux
 node bin/harness-hub.mjs start --mode node --name "dev-workstation"
 # 或: npm run node-agent
+
+# Windows PowerShell
+node bin/harness-hub.mjs start --mode node --name "windows-workstation"
 ```
 
 - 通过纯 Node UDP 多播 mDNS（`_harness-hub._tcp.local`）立即广播不含敏感信息的节点信标。
 - 主 Hub 自动发现该节点并直连就绪，远端主机上的代理与应用即刻出现在控制台，全程免繁琐交互步骤。
 - 若所处网络禁用多播 mDNS，可在发现面板点击 **+ 添加局域网节点 URL**（或调用 `POST /api/discovery/nodes/manual`）直接接入。
-- 在需要更严格访问控制的局域网环境中，可在节点侧设置 `HARNESS_HUB_NODE_TOKEN=<共享令牌>`，并在 Hub 配置或手动节点表单中填写相同令牌。
+- 在需要更严格访问控制的局域网环境中，可在节点侧设置 `HARNESS_HUB_NODE_TOKEN=<共享令牌>`（Windows PowerShell 使用 `$env:HARNESS_HUB_NODE_TOKEN="<共享令牌>"`），并在 Hub 配置或手动节点表单中填写相同令牌。
 
 ### 5. 命令行快速探测环境
 
@@ -255,6 +259,7 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 - **Docker Compose 与可选 Nginx SSE 代理** — [deploy/docker-compose.yaml](deploy/docker-compose.yaml) 与 [deploy/nginx.conf.template](deploy/nginx.conf.template) 提供最小权限容器加固与针对 `/api/events` 的无缓冲 SSE 代理配置。
 - **Linux systemd 服务** — [deploy/harness-hub.service.example](deploy/harness-hub.service.example) 支持用户级或系统级后台运行。
 - **macOS launchd 代理** — [deploy/harness-hub.plist.example](deploy/harness-hub.plist.example) 支持原生 LaunchAgent 开机自启。
+- **Windows 计划任务** — [deploy/harness-hub-task.ps1.example](deploy/harness-hub-task.ps1.example) 通过 `Register-ScheduledTask` 注册用户登录自动启动任务。
 
 ```bash
 # 使用 Docker 快速启动 Demo 容器（使用 admin / demo 登录）

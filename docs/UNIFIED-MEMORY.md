@@ -58,7 +58,7 @@ Memory directory resolution order (`server/memory/config.mjs`):
 1. Explicit `--memory-dir` / `memoryDir` option.
 2. `HARNESS_HUB_MEMORY_DIR`, `HARNESS_MEMORY_DIR`, or `HARNESS_KB_DIR` environment variable.
 3. Existing `.harness-memory/` inside the current working directory or configured workspaces.
-4. User data directory (`~/.harness-hub/memory`, `$XDG_DATA_HOME/harness-hub/memory`, or `%LOCALAPPDATA%\harness-hub\memory` on Windows).
+4. Unified user data directory `<home>/.harness-hub/memory` (`~/.harness-hub/memory`) across macOS, Linux, and Windows — with automatic discovery of a pre-existing `%LOCALAPPDATA%\harness-hub\memory` on Windows (or `$XDG_DATA_HOME/harness-hub/memory` on Linux/POSIX) when `<home>/.harness-hub/memory` does not yet exist.
 
 ### Starter Files Created
 
@@ -112,11 +112,11 @@ AI coding harnesses often store skills in separate roots:
 - `~/.openclaw/workspace/skills` (marked `linkable: false` by default)
 - Workspace-local `.agents/skills` and `.claude/skills` when present
 
-For each skill folder, `server/memory/skills.mjs` computes **dual SHA-256 hashes** (one for `SKILL.md` and one for the full directory tree), flags identical copies, physical duplicates, and diverged variants, renders an **inline LCS unified diff** (`GET /api/skills/:folder`), and supports **opt-in symlink unification** (`POST /api/skills/:folder/link`):
+For each skill folder, `server/memory/skills.mjs` computes **dual SHA-256 hashes** (one for `SKILL.md` and one for the full directory tree, normalizing CRLF line endings and UTF-8 BOM on text files so cross-platform Git checkouts do not report false divergence), flags identical copies, physical duplicates, and diverged variants, renders an **inline LCS unified diff** (`GET /api/skills/:folder`), and supports **opt-in symlink unification** (`POST /api/skills/:folder/link`):
 
 - Refuses to overwrite diverged copies blindly.
 - Enforces realpath root containment (`assertPathUnderRoots`) and `linkable: true`.
-- Requires an explicit `confirm: true` flag from the caller.
+- Requires an explicit `confirm: true` flag from the caller (creating NTFS directory junctions on Windows without requiring Administrator privileges, with automatic recursive copy fallback if junctions are unsupported by the volume).
 
 ## Strictly Local Native Probes & Reflection Scanner
 

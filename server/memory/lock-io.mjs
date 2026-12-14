@@ -144,7 +144,8 @@ async function tryCleanStaleLock(lockPath, staleMs) {
 
   const now = Date.now();
   const lockAgeMs = parsed?.createdAt ? now - Number(parsed.createdAt) : now - st.mtimeMs;
-  const sameHost = !parsed?.host || parsed.host === os.hostname();
+  const lockHostname = parsed?.hostname || parsed?.host || "";
+  const sameHost = !lockHostname || lockHostname === os.hostname();
   const deadPid = sameHost && Number.isInteger(parsed?.pid) && !isProcessAlive(parsed.pid);
 
   if (deadPid || lockAgeMs >= staleMs) {
@@ -158,13 +159,20 @@ async function tryCleanStaleLock(lockPath, staleMs) {
   return false;
 }
 
+function isRetryableFsError(err) {
+  const code = err?.code;
+  return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+
 export async function withMemoryLock(dataDir, fn, { timeoutMs = 15_000, staleMs = 30_000 } = {}) {
   await fsp.mkdir(dataDir, { recursive: true });
   const lockPath = path.join(dataDir, ".memory.lock");
   const nonce = crypto.randomBytes(12).toString("hex");
+  const hostname = os.hostname();
   const payload = JSON.stringify({
     pid: process.pid,
-    host: os.hostname(),
+    host: hostname,
+    hostname,
     nonce,
     createdAt: Date.now(),
   });
@@ -184,7 +192,9 @@ export async function withMemoryLock(dataDir, fn, { timeoutMs = 15_000, staleMs 
       }
       acquired = true;
     } catch (err) {
-      if (err?.code !== "EEXIST") {
+      const isWinDeletePending =
+        process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES");
+      if (err?.code !== "EEXIST" && !isWinDeletePending) {
         throw err;
       }
       const cleaned = await tryCleanStaleLock(lockPath, staleMs);
@@ -204,17 +214,33 @@ export async function withMemoryLock(dataDir, fn, { timeoutMs = 15_000, staleMs 
   try {
     return await fn();
   } finally {
+    let ownsLock = false;
     try {
       const currentRaw = await fsp.readFile(lockPath, "utf8");
       const current = JSON.parse(currentRaw);
-      if (current?.nonce === nonce) {
-        await fsp.unlink(lockPath);
-      }
+      ownsLock = current?.nonce === nonce;
     } catch {
       // Lock already removed or unreadable
     }
+    if (ownsLock) {
+      for (let relAttempt = 1; relAttempt <= 4; relAttempt += 1) {
+        try {
+          await fsp.unlink(lockPath);
+          break;
+        } catch (err) {
+          if (err?.code === "ENOENT") break;
+          if (isRetryableFsError(err) && relAttempt < 4) {
+            await sleep(15 * relAttempt);
+            continue;
+          }
+          break;
+        }
+      }
+    }
   }
 }
+
+export const withFileLock = withMemoryLock;
 
 export async function atomicWriteText(filePath, content, { mode = 0o644 } = {}) {
   const dir = path.dirname(filePath);
@@ -232,22 +258,26 @@ export async function atomicWriteText(filePath, content, { mode = 0o644 } = {}) 
       await handle.close();
     }
 
-    let renamed = false;
-    for (let i = 0; i < 4; i += 1) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await fsp.rename(tmpPath, filePath);
-        renamed = true;
+        lastErr = null;
         break;
       } catch (err) {
-        if ((err?.code === "EPERM" || err?.code === "EACCES") && i < 3) {
-          await sleep(25 * (i + 1));
+        lastErr = err;
+        if (isRetryableFsError(err) && attempt < 4) {
+          await sleep(15 * (attempt + 1));
           continue;
         }
-        throw err;
+        if (process.platform !== "win32" || !isRetryableFsError(err)) {
+          throw err;
+        }
       }
     }
-    if (!renamed) {
-      await fsp.rename(tmpPath, filePath);
+    if (lastErr) {
+      await fsp.copyFile(tmpPath, filePath);
+      await fsp.unlink(tmpPath).catch(() => {});
     }
   } catch (err) {
     await fsp.unlink(tmpPath).catch(() => {});

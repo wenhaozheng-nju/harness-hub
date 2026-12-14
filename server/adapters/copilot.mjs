@@ -1,8 +1,14 @@
-import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  canonicalizeExistingPath,
+  spawnCli,
+  stripWinVerbatimPrefix,
+  terminateChildProcessTree,
+  writeFileAtomic
+} from "../lib/platform.mjs";
 import {
   assertPathUnderRoots,
   safeSessionId,
@@ -15,6 +21,21 @@ import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "sandbox"]);
 const MAX_EVENTS_BYTES = 1_500_000;
+const PLAIN_STREAM_COPILOT_BINS = new Set();
+
+async function hasShebang(filePath) {
+  let handle;
+  try {
+    handle = await fs.open(filePath, "r");
+    const buf = Buffer.alloc(2);
+    const { bytesRead } = await handle.read(buf, 0, 2, 0);
+    return bytesRead === 2 && buf[0] === 0x23 && buf[1] === 0x21;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
 
 const OFFICIAL_COPILOT_MODELS = Object.freeze([
   { id: "claude-sonnet-4.5", label: "Claude Sonnet 4.5 (Copilot CLI)", provider: "github-copilot", default: true },
@@ -63,7 +84,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       if (ts < createdAtMs) createdAtMs = ts;
       if (ts > updatedAtMs) updatedAtMs = ts;
     }
-    if (evt.data?.cwd) cwd = String(evt.data.cwd);
+    if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
 
     if (evt.type === "user.message" && evt.data?.content) {
@@ -191,11 +212,15 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
   const copilotStateDir =
     config.copilotStateDir ||
     path.join(config.copilotHome || process.env.COPILOT_HOME || path.join(home, ".copilot"), "session-state");
-  const stateDir = config.stateDir || config.dataDir || path.join(home, ".local", "state", "harness-hub");
+  const stateDir = config.stateDir || config.dataDir || path.join(home, ".harness-hub");
   const hubStoreDir = path.join(stateDir, "sessions", "copilot");
   const allowedRoots = [copilotStateDir, hubStoreDir];
   const activeProcs = new Map();
-  const supportsSessionId = createCliFlagProbe([], "--session-id");
+  const probeSessionIdFlag = createCliFlagProbe([], "--session-id");
+  const supportsSessionId = async (binary) => {
+    if (/\.(?:mjs|cjs|js)$/i.test(binary) && !(await hasShebang(binary))) return false;
+    return probeSessionIdFlag(binary);
+  };
 
   const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "sandbox");
 
@@ -235,9 +260,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     const cleanId = safeSessionId(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanId}.json`), allowedRoots);
-    const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
   const readNativeSessionById = async (nativeId) => {
@@ -258,7 +281,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     try {
       const files = await fs.readdir(hubStoreDir);
       for (const file of files) {
-        if (!file.endsWith(".json")) continue;
+        if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
           const parsed = JSON.parse(await fs.readFile(full, "utf8"));
@@ -411,7 +434,10 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
 
     const safeMode = resolveSafeMode(mode);
     const requestedModel = model ? String(model).trim() : "";
-    const newNativeId = !sessionId && await supportsSessionId(binPath) ? crypto.randomUUID() : "";
+    const newNativeId =
+      !sessionId && !PLAIN_STREAM_COPILOT_BINS.has(binPath) && (await supportsSessionId(binPath))
+        ? crypto.randomUUID()
+        : "";
     let sid = sessionId ? safeSessionId(sessionId) : newNativeId || `copilot_${crypto.randomBytes(6).toString("hex")}`;
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
@@ -467,7 +493,8 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     if (hasActiveProcForSession(sid) || (record?.cliSessionId && hasActiveProcForSession(record.cliSessionId))) {
       throw Object.assign(new Error("Copilot session already has an active Hub turn"), { statusCode: 409 });
     }
-    const resolvedCwd = cwd ? String(cwd) : record?.session?.cwd || process.cwd();
+    const rawCwd = cwd ? String(cwd) : (record?.session?.cwd || config.workspaces?.[0] || process.cwd());
+    const resolvedCwd = canonicalizeExistingPath(rawCwd) || rawCwd;
     const resolvedModel = requestedModel || record?.session?.model || "claude-sonnet-4.5";
     if (!record) {
       record = {
@@ -485,6 +512,8 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         messages: [],
         ...(newNativeId ? { cliSessionId: newNativeId } : {})
       };
+    } else if (!record.session.cwd) {
+      record.session.cwd = resolvedCwd;
     }
 
     const turnStartMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
@@ -507,12 +536,17 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     record.session.model = resolvedModel;
     record.session.updatedAtMs = turnStartMs;
 
-    const args = ["-p", cleanPrompt, "--output-format", "json", "--stream", "on"];
-    if (requestedModel || !sessionId) {
-      if (resolvedModel) args.push("--model", resolvedModel);
-    }
-    if (newNativeId) args.push(`--session-id=${newNativeId}`);
-    else if (record.cliSessionId) args.push(`--resume=${safeSessionId(record.cliSessionId)}`);
+    const buildCopilotArgs = (useJsonFormat) => {
+      const a = useJsonFormat
+        ? ["-p", cleanPrompt, "--output-format", "json", "--stream", "on"]
+        : ["-p", cleanPrompt, "-s", "--no-color", "--stream", "on"];
+      if (requestedModel || !sessionId) {
+        if (resolvedModel) a.push("--model", resolvedModel);
+      }
+      if (newNativeId && useJsonFormat) a.push(`--session-id=${newNativeId}`);
+      else if (record.cliSessionId) a.push(`--resume=${safeSessionId(record.cliSessionId)}`);
+      return a;
+    };
 
     let pendingSave = Promise.resolve();
     const persistRecord = () => {
@@ -523,131 +557,198 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       return pendingSave;
     };
 
-    return new Promise((resolve, reject) => {
-      const child = spawn(binPath, args, {
-        cwd: resolvedCwd,
-        env: sanitizeChildEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
-      });
-      const active = { child, sessionId: sid, nativeSessionId: record.cliSessionId, record, turnId, interrupted: false };
-      activeProcs.set(activeKey, active);
-      if (newNativeId || record.cliSessionId) persistRecord().catch(() => {});
-      emit({ type: "turn.started", runId: activeKey, harness: "copilot", sessionId: sid, turnId,
+    const copilotEnvExtra = {};
+    if (process.env.COPILOT_GITHUB_TOKEN) {
+      copilotEnvExtra.COPILOT_GITHUB_TOKEN = process.env.COPILOT_GITHUB_TOKEN;
+    }
+
+    let announcedStart = false;
+    const announceStart = () => {
+      if (announcedStart) return;
+      announcedStart = true;
+      emit({
+        type: "turn.started",
+        runId: activeKey,
+        harness: "copilot",
+        sessionId: sid,
+        turnId,
         ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}),
-        model: resolvedModel, mode: safeMode, timestampMs: now });
+        model: resolvedModel,
+        mode: safeMode,
+        timestampMs: now
+      });
       emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
+    };
 
-      let stdoutBuf = "";
-      let stderrBuf = "";
-      let finished = false;
+    const executeAttempt = (useJsonFormat) =>
+      new Promise((resolve, reject) => {
+        let finished = false;
+        const handleSpawnError = async (err) => {
+          if (finished) return;
+          finished = true;
+          activeProcs.delete(activeKey);
+          const safeErr = scrubSecrets(err?.message || "Failed to spawn official copilot CLI");
+          assistantMsg.status = "error";
+          record.session.status = "error";
+          await persistRecord().catch(() => {});
+          emit({ type: "turn.error", runId: activeKey, harness: "copilot", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
+          reject(new Error(safeErr));
+        };
 
-      const handleLine = (line) => {
-        if (!line.trim()) return;
-        let obj;
+        let child;
         try {
-          obj = JSON.parse(line);
-        } catch {
-          assistantMsg.text += line + "\n";
-          emit({ type: "message.delta", runId: activeKey, harness: "copilot", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+          child = spawnCli(binPath, buildCopilotArgs(useJsonFormat), {
+            cwd: resolvedCwd,
+            env: sanitizeChildEnv(copilotEnvExtra),
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true
+          });
+        } catch (err) {
+          announceStart();
+          void handleSpawnError(err);
           return;
         }
-        const reportedId =
-          (typeof obj?.sessionId === "string" && obj.sessionId.trim()) ||
-          (typeof obj?.session_id === "string" && obj.session_id.trim()) ||
-          (typeof obj?.data?.sessionId === "string" && obj.data.sessionId.trim()) ||
-          "";
-        if (reportedId && !record.cliSessionId) {
-          try { record.cliSessionId = safeSessionId(reportedId); } catch { return; }
-          active.nativeSessionId = record.cliSessionId;
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        const active = {
+          child,
+          sessionId: sid,
+          nativeSessionId: record.cliSessionId,
+          record,
+          turnId,
+          interrupted: false
+        };
+        activeProcs.set(activeKey, active);
+        if (!announcedStart && (newNativeId || record.cliSessionId)) {
           persistRecord().catch(() => {});
-          emit({ type: "session.updated", harness: "copilot", sessionId: sid,
-            session: { ...record.session, nativeSessionId: record.cliSessionId } });
         }
-        const delta = obj?.delta || obj?.data?.deltaContent || obj?.data?.content || obj?.text || "";
-        if (typeof delta === "string" && delta) {
-          assistantMsg.text += delta;
-          emit({ type: "message.delta", runId: activeKey, harness: "copilot", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
-        }
-      };
+        announceStart();
 
-      child.stdout.on("data", (chunk) => {
-        stdoutBuf += chunk.toString("utf8");
-        const lines = stdoutBuf.split(/\r?\n/);
-        stdoutBuf = lines.pop() || "";
-        for (const line of lines) handleLine(line);
-      });
+        let stdoutBuf = "";
+        let stderrBuf = "";
 
-      child.stderr.on("data", (chunk) => {
-        if (stderrBuf.length < 16_384) stderrBuf += chunk.toString("utf8");
-      });
+        const handleLine = (line) => {
+          if (!line.trim()) return;
+          let obj;
+          try {
+            obj = JSON.parse(line);
+          } catch {
+            assistantMsg.text += line + "\n";
+            emit({ type: "message.delta", runId: activeKey, harness: "copilot", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+            return;
+          }
+          const reportedId =
+            (typeof obj?.sessionId === "string" && obj.sessionId.trim()) ||
+            (typeof obj?.session_id === "string" && obj.session_id.trim()) ||
+            (typeof obj?.data?.sessionId === "string" && obj.data.sessionId.trim()) ||
+            "";
+          if (reportedId && !record.cliSessionId) {
+            try {
+              record.cliSessionId = safeSessionId(reportedId);
+            } catch {
+              return;
+            }
+            active.nativeSessionId = record.cliSessionId;
+            persistRecord().catch(() => {});
+            emit({
+              type: "session.updated",
+              harness: "copilot",
+              sessionId: sid,
+              session: { ...record.session, nativeSessionId: record.cliSessionId }
+            });
+          }
+          const delta = obj?.delta || obj?.data?.deltaContent || obj?.data?.content || obj?.text || "";
+          if (typeof delta === "string" && delta) {
+            assistantMsg.text += delta;
+            emit({ type: "message.delta", runId: activeKey, harness: "copilot", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
+          }
+        };
 
-      child.on("error", async (err) => {
-        if (finished) return;
-        finished = true;
-        const safeErr = scrubSecrets(err?.message || "Failed to spawn official copilot CLI");
-        assistantMsg.status = "error";
-        record.session.status = "error";
-        await persistRecord().catch(() => {});
-        activeProcs.delete(activeKey);
-        emit({ type: "turn.error", runId: activeKey, harness: "copilot", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-        reject(new Error(safeErr));
-      });
+        child.stdout.on("data", (chunk) => {
+          stdoutBuf += String(chunk);
+          const lines = stdoutBuf.split(/\r?\n/);
+          stdoutBuf = lines.pop() || "";
+          for (const line of lines) handleLine(line);
+        });
 
-      child.on("close", async (code) => {
-        if (finished) return;
-        finished = true;
-        if (stdoutBuf.trim()) handleLine(stdoutBuf);
-        const entry = activeProcs.get(activeKey);
-        if (entry?.interrupted) {
+        child.stderr.on("data", (chunk) => {
+          if (stderrBuf.length < 16_384) stderrBuf += String(chunk);
+        });
+
+        child.on("error", handleSpawnError);
+
+        child.on("close", async (code) => {
+          if (finished) return;
+          finished = true;
+          if (stdoutBuf.trim()) handleLine(stdoutBuf);
+          const entry = activeProcs.get(activeKey);
+
+          if (entry?.interrupted) {
+            assistantMsg.status = "completed";
+            record.session.status = "idle";
+            record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
+            await persistRecord().catch(() => {});
+            activeProcs.delete(activeKey);
+            emit({ type: "message.completed", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
+            emit({ type: "turn.interrupted", runId: activeKey, harness: "copilot", sessionId: sid, turnId, timestampMs: Date.now() });
+            resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
+            return;
+          }
+
+          if (
+            code !== 0 &&
+            !assistantMsg.text &&
+            useJsonFormat &&
+            /unknown option ['"]?--output-format/i.test(stderrBuf)
+          ) {
+            PLAIN_STREAM_COPILOT_BINS.add(binPath);
+            if (newNativeId && record.cliSessionId === newNativeId) {
+              delete record.cliSessionId;
+            }
+            activeProcs.delete(activeKey);
+            executeAttempt(false).then(resolve, reject);
+            return;
+          }
+
+          if (code !== 0) {
+            const safeErr = scrubSecrets(stderrBuf.trim() || `copilot exited with code ${code}`);
+            assistantMsg.status = "error";
+            if (!assistantMsg.text) assistantMsg.text = safeErr;
+            record.session.status = "error";
+            await persistRecord().catch(() => {});
+            activeProcs.delete(activeKey);
+            emit({ type: "turn.error", runId: activeKey, harness: "copilot", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
+            reject(new Error(safeErr));
+            return;
+          }
+
           assistantMsg.status = "completed";
           record.session.status = "idle";
           record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
+          record.session.preview = toPlainPreview(assistantMsg.text, 140);
           await persistRecord().catch(() => {});
           activeProcs.delete(activeKey);
           emit({ type: "message.completed", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
-          emit({ type: "turn.interrupted", runId: activeKey, harness: "copilot", sessionId: sid, turnId, timestampMs: Date.now() });
+          emit({
+            type: "session.updated",
+            harness: "copilot",
+            sessionId: sid,
+            session: { ...record.session, ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}) }
+          });
+          emit({ type: "turn.completed", runId: activeKey, harness: "copilot", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
           resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
-          return;
-        }
-
-        if (code !== 0) {
-          const safeErr = scrubSecrets(stderrBuf.trim() || `copilot exited with code ${code}`);
-          assistantMsg.status = "error";
-          assistantMsg.text = safeErr;
-          record.session.status = "error";
-          await persistRecord().catch(() => {});
-          activeProcs.delete(activeKey);
-          emit({ type: "turn.error", runId: activeKey, harness: "copilot", sessionId: sid, turnId, error: safeErr, timestampMs: Date.now() });
-          reject(new Error(safeErr));
-          return;
-        }
-
-        assistantMsg.status = "completed";
-        record.session.status = "idle";
-        record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
-        record.session.preview = toPlainPreview(assistantMsg.text, 140);
-        await persistRecord().catch(() => {});
-        activeProcs.delete(activeKey);
-        emit({ type: "message.completed", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
-        emit({ type: "session.updated", harness: "copilot", sessionId: sid,
-          session: { ...record.session, ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}) } });
-        emit({ type: "turn.completed", runId: activeKey, harness: "copilot", sessionId: sid, turnId, reply: assistantMsg.text, timestampMs: Date.now() });
-        resolve({ sessionId: sid, turnId, reply: assistantMsg.text });
+        });
       });
-    });
+
+    return executeAttempt(!PLAIN_STREAM_COPILOT_BINS.has(binPath));
   };
 
   const interruptTurn = async ({ runId, sessionId } = {}) => {
     for (const [key, entry] of activeProcs.entries()) {
       if (runId ? key === runId : sessionId && (entry.sessionId === sessionId || entry.nativeSessionId === sessionId)) {
         entry.interrupted = true;
-        try {
-          entry.child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        terminateChildProcessTree(entry.child);
         return { ok: true };
       }
     }

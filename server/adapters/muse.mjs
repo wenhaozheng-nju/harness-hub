@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { expandUserPath } from "../lib/platform.mjs";
 import { sanitizeMessageText } from "../lib/sanitize.mjs";
 
 const MUSE_ORIGIN = "https://muse.ai";
@@ -222,17 +223,18 @@ const KNOWN_STATUSES = new Set([
 ]);
 
 export function createMuseSync({ runtimeFile = "", fetchImpl = globalThis.fetch, readFileImpl = readFile } = {}) {
+  const resolvedRuntimeFile = runtimeFile ? expandUserPath(String(runtimeFile)) : "";
   let syncInFlight = false;
 
   async function syncSession({ prompt, pageId } = {}) {
-    if (!runtimeFile) return { status: "disabled" };
+    if (!resolvedRuntimeFile) return { status: "disabled" };
     if (typeof prompt !== "string" || prompt.length > 24_000 || !normalizedPrompt(prompt) ||
         (pageId != null && !/^\d{1,12}$/.test(String(pageId)))) return { status: "invalid_input" };
     if (syncInFlight) return { status: "busy" };
     syncInFlight = true;
     let connected = false;
     try {
-      const runtime = JSON.parse(await readFileImpl(runtimeFile, "utf8"));
+      const runtime = JSON.parse(await readFileImpl(resolvedRuntimeFile, "utf8"));
       const endpoint = endpointFromRuntime(runtime.url);
       const callTool = await connect(endpoint, fetchImpl, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
       connected = true;
@@ -280,5 +282,5 @@ export function createMuseSync({ runtimeFile = "", fetchImpl = globalThis.fetch,
     }
   }
 
-  return { enabled: Boolean(runtimeFile), syncSession };
+  return { enabled: Boolean(resolvedRuntimeFile), syncSession };
 }

@@ -16,7 +16,7 @@ Harness Hub is built for local and trusted-LAN AI engineering workflows with saf
 ### LAN Hub Mode (`--lan` or Non-Loopback `--host`)
 
 - Binding any non-loopback address automatically enables `authRequired: true`.
-- Passwords are stored as salted `scrypt` hashes in `<dataDir>/auth.json` with `0o600` permissions. Plaintext `HARNESS_HUB_PASSWORD` is used only to bootstrap the hashed credential file.
+- Passwords are stored as salted `scrypt` hashes in `<dataDir>/auth.json` with POSIX `0o600` permissions and Windows NTFS user-only ACL restriction (`icacls` inheritance removal granting access only to the current user, `SYSTEM`, and `Administrators`). Plaintext `HARNESS_HUB_PASSWORD` is used only to bootstrap the hashed credential file.
 - Successful `POST /api/auth/login` issues a random session token stored in an `HttpOnly`, `SameSite=Lax` cookie. `POST /api/auth/logout` revokes the token server-side and clears the cookie.
 - State-mutating `/api/*` requests verify `Sec-Fetch-Site`, `Origin`, and `Referer` fallback headers against the target host to prevent cross-site request forgery.
 - In Hub mode (`--mode hub`, the default), all `/api/node/*` routes are disabled and return `404`, ensuring LAN callers cannot bypass Hub cookie authentication or CSRF checks.
@@ -33,11 +33,11 @@ Harness Hub is built for local and trusted-LAN AI engineering workflows with saf
 | Guard | Protection |
 | --- | --- |
 | `safeSessionId(id)` | Rejects path traversal (`..`, slashes, null bytes) and malformed session identifiers across all adapters and routes. |
-| `assertPathUnderRoots(targetPath, roots)` | Resolves symbolic links via `realpath` before authorizing workspace Git diffs, `@` file mentions, `/api/media/file` reads, or skill symlinks. |
+| `assertPathUnderRoots(targetPath, roots)` | Resolves symbolic links and Windows junctions via `realpath` (and blocks NTFS alternate data streams and reserved Win32 device names) before authorizing workspace Git diffs, `@` file mentions, `/api/media/file` reads, or skill symlinks. |
 | `assertLoopbackUrl(urlStr)` | Restricts local daemon and loopback service probes strictly to loopback hosts, preventing SSRF. |
-| `sanitizeChildEnv(extra)` | Constructs a clean environment before spawning local harness CLIs so unrelated secrets do not leak to child processes. |
+| `sanitizeChildEnv(extra)` | Constructs a clean environment (with case-insensitive secret-key stripping and canonical `PATH` preservation on Windows) before spawning local harness CLIs so unrelated secrets do not leak to child processes. |
 | `scrubSecrets(text)` | Redacts bearer tokens, API keys, private key headers, and credential strings before persisting Unified Memory events or returning sanitized logs. |
-| `isSensitiveFilename(name)` | Excludes `.env*`, private key files, credential stores, and token files from file-mention autocomplete and workspace browsing. |
+| `isSensitiveFilename(name)` | Excludes `.env*`, private key files, credential stores, token files, NTFS alternate data streams (`::$DATA`), and Win32 trailing-dot/space variants from file-mention autocomplete and workspace browsing. |
 
 ## 3. Safe Adapter & Workspace Defaults
 

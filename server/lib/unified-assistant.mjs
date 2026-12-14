@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
+import { isBlockedSystemPath } from "./security.mjs";
 
 const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
@@ -127,10 +129,10 @@ function L(lang, en, zh) {
 }
 
 function writeJsonAtomic(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = filePath + ".tmp." + process.pid + "." + Date.now();
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  writeFileAtomicSync(filePath, JSON.stringify(data, null, 2) + "\n", {
+    mode: 0o600,
+    dirMode: 0o700,
+  });
 }
 
 export function getHarnessProfile(harnessId, descriptor = null) {
@@ -332,7 +334,7 @@ export function rankExistingSessions({
     const cwd = String(s.cwd || "");
     const projectName = String(s.projectName || (cwd ? path.basename(cwd) : ""));
     const preview = String(s.preview || s.lastMessagePreview || "");
-    const hayTitle = (title + " " + projectName + " " + cwd).toLowerCase();
+    const hayTitle = (title + " " + projectName + " " + cwd.replace(/\\/g, "/")).toLowerCase();
     const hayPreview = preview.toLowerCase();
 
     let score = 0;
@@ -470,17 +472,23 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "") {
   const list = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
   const cleaned = safeTrim(rawCwd);
   if (cleaned) {
-    const exact = list.find(
-      (w) =>
-        w === cleaned ||
-        path.basename(w).toLowerCase() === cleaned.toLowerCase() ||
-        path.basename(w).toLowerCase() === path.basename(cleaned).toLowerCase()
-    );
+    const cleanedKey = normalizePathKey(cleaned);
+    const exact =
+      (cleanedKey && list.find((w) => samePath(w, cleaned))) ||
+      list.find(
+        (w) =>
+          path.basename(w).toLowerCase() === cleaned.toLowerCase() ||
+          path.basename(w).toLowerCase() === path.basename(cleaned).toLowerCase()
+      );
     if (exact) {
       return { cwd: exact, projectName: path.basename(exact) || exact };
     }
     try {
-      if (fs.existsSync(cleaned) && fs.statSync(cleaned).isDirectory()) {
+      if (
+        !isBlockedSystemPath(cleaned) &&
+        fs.existsSync(cleaned) &&
+        fs.statSync(cleaned).isDirectory()
+      ) {
         return { cwd: cleaned, projectName: path.basename(cleaned) || cleaned };
       }
     } catch {}
