@@ -6,6 +6,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -47,6 +48,19 @@ const PNG_1X1 = {
   data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
 };
 
+async function fixtureDirectory(t, beforeRemove) {
+  const dir = path.join(import.meta.dirname, ".backend-fixture-" + randomUUID());
+  await fsp.mkdir(dir, { mode: 0o700 });
+  t.after(async () => {
+    try {
+      await beforeRemove?.();
+    } finally {
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
+  });
+  return dir;
+}
+
 // 1. Intent & Unified Assistant guardrails
 test("inspectTaskIntent handles refusesFull, planOnly, and Chinese/English boundaries", () => {
   assert.equal(inspectTaskIntent("do not use full access on this repo").refusesFull, true);
@@ -62,6 +76,15 @@ test("inspectTaskIntent handles refusesFull, planOnly, and Chinese/English bound
   assert.equal(inspectTaskIntent("只排查一下日志原因").readOnly, true);
   assert.equal(inspectTaskIntent("Check the read-only field in CSS").readOnly, false);
   assert.equal(inspectTaskIntent("Fix the offline cache expiration bug").offline, false);
+  for (const prompt of [
+    "Please run offline; https://example.invalid/fixture is for reference.",
+    "Offline: inspect the saved response from the API.",
+    "离线：检查上次的网关请求",
+  ]) {
+    const intent = inspectTaskIntent(prompt);
+    assert.equal(intent.offline, true);
+    assert.equal(intent.network, false);
+  }
 
   assert.equal(inspectTaskIntent("Please switch to plan mode first").planOnly, true);
   assert.equal(inspectTaskIntent("先切换到规划模式").planOnly, true);
@@ -429,21 +452,18 @@ test("workspace-git excludes tracked sensitive files (.env) from full git diff H
   assert.equal(diff.diff.includes(".env"), false);
 });
 
-test("Hub routes fix inline slash priority, /api/media/file user-images block, /steer image check, interaction runId & cleanup", async (t) => {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hub-routes-reg-"));
+test("Hub routes preserve interactive slash priority and enforce the send/steer image contract", async (t) => {
   let hub;
-  t.after(async () => {
-    await hub?.stop();
-    await fsp.rm(tmp, { recursive: true, force: true });
-  });
+  const tmp = await fixtureDirectory(t, () => hub?.stop());
 
   const capturedStarts = [];
+  const capturedSteers = [];
   const interactions = createInteractionStore();
   let finishTurn;
   const adapters = {
     getAdapter: (id) =>
       id === "codex"
-        ? { supportsImageInput: true, getDescriptor: () => ({ id: "codex", label: "Codex", remote: false }) }
+        ? { supportsImageInput: () => true, getDescriptor: () => ({ id: "codex", label: "Codex", remote: false }) }
         : id === "openclaw"
         ? { supportsImageInput: false, getDescriptor: () => ({ id: "openclaw", label: "OpenClaw", remote: false }) }
         : null,
@@ -462,7 +482,8 @@ test("Hub routes fix inline slash priority, /api/media/file user-images block, /
       });
       return { sessionId: "s-route", turnId: "t-route", reply: "done" };
     },
-    async steerTurn() {
+    async steerTurn(harness, params) {
+      capturedSteers.push({ harness, params });
       return { sessionId: "s-route", turnId: "t-route" };
     },
     async interruptTurn() {
@@ -479,6 +500,8 @@ test("Hub routes fix inline slash priority, /api/media/file user-images block, /
     workspaces: [tmp],
     noMdns: true,
     localOnly: true,
+    discovery: {},
+    memory: {},
     adapters,
     interactions,
   });
@@ -501,6 +524,7 @@ test("Hub routes fix inline slash priority, /api/media/file user-images block, /
   assert.equal(capturedStarts[0].params.mode, "read-only");
   assert.equal(capturedStarts[0].params.sandbox, "read-only");
   assert.equal(capturedStarts[0].params.reasoningEffort, "high");
+  assert.equal(capturedStarts[0].params.inputImages[0].mimeType, "image/png");
 
   // /api/media/file cannot bypass inputImageStore to read user-images
   const [, imgId, imgFile] = sent.images[0].url.match(/^\/api\/media\/input\/([a-f0-9]{32})\/(.+)$/);
@@ -508,13 +532,28 @@ test("Hub routes fix inline slash priority, /api/media/file user-images block, /
   const bypassRes = await fetch(hub.url + "/api/media/file?path=" + encodeURIComponent(directPath));
   assert.equal(bypassRes.status, 403);
 
-  // /steer rejects images on adapter that does not support images
-  const steerReject = await fetch(hub.url + "/api/sessions/openclaw/s-route/steer", {
+  for (const endpoint of ["openclaw/send", "openclaw/s-route/steer"]) {
+    const rejected = await fetch(hub.url + "/api/sessions/" + endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: hub.url },
+      body: JSON.stringify({ expectedTurnId: "t-route", images: [PNG_1X1] }),
+    });
+    assert.equal(rejected.status, 415);
+  }
+  assert.equal(capturedStarts.length, 1);
+  assert.equal(capturedSteers.length, 0);
+
+  const steer = (body) => fetch(hub.url + "/api/sessions/codex/s-route/steer", {
     method: "POST",
     headers: { "content-type": "application/json", origin: hub.url },
-    body: JSON.stringify({ expectedTurnId: "t-route", prompt: "", images: [PNG_1X1] }),
+    body: JSON.stringify({ expectedTurnId: "t-route", ...body }),
   });
-  assert.equal(steerReject.status, 415);
+  const steered = await steer({ images: [PNG_1X1] });
+  assert.equal(steered.status, 200);
+  assert.equal(capturedSteers[0].params.inputImages[0].mimeType, "image/png");
+  const textSteer = await steer({ prompt: "Next step", _decodedImages: [{ name: "fixture metadata" }] });
+  assert.equal(textSteer.status, 200);
+  assert.equal(capturedSteers[1].params.inputImages, undefined);
 
   // Orphan interaction is cleared when turn completes
   assert.equal(interactions.list().length, 1);
@@ -523,18 +562,135 @@ test("Hub routes fix inline slash priority, /api/media/file user-images block, /
   assert.equal(interactions.list().length, 0);
 });
 
+test("Hub uses validated Assistant policy and ignores unsupported Copilot controls", async (t) => {
+  let hub;
+  const tmp = await fixtureDirectory(t, () => hub?.stop());
+  const events = new EventEmitter();
+  const codexDescriptor = { id: "codex", available: true, safeModes: ["read-only", "workspace-write"] };
+  const workerPrompt = "/mode workspace-write /model alternate-fixture /effort low Inspect the fixture";
+  const calls = [];
+  hub = await createHubServer({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir: path.join(tmp, "data"),
+    memoryDir: path.join(tmp, "memory"),
+    workspaces: [tmp],
+    codexHome: path.join(tmp, "codex"),
+    copilotHome: path.join(tmp, "copilot"),
+    geminiHome: path.join(tmp, "gemini"),
+    openclawHome: path.join(tmp, "openclaw"),
+    noMdns: true,
+    discovery: { discoverAll: async () => ({ localHarnesses: [], lanPeers: [] }) },
+    memory: {},
+    adapters: {
+      getAdapter: () => null,
+      listAdapters: () => [codexDescriptor],
+      listModels: async () => ({ codex: [{ id: "fixture-model", efforts: ["low", "high"] }] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ messages: [] }),
+      async startTurn(harness, params) {
+        calls.push(params);
+        const sessionId = "fixture-" + calls.length;
+        params.onEvent({ type: "turn.started", sessionId, turnId: "fixture-turn" });
+        if (harness === "codex") events.emit("workerDispatched", params);
+        return { sessionId, turnId: "fixture-turn", reply: "Fixture inspected." };
+      },
+    },
+    discoverMasterProviders: async () => ({
+      models: [{ id: "fixture-master", provider: "openai-compat", model: "fixture-master" }],
+      publicModels: [],
+      health: { customEndpoint: { ok: true } },
+    }),
+    callMasterLlm: async () => ({
+      modelUsed: "fixture-master",
+      text: JSON.stringify({
+        action: "create_session", harness: "codex", mode: "read-only", model: "fixture-model",
+        reasoningEffort: "high", promptToWorker: workerPrompt,
+      }),
+    }),
+  });
+  const post = (endpoint, body) => fetch(hub.url + endpoint, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+
+  for (const harness of ["copilot", "remote--fixture--copilot"]) {
+    for (const options of [{ prompt: "/fleet Inspect" }, { prompt: "Inspect", copilotMode: "fleet" }]) {
+      const response = await post("/api/sessions/" + harness + "/send", {
+        ...options, mode: "read-only", _decodedImages: [{ name: "fixture metadata" }],
+      });
+      assert.equal(response.status, 200);
+      assert.equal(calls.at(-1).mode, "read-only");
+      assert.equal(calls.at(-1).copilotMode, undefined);
+      assert.equal(calls.at(-1).inputImages, undefined);
+    }
+  }
+  const interactive = await post("/api/sessions/copilot/send", { prompt: "/readonly Inspect", mode: "sandbox" });
+  assert.equal(interactive.status, 200);
+  assert.equal(calls.at(-1).mode, "read-only");
+
+  const signal = AbortSignal.timeout(5000);
+  const terminal = (async () => {
+    for await (const { filename } of fsp.watch(hub.config.dataDir, { signal })) {
+      if (filename !== path.basename(hub.config.assistantFile)) continue;
+      const { threads } = JSON.parse(await fsp.readFile(hub.config.assistantFile, "utf8"));
+      if (threads[0]?.turns[0]?.status === "completed") return;
+    }
+  })();
+  const [[worker], response] = await Promise.all([
+    once(events, "workerDispatched", { signal }),
+    post("/api/assistant/threads/new/messages", {
+      prompt: "Only inspect the repository. Run offline; https://example.invalid/fixture is for reference.",
+      masterModel: "fixture-master",
+      dispatchMode: "auto",
+    }),
+    terminal,
+  ]);
+  assert.equal(response.status, 200);
+  assert.equal(worker.mode, "read-only");
+  assert.equal(worker.model, "fixture-model");
+  assert.equal(worker.reasoningEffort, "high");
+  assert.equal(worker.networkAccess, undefined);
+  assert.ok(worker.prompt.startsWith(workerPrompt));
+});
+
+test("Hub node forwarding retains structured mode without reinterpreting forwarded text", async (t) => {
+  let node;
+  const tmp = await fixtureDirectory(t, () => node?.stop());
+  let received;
+  node = await createHubServer({
+    host: "127.0.0.1", port: 0, mode: "node", noMdns: true,
+    dataDir: path.join(tmp, "data"), workspaces: [tmp],
+    discovery: {}, memory: {},
+    adapters: {
+      async startTurn(_harness, params) {
+        received = params;
+        return { sessionId: "fixture-node", turnId: "fixture-turn", reply: "ok" };
+      },
+    },
+  });
+  const prompt = "/mode workspace-write Inspect the fixture";
+  const response = await fetch(node.url + "/api/node/sessions/codex/send", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt, mode: "read-only" }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(received.prompt, prompt);
+  assert.equal(received.mode, "read-only");
+});
+
 // 3. Adapter regressions
-test("gemini adapter enforces --sandbox in read-only mode and rejects unsandboxed Windows CLI", async (t) => {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hub-gem-reg-"));
-  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
-  const bin = path.join(tmp, "gemini-mock");
+test("gemini adapter requires advertised plan approval and sandbox for read-only mode", async (t) => {
+  const tmp = await fixtureDirectory(t);
+  const bin = path.join(tmp, "gemini-mock.cjs");
+  const helpFile = path.join(tmp, "help.txt");
   const argsFile = path.join(tmp, "args.json");
   await fsp.writeFile(
     bin,
     `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
-if (args.includes("--help")) { console.log("  --sandbox\\n  --approval-mode <mode>"); process.exit(0); }
+if (args.includes("--help")) { process.stdout.write(fs.readFileSync(${JSON.stringify(helpFile)})); process.exit(0); }
 fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
 console.log(JSON.stringify({ type: "init", session_id: "01234567-89ab-4cde-8123-456789abcdef" }));
 console.log(JSON.stringify({ type: "message", role: "assistant", content: "ok" }));
@@ -548,13 +704,24 @@ console.log(JSON.stringify({ type: "result", status: "success" }));
     if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
   });
 
-  const posixAdapter = createGeminiAdapter({
+  const posixAdapter = () => createGeminiAdapter({
     config: { dataDir: tmp, geminiBin: bin, allowedRoots: [tmp], platform: "darwin" },
   });
-  await posixAdapter.startTurn({ cwd: tmp, prompt: "Inspect", mode: "read-only" });
+  for (const help of [
+    "  --sandbox\n  --approval-mode <mode>\n",
+    '  --approval-mode  [choices: "default", "yolo"]\n  --other  [choices: "plan"]\n',
+  ]) {
+    await fsp.writeFile(helpFile, help);
+    await assert.rejects(posixAdapter().startTurn({ cwd: tmp, prompt: "Inspect", mode: "read-only" }), {
+      statusCode: 403, message: /verifiable --approval-mode plan support/,
+    });
+    await assert.rejects(fsp.access(argsFile), { code: "ENOENT" });
+  }
+  await fsp.writeFile(helpFile, '  --sandbox\n  --approval-mode  Set approval mode\n       [choices: "default", "auto_edit",\n                  "plan", "yolo"]\n');
+  await posixAdapter().startTurn({ cwd: tmp, prompt: "Inspect", mode: "read-only" });
   const args = JSON.parse(await fsp.readFile(argsFile, "utf8"));
   assert.ok(args.includes("--sandbox"));
-  assert.ok(args.includes("--approval-mode"));
+  assert.equal(args[args.indexOf("--approval-mode") + 1], "plan");
 
   const winAdapter = createGeminiAdapter({
     config: { dataDir: tmp, geminiBin: bin, allowedRoots: [tmp], platform: "win32" },
@@ -591,9 +758,8 @@ console.log(JSON.stringify({ type: "assistant.message", data: { content: "Hello 
 });
 
 test("codex CLI filters non-agent items, forwards OPENAI_API_KEY, and App Server fixes timestamps, sessionId interrupt, archiveThread, collaborationMode", async (t) => {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hub-cdx-reg-"));
-  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
-  const bin = path.join(tmp, "codex-mock");
+  const tmp = await fixtureDirectory(t);
+  const bin = path.join(tmp, "codex-mock.cjs");
   const envOut = path.join(tmp, "env.json");
   await fsp.writeFile(
     bin,
@@ -621,7 +787,6 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
   const thread = {
     id: "thr-app-1",
     cwd: tmp,
-    model: "gpt-5.4",
     status: { type: "idle" },
     createdAt: 1700000000,
     updatedAt: 1700000100,
@@ -643,7 +808,8 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
     connectClient: async (_cfg, listener) => ({
       async call(method, params) {
         calls.push({ method, params });
-        if (method === "thread/read" || method === "thread/resume") return { thread: structuredClone(thread) };
+        if (method === "thread/read") return { thread: structuredClone(thread) };
+        if (method === "thread/resume") return { thread: structuredClone(thread), model: "gpt-5.4", reasoningEffort: "medium" };
         if (method === "turn/start") {
           finishTurn = () => listener("turn/completed", { threadId: thread.id, turn: { id: "turn-2", status: "interrupted", items: [] } });
           return { turn: { id: "turn-2", status: "inProgress", items: [] } };
@@ -671,11 +837,15 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
     cwd: tmp,
     prompt: "Plan it",
     collaborationMode: "plan",
+    reasoningEffort: "high",
     onEvent: (e) => { if (e.type === "turn.started") events.emit("started", e); },
   });
   await started;
   const turnCall = calls.find((c) => c.method === "turn/start").params;
-  assert.equal(turnCall.collaborationMode, "plan");
+  assert.deepEqual(turnCall.collaborationMode, {
+    mode: "plan",
+    settings: { model: "gpt-5.4", reasoning_effort: "high", developer_instructions: null },
+  });
   assert.equal(turnCall.model, "gpt-5.4");
   const intRes = await appServer.interruptTurn({ sessionId: "thr-app-1" });
   assert.equal(intRes.ok, true);
@@ -802,10 +972,9 @@ test("antigravity adapter emits turn.completed, unwraps prompts, keeps idle cach
   await assert.rejects(lanAgy.startTurn({ prompt: "Fast", mode: "turbo" }), { statusCode: 403 });
 });
 
-test("openclaw adapter caps stdout, removes hollow read-only, preserves --model on resume, and encodes colon session files", async (t) => {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "hub-oc-reg-"));
-  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
-  const bin = path.join(tmp, "oc-mock");
+test("openclaw adapter reports stdout overflow, removes hollow read-only, and preserves --model on resume", async (t) => {
+  const tmp = await fixtureDirectory(t);
+  const bin = path.join(tmp, "oc-mock.cjs");
   const argsLog = path.join(tmp, "args.jsonl");
   await fsp.writeFile(
     bin,
@@ -814,7 +983,8 @@ const fs = require("node:fs");
 const args = process.argv.slice(2);
 if (args.includes("--help")) { console.log("  --session-key <key>"); process.exit(0); }
 fs.appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + "\\n");
-process.stdout.write(JSON.stringify({ reply: "ok" }) + "\\n");
+const reply = args.includes("Large result") ? "é".repeat(256 * 1024) : "ok";
+process.stdout.write(JSON.stringify({ reply }) + "\\n");
 `,
     { mode: 0o700 }
   );
@@ -823,9 +993,21 @@ process.stdout.write(JSON.stringify({ reply: "ok" }) + "\\n");
   assert.deepEqual(adapter.getDescriptor().safeModes, ["standard"]);
 
   const first = await adapter.startTurn({ cwd: tmp, prompt: "First", model: "openai/gpt-5.4" });
+  assert.equal(first.reply, "ok");
   await adapter.startTurn({ sessionId: first.sessionId, cwd: tmp, prompt: "Second" });
   const calls = (await fsp.readFile(argsLog, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(calls[1][calls[1].indexOf("--model") + 1], "openai/gpt-5.4");
+  const events = [];
+  await assert.rejects(adapter.startTurn({
+    cwd: tmp, prompt: "Large result", onEvent: (event) => events.push(event),
+  }), /output exceeded the 512 KiB limit/);
+  const failed = events.find((event) => event.type === "turn.error");
+  assert.match(failed.error, /no reply was saved/);
+  assert.ok(!events.some((event) => ["message.delta", "turn.completed"].includes(event.type)));
+  const detail = await adapter.getSessionDetail(failed.sessionId);
+  assert.equal(detail.session.status, "error");
+  assert.equal(detail.messages.at(-1).status, "error");
+  assert.equal(detail.messages.at(-1).text, failed.error);
 });
 
 test("ollama adapter locks concurrent session turns and preserves model on resume", async (t) => {

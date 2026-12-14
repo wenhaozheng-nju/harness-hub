@@ -527,6 +527,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
     const effort = String(reasoningEffort || "").trim().toLowerCase();
     if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
+    const requestedCollabMode = typeof collaborationMode === "string" ? collaborationMode.trim().toLowerCase() : "";
     const safeMode = ["read-only", "danger-full-access"].includes(mode) ? mode : "workspace-write";
     const sandboxPolicy = safeMode === "danger-full-access" ? { type: "dangerFullAccess" }
       : { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: networkAccess === true };
@@ -589,7 +590,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     try {
       client = await connectClient(config, onNotification);
       let workingDir;
-      let thread;
+      let threadResponse;
       if (threadId) {
         if (await readArchived(threadId)) throw httpError("Codex session is archived. Unarchive it before continuing.", 409);
         const snapshot = (await client.call("thread/read", { threadId, includeTurns: false }))?.thread;
@@ -599,29 +600,44 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
           throw httpError("A shared Codex thread must use its original workspace", 409);
         }
         if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
-        thread = (await client.call("thread/resume", { threadId, excludeTurns: true }))?.thread;
+        threadResponse = await client.call("thread/resume", { threadId, excludeTurns: true });
       } else {
         workingDir = requireWorkspace(String(cwd || config.workspaces?.[0] || process.cwd()));
         const stat = await fs.stat(workingDir).catch(() => null);
         if (!stat?.isDirectory()) throw httpError("Codex working directory does not exist or is not a directory", 400);
-        thread = (await client.call("thread/start", {
+        threadResponse = await client.call("thread/start", {
           cwd: workingDir,
           ephemeral: false,
           threadSource: "user",
           sandbox: safeMode,
           approvalPolicy: "never",
           ...(model ? { model } : {}),
-        }))?.thread;
-        threadId = safeSessionId(thread?.id);
+        });
+        threadId = safeSessionId(threadResponse?.thread?.id);
       }
+      const thread = threadResponse?.thread;
       if (thread?.id !== threadId) throw httpError("Codex App Server returned an unexpected thread", 502);
       if (!samePath(requireWorkspace(thread.cwd || workingDir), workingDir)) {
         throw httpError("Codex App Server changed the thread workspace", 409);
       }
       if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);
-      const effectiveModel = model || (sessionId && thread?.model ? thread.model : "");
+      const nativeModel = threadResponse.model || thread.model || "";
+      const effectiveModel = model || (sessionId ? nativeModel : "");
+      let collaboration;
+      if (["plan", "default"].includes(requestedCollabMode)) {
+        const collaborationModel = effectiveModel || nativeModel;
+        if (!collaborationModel) throw httpError("Codex App Server did not return a model for collaboration mode", 502);
+        collaboration = {
+          mode: requestedCollabMode,
+          settings: {
+            model: collaborationModel,
+            reasoning_effort: effort || threadResponse.reasoningEffort || thread.reasoningEffort || null,
+            developer_instructions: null,
+          },
+        };
+      }
       const session = sessionFromThread(thread, {
-        cwd: workingDir, model: effectiveModel || model, title: toPlainPreview(cleanPrompt, 80), preview: toPlainPreview(cleanPrompt, 140),
+        cwd: workingDir, model: effectiveModel || nativeModel, title: toPlainPreview(cleanPrompt, 80), preview: toPlainPreview(cleanPrompt, 140),
       });
       session.status = "running";
       run = { client, session, turnId: "", messages: new Map(), detach: () => settleTurn(null) };
@@ -629,9 +645,6 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       activeByRun.set(key, run);
       requestSent = true;
       const input = codexInput(cleanPrompt, inputImages);
-      const cleanCollabMode = typeof collaborationMode === "string" && ["plan", "default"].includes(collaborationMode.trim().toLowerCase())
-        ? collaborationMode.trim().toLowerCase()
-        : "";
       const result = await client.call("turn/start", {
         threadId,
         clientUserMessageId: crypto.randomUUID(),
@@ -641,11 +654,12 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         sandboxPolicy,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effort ? { effort } : {}),
-        ...(cleanCollabMode ? { collaborationMode: cleanCollabMode } : {}),
+        ...(collaboration ? { collaborationMode: collaboration } : {}),
       });
       run.turnId = safeSessionId(result?.turn?.id);
       if (effectiveModel) session.model = effectiveModel;
-      if (effort) session.reasoningEffort = effort;
+      const effectiveEffort = collaboration?.settings.reasoning_effort || effort;
+      if (effectiveEffort) session.reasoningEffort = effectiveEffort;
       emit({ type: "turn.started", session, model: session.model, mode: safeMode });
       emit({ type: "session.updated", session });
       for (const [method, params] of queued) onNotification(method, params);

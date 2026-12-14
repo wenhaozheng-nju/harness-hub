@@ -31,6 +31,14 @@ function sessionError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
 }
 
+function advertisesPlanApprovalMode(helpText) {
+  const approvalMode = helpText.split(/\r?\n(?=[ \t]*-{1,2}[\w?])/).find(
+    (option) => /^[ \t]*(?:-\w,[ \t]+)?--approval-mode(?=[= \t\r\n]|$)/.test(option)
+  );
+  const choices = approvalMode?.match(/\[choices:\s*([^\]]+)\]/i)?.[1];
+  return Boolean(choices?.split(",").some((choice) => /^(?:plan|"plan"|'plan')$/.test(choice.trim())));
+}
+
 const OFFICIAL_GEMINI_MODELS = Object.freeze([
   { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "google", default: true },
   { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", provider: "google" },
@@ -278,10 +286,10 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     }
     const args = ["--output-format", "stream-json", "-m", model, "-p", prompt];
     if (safeMode === "read-only") {
-      const helpText = await probeHelp(binPath).catch(() => "");
-      if (/(?:^|\s)--approval-mode(?=[=\s]|$)/m.test(helpText)) {
-        args.unshift("--approval-mode", "plan");
+      if (!advertisesPlanApprovalMode(await probeHelp(binPath))) {
+        throw sessionError("Gemini CLI read-only mode requires verifiable --approval-mode plan support.", 403);
       }
+      args.unshift("--approval-mode", "plan");
     }
     if (requiresSandbox && effectivePlatform !== "win32") {
       args.unshift("--sandbox");

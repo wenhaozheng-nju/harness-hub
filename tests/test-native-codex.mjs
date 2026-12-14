@@ -33,7 +33,7 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly" } 
         if (method === "thread/start") {
           assert.equal(params.ephemeral, false);
           assert.equal(params.approvalPolicy, "never");
-          return { thread: structuredClone(thread) };
+          return { thread: structuredClone(thread), model: params.model || "fixture-native-model", reasoningEffort: "medium" };
         }
         if (method === "thread/list") return { data: [structuredClone(thread)] };
         if (method === "thread/read" || method === "thread/resume") {
@@ -101,6 +101,7 @@ test("native App Server carries advertised extra-high effort and explicitly chos
     cwd: workspace, prompt: "Fixture policy", mode: "danger-full-access", reasoningEffort: "xhigh",
     onEvent(event) { if (event.type === "turn.started") events.emit("started", event); },
   });
+
   const [started] = await starting;
   assert.equal(started.session.reasoningEffort, "xhigh");
   app.finish();
@@ -110,6 +111,24 @@ test("native App Server carries advertised extra-high effort and explicitly chos
   assert.equal(thread.sandbox, "danger-full-access");
   assert.deepEqual(turn.sandboxPolicy, { type: "dangerFullAccess" });
   assert.equal(turn.effort, "xhigh");
+});
+
+test("native App Server uses the thread default model in a new collaboration mode", async () => {
+  const app = daemon();
+  const events = new EventEmitter();
+  const starting = once(events, "started");
+  const pending = app.service.startTurn({
+    cwd: workspace, prompt: "Plan the review", mode: "read-only", collaborationMode: "plan",
+    onEvent(event) { if (event.type === "turn.started") events.emit("started"); },
+  });
+  await starting;
+  app.finish();
+  await pending;
+  const { params } = app.calls.find(({ method }) => method === "turn/start");
+  assert.deepEqual(params.collaborationMode, {
+    mode: "plan",
+    settings: { model: "fixture-native-model", reasoning_effort: "medium", developer_instructions: null },
+  });
 });
 
 test("Codex CLI reads only advertised levels and does not expose a LAN full mode without opt-in", async (t) => {

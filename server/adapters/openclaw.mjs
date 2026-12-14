@@ -1235,6 +1235,8 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
     return new Promise((resolve, reject) => {
       let rawStdout = "";
+      let stdoutBytes = 0;
+      let stdoutOverflow = false;
       let stderrBuf = "";
       let finished = false;
       let startedSave = Promise.resolve();
@@ -1308,8 +1310,13 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       emitStartedEvents();
 
       child.stdout.on("data", (chunk) => {
-        if (rawStdout.length < MAX_STDOUT_BYTES) {
-          rawStdout += String(chunk).slice(0, MAX_STDOUT_BYTES - rawStdout.length);
+        if (stdoutOverflow) return;
+        stdoutBytes += Buffer.byteLength(chunk);
+        if (stdoutBytes > MAX_STDOUT_BYTES) {
+          stdoutOverflow = true;
+          rawStdout = "";
+        } else {
+          rawStdout += chunk;
         }
       });
       child.stderr.on("data", (chunk) => {
@@ -1334,11 +1341,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
-        const parsedOut = parseOpenClawAgentJsonOutput(rawStdout);
-        const replyText = parsedOut.replyText;
-
-        if (code !== 0 || parsedOut.failed) {
-          const safeErr = scrubSecrets(parsedOut.errorText || stderrBuf.trim() || `openclaw exited with code ${code}`);
+        const parsedOut = stdoutOverflow ? null : parseOpenClawAgentJsonOutput(rawStdout);
+        if (stdoutOverflow || code !== 0 || parsedOut.failed) {
+          const safeErr = stdoutOverflow
+            ? `OpenClaw CLI output exceeded the ${MAX_STDOUT_BYTES / 1024} KiB limit; no reply was saved.`
+            : scrubSecrets(parsedOut.errorText || stderrBuf.trim() || `openclaw exited with code ${code}`);
           assistantMsg.status = "error";
           assistantMsg.text = safeErr;
           runRecord.session.status = "error";
@@ -1348,7 +1355,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           return;
         }
 
-        assistantMsg.text = sanitizeMessageText(scrubSecrets(String(replyText || "")), { role: "assistant" });
+        assistantMsg.text = sanitizeMessageText(scrubSecrets(String(parsedOut.replyText || "")), { role: "assistant" });
         assistantMsg.status = "completed";
         runRecord.session.status = "idle";
         runRecord.session.updatedAtMs = Date.now();

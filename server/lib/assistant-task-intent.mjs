@@ -22,7 +22,7 @@ export function inspectTaskIntent(prompt) {
       text
     );
   const offline =
-    /(?:\b(?:no network(?: access)?|do not (?:use the network|connect)|air[- ]gapped|work offline|offline (?:audit|mode|review))\b|(?:^|[\n。！？])\s*(?:离线|断网)(?:排查|检查|运行)|不要联网|禁止联网|禁网)/i.test(
+    /(?:\b(?:no network(?: access)?|do not (?:use the network|connect)|air[- ]gapped|(?:run|work|operate|stay)\s+(?:(?:entirely|strictly)\s+)?offline|offline (?:audit|mode|review|only))\b|(?:^|[\n.!?;])\s*offline[ \t]*(?=[:.,;!?\r\n]|$)|(?:^|[\n。！？])\s*(?:离线|断网)(?:排查|检查|运行|(?=\s*[：:，。；]|$))|不要联网|禁止联网|禁网)/i.test(
       text
     );
   const network =

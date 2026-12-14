@@ -437,13 +437,11 @@ export async function createHubServer(opts = {}) {
       if (body.images !== undefined && (!isJson || !auth.verifySameOrigin(req).ok)) {
         throw makeHttpError("Upload images from the current Hub / 请从当前工作台上传图片", 403);
       }
-      if (body.images !== undefined) {
-        decodedImages = decodeInputImages(body.images);
-      }
+      decodedImages = decodeInputImages(body.images);
     } finally {
       if (largeRequest) activeImageRequests--;
     }
-    return await handle(decodedImages !== undefined ? { ...body, _decodedImages: decodedImages } : body);
+    return await handle(body, decodedImages);
   }
 
   function getTelemetryHomes() {
@@ -739,35 +737,44 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  async function runAdapterTurn(harness, body, { localOnly = false, fromAssistant = false } = {}) {
+  function assertTurnImageSupport(harness, decodedImages, imagesDisabled) {
+    if (!decodedImages.length) return;
+    const adapter = adapters.getAdapter?.(harness);
+    if (imagesDisabled || !acceptsInputImages(adapter)) {
+      const label = adapter?.getDescriptor?.()?.label || harness;
+      throw makeHttpError(
+        label + ": image input is unavailable through this connection. Remove the images or switch harnesses. / 当前连接暂不支持图片，请移除图片或切换引擎。",
+        415
+      );
+    }
+  }
+
+  async function runAdapterTurn(harness, body, { localOnly = false, fromAssistant = false, decodedImages = [] } = {}) {
     const cleanHarness = safeHarnessId(harness);
+    const baseHarness = parseRemoteHarnessId(cleanHarness)?.remoteHarness || cleanHarness;
     const remoteTarget = isRemoteHarness(cleanHarness);
     if (closed) throw makeHttpError("Hub is shutting down", 503);
     if ((localOnly || config.localOnly) && remoteTarget) {
       throw makeHttpError("Remote harness forwarding is disabled on node endpoints", 403);
     }
 
-    const adapter = adapters.getAdapter?.(cleanHarness);
-    if (Array.isArray(body.images) && body.images.length &&
-        (remoteTarget || localOnly || !acceptsInputImages(adapter))) {
-      const label = adapter?.getDescriptor?.()?.label || cleanHarness;
-      throw makeHttpError(
-        label + ": image input is unavailable through this connection. Remove the images or switch harnesses. / 当前连接暂不支持图片，请移除图片或切换引擎。",
-        415
-      );
-    }
-    const decodedImages = Array.isArray(body._decodedImages) ? body._decodedImages : decodeInputImages(body.images);
+    assertTurnImageSupport(cleanHarness, decodedImages, remoteTarget || localOnly);
     const rawPrompt = String(body.prompt || "").trim();
     if (!rawPrompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
 
-    const parsedDirectives = parseInlineSlashDirectives(cleanHarness, rawPrompt);
+    // Assistant and forwarded node turns already have structured options, not composer commands.
+    const parsedDirectives = fromAssistant || localOnly
+      ? { prompt: rawPrompt }
+      : parseInlineSlashDirectives(baseHarness, rawPrompt);
     let effectivePrompt = parsedDirectives.prompt;
     const dir = parsedDirectives.directives || {};
+    const isCopilot = baseHarness === "copilot";
+    const supportedCopilotMode = (mode) => ["read-only", "sandbox", "full", "allow-all"].includes(mode) ? mode : undefined;
     const effectiveModel = dir.model || body.model || undefined;
-    const effectiveSandbox = dir.sandbox || body.sandbox || undefined;
+    const effectiveSandbox = !isCopilot && (dir.sandbox || body.sandbox);
     const effectiveClaudeMode = dir.claudeMode || body.claudeMode || undefined;
     const effectiveAgyPermission = dir.agyPermission || body.agyPermission || undefined;
-    const effectiveCopilotMode = dir.copilotMode || body.copilotMode || undefined;
+    const effectiveCopilotMode = !isCopilot && (dir.copilotMode || body.copilotMode);
     const effectiveCollaborationMode =
       dir.collaborationMode || body.collaborationMode || undefined;
     const isCodexCollabOnlyDir =
@@ -775,19 +782,25 @@ export async function createHubServer(opts = {}) {
       !dir.sandbox &&
       (dir.mode === "plan" || dir.mode === "default") &&
       Boolean(dir.collaborationMode);
-    const effectiveMode =
-      dir.sandbox ||
-      dir.claudeMode ||
-      dir.agyPermission ||
-      dir.copilotMode ||
-      (!isCodexCollabOnlyDir && dir.mode) ||
-      body.sandbox ||
-      body.claudeMode ||
-      body.agyPermission ||
-      body.copilotMode ||
-      body.mode ||
-      dir.mode ||
-      undefined;
+    const effectiveMode = isCopilot
+      ? supportedCopilotMode(dir.sandbox) ||
+        supportedCopilotMode(dir.copilotMode) ||
+        supportedCopilotMode(dir.mode) ||
+        supportedCopilotMode(body.sandbox) ||
+        supportedCopilotMode(body.copilotMode) ||
+        supportedCopilotMode(body.mode)
+      : dir.sandbox ||
+        dir.claudeMode ||
+        dir.agyPermission ||
+        dir.copilotMode ||
+        (!isCodexCollabOnlyDir && dir.mode) ||
+        body.sandbox ||
+        body.claudeMode ||
+        body.agyPermission ||
+        body.copilotMode ||
+        body.mode ||
+        dir.mode ||
+        undefined;
     const effectiveReasoningEffort =
       dir.reasoningEffort || dir.effort || body.reasoningEffort || body.effort || undefined;
     const effectiveThinking = dir.thinking || body.thinking || undefined;
@@ -1076,7 +1089,8 @@ export async function createHubServer(opts = {}) {
     },
     listSessions: async (q) => decorateSessionList(await adapters.listSessions(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
-    launchSessionTurn: async (harness, body) => runAdapterTurn(harness, body, { fromAssistant: true }),
+    launchSessionTurn: async (harness, body) =>
+      runAdapterTurn(harness, body, { fromAssistant: true, decodedImages: decodeInputImages(body.images) }),
     prepareTurnImages: (images, { threadId, turnId, text, createdAtMs }) => {
       const upload = inputImageStore.stage(decodeInputImages(images));
       if (!upload) return [];
@@ -1386,7 +1400,10 @@ export async function createHubServer(opts = {}) {
         if (method === "POST" && nodeSendMatch) {
           const harness = safeDecodeSegment(nodeSendMatch[1]);
           const body = await readJsonBody(req);
-          const { started } = await runAdapterTurn(harness, body, { localOnly: true });
+          const { started } = await runAdapterTurn(harness, body, {
+            localOnly: true,
+            decodedImages: decodeInputImages(body.images),
+          });
           sendJson(res, 200, {
             ok: true,
             runId: started.runId,
@@ -1721,7 +1738,9 @@ export async function createHubServer(opts = {}) {
       const sendMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/send$/);
       if (method === "POST" && sendMatch) {
         const harness = safeDecodeSegment(sendMatch[1]);
-        const { started, images } = await withImageTurnBody(req, (body) => runAdapterTurn(harness, body));
+        const { started, images } = await withImageTurnBody(req, (body, decodedImages) =>
+          runAdapterTurn(harness, body, { decodedImages })
+        );
         sendJson(res, 200, {
           ok: true,
           runId: started.runId,
@@ -1737,23 +1756,13 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && steerMatch) {
         const harness = safeHarnessId(safeDecodeSegment(steerMatch[1]));
         const sessionId = safeSessionId(safeDecodeSegment(steerMatch[2]));
-        const remoteTarget = isRemoteHarness(harness);
-        const adapter = adapters.getAdapter?.(harness);
-        const result = await withImageTurnBody(req, async (body) => {
+        const result = await withImageTurnBody(req, async (body, decodedImages) => {
           const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
           const prompt = String(body.prompt || "").trim();
-          const hasRawImages = Array.isArray(body.images) && body.images.length > 0;
-          if (hasRawImages && (remoteTarget || !acceptsInputImages(adapter))) {
-            const label = adapter?.getDescriptor?.()?.label || harness;
-            throw makeHttpError(
-              label + ": image input is unavailable through this connection. Remove the images or switch harnesses. / 当前连接暂不支持图片，请移除图片或切换引擎。",
-              415
-            );
-          }
-          const images = Array.isArray(body._decodedImages) ? body._decodedImages : decodeInputImages(body.images);
-          if (!prompt && !images.length) throw makeHttpError("Prompt is required", 400);
+          assertTurnImageSupport(harness, decodedImages, isRemoteHarness(harness));
+          if (!prompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
           if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
-          const upload = inputImageStore.stage(images);
+          const upload = inputImageStore.stage(decodedImages);
           try {
             const steered = await adapters.steerTurn(harness, {
               sessionId, expectedTurnId, prompt, ...(upload ? { inputImages: upload.inputImages } : {}),
