@@ -24,8 +24,10 @@ const AGY_PERMISSION_ENUMS = Object.freeze({
 });
 const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_PROJECT_BYTES = 256 * 1024;
+const MAX_SWARM_BYTES = 256 * 1024;
 const POLL_INTERVAL_MS = 1500;
 const TURN_WATCH_MS = 15 * 60 * 1000;
+const SWARM_WATCH_MS = 45 * 60 * 1000;
 
 function httpError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
@@ -169,11 +171,54 @@ export function createAntigravityAdapter({
     return [...steps.values()].sort((a, b) => a.step_index - b.step_index);
   }
 
+  async function readSwarm(id) {
+    const brain = path.join(home, "brain");
+    const file = path.join(brain, id, ".system_generated", "swarm", "members.json");
+    const raw = await readFileTail(file, brain, MAX_SWARM_BYTES);
+    if (!raw) return null;
+    try {
+      const { members } = JSON.parse(raw);
+      if (!members || typeof members !== "object") return null;
+      const activeWorkers = new Set();
+      for (const member of Object.values(members)) {
+        if (member?.role !== "worker" || member.killed || member.desired_state === "KILLED" ||
+            (member.phase || member.desired_state) !== "RUNNING") continue;
+        try {
+          const workerId = safeSessionId(member.conversation_id);
+          if (workerId !== id) activeWorkers.add(workerId);
+        } catch { /* Skip invalid desktop member IDs. */ }
+      }
+      return activeWorkers;
+    } catch {
+      return null; // The desktop may be in the middle of updating the manifest.
+    }
+  }
+
+  async function hasPendingNativeWork(id) {
+    const file = path.join(home, "conversation_summaries.db");
+    let db;
+    try {
+      const confined = assertPathUnderRoots(file, [home]);
+      const stat = await fs.lstat(confined);
+      if (!stat.isFile() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) return false;
+      const { DatabaseSync } = await import("node:sqlite");
+      db = new DatabaseSync(confined, { readOnly: true });
+      const row = db.prepare(
+        "SELECT not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?"
+      ).get(id);
+      return Boolean(row?.not_fully_idle && !row.killed);
+    } catch {
+      return false; // Older desktop versions may only expose the RPC and transcript.
+    } finally {
+      db?.close();
+    }
+  }
+
   function buildSummary(id, native = {}, steps = []) {
     const prior = sessions.get(id);
-    const running = native.status
+    const running = [...watchers.values()].some((watcher) => watcher.sessionId === id) || (native.status
       ? !["CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE"].includes(native.status)
-      : Boolean(prior?.status === "running");
+      : Boolean(prior?.status === "running"));
     const raw = steps.at(-1)?.content || native.summary || prior?.preview;
     return {
       id,
@@ -220,13 +265,15 @@ export function createAntigravityAdapter({
 
   async function getSessionDetail(id, { limit = 160 } = {}) {
     id = safeSessionId(id);
-    const [native, steps] = await Promise.all([
+    const [native, steps, swarm, pending] = await Promise.all([
       getConnection().then((callRpc) => readConversation(callRpc, id)).catch(() => null),
       readTranscript(id),
+      readSwarm(id),
+      hasPendingNativeWork(id),
     ]);
     if (!native && !steps.length && !sessions.has(id)) throw httpError("Antigravity conversation not found", 404);
     const summary = buildSummary(id, {
-      status: native?.state?.runState,
+      status: swarm?.size || pending ? "RUN_STATE_RUNNING" : native?.state?.runState,
       summary: native?.state?.summary,
       title: native?.title || native?.metadata?.title,
       lastModifiedTime: native?.state?.updateTime,
@@ -319,8 +366,10 @@ export function createAntigravityAdapter({
       }
       const baseline = (await readTranscript(id)).at(-1)?.step_index ?? -1;
       if (sessionId) {
-        const current = await readConversation(callRpc, id);
-        if (current.state?.runState !== "RUN_STATE_IDLE") {
+        const [current, swarm, pending] = await Promise.all([
+          readConversation(callRpc, id), readSwarm(id), hasPendingNativeWork(id),
+        ]);
+        if (current.state?.runState !== "RUN_STATE_IDLE" || swarm?.size || pending) {
           throw unconfirmedTurn("This Antigravity conversation is active in the desktop app", 409, id);
         }
       }
@@ -362,7 +411,8 @@ export function createAntigravityAdapter({
       const watcherEntry = { sessionId: id, turnId, controller, cancelled: false };
       watchers.set(runId, watcherEntry);
       const emit = (event) => onEvent?.({ ...event, harness: "antigravity", runId, sessionId: id, turnId });
-      const deadline = Date.now() + watchMs;
+      let deadline = Date.now() + watchMs;
+      const swarmDeadline = Math.max(deadline, Date.now() + SWARM_WATCH_MS);
       const emitted = new Map();
       let lastAssistantText = "";
       try {
@@ -379,9 +429,10 @@ export function createAntigravityAdapter({
             }
             return { sessionId: id, turnId, detached: true };
           }
-          const [current, rows] = await Promise.all([
-            readConversation(callRpc, id).catch(() => null), readTranscript(id),
+          const [current, rows, swarm] = await Promise.all([
+            readConversation(callRpc, id).catch(() => null), readTranscript(id), readSwarm(id),
           ]);
+          if (swarm) deadline = swarmDeadline;
           const steps = rows.filter((step) => step.step_index > baseline);
           const promptSteps = steps.filter(
             (step) =>
@@ -406,7 +457,11 @@ export function createAntigravityAdapter({
           }
           if (anchor === undefined) continue;
           const after = steps.filter((step) => step.step_index > anchor);
-          const nextUser = after.find((step) => step.type === "USER_INPUT" || step.type === "USER_INPUT_REENTRY");
+          const nextUser = after.find((step) =>
+            step.type === "USER_INPUT" || (step.type === "USER_INPUT_REENTRY" && !swarm)
+          );
+          const pending = current?.state?.runState === "RUN_STATE_IDLE" &&
+            (swarm?.size || await hasPendingNativeWork(id));
           const ownMessages = after
             .filter((step) => !nextUser || step.step_index < nextUser.step_index)
             .map(messageFromStep)
@@ -419,7 +474,13 @@ export function createAntigravityAdapter({
           }
           const latest = ownMessages.at(-1);
           if (latest?.status === "error") throw httpError("Antigravity reported an error for this response", 502);
-          if (nextUser || current?.state?.runState === "RUN_STATE_IDLE") {
+          if (swarm && !nextUser) {
+            const lastWake = after.findLast((step) => step.type === "USER_INPUT_REENTRY" ||
+              (step.type === "SYSTEM_MESSAGE" && /^\[(?:board|Message)\]/m.test(step.content || "")));
+            const latestStep = after.findLast((step) => step.type === "PLANNER_RESPONSE" && step.content);
+            if (lastWake && (!latestStep || latestStep.step_index < lastWake.step_index)) continue;
+          }
+          if (nextUser || (current?.state?.runState === "RUN_STATE_IDLE" && !pending)) {
             if (latest?.status !== "completed") {
               if (nextUser) throw unconfirmedTurn("Native input continued before the Hub result could be confirmed", 409, id);
               continue;
@@ -477,11 +538,13 @@ export function createAntigravityAdapter({
       if (targetSessionId) {
         try {
           const callRpc = await getConnection();
-          await callRpc(
-            LANGUAGE_SERVER + "CancelCascadeInvocation",
-            { cascadeId: targetSessionId },
-            4000
-          );
+          const workers = await readSwarm(targetSessionId);
+          const results = await Promise.allSettled([targetSessionId, ...(workers || [])].map((cascadeId) =>
+            callRpc(LANGUAGE_SERVER + "CancelCascadeInvocation", { cascadeId }, 4000)
+          ));
+          if (results.some((result) => result.status === "rejected")) {
+            return { ok: false, error: "Could not stop all active Antigravity work. Check Antigravity desktop." };
+          }
           if (watcher) {
             watcher.cancelled = true;
             watcher.controller.abort();

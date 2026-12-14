@@ -6,6 +6,7 @@ import path from "node:path";
 import { setTimeout as timeout } from "node:timers/promises";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { createAntigravityAdapter } from "../server/adapters/antigravity.mjs";
 
 const sessionId = "desktop-conversation-id";
@@ -24,6 +25,7 @@ async function fixture(t) {
   const daemon = path.join(home, "daemon");
   const logs = path.join(home, "brain", sessionId, ".system_generated", "logs");
   const projectsDir = path.join(temp, "desktop-projects");
+  const swarmDir = path.join(path.dirname(logs), "swarm");
   const cwd = path.join(temp, "workspace");
   await Promise.all([daemon, logs, projectsDir, cwd].map((dir) => mkdir(dir, { recursive: true })));
   await writeFile(path.join(projectsDir, "example.json"), JSON.stringify({
@@ -33,6 +35,7 @@ async function fixture(t) {
   let created = false;
   let runState = "RUN_STATE_IDLE";
   let rejectSends = false;
+  let canCancel = false;
   const calls = [];
   const server = createServer(async (req, res) => {
     try {
@@ -61,6 +64,8 @@ async function fixture(t) {
         } } };
       } else if (rpcName === "SendUserCascadeMessage" && created && !rejectSends) {
         runState = "RUN_STATE_RUNNING";
+      } else if (rpcName === "CancelCascadeInvocation" && canCancel) {
+        result = {};
       } else {
         res.writeHead(404).end();
         return;
@@ -97,6 +102,26 @@ async function fixture(t) {
     cwd,
     set runState(value) { runState = value; },
     set rejectSends(value) { rejectSends = value; },
+    set canCancel(value) { canCancel = value; },
+    async saveSwarm(workerPhase) {
+      await mkdir(swarmDir, { recursive: true });
+      await writeFile(path.join(swarmDir, "members.json"), JSON.stringify({
+        members: {
+          coordinator: { role: "coordinator", phase: "RUNNING", conversation_id: sessionId },
+          worker: { role: "worker", phase: workerPhase, conversation_id: "desktop-worker" },
+          old: { role: "worker", phase: "KILLED", conversation_id: "finished-worker" },
+        },
+      }));
+    },
+    setPending(value) {
+      const db = new DatabaseSync(path.join(home, "conversation_summaries.db"));
+      try {
+        db.exec("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, not_fully_idle INTEGER, killed INTEGER)");
+        db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0)").run(sessionId, Number(value));
+      } finally {
+        db.close();
+      }
+    },
     async save(steps) {
       await writeFile(path.join(logs, "transcript.jsonl"), steps.map((row) => JSON.stringify(row) + "\n").join(""));
     },
@@ -218,4 +243,55 @@ test("native reply during generation leaves an ambiguous Hub result unclaimed", 
   assert.equal(detail.session.status, "running");
   assert.equal(detail.messages.at(-1).text, followupPrompt);
   assert.ok(state.calls.every((call) => call.rpcName !== "CancelCascadeInvocation"));
+});
+
+test("swarm keeps a parked coordinator live until the resumed final reply", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  let onStarted;
+  const started = new Promise((resolve) => { onStarted = resolve; });
+  const emitted = [];
+  const pending = state.adapter.startTurn({
+    prompt: userPrompt,
+    onEvent(evt) {
+      emitted.push(evt);
+      if (evt.type === "turn.started") onStarted();
+    },
+  });
+  await Promise.race([started, pending]);
+  const partial = [
+    step(0, "USER_INPUT", userPrompt),
+    step(1, "PLANNER_RESPONSE", "Waiting for worker"),
+  ];
+  await state.save(partial);
+  await state.saveSwarm("RUNNING");
+  state.runState = "RUN_STATE_IDLE";
+  await state.poll();
+  assert.equal((await state.adapter.getSessionDetail(sessionId)).session.status, "running");
+
+  const resumed = [...partial, step(2, "USER_INPUT_REENTRY", "Swarm board notification")];
+  await state.save(resumed);
+  await state.saveSwarm("KILLED");
+  state.setPending(true);
+  await state.poll();
+  assert.equal((await state.adapter.getSessionDetail(sessionId)).session.status, "running");
+  assert.equal(emitted.some((event) => event.type === "turn.completed"), false);
+
+  await state.save([...resumed, step(3, "PLANNER_RESPONSE", rootReply)]);
+  state.setPending(false);
+  await state.poll();
+  assert.equal((await pending).reply, rootReply);
+  assert.equal(emitted.filter((event) => event.type === "turn.completed").length, 1);
+});
+
+test("desktop resume and explicit stop respect the active swarm members", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  state.rejectSends = true;
+  await assert.rejects(state.adapter.startTurn({ prompt: userPrompt }), { statusCode: 502 });
+  state.rejectSends = false;
+  state.canCancel = true;
+  await state.saveSwarm("RUNNING");
+  await assert.rejects(state.adapter.startTurn({ sessionId, prompt: followupPrompt }), { statusCode: 409 });
+  assert.deepEqual(await state.adapter.interruptTurn({ sessionId }), { ok: true });
+  assert.deepEqual(state.calls.filter(({ rpcName }) => rpcName === "CancelCascadeInvocation")
+    .map(({ body }) => body.cascadeId).sort(), [sessionId, "desktop-worker"]);
 });
