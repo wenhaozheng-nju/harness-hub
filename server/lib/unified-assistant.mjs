@@ -685,6 +685,42 @@ function adapterSupportsMode(desc, targetMode) {
   return Array.isArray(adv) && adv.some((m) => (m?.id || m) === targetMode);
 }
 
+function validateExplicitWorkerMode(desc, value, lang) {
+  const mode = typeof value === "string" ? value.trim() : "";
+  if (!mode || !adapterSupportsMode(desc, mode)) {
+    throw Object.assign(new Error(L(
+      lang,
+      "The selected engine does not support the requested permission mode.",
+      "所选引擎不支持指定的权限模式。"
+    )), { statusCode: 400 });
+  }
+  return mode;
+}
+
+function offlineWorkerMode(intent, mode) {
+  return intent.readOnly || (typeof mode === "string" && mode.trim() === "read-only")
+    ? "read-only"
+    : "workspace-write";
+}
+
+function supportsOfflineWorker(adapter, mode) {
+  return adapter?.id === "codex" && adapter.available === true && !adapter.remote &&
+    adapterSupportsMode(adapter, mode);
+}
+
+function offlineWorkerRequired(lang) {
+  return Object.assign(new Error(L(
+    lang,
+    "Offline tool execution requires an available local Codex worker with a restricted sandbox.",
+    "离线工具执行需要在线的本机 Codex 引擎及受限沙盒。"
+  )), { statusCode: 415 });
+}
+
+function workerNetworkAccess(intent, harness, mode) {
+  if (intent.offline) return false;
+  return harness === "codex" && mode === "read-only" && intent.network ? true : undefined;
+}
+
 export function validateAndNormalizeRoutingDecision({
   rawDecision,
   prompt,
@@ -701,9 +737,6 @@ export function validateAndNormalizeRoutingDecision({
   const profile = inferTaskProfile(prompt);
   const intent = inspectTaskIntent(prompt);
   const d = rawDecision && typeof rawDecision === "object" ? rawDecision : {};
-  const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
-  const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
-
   let action = ["create_session", "continue_session", "direct_reply"].includes(d.action)
     ? d.action
     : "create_session";
@@ -783,6 +816,18 @@ export function validateAndNormalizeRoutingDecision({
     };
   }
 
+  const offlineMode = intent.offline ? offlineWorkerMode(intent, d.mode) : "";
+  if (offlineMode) {
+    adapters = (adapters || []).filter((adapter) => supportsOfflineWorker(adapter, offlineMode));
+    if (!adapters.length) throw offlineWorkerRequired(lang);
+    adjustments.push(L(
+      lang,
+      "Offline request: use restricted local Codex with tool networking disabled.",
+      "离线请求：使用受限的本机 Codex，禁用工具网络。"
+    ));
+  }
+  const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
+  const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
   let harness = adapterById.has(d.harness) ? d.harness : "";
   let targetSession = null;
 
@@ -854,7 +899,7 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
-  if (intent.readOnly && !explicitMode) {
+  if (!offlineMode && intent.readOnly && !explicitMode) {
     const currentDesc = adapterById.get(harness);
     if (!adapterSupportsMode(currentDesc, "read-only")) {
       const readOnlyAdapters = (adapters || []).filter(
@@ -983,7 +1028,7 @@ export function validateAndNormalizeRoutingDecision({
   const supportedModes = Array.isArray(advertisedModes)
     ? advertisedModes.map((m) => m.id || m)
     : [];
-  let mode = safeTrim(d.mode);
+  let mode = explicitMode ? validateExplicitWorkerMode(adapterDesc, d.mode, lang) : safeTrim(d.mode);
   if (
     !explicitMode &&
     (!intent.explicitlyFull || intent.refusesFull) &&
@@ -991,7 +1036,9 @@ export function validateAndNormalizeRoutingDecision({
   ) {
     mode = "";
   }
-  if (intent.readOnly && !explicitMode) {
+  if (offlineMode) {
+    mode = offlineMode;
+  } else if (intent.readOnly && !explicitMode) {
     if (!supportedModes.includes("read-only")) {
       const err = new Error(
         L(
@@ -1042,6 +1089,7 @@ export function validateAndNormalizeRoutingDecision({
   });
 
   const adapterLabel = adapterDesc?.name || harness;
+  const networkAccess = workerNetworkAccess(intent, harness, mode);
   return {
     action,
     difficulty,
@@ -1056,7 +1104,7 @@ export function validateAndNormalizeRoutingDecision({
     model: finalModel,
     reasoningEffort: finalEffort,
     mode,
-    ...(harness === "codex" && mode === "read-only" && intent.network ? { networkAccess: true } : {}),
+    ...(networkAccess !== undefined ? { networkAccess } : {}),
     targetSessionId: action === "continue_session" ? targetSession?.sessionId || "" : "",
     targetSessionTitle: action === "continue_session" ? targetSession?.title || "" : "",
     contextMatchReason: safeTrim(d.contextMatchReason, 320),
@@ -2037,6 +2085,11 @@ export function createUnifiedAssistantManager({
     { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "" } = {}
   ) {
     const lang = turn.lang || "en";
+    const intent = inspectTaskIntent(turn.userPrompt);
+    if (intent.offline && (routing.harness !== "codex" ||
+        routing.mode !== offlineWorkerMode(intent, routing.mode) || routing.networkAccess !== false)) {
+      throw offlineWorkerRequired(lang);
+    }
     const attempt = (turn.dispatches || []).length + 1;
     const isContinue =
       (actionOverride || routing.action) === "continue_session" && Boolean(routing.targetSessionId);
@@ -2045,7 +2098,7 @@ export function createUnifiedAssistantManager({
       prompt: workerPromptWithLinks(routing.promptToWorker || turn.userPrompt, turn.userPrompt, lang),
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
-      ...(routing.networkAccess ? { networkAccess: true } : {}),
+      ...(typeof routing.networkAccess === "boolean" ? { networkAccess: routing.networkAccess } : {}),
       ...(routing.reasoningEffort ? { reasoningEffort: routing.reasoningEffort } : {}),
       ...(isContinue
         ? { sessionId: routing.targetSessionId }
@@ -2282,7 +2335,10 @@ export function createUnifiedAssistantManager({
         adapter?.available && adapter.supportsImageInput === true
         && (!turn.requestedHarness || adapter.id === turn.requestedHarness))
       : ctx.adapters || [];
-    if (intent.readOnly) {
+    const offlineMode = intent.offline ? offlineWorkerMode(intent, turn.routing?.mode) : "";
+    if (offlineMode) {
+      compatibleAdapters = compatibleAdapters.filter((adapter) => supportsOfflineWorker(adapter, offlineMode));
+    } else if (intent.readOnly) {
       compatibleAdapters = compatibleAdapters.filter((adapter) =>
         adapter?.available !== false && adapterSupportsMode(adapter, "read-only")
       );
@@ -2486,7 +2542,7 @@ export function createUnifiedAssistantManager({
       dispatch.acceptance?.escalationPlan &&
       (!turn.images?.length || compatibleAdapters.some((adapter) =>
         adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
-      (!intent.readOnly || compatibleAdapters.some((adapter) =>
+      (!(intent.readOnly || intent.offline) || compatibleAdapters.some((adapter) =>
         adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
       dispatch.attempt <= MAX_AUTO_ESCALATIONS;
 
@@ -2495,11 +2551,11 @@ export function createUnifiedAssistantManager({
       const crossHarness = Boolean(
         plan.harness && turn.routing?.harness && plan.harness !== turn.routing.harness
       );
-      const nextMode = intent.readOnly
+      const nextMode = offlineMode || (intent.readOnly
         ? "read-only"
         : crossHarness
         ? ""
-        : turn.routing?.mode || "";
+        : turn.routing?.mode || "");
       const nextRouting = {
         ...(turn.routing || {}),
         action: "create_session",
@@ -2509,10 +2565,7 @@ export function createUnifiedAssistantManager({
         model: plan.model,
         reasoningEffort: plan.reasoningEffort,
         mode: nextMode,
-        networkAccess:
-          plan.harness === "codex" && nextMode === "read-only" && intent.network
-            ? true
-            : undefined,
+        networkAccess: workerNetworkAccess(intent, plan.harness, nextMode),
         promptToWorker: plan.handoffPrompt,
         titleForNewSession:
           L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
@@ -2870,6 +2923,9 @@ export function createUnifiedAssistantManager({
     if (turn.status !== "awaiting_confirm" || confirmingTurns.has(turnId)) {
       throw Object.assign(new Error("This dispatch has already been confirmed / 此轮已确认或正在确认派活"), { statusCode: 409 });
     }
+    if (overrides.harness && overrides.harness !== "codex" && inspectTaskIntent(turn.userPrompt).offline) {
+      throw offlineWorkerRequired(turn.lang);
+    }
     confirmingTurns.add(turnId);
     try {
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
@@ -2961,7 +3017,13 @@ export function createUnifiedAssistantManager({
     const lastDispatch = Array.isArray(turn.dispatches) ? turn.dispatches.at(-1) || null : null;
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
     let escalationAdapters = assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness);
-    if (intent.readOnly) {
+    const offlineMode = intent.offline
+      ? offlineWorkerMode(intent, overrides.mode || turn.routing?.mode)
+      : "";
+    if (offlineMode) {
+      escalationAdapters = escalationAdapters.filter((adapter) => supportsOfflineWorker(adapter, offlineMode));
+      if (!escalationAdapters.length) throw offlineWorkerRequired(lang);
+    } else if (intent.readOnly) {
       escalationAdapters = escalationAdapters.filter(
         (adapter) => adapter?.available !== false && adapterSupportsMode(adapter, "read-only")
       );
@@ -2986,7 +3048,7 @@ export function createUnifiedAssistantManager({
       suggestedPlan &&
       !switchedFromSuggested &&
       (!turn.images?.length || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness)) &&
-      (!intent.readOnly || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness))
+      (!(intent.readOnly || intent.offline) || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness))
         ? suggestedPlan
         : null;
     const fallback = buildDefaultEscalationBackup({
@@ -3000,10 +3062,13 @@ export function createUnifiedAssistantManager({
     });
 
     const targetHarness = requestedHarness || suggested?.harness || fallback.harness;
+    if (offlineMode && !escalationAdapters.some((adapter) => adapter.id === targetHarness)) {
+      throw offlineWorkerRequired(lang);
+    }
+    const targetDesc = escalationAdapters.find((a) => a.id === targetHarness) ||
+      (ctx.adapters || []).find((a) => a.id === targetHarness);
+    const requestedMode = overrides.mode ? validateExplicitWorkerMode(targetDesc, overrides.mode, lang) : "";
     if (intent.readOnly) {
-      const targetDesc =
-        escalationAdapters.find((a) => a.id === targetHarness) ||
-        (ctx.adapters || []).find((a) => a.id === targetHarness);
       if (targetDesc && !adapterSupportsMode(targetDesc, "read-only")) {
         const err = new Error(
           L(
@@ -3070,9 +3135,9 @@ export function createUnifiedAssistantManager({
           turn.userPrompt
       );
 
-    const nextMode = intent.readOnly
+    const nextMode = offlineMode || (intent.readOnly
       ? "read-only"
-      : safeTrim(overrides.mode) || (crossHarness ? "" : turn.routing?.mode || "");
+      : requestedMode || (crossHarness ? "" : turn.routing?.mode || ""));
     const nextRouting = {
       ...(turn.routing || {}),
       action: "create_session",
@@ -3082,10 +3147,7 @@ export function createUnifiedAssistantManager({
       model: targetModel,
       reasoningEffort: targetEffort,
       mode: nextMode,
-      networkAccess:
-        targetHarness === "codex" && nextMode === "read-only" && intent.network
-          ? true
-          : undefined,
+      networkAccess: workerNetworkAccess(intent, targetHarness, nextMode),
       promptToWorker: handoffPrompt,
       titleForNewSession:
         L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),

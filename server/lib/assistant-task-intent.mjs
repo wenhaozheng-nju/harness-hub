@@ -21,10 +21,13 @@ export function inspectTaskIntent(prompt) {
     /\b(?:use|switch to|stay in)\s+(?:the\s+)?plan mode\b|(?:使用|切换到|保持)\s*(?:plan|规划)\s*模式/i.test(
       text
     );
-  const offline =
-    /(?:\b(?:no network(?: access)?|do not (?:use the network|connect)|air[- ]gapped|(?:run|work|operate|stay)\s+(?:(?:entirely|strictly)\s+)?offline|offline (?:audit|mode|review|only))\b|(?:^|[\n.!?;])\s*offline[ \t]*(?=[:.,;!?\r\n]|$)|(?:^|[\n。！？])\s*(?:离线|断网)(?:排查|检查|运行|(?=\s*[：:，。；]|$))|不要联网|禁止联网|禁网)/i.test(
+  const offlineEnglish =
+    /(?:\b(?:(?:no|without)\s+(?:network|internet)(?:\s+access)?|(?:do not|don['’]t|never)\s+(?:use\s+(?:the\s+)?(?:network|internet)|connect)|air[- ]gapped|(?:run|work|operate|stay)\s+(?:(?:entirely|strictly)\s+)?offline|(?:run|execute)\s+(?:(?:the|all)\s+)?(?:tests?|checks?|commands?|tools?)\s+offline|offline (?:audit|mode|review|only))\b|(?:^|[\n.!?;])\s*offline[ \t]*(?=[:.,;!?\r\n]|$))/i.test(
       text
     );
+  const offlineChinese =
+    /(?:^|[\n。！？；;])\s*(?:请\s*)?(?:全程\s*)?(?:离线|断网)(?:排查|检查|运行|执行|(?=\s*[：:，。；]|$))|(?:不要|禁止|不得|勿)\s*联网|禁网/.test(text);
+  const offline = offlineEnglish || offlineChinese;
   const network =
     /(?:network|internet|https?:|endpoint|api\b|connectivity|connection|dns\b|ssh\b|fetch|request|download|gateway|联网|网络|网关|连接|接口|请求|下载|线上|远程)/i.test(
       text

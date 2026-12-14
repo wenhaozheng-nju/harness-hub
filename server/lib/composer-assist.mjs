@@ -1210,7 +1210,7 @@ export function parseInlineSlashDirectives(firstArg, secondArg) {
       consumeTokenAndInlineArg();
       matched = true;
     } else if (cmd === "plan") {
-      directives.mode = "plan";
+      if (baseHarness !== "codex") directives.mode = "plan";
       if (baseHarness === "copilot") directives.copilotMode = "plan";
       else if (baseHarness === "claude") directives.claudeMode = "plan";
       else directives.collaborationMode = "plan";
@@ -1219,7 +1219,7 @@ export function parseInlineSlashDirectives(firstArg, secondArg) {
       matched = true;
     } else if (cmd === "default") {
       directives.collaborationMode = "default";
-      directives.mode = "default";
+      if (baseHarness !== "codex") directives.mode = "default";
       appliedDirectives.push("/default");
       consumeToken();
       matched = true;

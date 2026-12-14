@@ -118,17 +118,48 @@ test("native App Server uses the thread default model in a new collaboration mod
   const events = new EventEmitter();
   const starting = once(events, "started");
   const pending = app.service.startTurn({
-    cwd: workspace, prompt: "Plan the review", mode: "read-only", collaborationMode: "plan",
+    cwd: workspace, prompt: "Plan the review", mode: "read-only", collaborationMode: "plan", networkAccess: false,
     onEvent(event) { if (event.type === "turn.started") events.emit("started"); },
   });
   await starting;
   app.finish();
   await pending;
   const { params } = app.calls.find(({ method }) => method === "turn/start");
+  assert.deepEqual(params.sandboxPolicy, { type: "readOnly", networkAccess: false });
   assert.deepEqual(params.collaborationMode, {
     mode: "plan",
     settings: { model: "fixture-native-model", reasoning_effort: "medium", developer_instructions: null },
   });
+});
+
+test("Codex refuses invalid collaboration settings and does not silently drop plan on CLI", async (t) => {
+  const app = daemon();
+  for (const options of [
+    { collaborationMode: ["plan"] },
+    { collaborationMode: "plan", model: ["fixture-native-model"] },
+  ]) {
+    await assert.rejects(app.service.startTurn({
+      cwd: workspace, prompt: "Plan the review", mode: "read-only", ...options,
+      onEvent(event) { if (event.type === "turn.started") app.finish(); },
+    }), { statusCode: 400 });
+  }
+  assert.deepEqual(app.calls, []);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-cli-plan-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const cli = createCodexAdapter({ config: { codexHome: tmp, codexBin: path.join(tmp, "missing-codex") } });
+  await assert.rejects(cli.startTurn({
+    cwd: tmp, prompt: "Plan the review", collaborationMode: "plan", mode: "read-only",
+  }), { statusCode: 415 });
+});
+
+test("Codex App Server rejects a non-isolated sandbox when tool networking must be disabled", async () => {
+  const app = daemon({ sandboxType: "dangerFullAccess" });
+  await assert.rejects(app.service.startTurn({
+    cwd: workspace, prompt: "Review using cached data", mode: "danger-full-access", networkAccess: false,
+    onEvent(event) { if (event.type === "turn.started") app.finish(); },
+  }), { statusCode: 415 });
+  assert.deepEqual(app.calls, []);
 });
 
 test("Codex CLI reads only advertised levels and does not expose a LAN full mode without opt-in", async (t) => {

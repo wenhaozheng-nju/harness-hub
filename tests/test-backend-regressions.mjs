@@ -79,12 +79,16 @@ test("inspectTaskIntent handles refusesFull, planOnly, and Chinese/English bound
   for (const prompt of [
     "Please run offline; https://example.invalid/fixture is for reference.",
     "Offline: inspect the saved response from the API.",
+    "Inspect the saved response without network access.",
+    "Don't use the internet. Review only the cached API result.",
     "离线：检查上次的网关请求",
+    "请全程离线执行，使用已保存的网关响应。",
   ]) {
     const intent = inspectTaskIntent(prompt);
     assert.equal(intent.offline, true);
     assert.equal(intent.network, false);
   }
+  assert.equal(inspectTaskIntent("Check whether the API endpoint is reachable.").network, true);
 
   assert.equal(inspectTaskIntent("Please switch to plan mode first").planOnly, true);
   assert.equal(inspectTaskIntent("先切换到规划模式").planOnly, true);
@@ -112,6 +116,63 @@ test("validateAndNormalizeRoutingDecision enforces read-only engine selection an
       }),
     { statusCode: 415 }
   );
+});
+
+test("Assistant offline routing excludes workers without tool network isolation", () => {
+  const prompt = "Fix the repository bug and rerun tests without internet access.";
+  const rawDecision = { action: "create_session", harness: "claude", mode: "bypassPermissions" };
+  const claude = { id: "claude", available: true, safeModes: ["default", "bypassPermissions"] };
+  const codex = { id: "codex", available: true, safeModes: ["read-only", "workspace-write"] };
+  const routed = validateAndNormalizeRoutingDecision({ rawDecision, prompt, adapters: [claude, codex] });
+  assert.equal(routed.harness, "codex");
+  assert.equal(routed.mode, "workspace-write");
+  assert.equal(routed.networkAccess, false);
+
+  assert.throws(() => validateAndNormalizeRoutingDecision({
+    rawDecision, prompt, adapters: [claude, { ...codex, id: "remote--fixture--codex", remote: true }],
+  }), { statusCode: 415 });
+});
+
+test("Assistant confirmation and retries preserve explicit offline tool isolation", async (t) => {
+  const tmp = await fixtureDirectory(t);
+  const launched = [];
+  const mgr = createUnifiedAssistantManager({
+    stateFile: path.join(tmp, "assistant.json"),
+    getRuntimeContext: async () => ({
+      adapters: [
+        { id: "codex", available: true, defaultMode: "workspace-write", safeModes: ["read-only", "workspace-write", "danger-full-access"] },
+        { id: "claude", available: true, defaultMode: "default", safeModes: ["default"] },
+      ],
+    }),
+    listSessions: async () => [],
+    discoverProviders: async () => ({ models: [] }),
+    launchSessionTurn: async (harness, params) => {
+      launched.push({ harness, mode: params.mode, networkAccess: params.networkAccess });
+      if (launched.length === 1) throw new Error("Fixture worker unavailable on first attempt");
+      const sessionId = "offline-fixture-" + launched.length;
+      return {
+        started: { sessionId, harness, runId: sessionId },
+        runRecord: { status: "completed", reply: "The fixture tests now pass." },
+      };
+    },
+  });
+  mgr.updatePreferences({ autoEscalate: true });
+  const { thread, turn, done } = mgr.submitUserMessage("", {
+    prompt: "Fix the repository bug and run the tests offline.",
+    masterModel: "builtin:heuristic", dispatchMode: "plan",
+  });
+  await done;
+  assert.equal(turn.status, "awaiting_confirm");
+  assert.deepEqual(launched, []);
+  await assert.rejects(mgr.confirmTurnDispatch(thread.id, turn.id, { harness: "claude" }), { statusCode: 415 });
+  await mgr.confirmTurnDispatch(thread.id, turn.id, { mode: "danger-full-access" });
+  assert.equal(turn.status, "completed");
+  assert.equal(launched.length, 2, "confirmation and automatic retry each dispatch once");
+  await assert.rejects(mgr.escalateTurn(thread.id, turn.id, { harness: "claude" }), { statusCode: 415 });
+  await mgr.escalateTurn(thread.id, turn.id, { mode: "danger-full-access" });
+  assert.deepEqual(launched, Array.from({ length: 3 }, () => ({
+    harness: "codex", mode: "workspace-write", networkAccess: false,
+  })));
 });
 
 test("unified assistant fixes reverifyTurn null crash, confirm/escalate cross-harness cleanup, auto-escalate recovery, verify lock, and crash-safe image delete", async (t) => {
@@ -208,6 +269,12 @@ test("unified assistant fixes reverifyTurn null crash, confirm/escalate cross-ha
   planTurn.routing.mode = "read-only";
   planTurn.routing.networkAccess = true;
 
+  await assert.rejects(
+    mgr.confirmTurnDispatch(th.id, planTurn.id, { harness: "claude", mode: ["plan"] }),
+    { statusCode: 400 }
+  );
+  assert.equal(planTurn.status, "awaiting_confirm");
+  assert.equal(launchCalls.length, 0);
   await mgr.confirmTurnDispatch(th.id, planTurn.id, { harness: "claude" });
   assert.equal(launchCalls.at(-1).harness, "claude");
   assert.notEqual(launchCalls.at(-1).payload.mode, "read-only");
@@ -227,6 +294,11 @@ test("unified assistant fixes reverifyTurn null crash, confirm/escalate cross-ha
     shouldEscalate: true,
     escalationPlan: { harness: "codex", model: "gpt-5.4", reasoningEffort: "high", reason: "retry" },
   };
+  await assert.rejects(
+    mgr.escalateTurn(th.id, curTurn.id, { harness: "claude", mode: "unknown-mode" }),
+    { statusCode: 400 }
+  );
+  assert.equal(launchCalls.length, 1);
   await mgr.escalateTurn(th.id, curTurn.id, { harness: "claude" });
   assert.equal(launchCalls.at(-1).harness, "claude");
   assert.equal(launchCalls.at(-1).payload.model, "claude-opus-4-6");
@@ -628,6 +700,22 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   assert.equal(interactive.status, 200);
   assert.equal(calls.at(-1).mode, "read-only");
 
+  for (const harness of ["codex", "remote--fixture--codex"]) {
+    for (const [prefix, mode, collaborationMode] of [
+      ["/plan", "read-only", "plan"],
+      ["/default", "read-only", "default"],
+      ["/mode read-only /plan", undefined, "plan"],
+    ]) {
+      const response = await post("/api/sessions/" + harness + "/send", {
+        prompt: prefix + " Inspect", mode,
+      });
+      assert.equal(response.status, 200);
+      assert.equal(calls.at(-1).prompt, "Inspect");
+      assert.equal(calls.at(-1).mode, "read-only");
+      assert.equal(calls.at(-1).collaborationMode, collaborationMode);
+    }
+  }
+
   const signal = AbortSignal.timeout(5000);
   const terminal = (async () => {
     for await (const { filename } of fsp.watch(hub.config.dataDir, { signal })) {
@@ -639,7 +727,7 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   const [[worker], response] = await Promise.all([
     once(events, "workerDispatched", { signal }),
     post("/api/assistant/threads/new/messages", {
-      prompt: "Only inspect the repository. Run offline; https://example.invalid/fixture is for reference.",
+      prompt: "Only inspect the repository without network access. The API URL is for reference.",
       masterModel: "fixture-master",
       dispatchMode: "auto",
     }),
@@ -649,7 +737,7 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   assert.equal(worker.mode, "read-only");
   assert.equal(worker.model, "fixture-model");
   assert.equal(worker.reasoningEffort, "high");
-  assert.equal(worker.networkAccess, undefined);
+  assert.equal(worker.networkAccess, false);
   assert.ok(worker.prompt.startsWith(workerPrompt));
 });
 
@@ -765,7 +853,7 @@ test("codex CLI filters non-agent items, forwards OPENAI_API_KEY, and App Server
     bin,
     `#!${process.execPath}
 const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({ key: process.env.OPENAI_API_KEY || "" }));
+fs.writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({ key: process.env.OPENAI_API_KEY || "", args: process.argv.slice(2) }));
 console.log(JSON.stringify({ type: "thread.started", thread_id: "thr-1" }));
 console.log(JSON.stringify({ type: "turn.started" }));
 console.log(JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "HIDDEN_REASONING" } }));
@@ -777,9 +865,11 @@ console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_messag
   const cliAdapter = createCodexAdapter({
     config: { codexBin: bin, codexHome: tmp, dataDir: tmp, allowedRoots: [tmp], openaiApiKey: "test-openai-key" },
   });
-  const cliRes = await cliAdapter.startTurn({ cwd: tmp, prompt: "Check" });
+  const cliRes = await cliAdapter.startTurn({ cwd: tmp, prompt: "Check", mode: "workspace-write", networkAccess: false });
   assert.equal(cliRes.reply, "Clean answer");
-  assert.equal(JSON.parse(await fsp.readFile(envOut, "utf8")).key, "test-openai-key");
+  const cliOptions = JSON.parse(await fsp.readFile(envOut, "utf8"));
+  assert.equal(cliOptions.key, "test-openai-key");
+  assert.ok(cliOptions.args.includes("sandbox_workspace_write.network_access=false"));
 
   // App Server: distinct timestamps, sessionId interrupt, archiveThread, collaborationMode
   const calls = [];
@@ -972,7 +1062,7 @@ test("antigravity adapter emits turn.completed, unwraps prompts, keeps idle cach
   await assert.rejects(lanAgy.startTurn({ prompt: "Fast", mode: "turbo" }), { statusCode: 403 });
 });
 
-test("openclaw adapter reports stdout overflow, removes hollow read-only, and preserves --model on resume", async (t) => {
+test("openclaw adapter reports stdout overflow, refuses unsupported permission modes, and preserves --model on resume", async (t) => {
   const tmp = await fixtureDirectory(t);
   const bin = path.join(tmp, "oc-mock.cjs");
   const argsLog = path.join(tmp, "args.jsonl");
@@ -991,10 +1081,14 @@ process.stdout.write(JSON.stringify({ reply }) + "\\n");
 
   const adapter = createOpenClawAdapter({ config: { stateDir: tmp, openclawHome: tmp, openclawBin: bin } });
   assert.deepEqual(adapter.getDescriptor().safeModes, ["standard"]);
+  for (const mode of ["read-only", "sandbox"]) {
+    await assert.rejects(adapter.startTurn({ cwd: tmp, prompt: "Inspect", mode }), { statusCode: 415 });
+  }
+  await assert.rejects(fsp.stat(argsLog), { code: "ENOENT" });
 
-  const first = await adapter.startTurn({ cwd: tmp, prompt: "First", model: "openai/gpt-5.4" });
+  const first = await adapter.startTurn({ cwd: tmp, prompt: "First", mode: "standard", model: "openai/gpt-5.4" });
   assert.equal(first.reply, "ok");
-  await adapter.startTurn({ sessionId: first.sessionId, cwd: tmp, prompt: "Second" });
+  await adapter.startTurn({ sessionId: first.sessionId, cwd: tmp, prompt: "Second", mode: "default" });
   const calls = (await fsp.readFile(argsLog, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(calls[1][calls[1].indexOf("--model") + 1], "openai/gpt-5.4");
   const events = [];

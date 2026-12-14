@@ -322,7 +322,13 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
 
   let configCache = { sig: "", data: null };
 
-  const resolveSafeMode = (mode) => (SAFE_MODES.includes(mode) ? mode : "standard");
+  const resolveSafeMode = (mode) => {
+    if (mode == null || mode === "" || mode === "default") return "standard";
+    if (!SAFE_MODES.includes(mode)) {
+      throw Object.assign(new Error("OpenClaw does not support the requested permission mode; only standard execution is available."), { statusCode: 415 });
+    }
+    return mode;
+  };
 
   const getDiscovered = () =>
     discovery?.getSnapshot?.()?.localHarnesses?.find((h) => h.id === "openclaw") || null;
@@ -1113,6 +1119,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
 
+    const safeMode = resolveSafeMode(mode);
     const binPath = await findBinaryOnPath(
       config.openclawBin || process.env.HARNESS_HUB_OPENCLAW_BIN || "openclaw",
       [path.join(home, ".local", "bin")]
@@ -1123,7 +1130,6 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
 
-    const safeMode = resolveSafeMode(mode);
     const safeModel = model && String(model).trim() !== "default" ? normalizeSafeModelId(model) : "";
     const safeThinking = normalizeSafeThinking(thinking ?? reasoningEffort ?? "");
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;

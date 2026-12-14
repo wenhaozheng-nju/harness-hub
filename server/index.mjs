@@ -777,11 +777,6 @@ export async function createHubServer(opts = {}) {
     const effectiveCopilotMode = !isCopilot && (dir.copilotMode || body.copilotMode);
     const effectiveCollaborationMode =
       dir.collaborationMode || body.collaborationMode || undefined;
-    const isCodexCollabOnlyDir =
-      cleanHarness === "codex" &&
-      !dir.sandbox &&
-      (dir.mode === "plan" || dir.mode === "default") &&
-      Boolean(dir.collaborationMode);
     const effectiveMode = isCopilot
       ? supportedCopilotMode(dir.sandbox) ||
         supportedCopilotMode(dir.copilotMode) ||
@@ -793,13 +788,12 @@ export async function createHubServer(opts = {}) {
         dir.claudeMode ||
         dir.agyPermission ||
         dir.copilotMode ||
-        (!isCodexCollabOnlyDir && dir.mode) ||
+        dir.mode ||
         body.sandbox ||
         body.claudeMode ||
         body.agyPermission ||
         body.copilotMode ||
         body.mode ||
-        dir.mode ||
         undefined;
     const effectiveReasoningEffort =
       dir.reasoningEffort || dir.effort || body.reasoningEffort || body.effort || undefined;
@@ -960,7 +954,7 @@ export async function createHubServer(opts = {}) {
         ...(effectiveClaudeMode ? { claudeMode: effectiveClaudeMode } : {}),
         ...(effectiveAgyPermission ? { agyPermission: effectiveAgyPermission } : {}),
         ...(effectiveCopilotMode ? { copilotMode: effectiveCopilotMode } : {}),
-        ...(body.networkAccess === true && cleanHarness === "codex" ? { networkAccess: true } : {}),
+        ...(cleanHarness === "codex" && typeof body.networkAccess === "boolean" ? { networkAccess: body.networkAccess } : {}),
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(effectiveThinking ? { thinking: effectiveThinking } : {}),
         ...(effectiveCollaborationMode ? { collaborationMode: effectiveCollaborationMode } : {}),

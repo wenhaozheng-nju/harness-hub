@@ -64,7 +64,9 @@ test("unrelated investigation does not resume a Hub workspace or disable necessa
   assert.equal(routing.projectCwd, "");
   assert.equal(routing.mode, "read-only");
   assert.equal(routing.networkAccess, true);
-  assert.equal(validateAndNormalizeRoutingDecision({ ...opts, prompt: "离线排查网关配置，不用改代码" }).networkAccess, undefined);
+  const offline = validateAndNormalizeRoutingDecision({ ...opts, prompt: "离线排查网关配置，不用改代码" });
+  assert.equal(offline.mode, "read-only");
+  assert.equal(offline.networkAccess, false);
   assert.equal(validateAndNormalizeRoutingDecision({ ...opts, prompt: "排查 Harness Hub 源码，不用改代码" }).action, "continue_session");
 });
 

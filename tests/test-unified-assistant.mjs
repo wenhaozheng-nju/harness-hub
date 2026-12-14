@@ -32,6 +32,10 @@ function makeTempDir(prefix = "hh-oss-ast-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function fixtureWorkspace(name) {
+  return path.join(path.parse(process.cwd()).root, "fixture-workspaces", name);
+}
+
 function fixtureAdapters() {
   return [
     { id: "codex", name: "Codex", available: true, remote: false, defaultMode: "default", modes: ["default", "read-only"] },
@@ -72,58 +76,52 @@ await test("extractJsonObjectFromText parses raw, fenced, and prose-wrapped JSON
 });
 
 await test("outcome-first capability guardrail blocks toolless harness & weak models on hard coding tasks", () => {
-  const tmp = makeTempDir("hh-ws-");
-  const repoDir = path.join(tmp, "backend-api");
-  fs.mkdirSync(repoDir, { recursive: true });
-  try {
-    const decision = validateAndNormalizeRoutingDecision({
-      rawDecision: {
-        action: "create_session",
-        difficulty: "hard",
-        harness: "ollama",
-        model: "qwen2.5:7b",
-        reasoningEffort: "low",
-        projectCwd: "",
-      },
-      prompt: "Fix the authentication race condition bug in backend-api and run unit tests",
-      adapters: fixtureAdapters(),
-      modelsByHarness: fixtureModels(),
-      workspaces: [repoDir],
-      telemetry: { readyHarnesses: 3, totalHarnesses: 4, totalTokens24h: 12000 },
-      candidates: [],
-      lang: "en",
-    });
+  const repoDir = fixtureWorkspace("backend-api");
+  const decision = validateAndNormalizeRoutingDecision({
+    rawDecision: {
+      action: "create_session",
+      difficulty: "hard",
+      harness: "ollama",
+      model: "qwen2.5:7b",
+      reasoningEffort: "low",
+      projectCwd: "",
+    },
+    prompt: "Fix the authentication race condition bug in backend-api and run unit tests",
+    adapters: fixtureAdapters(),
+    modelsByHarness: fixtureModels(),
+    workspaces: [repoDir],
+    telemetry: { readyHarnesses: 3, totalHarnesses: 4, totalTokens24h: 12000 },
+    candidates: [],
+    lang: "en",
+  });
 
-    assert.ok(["codex", "claude"].includes(decision.harness), "must switch to coding-capable harness");
-    assert.equal(decision.projectCwd, repoDir);
-    assert.equal(classifyModelTier(decision.harness, decision.model), "tier1");
-    assert.ok(["high", "max"].includes(decision.reasoningEffort));
-    assert.ok(decision.guardrailAdjustments.length >= 1);
+  assert.ok(["codex", "claude"].includes(decision.harness), "must switch to coding-capable harness");
+  assert.equal(decision.projectCwd, repoDir);
+  assert.equal(classifyModelTier(decision.harness, decision.model), "tier1");
+  assert.ok(["high", "max"].includes(decision.reasoningEffort));
+  assert.ok(decision.guardrailAdjustments.length >= 1);
 
-    const upgraded = validateAndNormalizeRoutingDecision({
-      rawDecision: {
-        action: "create_session",
-        difficulty: "expert",
-        harness: "claude",
-        model: "claude-haiku-3.5",
-        reasoningEffort: "low",
-        projectCwd: repoDir,
-      },
-      prompt: "Refactor the full-stack concurrency architecture and add end-to-end tests",
-      adapters: fixtureAdapters(),
-      modelsByHarness: fixtureModels(),
-      workspaces: [repoDir],
-      telemetry: { readyHarnesses: 3, totalHarnesses: 4 },
-      candidates: [],
-      lang: "zh",
-    });
-    assert.equal(upgraded.harness, "claude");
-    assert.equal(upgraded.model, "claude-opus-4");
-    assert.ok(["high", "max"].includes(upgraded.reasoningEffort));
-    assert.ok(upgraded.guardrailAdjustments.length >= 1);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  const upgraded = validateAndNormalizeRoutingDecision({
+    rawDecision: {
+      action: "create_session",
+      difficulty: "expert",
+      harness: "claude",
+      model: "claude-haiku-3.5",
+      reasoningEffort: "low",
+      projectCwd: repoDir,
+    },
+    prompt: "Refactor the full-stack concurrency architecture and add end-to-end tests",
+    adapters: fixtureAdapters(),
+    modelsByHarness: fixtureModels(),
+    workspaces: [repoDir],
+    telemetry: { readyHarnesses: 3, totalHarnesses: 4 },
+    candidates: [],
+    lang: "zh",
+  });
+  assert.equal(upgraded.harness, "claude");
+  assert.equal(upgraded.model, "claude-opus-4");
+  assert.ok(["high", "max"].includes(upgraded.reasoningEffort));
+  assert.ok(upgraded.guardrailAdjustments.length >= 1);
 });
 
 await test("rankExistingSessions prioritizes matching project, recency, and current assistant thread links", () => {
@@ -158,8 +156,7 @@ await test("worker brief restores exact current-request URL without rewriting un
 await test("manager executes continue_session, acceptance verification, runtime-error cross-harness escalation, and plan-first override", async () => {
   const tmp = makeTempDir();
   const stateFile = path.join(tmp, "assistant-threads.json");
-  const repoDir = path.join(tmp, "web-app");
-  fs.mkdirSync(repoDir, { recursive: true });
+  const repoDir = fixtureWorkspace("web-app");
   const launched = [];
   let mode = "continue_ok";
 

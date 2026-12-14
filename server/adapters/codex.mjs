@@ -21,7 +21,7 @@ import {
 } from "../lib/security.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
-import { createCodexAppServer } from "../lib/codex-app-server.mjs";
+import { createCodexAppServer, normalizeCodexCollaborationMode } from "../lib/codex-app-server.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
@@ -935,6 +935,12 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
       await validateEffortForModel(requestedModel, requestedEffort);
       return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode, reasoningEffort: requestedEffort, collaborationMode, networkAccess, onEvent });
     }
+    if (normalizeCodexCollaborationMode(collaborationMode) === "plan") {
+      throw makeHttpError("Codex plan mode requires the Codex App Server; the CLI cannot enforce it.", 415);
+    }
+    if (networkAccess === false && safeMode === FULL_ACCESS_MODE) {
+      throw makeHttpError("Codex full access cannot disable tool networking. Choose a restricted sandbox.", 415);
+    }
     if (networkAccess === true && safeMode === "read-only") {
       throw makeHttpError("Network-enabled read-only execution requires the Codex App Server. Configure it and retry.", 415);
     }
@@ -1066,8 +1072,8 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     }
     const effectiveCliModel = requestedModel || (record.cliSessionId ? record.session.model : "");
     if (effectiveCliModel) args.push("-m", effectiveCliModel);
-    if (networkAccess === true && safeMode === "workspace-write") {
-      args.push("-c", "sandbox_workspace_write.network_access=true");
+    if (typeof networkAccess === "boolean" && safeMode === "workspace-write") {
+      args.push("-c", `sandbox_workspace_write.network_access=${networkAccess}`);
     }
     if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
     for (const { filePath } of inputImages) args.push("--image", filePath);

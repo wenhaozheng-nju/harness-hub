@@ -27,6 +27,13 @@ function httpError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
 }
 
+export function normalizeCodexCollaborationMode(value) {
+  if (value === undefined) return "";
+  const mode = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (!["plan", "default"].includes(mode)) throw httpError("Invalid Codex collaboration mode", 400);
+  return mode;
+}
+
 function endpointFor(value) {
   const url = URL.parse(value);
   if (!url || url.protocol !== "ws:" || !["127.0.0.1", "[::1]"].includes(url.hostname) ||
@@ -527,8 +534,13 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
     const effort = String(reasoningEffort || "").trim().toLowerCase();
     if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
-    const requestedCollabMode = typeof collaborationMode === "string" ? collaborationMode.trim().toLowerCase() : "";
+    if (model != null && typeof model !== "string") throw httpError("Invalid Codex model", 400);
+    const requestedModel = model?.trim() || "";
+    const requestedCollabMode = normalizeCodexCollaborationMode(collaborationMode);
     const safeMode = ["read-only", "danger-full-access"].includes(mode) ? mode : "workspace-write";
+    if (networkAccess === false && safeMode === "danger-full-access") {
+      throw httpError("Codex full access cannot disable tool networking. Choose a restricted sandbox.", 415);
+    }
     const sandboxPolicy = safeMode === "danger-full-access" ? { type: "dangerFullAccess" }
       : { type: safeMode === "read-only" ? "readOnly" : "workspaceWrite", networkAccess: networkAccess === true };
     const key = runId || crypto.randomUUID();
@@ -611,7 +623,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
           threadSource: "user",
           sandbox: safeMode,
           approvalPolicy: "never",
-          ...(model ? { model } : {}),
+          ...(requestedModel ? { model: requestedModel } : {}),
         });
         threadId = safeSessionId(threadResponse?.thread?.id);
       }
@@ -621,10 +633,11 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         throw httpError("Codex App Server changed the thread workspace", 409);
       }
       if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);
-      const nativeModel = threadResponse.model || thread.model || "";
-      const effectiveModel = model || (sessionId ? nativeModel : "");
+      const nativeModel = [threadResponse.model, thread.model]
+        .find((value) => typeof value === "string" && value.trim())?.trim() || "";
+      const effectiveModel = requestedModel || (sessionId ? nativeModel : "");
       let collaboration;
-      if (["plan", "default"].includes(requestedCollabMode)) {
+      if (requestedCollabMode) {
         const collaborationModel = effectiveModel || nativeModel;
         if (!collaborationModel) throw httpError("Codex App Server did not return a model for collaboration mode", 502);
         collaboration = {

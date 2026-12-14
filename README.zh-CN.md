@@ -199,10 +199,10 @@ Harness Hub 并行扫描本机工具、桌面/网页应用以及局域网节点�
 
 ### 可选桌面集成
 
-- **Codex。** 将 `HARNESS_HUB_CODEX_APP_SERVER_URL` 设为原生客户端共用的 Codex App Server 回环 WebSocket 地址。如果服务启用了 capability token 认证，通过 `HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE` 指定本机私有令牌文件。Hub 在该服务创建持久线程，原生客户端可向同一活动轮次追加消息。默认 CLI 路径可以在轮次结束后按原生 ID 续聊。
+- **Codex。** 将 `HARNESS_HUB_CODEX_APP_SERVER_URL` 设为原生客户端共用的 Codex App Server 回环 WebSocket 地址。如果服务启用了 capability token 认证，通过 `HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE` 指定本机私有令牌文件。Hub 在该服务创建持久线程，原生客户端可向同一活动轮次追加消息。规划协作模式需要 App Server，且不会改变所选沙盒。默认 CLI 路径可以在轮次结束后按原生 ID 续聊。统一助手识别到明确的离线要求时，只派给禁用工具网络的本机 Codex 沙盒；模型服务连接不受这一限制。
 - **Claude Code。** 在支持 Agent view 与 `--bg` 的客户端上启用 `HARNESS_HUB_CLAUDE_NATIVE_ATTACH=1`。新会话交由 Claude Code 后台代理执行，可从 Agent view 打开，或在 Hub 的「原生会话」复制 `claude attach` 命令。普通打印模式可在当前轮次结束后续聊。
 - **反重力。** 在桌面主机启用 `HARNESS_HUB_ANTIGRAVITY_NATIVE=1`。指定工作区前先在桌面端注册。派发使用桌面原生会话 ID、权限和会话记录。蜂群主控在等待期间仍保持运行状态，直到原生工作完成；显式停止时也会请求取消正在运行的子代理。可在桌面查看任务、处理确认和继续输入。
-- **其他 Harness。** OpenClaw 在 CLI 支持时使用共享 Gateway 会话键。Copilot CLI 和 Gemini CLI 可按原生 ID 在当前轮次结束后续聊。Gemini API、Ollama 和 Demo 的会话由 Hub 管理。局域网转发继承节点的实际能力。
+- **其他 Harness。** OpenClaw 在 CLI 支持时使用共享 Gateway 会话键。标准模式沿用 OpenClaw 原生权限；Hub 会拒绝单独指定只读模式或沙盒的请求。Copilot CLI 和 Gemini CLI 可按原生 ID 在当前轮次结束后续聊。Gemini API、Ollama 和 Demo 的会话由 Hub 管理。局域网转发继承节点的实际能力。
 
 - 在桌面主机设置 `HARNESS_HUB_ANTIGRAVITY_QUOTA=1`，打开 **技能与模型 → 模型**。Hub 从本地 Antigravity 守护进程读取配额，真实的零显示为 `0%`，缺失数据则显示配额未知。
 - 将 `HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE` 设为本机 BrowserOS 运行时 JSON 文件路径，在已登录的 BrowserOS 中打开目标会话。进入 **发现 → Muse → 同步回复**，粘贴完整原消息。Hub 读取对应回复与产物链接，供查看或复制。弹窗内容不会写入 Hub 会话历史。此操作需要通过回环地址访问 Hub，或登录已启用认证的 Hub。
