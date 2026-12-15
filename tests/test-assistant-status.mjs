@@ -1,0 +1,730 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { test } from "node:test";
+
+import {
+  getAssistantDispatchOutcome,
+  getAssistantThreadStatus,
+  isActiveDispatch,
+} from "../web/assistant-status.js";
+import {
+  createUnifiedAssistantManager,
+  createUnifiedAssistantService,
+} from "../server/lib/unified-assistant.mjs";
+import { createAssistantViewController } from "../web/assistant-view.js";
+import { setLang } from "../web/i18n.js";
+
+async function withFixtureDir(t, fn) {
+  const dir = path.join(import.meta.dirname, ".assistant-status-fixture-" + randomUUID());
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  t.after(async () => {
+    await fsp.rm(dir, { recursive: true, force: true });
+  });
+  return fn(dir);
+}
+
+test("getAssistantDispatchOutcome classifies passed, partial, interrupted, unverified/fallback, and failed outcomes", () => {
+  assert.equal(getAssistantDispatchOutcome(null), "");
+  assert.equal(getAssistantDispatchOutcome({ status: "running" }), "");
+  assert.equal(getAssistantDispatchOutcome({ status: "error" }), "failed");
+  assert.equal(isActiveDispatch({ status: "running" }), true);
+  assert.equal(isActiveDispatch({ status: "waiting_input" }), true);
+  assert.equal(
+    isActiveDispatch({ status: "running", acceptance: { verdict: "passed" } }),
+    false
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: { verdict: "passed" },
+    }),
+    "completed"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: { verdict: "partial", shouldEscalate: false, escalationPlan: null },
+    }),
+    "partial"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "interrupted",
+      acceptance: {
+        verdict: "failed",
+        shouldEscalate: true,
+        escalationPlan: { harness: "codex", model: "gpt-5-codex" },
+      },
+    }),
+    "interrupted"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: { verdict: "unverified", verifierModel: "stub" },
+    }),
+    "needs_review"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: { verdict: "failed", verifierModel: "fallback" },
+    }),
+    "needs_review"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: {
+        verdict: "failed",
+        shouldEscalate: true,
+        escalationPlan: { harness: "claude", model: "claude-opus-4" },
+      },
+    }),
+    "needs_escalation"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: {
+        verdict: "failed",
+        shouldEscalate: false,
+        escalationPlan: { harness: "claude", model: "claude-opus-4" },
+      },
+    }),
+    "failed"
+  );
+
+  assert.equal(
+    getAssistantDispatchOutcome({
+      status: "completed",
+      acceptance: {
+        verdict: "failed",
+        shouldEscalate: true,
+        escalationPlan: null,
+      },
+    }),
+    "failed"
+  );
+});
+
+test("getAssistantThreadStatus derives terminal state from latest turn only while preserving active priority", () => {
+  const olderEscalation = {
+    id: "turn-1",
+    status: "needs_escalation",
+    dispatches: [
+      {
+        status: "completed",
+        acceptance: {
+          verdict: "failed",
+          shouldEscalate: true,
+          escalationPlan: { harness: "claude", model: "claude-opus-4" },
+        },
+      },
+    ],
+  };
+  const completedTurn = {
+    id: "turn-2",
+    status: "completed",
+    dispatches: [
+      {
+        status: "completed",
+        acceptance: { verdict: "passed" },
+      },
+    ],
+  };
+  const partialTurn = {
+    id: "turn-3",
+    status: "partial",
+    dispatches: [
+      {
+        status: "completed",
+        acceptance: { verdict: "partial", shouldEscalate: false },
+      },
+    ],
+  };
+
+  assert.equal(getAssistantThreadStatus([]), "idle");
+  assert.equal(getAssistantThreadStatus([olderEscalation]), "needs_escalation");
+  assert.equal(getAssistantThreadStatus([olderEscalation, completedTurn]), "completed");
+  assert.equal(getAssistantThreadStatus([olderEscalation, partialTurn]), "partial");
+
+  assert.equal(
+    getAssistantThreadStatus([
+      completedTurn,
+      {
+        id: "turn-wait",
+        status: "worker_running",
+        dispatches: [{ status: "waiting_input" }],
+      },
+    ]),
+    "waiting_input"
+  );
+
+  assert.equal(
+    getAssistantThreadStatus([
+      {
+        id: "turn-run",
+        status: "worker_running",
+        dispatches: [{ status: "running" }],
+      },
+      completedTurn,
+    ]),
+    "running"
+  );
+
+  assert.equal(
+    getAssistantThreadStatus([
+      olderEscalation,
+      {
+        id: "turn-native",
+        status: "completed",
+        dispatches: [
+          {
+            status: "completed",
+            liveSessionStatus: "running",
+            acceptance: { verdict: "passed" },
+          },
+        ],
+      },
+    ]),
+    "native_running"
+  );
+});
+
+test("startup migration repairs legacy needs_escalation turns and persists migrated statuses", async (t) => {
+  await withFixtureDir(t, async (dir) => {
+    const stateFile = path.join(dir, "assistant-threads.json");
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        preferences: {},
+        threads: [
+          {
+            id: "legacy-thread",
+            title: "Legacy Migration Thread",
+            turns: [
+              {
+                id: "legacy-partial",
+                status: "needs_escalation",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    status: "completed",
+                    acceptance: { verdict: "partial", shouldEscalate: false },
+                  },
+                ],
+              },
+              {
+                id: "legacy-interrupted",
+                status: "needs_escalation",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    status: "interrupted",
+                    acceptance: { verdict: "failed", shouldEscalate: false },
+                  },
+                ],
+              },
+              {
+                id: "legacy-fallback",
+                status: "needs_escalation",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    status: "completed",
+                    acceptance: { verdict: "failed", verifierModel: "fallback", shouldEscalate: false },
+                  },
+                ],
+              },
+              {
+                id: "legacy-failed-no-plan",
+                status: "needs_escalation",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    status: "completed",
+                    acceptance: { verdict: "failed", shouldEscalate: false, escalationPlan: null },
+                  },
+                ],
+              },
+              {
+                id: "genuine-escalation",
+                status: "needs_escalation",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    status: "completed",
+                    acceptance: {
+                      verdict: "failed",
+                      shouldEscalate: true,
+                      escalationPlan: { harness: "codex", model: "gpt-5-codex" },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+    );
+
+    const service = createUnifiedAssistantService({
+      stateFile,
+      getRuntimeContext: async () => ({ adapters: [], models: {}, workspaces: [] }),
+      discoverProviders: async () => ({ models: [], publicModels: [], health: {} }),
+    });
+
+    const thread = service.getThread("legacy-thread");
+    assert.deepEqual(
+      thread.turns.map((turn) => turn.status),
+      ["partial", "interrupted", "needs_review", "failed", "needs_escalation"]
+    );
+    assert.equal(service.listThreads()[0].status, "needs_escalation");
+
+    const persisted = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.deepEqual(
+      persisted.threads[0].turns.map((turn) => turn.status),
+      ["partial", "interrupted", "needs_review", "failed", "needs_escalation"]
+    );
+  });
+});
+
+test("verifier discipline separates partial, needs_review fallback, failed without escalation, and genuine escalation", async (t) => {
+  await withFixtureDir(t, async (dir) => {
+    const stateFile = path.join(dir, "assistant-verify.json");
+    const model = {
+      id: "stub-master",
+      provider: "openai-compat",
+      baseUrl: "http://127.0.0.1:19999/v1",
+      model: "stub-master",
+    };
+    const adapters = [
+      { id: "codex", name: "Codex", available: true, safeModes: ["workspace-write"] },
+      { id: "claude", name: "Claude", available: true, safeModes: ["default"] },
+    ];
+    const models = {
+      codex: [{ id: "gpt-5-codex", efforts: ["medium", "high"] }],
+      claude: [{ id: "claude-opus-4", efforts: ["medium", "high"] }],
+    };
+
+    let verifierBehavior = "partial";
+    let workerStatus = "completed";
+    let seq = 0;
+
+    const mgr = createUnifiedAssistantManager({
+      stateFile,
+      getRuntimeContext: async () => ({ adapters, models, workspaces: [dir] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      launchSessionTurn: async (harness) => {
+        seq += 1;
+        const runId = "run-" + seq;
+        const sessionId = "ses-" + seq;
+        if (workerStatus === "interrupted") {
+          return {
+            started: { runId, harness, sessionId },
+            runRecord: { runId, harness, sessionId, status: "interrupted", reply: "" },
+          };
+        }
+        return {
+          started: { runId, harness, sessionId },
+          runRecord: {
+            runId,
+            harness,
+            sessionId,
+            status: "completed",
+            reply: "Implemented changes and summarized test output.",
+          },
+        };
+      },
+      callMasterLlm: async ({ messages }) => {
+        if (!messages[0].content.includes("Outcome Acceptance Reviewer")) {
+          return {
+            modelUsed: "stub-master",
+            text: JSON.stringify({
+              action: "create_session",
+              harness: "codex",
+              model: "gpt-5-codex",
+              promptToWorker: "Run task",
+            }),
+          };
+        }
+        if (verifierBehavior === "partial") {
+          return {
+            modelUsed: "stub-master",
+            text: JSON.stringify({ verdict: "partial", summary: "Core fix done; minor doc left" }),
+          };
+        }
+        if (verifierBehavior === "throw") {
+          throw new Error("Verifier endpoint timed out");
+        }
+        if (verifierBehavior === "failed_no_escalate") {
+          return {
+            modelUsed: "stub-master",
+            text: JSON.stringify({
+              verdict: "failed",
+              summary: "Blocked by missing external input",
+              shouldEscalate: false,
+            }),
+          };
+        }
+        return {
+          modelUsed: "stub-master",
+          text: JSON.stringify({
+            verdict: "failed",
+            summary: "Tests failed; stronger model needed",
+            shouldEscalate: true,
+          }),
+        };
+      },
+    });
+
+    const p1 = mgr.submitUserMessage("", { prompt: "Task 1", lang: "en" });
+    await p1.done;
+    assert.equal(p1.turn.status, "partial");
+    assert.equal(p1.turn.dispatches[0].acceptance.shouldEscalate, false);
+    assert.equal(p1.turn.dispatches[0].acceptance.escalationPlan, null);
+    assert.equal(mgr.listThreads()[0].status, "partial");
+
+    verifierBehavior = "throw";
+    const p2 = mgr.submitUserMessage(p1.thread.id, { prompt: "Task 2", lang: "en" });
+    await p2.done;
+    assert.equal(p2.turn.status, "needs_review");
+    assert.equal(p2.turn.dispatches[0].acceptance.verdict, "unverified");
+    assert.equal(p2.turn.dispatches[0].acceptance.verifierModel, "fallback");
+    assert.equal(p2.turn.dispatches[0].acceptance.shouldEscalate, false);
+    assert.equal(p2.turn.dispatches[0].acceptance.escalationPlan, null);
+    assert.equal(mgr.listThreads()[0].status, "needs_review");
+
+    verifierBehavior = "failed_no_escalate";
+    const p3 = mgr.submitUserMessage(p1.thread.id, { prompt: "Task 3", lang: "en" });
+    await p3.done;
+    assert.equal(p3.turn.status, "failed");
+    assert.equal(p3.turn.dispatches[0].acceptance.shouldEscalate, false);
+    assert.equal(p3.turn.dispatches[0].acceptance.escalationPlan, null);
+    assert.equal(mgr.listThreads()[0].status, "failed");
+
+    verifierBehavior = "failed_escalate";
+    const p4 = mgr.submitUserMessage(p1.thread.id, { prompt: "Task 4", lang: "en" });
+    await p4.done;
+    assert.equal(p4.turn.status, "needs_escalation");
+    assert.equal(p4.turn.dispatches[0].acceptance.shouldEscalate, true);
+    assert.ok(p4.turn.dispatches[0].acceptance.escalationPlan);
+    assert.equal(mgr.listThreads()[0].status, "needs_escalation");
+
+    workerStatus = "interrupted";
+    const p5 = mgr.submitUserMessage(p1.thread.id, { prompt: "Task 5", lang: "en" });
+    await p5.done;
+    assert.equal(p5.turn.status, "interrupted");
+    assert.equal(p5.turn.dispatches[0].acceptance.shouldEscalate, false);
+    assert.equal(p5.turn.dispatches[0].acceptance.escalationPlan, null);
+    assert.equal(mgr.listThreads()[0].status, "interrupted");
+  });
+});
+
+test("overlayLiveSessionStates isolates completed historical dispatches when a later turn runs on the same linked session", async (t) => {
+  await withFixtureDir(t, async (dir) => {
+    const stateFile = path.join(dir, "assistant-overlay.json");
+    let liveStatus = "running";
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 1,
+        threads: [
+          {
+            id: "thread-shared-session",
+            title: "Shared Session Thread",
+            turns: [
+              {
+                id: "turn-1",
+                status: "completed",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    harness: "codex",
+                    sessionId: "shared-ses",
+                    status: "completed",
+                    liveSessionStatus: "running",
+                    acceptance: { verdict: "passed", summary: "First turn done" },
+                  },
+                ],
+              },
+              {
+                id: "turn-2",
+                status: "worker_running",
+                dispatches: [
+                  {
+                    attempt: 1,
+                    harness: "codex",
+                    sessionId: "shared-ses",
+                    status: "running",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+    );
+
+    const service = createUnifiedAssistantService({
+      stateFile,
+      getRuntimeContext: async () => ({ adapters: [], models: {}, workspaces: [] }),
+      discoverProviders: async () => ({ models: [], publicModels: [], health: {} }),
+      getLiveSessionStatus: (harness, sessionId) =>
+        harness === "codex" && sessionId === "shared-ses"
+          ? { status: liveStatus, progressText: "Running second turn" }
+          : null,
+    });
+
+    const runningView = service.getThread("thread-shared-session");
+    assert.equal(runningView.turns[0].dispatches[0].liveSessionStatus, undefined);
+    assert.equal(runningView.turns[1].dispatches[0].liveSessionStatus, "running");
+    assert.equal(service.listThreads()[0].status, "running");
+
+    // Once turn-2 finishes and a native follow-up runs on shared-ses, only turn-2 (latest) reflects native_running
+    runningView.turns[1].status = "completed";
+    runningView.turns[1].dispatches[0].status = "completed";
+    runningView.turns[1].dispatches[0].acceptance = { verdict: "passed", summary: "Second turn done" };
+
+    const nativeView = service.getThread("thread-shared-session");
+    assert.equal(nativeView.turns[0].dispatches[0].liveSessionStatus, undefined);
+    assert.equal(nativeView.turns[1].dispatches[0].liveSessionStatus, "running");
+    assert.equal(service.listThreads()[0].status, "native_running");
+
+    liveStatus = "idle";
+    const idleView = service.getThread("thread-shared-session");
+    assert.equal(idleView.turns[0].dispatches[0].liveSessionStatus, undefined);
+    assert.equal(idleView.turns[1].dispatches[0].liveSessionStatus, undefined);
+    assert.equal(service.listThreads()[0].status, "completed");
+  });
+});
+
+test("assistant-view renders bilingual statuses, gates escalation banner, and counts only actionable threads in nav badge", async () => {
+  const saved = new Map(
+    ["document", "HTMLSelectElement", "requestAnimationFrame"].map((key) => [
+      key,
+      Object.getOwnPropertyDescriptor(globalThis, key),
+    ])
+  );
+  const noop = () => {};
+  const makeNode = () => ({
+    dataset: {},
+    style: {},
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    hidden: true,
+    classList: { toggle: noop },
+    addEventListener: noop,
+    setAttribute: noop,
+    replaceChildren: noop,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const nodes = new Map(
+    [
+      "astBtnImage",
+      "astImageInput",
+      "astImagePreviews",
+      "astComposerInput",
+      "astComposerForm",
+      "astStream",
+      "astThreadList",
+      "astMasterModelSelect",
+    ].map((id) => ["#" + id, makeNode()])
+  );
+  const navBadge = makeNode();
+  globalThis.document = {
+    getElementById: (id) => (id === "navAssistantBadge" ? navBadge : null),
+    activeElement: null,
+    getSelection: () => null,
+    addEventListener: noop,
+  };
+  globalThis.HTMLSelectElement = class Select {};
+  globalThis.requestAnimationFrame = (cb) => cb();
+
+  const activeThread = {
+    id: "th-resolved",
+    title: "Resolved Thread",
+    turns: [
+      {
+        id: "t-old-esc",
+        status: "needs_escalation",
+        userPrompt: "Old failed prompt",
+        dispatches: [
+          {
+            attempt: 1,
+            harness: "codex",
+            sessionId: "s-shared",
+            status: "completed",
+            acceptance: {
+              verdict: "failed",
+              summary: "Old failure",
+              shouldEscalate: true,
+              escalationPlan: { harness: "claude", model: "claude-opus-4", reason: "Upgrade" },
+            },
+          },
+        ],
+      },
+      {
+        id: "t-partial",
+        status: "partial",
+        userPrompt: "Follow-up prompt",
+        dispatches: [
+          {
+            attempt: 1,
+            harness: "codex",
+            sessionId: "s-shared",
+            status: "completed",
+            acceptance: {
+              verdict: "partial",
+              summary: "Mostly done",
+              shouldEscalate: false,
+              escalationPlan: null,
+            },
+          },
+        ],
+      },
+      {
+        id: "t-interrupted",
+        status: "interrupted",
+        userPrompt: "Stopped prompt",
+        dispatches: [
+          {
+            attempt: 1,
+            harness: "codex",
+            sessionId: "s-shared",
+            status: "interrupted",
+            acceptance: {
+              verdict: "failed",
+              summary: "Stopped by user",
+              shouldEscalate: true,
+              escalationPlan: { harness: "claude", model: "claude-opus-4", reason: "Stale plan" },
+            },
+          },
+        ],
+      },
+      {
+        id: "t-review",
+        status: "needs_review",
+        userPrompt: "Unverified prompt",
+        dispatches: [
+          {
+            attempt: 1,
+            harness: "codex",
+            sessionId: "s-shared",
+            status: "completed",
+            acceptance: {
+              verdict: "unverified",
+              verifierModel: "fallback",
+              summary: "Verifier offline",
+              shouldEscalate: true,
+              escalationPlan: { harness: "claude", model: "claude-opus-4", reason: "Stale plan" },
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const threadsSummary = [
+    { id: "th-resolved", title: "Resolved Thread", status: "partial", updatedAtMs: 500 },
+    { id: "th-stopped", title: "Stopped Thread", status: "interrupted", updatedAtMs: 400 },
+    { id: "th-review", title: "Review Thread", status: "needs_review", updatedAtMs: 300 },
+    { id: "th-failed", title: "Failed Thread", status: "failed", updatedAtMs: 200 },
+    { id: "th-done", title: "Done Thread", status: "completed", updatedAtMs: 150 },
+    { id: "th-esc", title: "Escalate Thread", status: "needs_escalation", updatedAtMs: 100 },
+    { id: "th-native", title: "Native Running Thread", status: "native_running", updatedAtMs: 90 },
+    { id: "th-wait", title: "Waiting Thread", status: "waiting_input", updatedAtMs: 80 },
+  ];
+
+  try {
+    setLang("en");
+    const ctrl = createAssistantViewController({
+      containerEl: {
+        querySelector: (sel) => nodes.get(sel) || null,
+        querySelectorAll: () => [],
+      },
+      apiFetch: async () => ({
+        ok: true,
+        threads: structuredClone(threadsSummary),
+        activeThread: structuredClone(activeThread),
+      }),
+      getAdapters: () => [{ id: "codex", name: "Codex", available: true }],
+      getModels: () => ({ codex: [{ id: "gpt-5-codex" }] }),
+      getLiveSession: () => null,
+    });
+
+    await ctrl.activate();
+
+    // Only th-esc, th-native, and th-wait are actionable/active (not partial, interrupted, needs_review, failed, completed)
+    assert.equal(navBadge.hidden, false);
+    assert.equal(navBadge.textContent, "3");
+
+    const listEn = nodes.get("#astThreadList").innerHTML;
+    assert.match(listEn, /Partially completed/);
+    assert.match(listEn, /Stopped/);
+    assert.match(listEn, /Needs review/);
+    assert.match(listEn, /Failed/);
+    assert.match(listEn, /Completed/);
+    assert.match(listEn, /Needs escalation/);
+    assert.match(listEn, /Running in session/);
+    assert.match(listEn, /Waiting for input/);
+
+    const streamEn = nodes.get("#astStream").innerHTML;
+    const extractArticle = (turnId) => {
+      const marker = `<article class="ast-turn" data-turn-id="${turnId}">`;
+      const start = streamEn.indexOf(marker);
+      assert.ok(start >= 0, `expected article for ${turnId}`);
+      const end = streamEn.indexOf("</article>", start);
+      return streamEn.slice(start, end + "</article>".length);
+    };
+
+    const oldEscHtml = extractArticle("t-old-esc");
+    assert.match(oldEscHtml, /Recommended escalation:/);
+    assert.match(oldEscHtml, /data-ast-action="escalate-suggested"/);
+
+    for (const [turnId, expectedVerdict] of [
+      ["t-partial", /Partially completed/],
+      ["t-interrupted", /Stopped/],
+      ["t-review", /Needs review/],
+    ]) {
+      const articleHtml = extractArticle(turnId);
+      assert.match(articleHtml, expectedVerdict);
+      assert.doesNotMatch(articleHtml, /Recommended escalation:/);
+      assert.doesNotMatch(articleHtml, /data-ast-action="escalate-suggested"/);
+    }
+
+    setLang("zh");
+    ctrl.render();
+    const listZh = nodes.get("#astThreadList").innerHTML;
+    assert.match(listZh, /部分完成/);
+    assert.match(listZh, /已停止/);
+    assert.match(listZh, /待复核/);
+    assert.match(listZh, /未达成/);
+    assert.match(listZh, /已完成/);
+    assert.match(listZh, /建议升级/);
+    assert.match(listZh, /原会话运行中/);
+    assert.match(listZh, /待回复/);
+  } finally {
+    setLang("en");
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

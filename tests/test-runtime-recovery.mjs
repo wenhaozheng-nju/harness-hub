@@ -347,10 +347,10 @@ test("restart replays only outcome evidence tied to the saved assistant message"
   assert.equal(completed.recovered, true);
   assert.equal(fs.readFileSync(receiptsFile, "utf8"), "[]");
   const [recovered, unknown] = JSON.parse(fs.readFileSync(assistantFile, "utf8")).threads[0].turns;
-  assert.equal(recovered.status, "needs_escalation");
+  assert.equal(recovered.status, "needs_review");
   assert.equal(recovered.dispatches[0].status, "completed");
   assert.equal(recovered.dispatches[0].replyPreview, "Matched response.");
-  assert.equal(unknown.status, "needs_escalation");
+  assert.equal(unknown.status, "failed");
   assert.equal(unknown.dispatches[0].status, "error");
   assert.equal(unknown.dispatches[0].replyPreview, "");
 });

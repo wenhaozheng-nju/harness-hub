@@ -1,4 +1,5 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
+import { getAssistantDispatchOutcome, getAssistantThreadStatus, isActiveDispatch } from "./assistant-status.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import { formatModelEffort, getModelEffortOptions } from "./model-effort.js";
@@ -36,10 +37,10 @@ function scrollToBottom(el) {
 }
 
 export function resolveEffectiveDispatchStatus(d, allowLive, liveSess = null) {
-  const outstanding = d?.status === "running" || d?.status === "waiting_input";
+  const outstanding = isActiveDispatch(d);
   if (!allowLive || !outstanding || (liveSess?.activeRunId && liveSess.activeRunId !== d.runId) ||
       !["running", "waiting_input"].includes(liveSess?.status)) liveSess = null;
-  const liveSt = liveSess?.status || "";
+  const liveSt = liveSess?.status || (allowLive && outstanding ? d?.liveSessionStatus || "" : "");
   if (d?.status === "waiting_input" || liveSt === "waiting_input") {
     return {
       status: "waiting_input",
@@ -180,11 +181,10 @@ export function createAssistantViewController({
   function updateTopbarBadge() {
     const badge = document.getElementById("navAssistantBadge");
     if (!badge) return;
-    const activeCount = (ast.threads || []).filter(
-      (th) =>
-        th.status === "running" ||
-        th.status === "awaiting_confirm" ||
-        th.status === "needs_escalation"
+    const activeCount = (ast.threads || []).filter((th) =>
+      ["running", "native_running", "waiting_input", "awaiting_confirm", "needs_escalation"].includes(
+        th.status
+      )
     ).length;
     if (activeCount > 0) {
       badge.textContent = String(activeCount);
@@ -221,9 +221,31 @@ export function createAssistantViewController({
     return (ast.masterModels || []).find((m) => m.id === id) || null;
   }
 
+  function syncThreadLiveStates(turns) {
+    if (!Array.isArray(turns) || typeof getLiveSession !== "function") return turns;
+    for (const turn of turns) {
+      const list = turn.dispatches || [];
+      for (let i = 0; i < list.length - 1; i += 1) {
+        if (list[i]?.liveSessionStatus) delete list[i].liveSessionStatus;
+      }
+      const lastD = list.at(-1);
+      if (!lastD?.harness || !lastD.sessionId) continue;
+      const live = getLiveSession(lastD.harness, lastD.sessionId);
+      if (
+        (turn === turns.at(-1) || isActiveDispatch(lastD)) &&
+        (live?.status === "running" || live?.status === "waiting_input")
+      ) {
+        lastD.liveSessionStatus = live.status;
+      } else if (lastD.liveSessionStatus) {
+        delete lastD.liveSessionStatus;
+      }
+    }
+    return turns;
+  }
+
   function upsertThreadSummary(th) {
     if (!th?.id) return;
-    const turns = Array.isArray(th.turns) ? th.turns : [];
+    const turns = Array.isArray(th.turns) ? syncThreadLiveStates(th.turns) : [];
     const lastTurn = turns[turns.length - 1] || null;
     const summary =
       th.turnCount != null
@@ -236,20 +258,7 @@ export function createAssistantViewController({
             turnCount: turns.length,
             linkedSessionCount: (th.linkedSessions || []).length,
             preview: lastTurn ? String(lastTurn.userPrompt || (lastTurn.images?.length ? t("composer.imageMessage") : "")).slice(0, 80) : "",
-            status: turns.some(
-              (tr) =>
-                tr.status === "routing" ||
-                tr.status === "dispatching" ||
-                tr.status === "worker_running" ||
-                tr.status === "verifying" ||
-                (tr.dispatches || []).some((d) => d.status === "running" || d.status === "waiting_input")
-            )
-              ? "running"
-              : turns.some((tr) => tr.status === "awaiting_confirm")
-              ? "awaiting_confirm"
-              : turns.some((tr) => tr.status === "needs_escalation")
-              ? "needs_escalation"
-              : "idle",
+            status: getAssistantThreadStatus(turns),
           };
     const idx = ast.threads.findIndex((x) => x.id === summary.id);
     if (idx >= 0) ast.threads[idx] = { ...ast.threads[idx], ...summary };
@@ -877,8 +886,15 @@ export function createAssistantViewController({
 
     const statusMeta = (st) => {
       if (st === "running") return { cls: "is-running", label: t("assistant.status.running") };
+      if (st === "native_running") return { cls: "is-running", label: t("assistant.status.nativeRunning") };
+      if (st === "waiting_input") return { cls: "is-waiting", label: t("assistant.status.waitingInput") };
       if (st === "awaiting_confirm") return { cls: "is-waiting", label: t("assistant.status.awaitingConfirm") };
       if (st === "needs_escalation") return { cls: "is-danger", label: t("assistant.status.needsEscalation") };
+      if (st === "needs_review") return { cls: "is-waiting", label: t("assistant.status.needsReview") };
+      if (st === "partial") return { cls: "is-waiting", label: t("assistant.status.partial") };
+      if (st === "failed") return { cls: "is-danger", label: t("assistant.status.failed") };
+      if (st === "interrupted") return { cls: "is-muted", label: t("assistant.status.interrupted") };
+      if (st === "completed") return { cls: "is-good", label: t("assistant.status.completed") };
       return { cls: "is-muted", label: t("assistant.status.idle") };
     };
 
@@ -1306,12 +1322,25 @@ export function createAssistantViewController({
       let acceptHtml = "";
       if (d.acceptance) {
         const a = d.acceptance;
+        const outcome = getAssistantDispatchOutcome(d);
         const vKey =
-          a.verdict === "passed"
+          outcome === "completed"
             ? "assistant.verdict.passed"
-            : a.verdict === "partial"
+            : outcome === "partial"
             ? "assistant.verdict.partial"
+            : outcome === "interrupted"
+            ? "assistant.verdict.interrupted"
+            : outcome === "needs_review"
+            ? "assistant.verdict.needsReview"
+            : outcome === "needs_escalation"
+            ? "assistant.verdict.needsEscalation"
             : "assistant.verdict.failed";
+        const cardCls =
+          outcome === "interrupted"
+            ? "outcome-interrupted"
+            : outcome === "needs_review"
+            ? "verdict-unverified"
+            : "verdict-" + escapeHtml(a.verdict || "unverified");
         const gapsHtml =
           Array.isArray(a.unmetGaps) && a.unmetGaps.length
             ? '<ul class="ast-gaps-list">' +
@@ -1319,11 +1348,17 @@ export function createAssistantViewController({
               "</ul>"
             : "";
         const isLast = d === turn.dispatches[turn.dispatches.length - 1];
+        const plan =
+          a.shouldEscalate !== false &&
+          a.escalationPlan &&
+          outcome !== "interrupted" &&
+          outcome !== "needs_review"
+            ? a.escalationPlan
+            : null;
         let escHtml = "";
-        if (isLast && a.verdict !== "passed") {
-          const plan = a.escalationPlan;
-          const planDesc = plan
-            ? "<strong>" +
+        if (isLast && outcome !== "completed") {
+          const planInfoHtml = plan
+            ? '<div class="ast-escalate-info"><strong>' +
               escapeHtml(t("assistant.suggestedEscalation")) +
               "</strong> " +
               escapeHtml(plan.harness) +
@@ -1331,14 +1366,12 @@ export function createAssistantViewController({
               (plan.model ? " · " + escapeHtml(plan.model) : "") +
               (plan.reasoningEffort ? " (" + escapeHtml(plan.reasoningEffort) + ")" : "") +
               "<br/><span>" +
-              escapeHtml(plan.reason) +
-              "</span>"
-            : "<strong>" + escapeHtml(t("assistant.fallbackEscalation")) + "</strong>";
+              escapeHtml(plan.reason || "") +
+              "</span></div>"
+            : "";
           escHtml =
             '<div class="ast-escalate-box">' +
-            '  <div class="ast-escalate-info">' +
-            planDesc +
-            "</div>" +
+            planInfoHtml +
             '  <div class="ast-dispatch-actions">' +
             (plan
               ? '<button type="button" class="ast-btn-sm primary" data-ast-action="escalate-suggested" data-turn-id="' +
@@ -1400,8 +1433,8 @@ export function createAssistantViewController({
         }
 
         acceptHtml =
-          '<div class="ast-accept-card verdict-' +
-          escapeHtml(a.verdict) +
+          '<div class="ast-accept-card ' +
+          cardCls +
           '">' +
           '  <div class="ast-accept-head">' +
           '    <span class="ast-accept-verdict">' +

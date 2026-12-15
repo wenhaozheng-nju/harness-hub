@@ -452,7 +452,14 @@ await test("live isolated Hub HTTP API in --demo mode runs full Assistant lifecy
       const thRes = await fetch(base + "/api/assistant/threads/" + encodeURIComponent(msgData.threadId));
       const thData = await thRes.json();
       settled = (thData.thread?.turns || []).find((t) => t.id === turn.id);
-      if (settled && (settled.status === "completed" || settled.status === "needs_escalation")) break;
+      if (
+        settled &&
+        ["completed", "partial", "needs_review", "needs_escalation", "failed", "interrupted"].includes(
+          settled.status
+        )
+      ) {
+        break;
+      }
       await new Promise((r) => setTimeout(r, 80));
     }
     assert.ok(settled && settled.dispatches.length === 1);

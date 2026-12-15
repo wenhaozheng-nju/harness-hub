@@ -906,6 +906,16 @@
   background: var(--danger-soft);
 }
 
+.ast-accept-card.verdict-unverified {
+  border-left-color: var(--info);
+  background: var(--info-soft);
+}
+
+.ast-accept-card.outcome-interrupted {
+  border-left-color: var(--border-strong);
+  background: var(--bg-panel);
+}
+
 .ast-accept-head {
   display: flex;
   align-items: center;

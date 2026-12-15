@@ -9,6 +9,11 @@ import { isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject } from "./assistant-task-intent.mjs";
+import {
+  getAssistantDispatchOutcome,
+  getAssistantThreadStatus,
+  isActiveDispatch,
+} from "../../web/assistant-status.js";
 
 const HUB_REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -1755,6 +1760,7 @@ export function createUnifiedAssistantManager({
   getRuntimeContext,
   listSessions,
   getSessionDetail,
+  getLiveSessionStatus,
   launchSessionTurn,
   prepareTurnImages,
   loadTurnImages,
@@ -1827,6 +1833,13 @@ export function createUnifiedAssistantManager({
             dirty = true;
           }
           const last = t.dispatches?.at(-1);
+          if (t.status === "needs_escalation" && last?.acceptance) {
+            const migrated = getAssistantDispatchOutcome(last);
+            if (migrated && migrated !== t.status) {
+              t.status = migrated;
+              dirty = true;
+            }
+          }
           const missingReceipt = recoverableRunIds && last && !last.acceptance &&
             ["worker_running", "verifying"].includes(t.status) && !recoverableRunIds.has(last.runId);
           for (const dispatch of t.dispatches || []) {
@@ -1958,7 +1971,7 @@ export function createUnifiedAssistantManager({
       dispatch.finishedAtMs = interruptedAtMs;
       dispatch.progressText = L(turn.lang, "Native session stopped", "原会话已停止");
       if (last && (turn.status === "worker_running" || turn.status === "verifying")) {
-        turn.status = dispatch.acceptance?.verdict === "passed" ? "completed" : "needs_escalation";
+        turn.status = getAssistantDispatchOutcome(dispatch) || "interrupted";
       }
     } else if (missingReceipt && last && (turn.status === "worker_running" || turn.status === "verifying")) {
       applyRecoveredOutcome(turn, dispatch, { status: "error" });
@@ -1981,7 +1994,7 @@ export function createUnifiedAssistantManager({
       : "";
     dispatch.progressText = dispatch.errorText || L(lang, "Worker state recovered. Review the result in the session.",
       "已恢复执行状态，请在会话中核对结果。");
-    turn.status = "needs_escalation";
+    turn.status = result.status === "completed" ? "needs_review" : "failed";
     turn.updatedAtMs = nowMs();
   }
 
@@ -2046,19 +2059,36 @@ export function createUnifiedAssistantManager({
     return cleanGeneratedTitle(result?.text);
   }
 
+  function overlayLiveSessionStates(th) {
+    if (!th || typeof getLiveSessionStatus !== "function") return th;
+    for (const turn of th.turns || []) {
+      const list = turn.dispatches || [];
+      if (!list.length) continue;
+      for (let i = 0; i < list.length - 1; i += 1) {
+        if (list[i]?.liveSessionStatus) delete list[i].liveSessionStatus;
+      }
+      const lastD = list[list.length - 1];
+      if (!lastD || !lastD.harness || !lastD.sessionId) continue;
+      const live = getLiveSessionStatus(lastD.harness, lastD.sessionId, lastD.sessionKey || "");
+      if (
+        (turn === th.turns.at(-1) || isActiveDispatch(lastD)) &&
+        (live?.status === "running" || live?.status === "waiting_input")
+      ) {
+        lastD.liveSessionStatus = live.status;
+        if (live.progressText && isActiveDispatch(lastD)) {
+          lastD.progressText = live.progressText;
+        }
+      } else if (lastD.liveSessionStatus) {
+        delete lastD.liveSessionStatus;
+      }
+    }
+    return th;
+  }
+
   function summarizeThread(th) {
+    overlayLiveSessionStates(th);
     const turns = Array.isArray(th.turns) ? th.turns : [];
     const lastTurn = turns[turns.length - 1] || null;
-    const hasRunning = turns.some(
-      (t) =>
-        t.status === "routing" ||
-        t.status === "dispatching" ||
-        t.status === "worker_running" ||
-        t.status === "verifying" ||
-        (t.dispatches || []).some((d) => d.status === "running" || d.status === "waiting_input")
-    );
-    const hasNeedsEscalation = turns.some((t) => t.status === "needs_escalation");
-    const hasAwaitingConfirm = turns.some((t) => t.status === "awaiting_confirm");
     return {
       id: th.id,
       title: th.title || "New Assistant Thread",
@@ -2069,18 +2099,17 @@ export function createUnifiedAssistantManager({
       preview: lastTurn
         ? toPlainPreview(lastTurn.userPrompt || lastTurn.assistantReply || "", 80)
         : "",
-      status: hasRunning
-        ? "running"
-        : hasAwaitingConfirm
-        ? "awaiting_confirm"
-        : hasNeedsEscalation
-        ? "needs_escalation"
-        : "idle",
+      status: getAssistantThreadStatus(turns),
     };
   }
 
+  function listThreads() {
+    return store.threads.map(summarizeThread);
+  }
+
   function getThread(threadId) {
-    return store.threads.find((t) => t.id === threadId) || null;
+    const th = store.threads.find((t) => t.id === threadId) || null;
+    return th ? overlayLiveSessionStates(th) : null;
   }
 
   function newThreadRecord(title) {
@@ -2202,7 +2231,8 @@ export function createUnifiedAssistantManager({
       ensureProviders({ force: probe }),
     ]);
     const telemetry = extractTelemetrySnapshot(ctx);
-    const activeThread = threadId ? getThread(threadId) : store.threads[0] || null;
+    const rawActive = threadId ? getThread(threadId) : store.threads[0] || null;
+    const activeThread = rawActive ? overlayLiveSessionStates(rawActive) : null;
     const effective = resolveEffectiveMasterSpec(store.preferences.masterModel, providers);
     return {
       ...getPreferencesSnapshot(),
@@ -2217,7 +2247,7 @@ export function createUnifiedAssistantManager({
         available: Boolean(a.available),
         remote: Boolean(a.remote),
       })),
-      threads: store.threads.map(summarizeThread),
+      threads: listThreads(),
       activeThread,
     };
   }
@@ -2622,6 +2652,7 @@ export function createUnifiedAssistantManager({
 
     if (dispatch.status === "error" || dispatch.status === "interrupted") {
       const isInterrupted = dispatch.status === "interrupted";
+      const escalationPlan = isInterrupted ? null : buildEscalationPlan("", "");
       dispatch.acceptance = {
         verdict: "failed",
         checkedAtMs: nowMs(),
@@ -2640,8 +2671,8 @@ export function createUnifiedAssistantManager({
             ? L(lang, "Turn interrupted", "任务被中断")
             : L(lang, "Execution error: ", "执行报错：") + (dispatch.errorText || "error"),
         ],
-        shouldEscalate: !isInterrupted,
-        escalationPlan: isInterrupted ? null : buildEscalationPlan("", ""),
+        shouldEscalate: Boolean(escalationPlan),
+        escalationPlan,
       };
     } else {
       const providers = await ensureProviders({ force: false });
@@ -2665,13 +2696,25 @@ export function createUnifiedAssistantManager({
             timeoutMs: 60_000,
           });
           const parsed = extractJsonObjectFromText(llmRes.text);
-          const verdict = ["passed", "partial", "failed"].includes(parsed?.verdict)
+          const verdict = ["passed", "partial", "failed", "unverified"].includes(parsed?.verdict)
             ? parsed.verdict
-            : workerReply.trim().length > 0
+            : typeof parsed?.action === "string" && parsed?.verdict === undefined && workerReply.trim().length > 0
             ? "passed"
-            : "failed";
-          const shouldEscalate =
-            verdict !== "passed" && (parsed?.shouldEscalate !== false || verdict === "failed");
+            : null;
+          if (!verdict) {
+            throw new Error("Master LLM acceptance response missing valid verdict");
+          }
+          const wantsEscalation =
+            verdict === "failed"
+              ? parsed?.shouldEscalate !== false
+              : verdict === "partial" && parsed?.shouldEscalate === true;
+          const escalationPlan = wantsEscalation
+            ? buildEscalationPlan(
+                safeTrim(parsed?.escalationReason, 240),
+                safeTrim(parsed?.handoffPrompt, 3000)
+              )
+            : null;
+          const shouldEscalate = Boolean(escalationPlan);
           dispatch.acceptance = {
             verdict,
             checkedAtMs: nowMs(),
@@ -2682,42 +2725,40 @@ export function createUnifiedAssistantManager({
                 lang,
                 verdict === "passed"
                   ? "Worker session completed the goal with a clear output."
-                  : "Worker output still has gaps; review or escalate recommended.",
+                  : verdict === "partial"
+                  ? "Worker partially completed the goal; review remaining details."
+                  : shouldEscalate
+                  ? "Worker output did not meet acceptance criteria; escalation recommended."
+                  : "Worker output did not meet acceptance criteria.",
                 verdict === "passed"
                   ? "子会话已完成目标并给出明确结果。"
-                  : "子会话输出仍有缺口，建议复核或升级重试。"
+                  : verdict === "partial"
+                  ? "子会话已完成部分目标，请核对剩余细节。"
+                  : shouldEscalate
+                  ? "子会话未达验收标准，建议升级重试。"
+                  : "子会话未达验收标准。"
               ),
             unmetGaps: Array.isArray(parsed?.unmetGaps)
               ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean).slice(0, 5)
               : [],
             shouldEscalate,
-            escalationPlan: shouldEscalate
-              ? buildEscalationPlan(
-                  safeTrim(parsed?.escalationReason, 240),
-                  safeTrim(parsed?.handoffPrompt, 3000)
-                )
-              : null,
+            escalationPlan,
           };
         } catch {
-          const hasReply = Boolean(workerReply && workerReply.trim().length > 12);
           dispatch.acceptance = {
-            verdict: hasReply ? "passed" : "partial",
+            verdict: "unverified",
             checkedAtMs: nowMs(),
-            verifierModel: "builtin:heuristic",
-            summary: hasReply
-              ? L(
-                  lang,
-                  "Worker completed cleanly and returned a concrete response.",
-                  "子会话已正常结束并返回明确结果。"
-                )
-              : L(
-                  lang,
-                  "Worker finished with minimal output; consider inspecting or escalating.",
-                  "子会话返回内容较少，建议点开原会话确认或一键升级重试。"
-                ),
-            unmetGaps: hasReply ? [] : [L(lang, "Minimal worker output", "输出内容不足")],
-            shouldEscalate: !hasReply,
-            escalationPlan: !hasReply ? buildEscalationPlan("", "") : null,
+            verifierModel: "fallback",
+            summary: L(
+              lang,
+              "Master verifier unavailable; open the worker session to review output or click Re-verify later.",
+              "主模型验收暂不可用，请点开原会话复核输出，或稍后点击「重新验收」。"
+            ),
+            unmetGaps: [
+              L(lang, "Outcome not automatically verified", "验收未完成（主模型暂不可用）"),
+            ],
+            shouldEscalate: false,
+            escalationPlan: null,
           };
         }
       } else {
@@ -2740,8 +2781,8 @@ export function createUnifiedAssistantManager({
                 )
               : L(
                   lang,
-                  "Worker output may be incomplete or contain unresolved errors; review or escalate.",
-                  "子会话结果可能不完整或包含未解决异常，建议复核或一键升级重试。"
+                  "Worker output may be incomplete or contain unresolved warnings; open the session to review.",
+                  "子会话结果可能不完整或包含待核对信息，建议点开原会话复核。"
                 ),
           unmetGaps:
             verdict === "passed"
@@ -2749,12 +2790,12 @@ export function createUnifiedAssistantManager({
               : [
                   L(
                     lang,
-                    "Needs outcome verification or stronger model retry",
-                    "需复核结果或升级更强模型重试"
+                    "Needs outcome review in worker session",
+                    "建议在原会话中复核结果"
                   ),
                 ],
-          shouldEscalate: verdict !== "passed",
-          escalationPlan: verdict !== "passed" ? buildEscalationPlan("", "") : null,
+          shouldEscalate: false,
+          escalationPlan: null,
         };
       }
     }
@@ -2822,7 +2863,7 @@ export function createUnifiedAssistantManager({
         });
         return;
       } catch (err) {
-        turn.status = "needs_escalation";
+        turn.status = getAssistantDispatchOutcome(dispatch) || "failed";
         turn.errorText = safeTrim(err?.message || "Auto-escalation failed", 320);
         dispatch.progressText = L(
           lang,
@@ -2838,7 +2879,7 @@ export function createUnifiedAssistantManager({
       }
     }
 
-    turn.status = dispatch.acceptance?.verdict === "passed" ? "completed" : "needs_escalation";
+    turn.status = getAssistantDispatchOutcome(dispatch) || "needs_review";
     turn.updatedAtMs = nowMs();
     th.updatedAtMs = nowMs();
     saveStore();
@@ -3487,6 +3528,7 @@ export function createUnifiedAssistantManager({
 
   return {
     getStateSnapshot,
+    listThreads,
     suggestConversationTitle,
     updateLinkedSessionTitle,
     getThread,
@@ -3503,4 +3545,6 @@ export function createUnifiedAssistantManager({
     handleWorkerBroadcastEvent,
   };
 }
+
+export const createUnifiedAssistantService = createUnifiedAssistantManager;
 
