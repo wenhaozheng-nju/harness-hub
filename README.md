@@ -44,6 +44,7 @@ Harness Hub brings your already-authenticated local AI coding agents, LAN workst
 ## Key Capabilities
 
 - **Images in Unified Assistant** — The planner chooses a compatible execution harness. The worker receives the original attachments when starting or continuing a session, and the Assistant conversation shows the images after a refresh.
+- **Conversation titles** — Hub shortens prompt-derived titles locally, applies routing-generated titles to Assistant threads, and preserves manual and explicit native titles. Set `HARNESS_HUB_ASSISTANT_AUTO_SESSION_TITLES=true` to let your configured Assistant provider refine worker-session titles from a short, redacted first reply.
 - **Responses API for the master model** — Set `HARNESS_HUB_ASSISTANT_WIRE_API=responses` together with the configured endpoint and model, or use `"wireApi": "responses"` on a provider entry. The default wire protocol is Chat Completions.
 - **Send images from Workspace** — Choose files, paste from the clipboard, or drop images into a new or existing chat. Preview and remove attachments before sending, and open sent images from the conversation. Each message accepts up to four PNG, JPEG, GIF, or WebP images, up to 5 MiB each and 12 MiB combined. Local Codex, supported Copilot CLI versions, and Claude Code's standard print mode can receive images with a vision-capable model. Other connections show an availability message and keep the draft. The Hub stores originals in its local data directory and removes its copies when you delete the conversation.
 - **5 Dedicated Top-Level Views** — Organized cleanly across **Unified Assistant** (master orchestrator entry for outcome-first routing, existing-session context matching, live dispatch tracking, and acceptance/escalation), **Workspace** (multi-harness sessions, Launchpad, live chat & collaboration), **Discovery & Apps** (local harnesses with TCP probe latency, host CPU/RAM/disk/uptime strip, real local activity & recorded token usage, read-only OpenClaw cron dashboard, trusted LAN nodes, and desktop/web AI apps), **Skills & Models** (cross-harness SHA-256 skill governance matrix plus a zero-proxy official/local model catalog with one-click session launch), and **Unified Memory** (SIM v2 knowledge base).
@@ -204,9 +205,22 @@ See [docs/LAN-AND-APPS.md](docs/LAN-AND-APPS.md) for step-by-step LAN setup, Mus
 - **Claude Code.** Set `HARNESS_HUB_CLAUDE_NATIVE_ATTACH=1` with a Claude Code installation that supports Agent view and `--bg`. New conversations run in Claude Code's background manager. Open them in Agent view or copy the `claude attach` command from **Native session**. Print-mode sessions support resume after the turn.
 - **Antigravity.** Set `HARNESS_HUB_ANTIGRAVITY_NATIVE=1` on the same desktop host. Register a workspace in the desktop app before choosing it in Hub. Tasks use the desktop conversation ID, desktop permissions, and native transcript. A parked Swarm coordinator remains active while native work is pending; explicitly stopping it also requests cancellation of its active workers. Handle desktop prompts and follow-ups in the app.
 - **Other harnesses.** OpenClaw uses a shared Gateway session key when the installed CLI supports it. Its standard mode uses native permissions; Hub rejects requests for a separate read-only mode or sandbox. Copilot CLI and Gemini CLI expose their native IDs for resume after the current turn. Gemini API, Ollama and Demo keep Hub-managed sessions. LAN forwarding inherits the capabilities of its node.
+- When launching a local OpenClaw session from Workspace, select a configured interactive agent or use the Gateway default. Leaving **Model** and **Effort** at default uses that agent’s settings. Follow-ups keep the session’s original agent.
 
 - Set `HARNESS_HUB_ANTIGRAVITY_QUOTA=1` on the desktop host and open **Skills & Models → Models**. The Hub reads quota from the local Antigravity daemon. A reported zero appears as `0%` and missing data appears as unavailable.
 - Set `HARNESS_HUB_MUSE_BROWSEROS_RUNTIME_FILE` to the local BrowserOS runtime JSON file, and open the target conversation in the signed-in BrowserOS browser. In **Discovery → Muse → Sync reply**, paste the original user message. The Hub reads the matching reply and artifact links into the dialog for review or copying. The dialog does not add the transcript to Hub history. This action requires a loopback Hub or an authenticated Hub login.
+
+## Model capability and reasoning effort
+
+**Skills & Models → Models** shows a capability score and its source for each rated worker model. The advisory 0–100 scale compares coding, reasoning, long context, and speed across providers. The catalog uses the hard-task weights. Automatic routing shifts the weights by task difficulty and considers engine availability and required tools. Unknown models show as unrated. Live quota is displayed separately. Automatic routing avoids models reporting 5% or less remaining when another eligible choice exists.
+
+Set `assistant.modelScoring.profiles` in your Hub JSON config to override the built-in estimates. Use a model ID or `harness:model-id` key with four 0–100 numbers named `coding`, `reasoning`, `longContext`, and `speed`. The catalog labels these values as configured.
+
+The composer and Assistant use the reasoning levels advertised for the selected model. Choose **Auto** to let the harness use its default. Native session status shows the model or effort reported by the harness when available.
+
+## Conversation titles
+
+Hub gives new workbench conversations concise titles based on the opening request. It can also repair older titles that consist of the raw prompt. Manual names and titles explicitly set in the native client take priority. Set `HARNESS_HUB_ASSISTANT_AUTO_SESSION_TITLES=1` to let a configured Assistant provider refine titles using a redacted prompt and first reply.
 
 ## Unified Cross-Harness Memory (SIM v2)
 

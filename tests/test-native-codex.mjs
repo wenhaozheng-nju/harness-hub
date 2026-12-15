@@ -11,7 +11,7 @@ const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, archived = false, sandboxType = "readOnly" } = {}) {
+function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", nativeModel } = {}) {
   const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
   const clients = new Set();
   const calls = [];
@@ -38,7 +38,7 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly" } 
         if (method === "thread/list") return { data: [structuredClone(thread)] };
         if (method === "thread/read" || method === "thread/resume") {
           assert.equal(params.threadId, threadId);
-          return { thread: structuredClone(thread) };
+          return { thread: structuredClone(thread), ...(nativeModel ? { model: nativeModel } : {}) };
         }
         if (method === "thread/name/set") {
           assert.equal(params.threadId, threadId);
@@ -90,6 +90,22 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly" } 
     clientCount: () => clients.size,
   };
 }
+
+test("native Codex resume validates effort against its actual model before sending the turn", async () => {
+  const app = daemon({ nativeModel: "fixture-native-model" });
+  const checked = [];
+  await assert.rejects(app.service.startTurn({
+    sessionId: threadId,
+    prompt: "Validate this effort",
+    reasoningEffort: "max",
+    validateReasoningEffort(model, effort) {
+      checked.push([model, effort]);
+      throw Object.assign(new Error("Unsupported by native model"), { statusCode: 400 });
+    },
+  }), { statusCode: 400 });
+  assert.deepEqual(checked, [["fixture-native-model", "max"]]);
+  assert.ok(!app.calls.some(({ method }) => method === "turn/start"));
+});
 
 test("native App Server carries advertised extra-high effort and explicitly chosen full access", async () => {
   const app = daemon({ sandboxType: "dangerFullAccess" });

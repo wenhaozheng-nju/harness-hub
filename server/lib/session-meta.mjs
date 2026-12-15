@@ -66,11 +66,14 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
         for (const [k, v] of Object.entries(raw.sessions)) {
           if (!v || typeof v !== "object") continue;
           const title = typeof v.title === "string" ? v.title.trim().slice(0, 120) : "";
+          const titleSource = ["auto", "native"].includes(v.titleSource) ? v.titleSource : "";
           const pinned = Boolean(v.pinned);
           const groupId = typeof v.groupId === "string" && groupIds.has(v.groupId) ? v.groupId : "";
-          if (!title && !pinned && !groupId) continue;
+          if (!title && !titleSource && !pinned && !groupId) continue;
           sessions[k] = {
             title,
+            ...(titleSource ? { titleSource } : {}),
+            ...(v.titleRefined === true ? { titleRefined: true } : {}),
             pinned,
             groupId,
             updatedAtMs: Number(v.updatedAtMs) || Date.now(),
@@ -169,7 +172,7 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
     state.groups.splice(idx, 1);
     for (const [key, rec] of Object.entries(state.sessions)) {
       if (rec?.groupId === id) {
-        if (rec.pinned || rec.title) {
+        if (rec.pinned || rec.title || rec.titleSource) {
           state.sessions[key] = { ...rec, groupId: "", updatedAtMs: Date.now() };
         } else {
           delete state.sessions[key];
@@ -201,7 +204,16 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
     };
   }
 
-  function setSessionOrg(harness, id, { title, pinned, groupId } = {}) {
+  function getSessionTitleState(harness, id) {
+    const rec = state.sessions[sessionMetaKey(harness, id)];
+    return {
+      title: rec?.title || "",
+      source: rec?.titleSource || (rec?.title ? "manual" : ""),
+      refined: rec?.titleRefined === true,
+    };
+  }
+
+  function setSessionOrg(harness, id, { title, titleSource, titleRefined, pinned, groupId } = {}) {
     if (!harness || !id) throw httpErr("Session harness and id are required", 400);
     const key = sessionMetaKey(harness, id);
     const cur = state.sessions[key] || { title: "", pinned: false, groupId: "" };
@@ -216,13 +228,17 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
     }
     const nextTitle =
       title !== undefined ? String(title || "").trim().slice(0, 120) : cur.title || "";
+    const nextTitleSource = title === undefined ? cur.titleSource : titleSource;
+    const nextTitleRefined = title === undefined ? cur.titleRefined : titleRefined === true;
     const nextPinned = pinned !== undefined ? Boolean(pinned) : Boolean(cur.pinned);
 
-    if (!nextTitle && !nextPinned && !nextGroupId) {
+    if (!nextTitle && !nextTitleSource && !nextPinned && !nextGroupId) {
       delete state.sessions[key];
     } else {
       state.sessions[key] = {
         title: nextTitle,
+        ...(nextTitleSource ? { titleSource: nextTitleSource } : {}),
+        ...(nextTitleRefined ? { titleRefined: true } : {}),
         pinned: nextPinned,
         groupId: nextGroupId,
         updatedAtMs: Date.now(),
@@ -237,7 +253,9 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
     const org = getSessionOrg(session.harness, session.id);
     return {
       ...session,
-      title: org.title || session.title || "",
+      title: session.nativeTitle && getSessionTitleState(session.harness, session.id).source === "auto"
+        ? session.nativeTitle
+        : org.title || session.title || "",
       pinned: org.pinned || Boolean(session.pinned),
       groupId: org.groupId,
       groupName: org.groupName,
@@ -266,6 +284,7 @@ export function createSessionMetaStore(filePath = DEFAULT_META_FILE) {
     updateGroup,
     deleteGroup,
     getSessionOrg,
+    getSessionTitleState,
     setSessionOrg,
     decorateSession,
     decorateSessions,

@@ -315,6 +315,16 @@ test("Copilot exposes bounded native evidence internally and confirms abort only
   assert.equal(regular.nativeInterruptedAtMs, undefined);
   await fs.appendFile(events, event("user.message", { interactionId: "second", content: "Next prompt" }, 2000));
   assert.equal((await getDetail()).nativeInterruptedAtMs, undefined);
+  await fs.appendFile(events,
+    event("session.model_change", { newModel: "model-with-effort", reasoningEffort: "xhigh" }, 2100) +
+    event("session.model_change", { source: "agent", newModel: "subagent-model", reasoningEffort: "low" }, 2200));
+  const configured = (await getDetail()).session;
+  assert.equal(configured.model, "model-with-effort");
+  assert.equal(configured.reasoningEffort, "xhigh");
+  await fs.appendFile(events, event("session.model_change", { newModel: "native-default" }, 2300));
+  const switched = (await getDetail()).session;
+  assert.equal(switched.model, "native-default");
+  assert.equal(switched.reasoningEffort, "");
 });
 
 test("Copilot prebinds the official native UUID while the CLI owns its transcript", async (t) => {
@@ -414,6 +424,74 @@ writeFileAtomicSync(${JSON.stringify(report)}, JSON.stringify(args));
   assert.ok(readOnly.includes("--deny-tool=write"));
   assert.ok(readOnly.includes("--deny-tool=shell"));
   assert.deepEqual(await fs.readFile(dbPath), dbBefore);
+});
+
+test("Workspace lists interactive OpenClaw agents and binds the selected agent to the session", async (t) => {
+  const { root, cli, writeCli, readLaunch, release } = await fixture(t);
+  const openclawHome = path.join(root, "openclaw");
+  await fs.mkdir(openclawHome);
+  await fs.writeFile(path.join(openclawHome, "openclaw.json"), JSON.stringify({
+    agents: {
+      defaults: { systemAgent: { agentId: "main" } },
+      entries: {
+        main: { name: "Primary" },
+        research: { name: "Research", model: "fixture/research-model", thinkingDefault: "medium" },
+        background: { name: "Background", tools: { deny: ["*"] } },
+      },
+    },
+  }));
+  const report = path.join(root, "launched.json");
+  await writeCli("  --session-key <key>  Target exact Gateway key",
+    `writeFileAtomicSync(${JSON.stringify(report)}, JSON.stringify(args));`);
+  const config = { stateDir: root, openclawHome, openclawBin: cli };
+  const snapshot = { localHarnesses: [{ id: "openclaw", available: true }], lanPeers: [] };
+  const discovery = { getSnapshot: () => snapshot, discoverAll: async () => snapshot };
+  const registry = createAdapterRegistry({ config, discovery });
+  let launched;
+  const hub = await createHubServer({
+    host: "127.0.0.1", port: 0, noMdns: true, localOnly: true, dataDir: path.join(root, "hub"), workspaces: [root],
+    discovery,
+    memory: { getOverview: async () => ({}) },
+    adapters: {
+      ...registry,
+      startTurn(harness, options) {
+        launched = registry.startTurn(harness, options);
+        return launched;
+      },
+    },
+  });
+  t.after(() => hub.stop());
+  const boot = await fetch(hub.url + "/api/bootstrap").then((response) => response.json());
+  assert.deepEqual(boot.openClawAgents, [
+    { id: "main", name: "Primary", model: "default", thinkingDefault: "" },
+    { id: "research", name: "Research", model: "fixture/research-model", thinkingDefault: "medium" },
+  ]);
+  const send = (payload) => fetch(hub.url + "/api/sessions/openclaw/send", {
+    method: "POST",
+    headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: root, prompt: "Fixture prompt", ...payload }),
+  });
+  assert.equal((await send({ agentId: "../invalid" })).status, 400);
+  const initial = await send({ agentId: "research" });
+  assert.equal(initial.status, 200);
+  const { sessionId } = await initial.json();
+  const args = await readLaunch(report);
+  assert.equal(args[args.indexOf("--agent") + 1], "research");
+  assert.match(args[args.indexOf("--session-key") + 1], /^agent:research:dashboard:/);
+  assert.ok(!args.includes("--model"), "An unselected model must leave the agent default in charge");
+  await release();
+  await launched;
+  const detail = await fetch(hub.url + "/api/sessions/openclaw/" + sessionId).then((response) => response.json());
+  assert.equal(detail.session.agentId, "research");
+  assert.equal(detail.messages.at(-1).text, "Fixture finished");
+  assert.equal((await send({ sessionId, agentId: "main" })).status, 409);
+
+  await fs.unlink(report);
+  const continuation = await send({ sessionId });
+  assert.equal(continuation.status, 200);
+  assert.equal((await continuation.json()).sessionId, sessionId);
+  assert.equal((await readLaunch(report))[args.indexOf("--agent") + 1], "research");
+  await launched;
 });
 
 test("OpenClaw uses one Gateway session key and reads live native input without mutating SQLite", async (t) => {

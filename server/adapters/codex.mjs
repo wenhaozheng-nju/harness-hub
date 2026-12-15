@@ -927,13 +927,17 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, sandbox, reasoningEffort, collaborationMode, networkAccess, relayDepth, relayChain, onEvent } = {}) => {
     const safeMode = resolveSafeMode(sandbox || mode);
     const requestedModel = String(model || "").trim();
-    const requestedEffort = String(reasoningEffort || "").trim().toLowerCase();
+    const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
+    const requestedEffort = ["auto", "default"].includes(rawEffort) ? "" : rawEffort;
     if (requestedEffort && !/^[a-z][a-z0-9_-]{0,31}$/.test(requestedEffort)) {
       throw makeHttpError("Invalid Codex reasoning effort", 400);
     }
     if (appServer) {
-      await validateEffortForModel(requestedModel, requestedEffort);
-      return appServer.startTurn({ runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode, reasoningEffort: requestedEffort, collaborationMode, networkAccess, onEvent });
+      return appServer.startTurn({
+        runId, sessionId, cwd, prompt, inputImages, model, mode: safeMode,
+        reasoningEffort: requestedEffort, collaborationMode, networkAccess, onEvent,
+        validateReasoningEffort: validateEffortForModel,
+      });
     }
     if (normalizeCodexCollaborationMode(collaborationMode) === "plan") {
       throw makeHttpError("Codex plan mode requires the Codex App Server; the CLI cannot enforce it.", 415);
@@ -1011,11 +1015,15 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         throw makeHttpError("Codex working directory does not exist or is not a directory", 400);
       }
     }
-    const resolvedModel = requestedModel || record?.session.model || (await listModels())[0].id;
+    const modelCatalog = await listModels();
+    const resolvedModel = requestedModel || record?.session.model || modelCatalog[0].id;
     await validateEffortForModel(resolvedModel, requestedEffort);
     const previousEffort = record?.session.reasoningEffort;
+    const supported = modelCatalog.find((entry) => entry.id === resolvedModel)?.efforts;
+    const previousSupported = /^[a-z][a-z0-9_-]{0,31}$/.test(previousEffort || "") &&
+      (!supported || supported.includes(previousEffort));
     const effort = requestedEffort || (record?.session.model === resolvedModel &&
-      /^[a-z][a-z0-9_-]{0,31}$/.test(previousEffort || "") ? previousEffort : "");
+      previousSupported ? previousEffort : "");
     if (!record) {
       record = {
         session: {
@@ -1052,13 +1060,15 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     record.session.status = "running";
     record.session.model = resolvedModel;
     if (effort) record.session.reasoningEffort = effort;
+    else delete record.session.reasoningEffort;
     record.session.updatedAtMs = turnStartMs;
 
     let announcedStart = false;
     const announceStart = () => {
       if (announcedStart) return;
       announcedStart = true;
-      emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId, model: resolvedModel, mode: safeMode, timestampMs: now });
+      emit({ type: "turn.started", runId: activeKey, harness: "codex", sessionId: sid, turnId,
+        model: resolvedModel, reasoningEffort: effort, mode: safeMode, timestampMs: now });
       emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "codex", sessionId: sid, message: { ...assistantMsg } });
     };

@@ -56,9 +56,12 @@ import {
   isLoopbackAddress,
   safeHarnessId,
   safeSessionId,
+  scrubSecrets,
 } from "./lib/security.mjs";
 import { createSessionMetaStore, GROUP_COLORS } from "./lib/session-meta.mjs";
+import { buildSessionTitle, isPromptDerivedTitle } from "./lib/session-titles.mjs";
 import { getWorkspaceDiff } from "./lib/workspace-git.mjs";
+import { summarizeModelScores } from "./lib/model-scoring.mjs";
 import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
@@ -118,6 +121,25 @@ function makeHttpError(message, statusCode = 400) {
   const err = new Error(message);
   err.statusCode = statusCode;
   return err;
+}
+
+function nodeModelMetadata(model, adapter) {
+  const rawId = typeof model === "string" ? model : model?.id;
+  const id = typeof rawId === "string" ? rawId.trim() : "";
+  if (!id || id.length > 200 || scrubSecrets(id) !== id || /:\/\//.test(id)) return null;
+  const advertised = [model?.efforts, model?.reasoningEfforts, model?.supportedReasoningEfforts]
+    .find(Array.isArray) ?? (model?.reasoning === false ? [] : adapter.reasoningEfforts);
+  const efforts = Array.isArray(advertised) ? [...new Set(advertised.map((entry) =>
+    String(typeof entry === "string" ? entry : entry?.id || entry?.value || entry?.reasoningEffort || "")
+      .trim().toLowerCase()).filter((value) => /^[a-z][a-z0-9-]{0,20}$/.test(value)))] : undefined;
+  const defaultEffort = model?.defaultEffort ?? model?.defaultReasoningEffort;
+  return {
+    id,
+    label: scrubSecrets(String(model?.label || model?.displayName || model?.name || id)).slice(0, 120),
+    ...(model?.default === true ? { default: true } : {}),
+    ...(efforts ? { efforts } : {}),
+    ...(efforts?.includes(defaultEffort) ? { defaultEffort } : {}),
+  };
 }
 
 function sendJson(res, status, data) {
@@ -483,10 +505,12 @@ export async function createHubServer(opts = {}) {
   const eventBuffer = [];
   const sseClients = new Map(); // clientId -> { res, nodeScope, focus, heartbeat }
   const activeRuns = new Map(); // runId -> { runId, harness, sessionId, turnId, status, startedAtMs }
+  const countActiveRuns = () => [...activeRuns.values()].filter((run) => run.status === "running").length;
   const openSockets = new Set();
   const runJournalFile = path.join(config.dataDir, "turn-receipts.json");
   const runReceipts = new Map();
   const recoveryRuns = new Map();
+  const titleUpdates = new Map();
   let recoveryTimer;
   let stopping;
 
@@ -591,7 +615,11 @@ export async function createHubServer(opts = {}) {
       }
     }
     if (payload.session && typeof payload.session === "object") {
-      payload.session = sanitizeSessionPreview(payload.session);
+      const title = sessionMeta.getSessionTitleState(payload.session.harness, payload.session.id);
+      payload.session = sanitizeSessionPreview({
+        ...payload.session,
+        ...(title.title ? { title: title.source === "auto" && payload.session.nativeTitle ? payload.session.nativeTitle : title.title } : {}),
+      });
     }
     const frame = "event: message\nid: " + seq + "\ndata: " + JSON.stringify(payload) + "\n\n";
     const bytes = Buffer.byteLength(frame);
@@ -718,6 +746,71 @@ export async function createHubServer(opts = {}) {
     return interactions.decorateSession(sanitizeSessionPreview(sessionMeta.decorateSession(session)));
   }
 
+  function withSessionTitleUpdate(harness, sessionId, update) {
+    const key = harness + ":" + sessionId;
+    const next = (titleUpdates.get(key) || Promise.resolve()).catch(() => {}).then(update);
+    titleUpdates.set(key, next);
+    return next.finally(() => {
+      if (titleUpdates.get(key) === next) titleUpdates.delete(key);
+    });
+  }
+
+  function publishSessionTitle(harness, sessionId, meta) {
+    if (meta.title) {
+      lineage.updateLinkTitle(harness, sessionId, meta.title);
+      unifiedAssistant.updateLinkedSessionTitle(harness, sessionId, meta.title);
+    }
+    broadcastEvent({ type: "session.updated", harness, sessionId, meta });
+  }
+
+  function seedSessionTitle(harness, sessionId, { prompt, providedTitle, fromAssistant, existingSession }) {
+    if (!sessionId) return "";
+    const current = sessionMeta.getSessionTitleState(harness, sessionId);
+    if (current.source === "manual" || current.source === "native" || (existingSession && !providedTitle)) return current.title;
+    if (isRemoteHarness(harness) && !providedTitle) return "";
+    const source = providedTitle && !fromAssistant ? undefined : "auto";
+    const title = providedTitle || buildSessionTitle(prompt, config.lang);
+    const meta = sessionMeta.setSessionOrg(harness, sessionId, { title, titleSource: source });
+    publishSessionTitle(harness, sessionId, meta);
+    return title;
+  }
+
+  async function refineSessionTitle(harness, sessionId, prompt, reply) {
+    const current = sessionMeta.getSessionTitleState(harness, sessionId);
+    if (current.source !== "auto" || current.refined || isRemoteHarness(harness)) return;
+    const native = await adapters.getSessionDetail?.(harness, sessionId, { limit: 1 });
+    if (closed || !native?.session || native.session.nativeTitle ||
+        (!isPromptDerivedTitle(native.session.title, prompt, sessionId) && native.session.title !== current.title)) return;
+    const generated = config.assistant.autoSessionTitles
+      ? await unifiedAssistant.suggestConversationTitle(prompt, reply, config.lang).catch(() => "")
+      : "";
+    await withSessionTitleUpdate(harness, sessionId, async () => {
+      const latest = sessionMeta.getSessionTitleState(harness, sessionId);
+      if (closed || latest.source !== "auto" || latest.refined || latest.title !== current.title) return;
+      const title = generated || current.title;
+      if (adapters.getAdapter?.(harness)?.renameSession) {
+        const currentNative = await adapters.getSessionDetail(harness, sessionId, { limit: 1 });
+        if (closed || !currentNative?.session || currentNative.session.nativeTitle ||
+            currentNative.session.title !== native.session.title) return;
+        await adapters.renameSession(harness, sessionId, title).catch(() => null);
+      }
+      if (closed) return;
+      const meta = sessionMeta.setSessionOrg(harness, sessionId, { title, titleSource: "auto", titleRefined: true });
+      publishSessionTitle(harness, sessionId, meta);
+    });
+  }
+
+  function repairPromptDerivedTitle(harness, sessionId, detail) {
+    if (!detail.session || isRemoteHarness(harness) || detail.session.nativeTitle ||
+        sessionMeta.getSessionTitleState(harness, sessionId).source) return;
+    const prompt = detail.messages?.find((message) => message.role === "user")?.text;
+    if (!prompt || !isPromptDerivedTitle(detail.session.title, prompt)) return;
+    const title = buildSessionTitle(prompt, config.lang);
+    if (title === detail.session.title) return;
+    const meta = sessionMeta.setSessionOrg(harness, sessionId, { title, titleSource: "auto" });
+    publishSessionTitle(harness, sessionId, meta);
+  }
+
   function getSessionRunState(harness, sessionId, detail) {
     const run = [...activeRuns.values()].findLast((record) =>
       record.harness === harness && (record.sessionId === sessionId || record.sessionId === detail.session?.id));
@@ -827,6 +920,7 @@ export async function createHubServer(opts = {}) {
     const effectiveThinking = dir.thinking || body.thinking || undefined;
     const effectiveAgentId = dir.agentId || body.agentId || undefined;
     const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
+    const providedTitle = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
     if (!remoteTarget) {
@@ -906,8 +1000,17 @@ export async function createHubServer(opts = {}) {
       if (evt.sessionId && (!runRecord.sessionId || evtType === "turn.started")) {
         runRecord.sessionId = String(evt.sessionId);
       }
+      if (evtType === "turn.started" && evt.session?.nativeTitle) {
+        runRecord.nativeTitle = evt.session.nativeTitle;
+      }
       if (evt.turnId && !runRecord.turnId) {
         runRecord.turnId = String(evt.turnId);
+      }
+      if (evtType === "turn.started" || evtType === "session.updated") {
+        const model = evt.session?.model ?? evt.model;
+        const effort = evt.session?.reasoningEffort ?? evt.reasoningEffort ?? evt.session?.thinking ?? evt.thinking;
+        if (typeof model === "string" && model) runRecord.model = model;
+        if (typeof effort === "string") runRecord.reasoningEffort = effort;
       }
       if (typeof evt.reply === "string" && evt.reply) {
         runRecord.reply = evt.reply;
@@ -964,6 +1067,8 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: runRecord.sessionId,
           turnId: runRecord.turnId || null,
+          ...(runRecord.model ? { model: runRecord.model } : {}),
+          ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
         });
       }
     };
@@ -975,7 +1080,7 @@ export async function createHubServer(opts = {}) {
         cwd: effectiveCwd,
         prompt: effectivePrompt,
         ...(upload ? { inputImages: upload.inputImages } : {}),
-        ...(typeof body.title === "string" && body.title.trim() ? { title: body.title.trim().slice(0, 120) } : {}),
+        ...(providedTitle ? { title: providedTitle } : {}),
         model: effectiveModel,
         mode: effectiveMode,
         ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
@@ -1019,6 +1124,8 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: finalSessionId,
           turnId: finalTurnId || null,
+          ...(runRecord.model ? { model: runRecord.model } : {}),
+          ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
         });
 
         if (!runRecord.terminalEmitted) {
@@ -1062,12 +1169,19 @@ export async function createHubServer(opts = {}) {
     );
 
     const started = await startedPromise;
-    if (typeof body.title === "string" && body.title.trim() && started?.sessionId) {
-      sessionMeta.setSessionOrg(cleanHarness, started.sessionId, {
-        title: body.title.trim().slice(0, 120),
-      });
+    const sessionTitle = runRecord.nativeTitle && !providedTitle
+      ? runRecord.nativeTitle
+      : seedSessionTitle(cleanHarness, started.sessionId, {
+          prompt: rawPrompt, providedTitle, fromAssistant, existingSession: Boolean(cleanSessionId),
+        });
+    if (started.sessionId && !cleanSessionId && (!providedTitle || fromAssistant)) {
+      turnPromise.then((result) => {
+        if (runRecord.status === "completed" && (result?.reply || runRecord.reply)) {
+          return refineSessionTitle(cleanHarness, started.sessionId, rawPrompt, result?.reply || runRecord.reply);
+        }
+      }).catch(() => {});
     }
-    return { started, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
+    return { started: { ...started, ...(sessionTitle ? { title: sessionTitle } : {}) }, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
   }
 
   async function interruptActiveRunById(runId, reason) {
@@ -1083,6 +1197,24 @@ export async function createHubServer(opts = {}) {
       clearRunInteractions(runId, reason || "interrupted");
     }
     return result;
+  }
+
+  async function respondToInterrupt(res, runId, { nodeScope = false } = {}) {
+    const run = activeRuns.get(runId);
+    if (!run || (nodeScope && isRemoteHarness(run.harness))) {
+      sendJson(res, 404, { ok: false, error: "Active run not found / 未找到运行回合" });
+      return;
+    }
+    if (run.status === "interrupted") {
+      sendJson(res, 200, { ok: true, alreadyInterrupted: true });
+      return;
+    }
+    const result = await interruptActiveRunById(runId);
+    if (result?.ok === false) {
+      sendJson(res, 409, { ok: false, error: result.error || "The harness did not accept the stop request / 引擎未接受停止请求" });
+      return;
+    }
+    sendJson(res, 200, { ok: true });
   }
 
   const { promise: startupReady, resolve: markStartupReady } = Promise.withResolvers();
@@ -1396,6 +1528,20 @@ export async function createHubServer(opts = {}) {
 
         if (method === "GET" && pathname === "/api/node/info") {
           const snap = discovery.getSnapshot();
+          const includeModels = url.searchParams.get("models") === "1";
+          let models;
+          if (includeModels) {
+            const localAdapters = (adapters.listAdapters?.() || []).filter((adapter) =>
+              adapter.available && !adapter.remote && !isRemoteHarness(adapter.id));
+            const catalogs = await Promise.all(localAdapters.map(async (adapter) => {
+              const catalog = await withDeadline(() => adapters.listModels(adapter.id), 1500).catch(() => null);
+              const rows = catalog?.[adapter.id];
+              return [adapter.id, Array.isArray(rows)
+                ? rows.slice(0, 150).map((model) => nodeModelMetadata(model, adapter)).filter(Boolean)
+                : []];
+            }));
+            models = Object.fromEntries(catalogs);
+          }
           sendJson(res, 200, {
             ok: true,
             nodeId: snap.host.nodeId,
@@ -1406,6 +1552,7 @@ export async function createHubServer(opts = {}) {
             localHarnesses: snap.localHarnesses,
             harnesses: (snap.localHarnesses || []).filter((h) => h.available).map((h) => h.id),
             apps: snap.apps,
+            ...(includeModels ? { models } : {}),
           });
           return;
         }
@@ -1439,6 +1586,8 @@ export async function createHubServer(opts = {}) {
             sessionId: started.sessionId,
             turnId: started.turnId,
             harness: started.harness,
+            ...(started.model ? { model: started.model } : {}),
+            ...(started.reasoningEffort ? { reasoningEffort: started.reasoningEffort } : {}),
           });
           return;
         }
@@ -1464,9 +1613,7 @@ export async function createHubServer(opts = {}) {
         const nodeIntMatch = pathname.match(/^\/api\/node\/runs\/([^/]+)\/interrupt$/);
         if (method === "POST" && nodeIntMatch) {
           const runId = safeSessionId(safeDecodeSegment(nodeIntMatch[1]));
-          const run = activeRuns.get(runId);
-          if (run && !isRemoteHarness(run.harness)) await interruptActiveRunById(runId);
-          sendJson(res, 200, { ok: true });
+          await respondToInterrupt(res, runId, { nodeScope: true });
           return;
         }
 
@@ -1505,6 +1652,9 @@ export async function createHubServer(opts = {}) {
           readHarnessConfigSummaries(telemetryHomes).catch(() => null),
         ]);
         const adaptersList = adapters.listAdapters();
+        const openClawAgents = !config.demo && adaptersList.some((adapter) => adapter.id === "openclaw" && adapter.available)
+          ? await adapters.getAdapter?.("openclaw")?.listAgents?.().catch(() => []) ?? []
+          : [];
         const usageSummary = buildUsageSummary({
           rawSessions,
           localHarnesses: discSnap.localHarnesses,
@@ -1521,6 +1671,10 @@ export async function createHubServer(opts = {}) {
           discovery: { ...discSnap, museSyncEnabled },
           adapters: adaptersList,
           models,
+          modelScores: summarizeModelScores(models, config.assistant?.modelScoring),
+          openClawAgents: openClawAgents.filter((agent) => agent.interactive).map(({ id, name, model, thinkingDefault }) => ({
+            id, name, model, thinkingDefault,
+          })),
           sessions: decorateSessionList(rawSessions),
           groups: sessionMeta.listGroups(),
           quickCommands: quickCommands.list(),
@@ -1573,7 +1727,7 @@ export async function createHubServer(opts = {}) {
           health: getHubHealthMetrics({
             startedAtMs,
             sseClients: sseClients.size,
-            activeRuns: activeRuns.size,
+            activeRuns: countActiveRuns(),
           }),
         });
         return;
@@ -1585,7 +1739,7 @@ export async function createHubServer(opts = {}) {
           ...getHubHealthMetrics({
             startedAtMs,
             sseClients: sseClients.size,
-            activeRuns: activeRuns.size,
+            activeRuns: countActiveRuns(),
           }),
         });
         return;
@@ -1776,6 +1930,9 @@ export async function createHubServer(opts = {}) {
           sessionId: started.sessionId,
           turnId: started.turnId,
           harness: started.harness,
+          ...(started.model ? { model: started.model } : {}),
+          ...(started.reasoningEffort ? { reasoningEffort: started.reasoningEffort } : {}),
+          ...(started.title ? { title: started.title } : {}),
           ...(images ? { images } : {}),
         });
         return;
@@ -1832,6 +1989,7 @@ export async function createHubServer(opts = {}) {
         if (method === "GET") {
           const limit = Number(url.searchParams.get("limit")) || 200;
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
+          repairPromptDerivedTitle(harness, sid, detail);
           sendJson(res, 200, {
             ...detail,
             ...getSessionRunState(harness, sid, detail),
@@ -1844,28 +2002,35 @@ export async function createHubServer(opts = {}) {
         if (method === "PATCH") {
           const body = await readJsonBody(req);
           const title = typeof body.title === "string" ? body.title.trim().slice(0, 80) : body.title;
-          let native;
-          if (typeof title === "string" && title) {
-            native = await adapters.renameSession?.(harness, sid, title);
-          }
-          const meta = sessionMeta.setSessionOrg(harness, sid, {
-            title: native?.ok ? "" : title,
-            pinned: body.pinned,
-            groupId: body.groupId,
+          const result = await withSessionTitleUpdate(harness, sid, async () => {
+            let native;
+            if (typeof title === "string" && title) native = await adapters.renameSession?.(harness, sid, title);
+            const meta = sessionMeta.setSessionOrg(harness, sid, {
+              title: native?.ok ? "" : title,
+              ...(native?.ok ? { titleSource: "native" } : {}),
+              pinned: body.pinned,
+              groupId: body.groupId,
+            });
+            const updatedMeta = native?.ok ? { ...meta, title: native.title || title } : meta;
+            publishSessionTitle(harness, sid, updatedMeta);
+            return { ok: true, meta: updatedMeta, ...(native ? { nativeSynced: native.ok === true } : {}) };
           });
-          const updatedMeta = native?.ok ? { ...meta, title: native.title || title } : meta;
-          broadcastEvent({ type: "session.updated", harness, sessionId: sid, meta: updatedMeta });
-          sendJson(res, 200, { ok: true, meta: updatedMeta, ...(native ? { nativeSynced: native.ok === true } : {}) });
+          sendJson(res, 200, result);
           return;
         }
 
         if (method === "DELETE") {
-          const result = await adapters.deleteSession(harness, sid);
-          if (result?.ok !== false) inputImageStore.removeSession(harness, sid);
-          sessionMeta.removeSessionOrg(harness, sid);
+          await withSessionTitleUpdate(harness, sid, async () => {
+            const result = await adapters.deleteSession(harness, sid);
+            if (result?.ok === false) {
+              throw makeHttpError(result.error || "The harness did not remove this session / 引擎未删除该会话", 409);
+            }
+            inputImageStore.removeSession(harness, sid);
+            sessionMeta.removeSessionOrg(harness, sid);
+          });
           interactions.resolveBySession(harness, sid, { reason: "session_deleted" });
           broadcastEvent({ type: "session.deleted", harness, sessionId: sid });
-          sendJson(res, 200, { ok: Boolean(result?.ok ?? true) });
+          sendJson(res, 200, { ok: true });
           return;
         }
       }
@@ -1873,10 +2038,7 @@ export async function createHubServer(opts = {}) {
       const runIntMatch = pathname.match(/^\/api\/runs\/([^/]+)\/interrupt$/);
       if (method === "POST" && runIntMatch) {
         const runId = safeSessionId(safeDecodeSegment(runIntMatch[1]));
-        if (activeRuns.has(runId)) {
-          await interruptActiveRunById(runId);
-        }
-        sendJson(res, 200, { ok: true });
+        await respondToInterrupt(res, runId);
         return;
       }
 

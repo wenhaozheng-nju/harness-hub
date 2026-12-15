@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { createAntigravityDesktopCatalog } from "../server/lib/antigravity-desktop.mjs";
 import { createSkillsViewController } from "../web/skills-view.js";
-import { setLang } from "../web/i18n.js";
+import { getLang, setLang } from "../web/i18n.js";
 
 test("Antigravity desktop catalog uses effective quota and never returns local credentials", async (t) => {
   const daemonDir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-hub-antigravity-"));
@@ -83,4 +83,47 @@ test("Antigravity desktop catalog uses effective quota and never returns local c
   await fs.unlink(descriptor);
   assert.deepEqual(await listModels(), []);
   assert.equal(calls.length, 4);
+});
+
+test("the model catalog displays exact model capability estimates separately from quota", () => {
+  const containerEl = { innerHTML: "", addEventListener() {} };
+  const before = getLang();
+  const modelId = "synthetic-model";
+  const view = createSkillsViewController({
+    containerEl,
+    getAdapters: () => [{ id: "sample", name: "Sample", available: true }],
+    getModels: () => ({ sample: [
+      { id: modelId },
+      { id: "synthetic-unrated" },
+      { id: "synthetic-unmatched" },
+    ] }),
+    getModelScores: () => ({ version: 1, modelsByHarness: {
+      sample: [
+        { id: modelId, score: 87.25, source: "configured", dimensions: { coding: 0, reasoning: 92, longContext: 88, speed: 74 } },
+        { id: "synthetic-unrated", score: null, source: "unrated" },
+      ],
+      elsewhere: [{ id: "synthetic-unmatched", score: 99, source: "heuristic" }],
+    } }),
+  });
+
+  try {
+    setLang("en");
+    view.render();
+    assert.match(containerEl.innerHTML, /Capability 87\.3\/100/);
+    assert.match(containerEl.innerHTML, /Configured estimate/);
+    assert.match(containerEl.innerHTML, /<dt>Coding<\/dt><dd>0<\/dd>/);
+    assert.match(containerEl.innerHTML, /<dt>Long context<\/dt><dd>88<\/dd>/);
+    assert.match(containerEl.innerHTML, /Capability unrated/);
+    assert.doesNotMatch(containerEl.innerHTML, /Capability 99\/100/);
+    assert.doesNotMatch(containerEl.innerHTML, /Capability 0\/100/);
+    assert.doesNotMatch(containerEl.innerHTML, /% remaining/);
+
+    setLang("zh");
+    view.render();
+    assert.match(containerEl.innerHTML, /能力评分 87\.3\/100/);
+    assert.match(containerEl.innerHTML, /配置估分/);
+    assert.match(containerEl.innerHTML, /能力未评分/);
+  } finally {
+    setLang(before);
+  }
 });

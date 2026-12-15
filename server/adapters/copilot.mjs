@@ -27,6 +27,10 @@ import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "sandbox", "full"]);
 const REASONING_EFFORTS = Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+function normalizeCopilotEffort(value) {
+  const effort = String(value || "").trim().toLowerCase();
+  return REASONING_EFFORTS.includes(effort) ? effort : "";
+}
 const MAX_EVENTS_BYTES = 1_500_000;
 const MAX_INDEXED_SESSIONS = 300;
 const PLAIN_STREAM_COPILOT_BINS = new Set();
@@ -153,8 +157,11 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
       (evt.type === "session.model_change" && evt.data?.source !== "agent")) {
-      selectedModel = String(evt.data?.selectedModel || evt.data?.newModel || evt.data?.model || selectedModel);
-      reasoningEffort = String(evt.data?.reasoningEffort || reasoningEffort);
+      const nextModel = String(data.selectedModel || data.newModel || data.model || selectedModel);
+      if (data.reasoningEffort !== undefined || nextModel !== selectedModel) {
+        reasoningEffort = normalizeCopilotEffort(data.reasoningEffort);
+      }
+      selectedModel = nextModel;
     } else if (evt.type === "session.auto_mode_resolved" && (!selectedModel || selectedModel === "auto")) {
       selectedModel = String(evt.data?.chosenModel || selectedModel);
     }
@@ -194,7 +201,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       preview: toPlainPreview(last?.text || "", 140),
       cwd: cwd || process.cwd(),
       model: selectedModel || model,
-      ...(reasoningEffort ? { reasoningEffort } : {}),
+      reasoningEffort,
       status: "idle",
       createdAtMs,
       updatedAtMs
@@ -265,8 +272,8 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
     preview,
     cwd: nativeIsFresher && nativeSession.cwd ? nativeSession.cwd : (hubSession.cwd || nativeSession.cwd || process.cwd()),
     model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "claude-sonnet-4.5"),
-    reasoningEffort: nativeIsFresher && nativeSession.reasoningEffort
-      ? nativeSession.reasoningEffort : (hubSession.reasoningEffort || nativeSession.reasoningEffort),
+    reasoningEffort: nativeIsFresher && nativeSession.reasoningEffort !== undefined
+      ? nativeSession.reasoningEffort : hubSession.reasoningEffort ?? nativeSession.reasoningEffort,
     status: isRunning || nativeSession.status === "running"
       ? "running"
       : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
@@ -792,7 +799,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
-    if (effort) record.session.reasoningEffort = effort;
+    if (effort || requestedModel || !sessionId) record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
     const buildCopilotArgs = (useJsonFormat) => {
@@ -855,7 +862,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}),
         model: resolvedModel,
         mode: safeMode,
-        ...(effort ? { reasoningEffort: effort } : {}),
+        reasoningEffort: record.session.reasoningEffort,
         timestampMs: now
       });
       emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...userMsg } });
@@ -941,6 +948,15 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
           }
           const evtType = typeof obj?.type === "string" ? obj.type : "";
           const data = obj?.data && typeof obj.data === "object" ? obj.data : {};
+          if (["session.start", "session.resume", "session.model_change"].includes(evtType) && data.source !== "agent") {
+            const model = data.selectedModel || data.newModel || data.model;
+            if (typeof model === "string" && model && model !== record.session.model) {
+              record.session.model = model;
+              record.session.reasoningEffort = "";
+            }
+            if (data.reasoningEffort !== undefined) record.session.reasoningEffort = normalizeCopilotEffort(data.reasoningEffort);
+            emit({ type: "session.updated", runId: activeKey, harness: "copilot", sessionId: sid, session: { ...record.session } });
+          }
           if (evtType) {
             if (
               evtType === "assistant.message_delta" ||

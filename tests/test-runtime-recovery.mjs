@@ -90,6 +90,80 @@ test("an EventSource retry resumes from its latest delivered id despite a stale 
   assert.ok(replay[1].seq > latestHello.seq);
 });
 
+test("generated titles reach session details and SSE without replacing manual or native titles", async (t) => {
+  const prompt = "Please investigate the checkout queue? See https://example.test/task?sig=fixture";
+  const rawTitle = prompt.slice(0, 64);
+  const sessions = new Map([
+    ["legacy", { id: "legacy", title: rawTitle }],
+    ["native", { id: "native", title: "Native title", nativeTitle: "Native title" }],
+  ]);
+  const sessionDetail = (id) => ({
+    session: { ...sessions.get(id), harness: "demo", status: "idle" },
+    messages: [{ role: "user", text: prompt }],
+  });
+  let nextId = 0;
+  const { promise: generatorStarted, resolve: onGeneratorStart } = Promise.withResolvers();
+  const { promise: generate, resolve: finishGeneration } = Promise.withResolvers();
+  const model = { id: "fixture", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture" };
+  const { hub: pendingHub } = fixture(t, {
+    assistantAutoSessionTitles: true,
+    discoverMasterProviders: async () => ({ models: [model], publicModels: [], health: {} }),
+    callMasterLlm: async ({ messages }) => {
+      assert.match(messages[0].content, /single concise title/);
+      assert.doesNotMatch(messages[1].content, /example\.test|sig=fixture/);
+      onGeneratorStart();
+      await generate;
+      return { text: "Checkout queue diagnosis" };
+    },
+    adapters: {
+      async startTurn(_harness, { title, onEvent }) {
+        const sessionId = "new-" + ++nextId;
+        const turnId = "turn-" + nextId;
+        sessions.set(sessionId, { id: sessionId, title: title || rawTitle });
+        onEvent({ type: "turn.started", sessionId, turnId });
+        return { sessionId, turnId, reply: "The queue is no longer blocked." };
+      },
+      async getSessionDetail(_harness, id) { return sessionDetail(id); },
+      async listSessions() { return Array.from(sessions, ([id]) => sessionDetail(id).session); },
+    },
+  });
+  t.after(() => finishGeneration());
+  const hub = await pendingHub;
+  const write = (route, body, method = "POST") => fetch(hub.url + route, {
+    method,
+    headers: { "content-type": "application/json", origin: hub.url },
+    body: JSON.stringify(body),
+  });
+  const read = async (id) => (await fetch(hub.url + "/api/sessions/demo/" + id)).json();
+  const initialTitle = "investigate the checkout queue";
+  let send;
+  const updated = await openEvents(hub, 0,
+    (event) => event.type === "session.updated" && event.meta?.title === initialTitle,
+    () => { send = write("/api/sessions/demo/send", { prompt }); });
+  const started = await (await send).json();
+  assert.equal(started.title, initialTitle);
+  assert.equal(updated.at(-1).sessionId, started.sessionId);
+  assert.equal((await read(started.sessionId)).session.title, initialTitle);
+  assert.equal((await read("legacy")).session.title, initialTitle);
+  assert.equal((await read("native")).session.title, "Native title");
+  await Promise.race([generatorStarted, new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error("Title generation did not start")), 3000);
+    t.after(() => clearTimeout(timer));
+  })]);
+  await write("/api/sessions/demo/" + started.sessionId, { title: "Manual title" }, "PATCH");
+  finishGeneration();
+  let nextSend;
+  const refined = await openEvents(hub, 0,
+    (event) => event.type === "session.updated" && event.meta?.title === "Checkout queue diagnosis",
+    () => { nextSend = write("/api/sessions/demo/send", { prompt }); });
+  assert.equal((await nextSend).status, 200);
+  const next = refined.at(-1).sessionId;
+  assert.equal((await read(started.sessionId)).session.title, "Manual title");
+  assert.equal((await read(next)).session.title, "Checkout queue diagnosis");
+  const list = await (await fetch(hub.url + "/api/sessions")).json();
+  assert.equal(list.sessions.find(({ id }) => id === next).title, "Checkout queue diagnosis");
+});
+
 test("send exposes the adapter's canonical session and turn IDs while the turn is still active", async (t) => {
   let release;
   const active = new Promise((resolve) => { release = resolve; });
@@ -100,7 +174,10 @@ test("send exposes the adapter's canonical session and turn IDs while the turn i
   const { hub: pendingHub } = fixture(t, { adapters: {
     async startTurn(_harness, { sessionId, onEvent }) {
       assert.equal(sessionId, "existing-alias");
-      onEvent({ type: "turn.started", sessionId: session.id, turnId: "turn-native" });
+      onEvent({
+        type: "turn.started", sessionId: session.id, turnId: "turn-native",
+        model: "fixture-model", reasoningEffort: "xhigh",
+      });
       await active;
       return { sessionId: session.id, turnId: "turn-native", reply: "Complete." };
     },
@@ -120,6 +197,8 @@ test("send exposes the adapter's canonical session and turn IDs while the turn i
     const started = await response.json();
     assert.equal(started.sessionId, session.id);
     assert.equal(started.turnId, "turn-native");
+    assert.equal(started.model, "fixture-model");
+    assert.equal(started.reasoningEffort, "xhigh");
     const detail = await (await fetch(hub.url + "/api/sessions/demo/native-id")).json();
     assert.equal(detail.session.nativeSessionId, session.id);
     assert.equal(detail.activeTurnId, started.turnId);
@@ -168,6 +247,47 @@ test("turn completion keeps a delivered assistant message when the adapter close
   nativeMessages = [{ id: "next-prompt", role: "user", createdAtMs: completed.terminalTurnEndedAtMs + 1 }];
   const later = await fetch(detailUrl).then((response) => response.json());
   assert.equal(later.terminalRunId, undefined, "A later native prompt supersedes the old Hub receipt");
+});
+
+test("refused operations retain session metadata and do not claim deletion or interruption", async (t) => {
+  const sessionId = "sample";
+  const session = { id: sessionId, harness: "demo", status: "running" };
+  const { promise: finish, resolve: finishTurn } = Promise.withResolvers();
+  const { hub: pendingHub } = fixture(t, { adapters: {
+    async startTurn(_harness, { onEvent }) {
+      onEvent({ type: "turn.started", sessionId, turnId: "turn" });
+      await finish;
+      return { sessionId, turnId: "turn", reply: "Done." };
+    },
+    async getSessionDetail() { return { session, messages: [] }; },
+    async deleteSession() { return { ok: false }; },
+    async interruptTurn() { return { ok: false }; },
+  } });
+  const hub = await pendingHub;
+  const request = (route, method, body) => fetch(hub.url + route, {
+    method,
+    headers: { origin: hub.url, "content-type": "application/json" },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  try {
+    const detail = "/api/sessions/demo/" + sessionId;
+    assert.equal((await request(detail, "PATCH", { pinned: true })).status, 200);
+    const [hello] = await openEvents(hub, 0, (event) => event.type === "hello");
+    assert.equal((await request(detail, "DELETE")).status, 409);
+    const [afterDelete] = await openEvents(hub, 0, (event) => event.type === "hello");
+    assert.equal(afterDelete.seq, hello.seq, "A refused delete must not broadcast a deletion");
+    assert.equal((await request(detail, "GET").then((response) => response.json())).session.pinned, true);
+    const sent = await request("/api/sessions/demo/send", "POST", { sessionId, prompt: "Fixture" }).then((r) => r.json());
+    assert.equal((await request("/api/runs/" + sent.runId + "/interrupt", "POST")).status, 409);
+    assert.equal((await request("/api/runs/unknown/interrupt", "POST")).status, 404);
+    const health = () => request("/api/health-metrics", "GET").then((r) => r.json());
+    assert.equal((await health()).activeRuns, 1);
+    await openEvents(hub, 0, (event) => event.type === "turn.completed", finishTurn);
+    assert.equal((await health()).activeRuns, 0);
+    assert.equal((await request("/api/runs/" + sent.runId + "/interrupt", "POST")).status, 409);
+  } finally {
+    finishTurn();
+  }
 });
 
 test("restart replays only outcome evidence tied to the saved assistant message", async (t) => {

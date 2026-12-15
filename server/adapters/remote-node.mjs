@@ -66,7 +66,7 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
   const listModels = async () => {
     try {
       const peer = resolvePeer();
-      const res = await fetch(`${peer.baseUrl}/api/node/info`, {
+      const res = await fetch(`${peer.baseUrl}/api/node/info?models=1`, {
         headers: buildHeaders(peer),
         signal: AbortSignal.timeout(3000)
       });

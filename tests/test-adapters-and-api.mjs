@@ -378,7 +378,7 @@ await test("Full Hub --demo HTTP + SSE E2E covers core routes, streaming, CRUD, 
     const patched = await patchRes.json();
     assert.equal(patched.ok, true);
 
-    // Interrupt endpoint responds cleanly
+    // The stream fixture can still be running after its first completed message.
     const intRes = await fetch(`${base}/api/runs/${encodeURIComponent(sent.runId)}/interrupt`, {
       method: "POST",
       headers: jsonHeaders,
@@ -599,10 +599,22 @@ await test("Zero-PIN --mode node direct connection + optional HARNESS_HUB_NODE_T
 
   try {
     // 1. Open node works directly with ZERO PIN / ZERO token
+    const nodeDemo = openNode.adapters.getAdapter("demo");
+    const originalModels = nodeDemo.listModels;
+    nodeDemo.listModels = async () => (await originalModels()).map((model) => model.id === "demo-balanced"
+      ? { ...model, reasoningEfforts: ["low", "xhigh"], defaultReasoningEffort: "xhigh", privateMetadata: "fixture" }
+      : model);
     const openInfoRes = await fetch(`${openNode.url}/api/node/info`);
     assert.equal(openInfoRes.status, 200, "Open node /api/node/info must allow direct LAN access");
     const openInfo = await openInfoRes.json();
     assert.ok(openInfo.host || openInfo.nodeId);
+    assert.equal(openInfo.models, undefined, "discovery does not probe model catalogs");
+    const nodeModels = await fetch(`${openNode.url}/api/node/info?models=1`).then((res) => res.json());
+    const balanced = nodeModels.models.demo.find((model) => model.id === "demo-balanced");
+    assert.equal(balanced.default, true);
+    assert.deepEqual(balanced.efforts, ["low", "xhigh"]);
+    assert.equal(balanced.defaultEffort, "xhigh");
+    assert.equal(balanced.privateMetadata, undefined);
 
     const openSessRes = await fetch(`${openNode.url}/api/node/sessions`);
     assert.equal(openSessRes.status, 200);
@@ -648,6 +660,7 @@ await test("Zero-PIN --mode node direct connection + optional HARNESS_HUB_NODE_T
       hubBoot.adapters.some((a) => a.id === remoteHarnessId),
       `Expected Hub adapters to include ${remoteHarnessId}, got: ${hubBoot.adapters.map((a) => a.id).join(", ")}`
     );
+    assert.deepEqual(hubBoot.models[remoteHarnessId], nodeModels.models.demo, "LAN adapter reads the node's catalog");
 
     const remoteSsePromise = collectSseUntil(
       `${hub.url}/api/events?afterSeq=0`,

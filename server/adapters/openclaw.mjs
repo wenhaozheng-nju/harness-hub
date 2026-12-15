@@ -407,13 +407,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         let efforts;
         if (!reasoning) {
           efforts = ["off"];
-        } else if (Array.isArray(m?.compat?.supportedReasoningEfforts) && m.compat.supportedReasoningEfforts.length > 0) {
+        } else if (Array.isArray(m?.compat?.supportedReasoningEfforts)) {
           const mapped = m.compat.supportedReasoningEfforts
             .map((lvl) => normalizeSafeThinking(lvl))
             .filter(Boolean);
-          efforts = ["off", ...new Set(mapped)];
-        } else {
-          efforts = ["off", "low", "medium", "high"];
+          efforts = [...new Set(["off", ...mapped])];
         }
         const ctxWin = typeof m === "object" ? Number(m?.contextWindow || 0) : 0;
         addModel({
@@ -423,7 +421,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           default: Boolean(defaultModel && fullId === defaultModel),
           reasoning,
           ...(Number.isFinite(ctxWin) && ctxWin > 0 ? { contextWindow: Math.floor(ctxWin) } : {}),
-          efforts,
+          ...(efforts ? { efforts } : {}),
         });
       }
     }
@@ -1131,7 +1129,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     }
 
     const safeModel = model && String(model).trim() !== "default" ? normalizeSafeModelId(model) : "";
-    const safeThinking = normalizeSafeThinking(thinking ?? reasoningEffort ?? "");
+    const requestedThinking = String(thinking ?? reasoningEffort ?? "").trim();
+    const safeThinking = normalizeSafeThinking(requestedThinking);
+    if (requestedThinking && !safeThinking && !["auto", "default", "adaptive"].includes(requestedThinking.toLowerCase())) {
+      throw Object.assign(new Error("Invalid OpenClaw reasoning effort"), { statusCode: 400 });
+    }
     const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();
@@ -1151,7 +1153,10 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       err.statusCode = 409;
       throw err;
     }
-    const requestedAgent = isSafeAgentId(agentId) ? String(agentId).trim() : "";
+    const requestedAgent = String(agentId ?? "").trim();
+    if (requestedAgent && !isSafeAgentId(requestedAgent)) {
+      throw Object.assign(new Error("Invalid OpenClaw agent ID"), { statusCode: 400 });
+    }
     const boundAgent = nativeDetail?.session?.agentId || record?.session?.agentId || parsedComposite.agentId;
     if (boundAgent && requestedAgent && boundAgent !== requestedAgent) {
       throw Object.assign(new Error("Cannot change the agent for an existing OpenClaw session"), { statusCode: 409 });
@@ -1180,6 +1185,12 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       ? String(cwd)
       : (record?.session?.cwd || nativeDetail?.session?.cwd || config.workspaces?.[0] || process.cwd());
     const resolvedModel = safeModel || sourceSession?.model || "default";
+    if (safeThinking) {
+      const levels = (await listModels()).find((entry) => entry.id === resolvedModel)?.efforts;
+      if (levels && !levels.includes(safeThinking)) {
+        throw Object.assign(new Error("OpenClaw model does not advertise this reasoning effort"), { statusCode: 400 });
+      }
+    }
     const runRecord = sourceSession ? {
       session: {
         ...sourceSession,
@@ -1226,6 +1237,9 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     if (safeThinking) {
       runRecord.session.thinking = safeThinking;
       runRecord.session.reasoningEffort = safeThinking;
+    } else if (safeModel && sourceSession?.model !== resolvedModel) {
+      delete runRecord.session.thinking;
+      delete runRecord.session.reasoningEffort;
     }
     runRecord.session.updatedAtMs = now;
 
@@ -1262,6 +1276,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
           ...(sessionKey ? { sessionKey } : {}),
           ...(nativeDetail?.session?.rawSessionId ? { nativeSessionId: nativeDetail.session.rawSessionId } : {}),
           model: resolvedModel,
+          reasoningEffort: runRecord.session.reasoningEffort || "",
           ...(safeThinking ? { thinking: safeThinking } : {}),
           agentId: resolvedAgentId,
           mode: safeMode,

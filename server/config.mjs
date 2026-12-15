@@ -268,6 +268,9 @@ export function loadConfig(overrides = {}) {
   };
 
   const assistantCfg = {
+    autoSessionTitles: parseBool(overrides.assistantAutoSessionTitles ??
+      env.HARNESS_HUB_ASSISTANT_AUTO_SESSION_TITLES ?? fileCfg.assistant?.autoSessionTitles, false),
+    modelScoring: overrides.assistantModelScoring ?? fileCfg.assistant?.modelScoring ?? null,
     wireApi: String(overrides.assistantWireApi ?? env.HARNESS_HUB_ASSISTANT_WIRE_API ?? fileCfg.assistant?.wireApi ?? "").trim(),
     baseUrl: String(
       overrides.assistantBaseUrl ??

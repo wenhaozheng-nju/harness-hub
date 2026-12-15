@@ -38,6 +38,7 @@ import { createDiscoveryViewController } from "./discovery-view.js";
 import { createSkillsViewController } from "./skills-view.js";
 import { createMemoryViewController } from "./memory-view.js";
 import { createAssistantViewController } from "./assistant-view.js";
+import { formatModelEffort, getModelEffortOptions } from "./model-effort.js";
 import {
   createAttentionController,
   createFollowupQueueController,
@@ -83,6 +84,8 @@ const state = {
   harnessConfigs: null,
   adapters: [],
   models: {},
+  modelScores: null,
+  openClawAgents: [],
   sessions: [],
   groups: [],
   quickCommands: [],
@@ -178,6 +181,8 @@ function clearSensitiveLocalState() {
   state.resources = null;
   state.cron = null;
   state.harnessConfigs = null;
+  state.modelScores = null;
+  state.openClawAgents = [];
   state.activeSession = null;
   state.activeMessages = [];
   state.activeRunId = null;
@@ -628,9 +633,7 @@ const diffDrawer = createDiffDrawerController({
         harness: state.selectedLaunchHarness,
         cwd: String($("lpCwdInput")?.value || "").trim(),
         prompt: clean,
-        model: $("lpModelSelect")?.value || "",
-        mode: $("lpModeSelect")?.value || "",
-        effort: $("lpEffortSelect")?.value || "",
+        ...readLaunchTurnControls(),
         title: String($("lpTitleInput")?.value || "").trim()
       });
     }
@@ -699,6 +702,7 @@ const skillsView = createSkillsViewController({
   showToast,
   getAdapters: () => state.adapters,
   getModels: () => state.models,
+  getModelScores: () => state.modelScores,
   onLaunchModel(harnessId, modelId) {
     const target = state.adapters.find((a) => a.id === harnessId);
     if (target) {
@@ -840,6 +844,11 @@ function clearComposerPolicyOverrides(isChat) {
   else chatSlashOverrides.delete(key);
 }
 
+function clearComposerThinkingOverride(isChat) {
+  const overrides = isChat ? chatSlashOverrides.get(sessionKeyOf(state.activeSession)) : lpSlashOverrides;
+  if (overrides) delete overrides.thinking;
+}
+
 function handleAssistApplyOption(action, isChat) {
   if (!action || typeof action !== "object") return;
   const modeSel = $(isChat ? "chatModeSelect" : "lpModeSelect");
@@ -963,7 +972,7 @@ async function sendQueuedMessage(item, key, steer = false) {
     cwd: session.cwd || "",
     prompt: item.text,
     images: item.images,
-    model: overrides.model ?? (session === active ? $("chatModelSelect")?.value || session.model || "" : session.model || ""),
+    model: overrides.model ?? "",
     mode: overrides.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
     effort: overrides.effort ?? "",
     collaborationMode: overrides.collaborationMode || "",
@@ -997,6 +1006,7 @@ const followupQueue = createFollowupQueueController({
   getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
   isSessionRunning: (key) => isSessionRunningByKey(key),
   canSteer: (key, item) => {
+    if (hasModelOrEffortOverride(item?.overrides)) return false;
     if (state.activeSession?.harness !== "copilot") return isSessionRunningByKey(key);
     return !chatSubmitInFlight && key === sessionKeyOf(state.activeSession) &&
       !item?.images?.length && Boolean(activeSteeringTurn());
@@ -1132,14 +1142,14 @@ function getAdapterModels(harnessId) {
   return Array.isArray(list) ? list : [];
 }
 
-function populateModelSelect(selectEl, harnessId, currentModel = "") {
+function populateModelSelect(selectEl, harnessId, currentModel) {
   if (!selectEl) return;
   const list = getAdapterModels(harnessId);
   const options = ['<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>"];
   for (const m of list) {
     const id = typeof m === "string" ? m : m.id;
     const label = typeof m === "string" ? m : (m.label || m.id);
-    const selected = currentModel ? id === currentModel : Boolean(m?.default);
+    const selected = currentModel === undefined ? Boolean(m?.default) : id === currentModel;
     options.push('<option value="' + escapeHtml(id) + '"' + (selected ? " selected" : "") + ">" + escapeHtml(label) + "</option>");
   }
   if (currentModel && !list.some((m) => (typeof m === "string" ? m : m.id) === currentModel)) {
@@ -1166,29 +1176,35 @@ function populateEffortSelect(isChat, selectedEffort = "") {
   const session = isChat ? state.activeSession : null;
   const harness = isChat ? session?.harness : state.selectedLaunchHarness;
   const modelId = $(isChat ? "chatModelSelect" : "lpModelSelect")?.value;
-  const models = getAdapterModels(harness);
-  const model = models.find((entry) => entry?.id === modelId) || (!modelId ? models.find((entry) => entry?.default) : null);
-  const efforts = Array.isArray(model?.efforts) ? model.efforts :
-    getAdapter(harness)?.reasoningEfforts || [];
-  const nativeEffort = session?.model === modelId ? session?.reasoningEffort : model?.defaultEffort;
-  const fallbackLabel = t("launchpad.effortDefault") + (nativeEffort ? " · " + nativeEffort : "");
-  select.innerHTML = '<option value="">' + escapeHtml(fallbackLabel) + "</option>" + efforts.map((effort) => {
-    const key = "launchpad.effort" + effort[0].toUpperCase() + effort.slice(1);
-    const label = t(key);
-    return '<option value="' + escapeHtml(effort) + '">' + escapeHtml(label === key ? effort : label) + "</option>";
-  }).join("");
+  const selectedAgent = !isChat && harness === "openclaw" && !modelId
+    ? state.openClawAgents.find((agent) => agent.id === $("lpAgentSelect")?.value)
+    : null;
+  const { efforts, defaultEffort } = getModelEffortOptions(
+    getAdapterModels(harness), modelId || session?.model || selectedAgent?.model, getAdapter(harness)
+  );
+  const nativeEffort = session && (!modelId || session.model === modelId)
+    ? session.reasoningEffort || session.thinking
+    : "";
+  const defaultLabel = formatModelEffort(nativeEffort || selectedAgent?.thinkingDefault || defaultEffort);
+  const fallbackLabel = t(nativeEffort ? "launchpad.effortKeepCurrent" : "launchpad.effortDefault") +
+    (defaultLabel ? " · " + defaultLabel : "");
+  select.innerHTML = '<option value="">' + escapeHtml(fallbackLabel) + "</option>" + efforts
+    .map((effort) => '<option value="' + escapeHtml(effort) + '">' + escapeHtml(formatModelEffort(effort)) + "</option>")
+    .join("");
   select.value = efforts.includes(selectedEffort) ? selectedEffort : "";
   select.disabled = efforts.length === 0;
-  if (isChat) select.hidden = efforts.length === 0 && !nativeEffort;
+  if (isChat) select.hidden = efforts.length === 0 && !defaultLabel;
 }
 
-function readChatTurnControls(session) {
-  const model = $("chatModelSelect")?.value || "";
-  const slash = chatSlashOverrides.get(sessionKeyOf(session)) || {};
+function readTurnControls(isChat, session) {
+  const prefix = isChat ? "chat" : "lp";
+  const model = $(prefix + "ModelSelect")?.value || "";
+  const effort = $(prefix + "EffortSelect");
+  const slash = isChat ? chatSlashOverrides.get(sessionKeyOf(session)) || {} : lpSlashOverrides;
   return {
-    model: session.harness === "codex" && model === session.model ? "" : model || (session.harness === "codex" ? "" : session.model),
-    mode: slash.mode || $("chatModeSelect")?.value || "",
-    effort: $("chatEffortSelect")?.value || "",
+    model: isChat && model === session.model ? "" : model,
+    mode: slash.mode || $(prefix + "ModeSelect")?.value || "",
+    effort: effort?.disabled ? "" : effort?.value || "",
     ...(slash.collaborationMode ? { collaborationMode: slash.collaborationMode } : {}),
     ...(slash.agyMode ? { agyMode: slash.agyMode } : {}),
     ...(slash.thinking ? { thinking: slash.thinking } : {}),
@@ -1196,6 +1212,22 @@ function readChatTurnControls(session) {
     ...(slash.claudeMode ? { claudeMode: slash.claudeMode } : {}),
     ...(slash.agyPermission ? { agyPermission: slash.agyPermission } : {}),
   };
+}
+
+function readChatTurnControls(session) {
+  return readTurnControls(true, session);
+}
+
+function readLaunchTurnControls() {
+  const agentId = state.selectedLaunchHarness === "openclaw" ? $("lpAgentSelect")?.value : "";
+  return {
+    ...readTurnControls(false),
+    ...(agentId && state.openClawAgents.some((agent) => agent.id === agentId) ? { agentId } : {}),
+  };
+}
+
+function hasModelOrEffortOverride(controls) {
+  return Boolean(controls?.model || controls?.effort || controls?.thinking);
 }
 
 function buildExternalHandoffContext(appName) {
@@ -1242,6 +1274,8 @@ function applyBootstrap(data, { preserveChatDom = false } = {}) {
   if (data.harnessConfigs) state.harnessConfigs = data.harnessConfigs;
   state.adapters = Array.isArray(data.adapters) ? data.adapters : [];
   state.models = data.models && typeof data.models === "object" ? data.models : {};
+  state.modelScores = data.modelScores?.version === 1 ? data.modelScores : null;
+  state.openClawAgents = Array.isArray(data.openClawAgents) ? data.openClawAgents : [];
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
   state.groups = Array.isArray(data.groups) ? data.groups : [];
   state.quickCommands = Array.isArray(data.quickCommands) ? data.quickCommands : [];
@@ -1403,12 +1437,29 @@ function renderWorkspaceStage() {
   }
 }
 
+function renderLaunchAgentSelect() {
+  const field = $("lpAgentField");
+  const select = $("lpAgentSelect");
+  if (!field || !select) return;
+  const agents = state.selectedLaunchHarness === "openclaw" ? state.openClawAgents : [];
+  const previous = select.value;
+  field.hidden = !agents.length;
+  const options = ['<option value="">' + escapeHtml(t("launchpad.agentDefault")) + "</option>"];
+  for (const { id, name } of agents) {
+    const label = name && name !== id ? name + " (" + id + ")" : id;
+    options.push('<option value="' + escapeHtml(id) + '">' + escapeHtml(label) + "</option>");
+  }
+  select.innerHTML = options.join("");
+  select.value = agents.some((agent) => agent.id === previous) ? previous : "";
+}
+
 function renderLaunchpad() {
   const grid = $("launchpadAdapters");
   const empty = $("launchpadEmpty");
   const form = $("launchpadForm");
   if (!grid) return;
   launchImages?.update();
+  renderLaunchAgentSelect();
 
   const available = state.adapters.filter((a) => a.available);
   if (empty) empty.hidden = available.length > 0;
@@ -1435,11 +1486,15 @@ function renderLaunchpad() {
     .join("");
 
   const lpModeSelect = $("lpModeSelect");
-  const prevLpMode = lpModeSelect?.dataset.harness === state.selectedLaunchHarness ? lpModeSelect.value : "";
-  populateModelSelect($("lpModelSelect"), state.selectedLaunchHarness);
+  const sameHarness = lpModeSelect?.dataset.harness === state.selectedLaunchHarness;
+  const prevLpMode = sameHarness ? lpModeSelect.value : "";
+  const lpModelSelect = $("lpModelSelect");
+  const prevLpModel = sameHarness ? lpModelSelect?.value : state.selectedLaunchHarness === "openclaw" ? "" : undefined;
+  const prevLpEffort = sameHarness ? $("lpEffortSelect")?.value : "";
+  populateModelSelect(lpModelSelect, state.selectedLaunchHarness, prevLpModel);
   populateModeSelect(lpModeSelect, state.selectedLaunchHarness, prevLpMode);
   if (lpModeSelect) lpModeSelect.dataset.harness = state.selectedLaunchHarness;
-  populateEffortSelect(false);
+  populateEffortSelect(false, prevLpEffort);
 
   const startersEl = $("lpStarters");
   if (startersEl) {
@@ -1476,6 +1531,20 @@ function renderLaunchpad() {
 }
 
 /* Chat Stage Rendering */
+function applySessionModelReadback(session, detail) {
+  if (detail.model && detail.model !== session.model) {
+    session.model = detail.model;
+    delete session.reasoningEffort;
+    delete session.thinking;
+  }
+  if (Object.hasOwn(detail, "reasoningEffort") || Object.hasOwn(detail, "thinking")) {
+    for (const field of ["reasoningEffort", "thinking"]) {
+      if (Object.hasOwn(detail, field)) session[field] = detail[field];
+      else delete session[field];
+    }
+  }
+}
+
 function renderChatHeader() {
   const s = state.activeSession;
   if (!s) return;
@@ -1500,7 +1569,12 @@ function renderChatHeader() {
     chipsEl.innerHTML =
       '<span class="pill pill-accent">' + escapeHtml(adapter ? adapter.name : s.harness) + "</span>" +
       (s.nodeName ? '<span class="pill">' + escapeHtml(s.nodeName) + "</span>" : "") +
+      (s.agentId ? '<span class="pill">' + escapeHtml(
+        s.agentName || state.openClawAgents.find((agent) => agent.id === s.agentId)?.name || s.agentId
+      ) + "</span>" : "") +
       (s.cwd ? '<span class="pill chip-mono">' + escapeHtml(shortenHomePath(s.cwd)) + "</span>" : "") +
+      (s.model ? '<span class="pill chip-mono">' + escapeHtml(s.model +
+        (s.reasoningEffort || s.thinking ? " · " + formatModelEffort(s.reasoningEffort || s.thinking) : "")) + "</span>" : "") +
       (s.nativeSessionId && s.nativeClient
         ? '<button type="button" class="chip-btn" data-native-session>' + escapeHtml(t("chat.nativeSession")) + "</button>"
         : "");
@@ -1515,13 +1589,15 @@ function renderChatHeader() {
   const chosenMode = isSameSession
     ? modeSelect?.value
     : (s.mode || s.claudeMode || s.agyPermission || s.sandbox || "");
-  populateModelSelect(modelSelect, s.harness, chosenModel || s.model || "");
+  const selectedModel = chosenModel || s.model || "";
+  const previousModel = modelSelect?.value;
+  populateModelSelect(modelSelect, s.harness, selectedModel);
   if (modelSelect) {
     modelSelect.dataset.sessionKey = key;
     modelSelect.dataset.override = chosenModel || "";
   }
   populateModeSelect(modeSelect, s.harness, chosenMode);
-  populateEffortSelect(true, chosenEffort);
+  populateEffortSelect(true, previousModel === selectedModel ? chosenEffort : "");
 }
 
 function renderChatLineage() {
@@ -1681,14 +1757,16 @@ function renderChatComposerState() {
   }
   const isRunning = Boolean(state.activeRunId) || s.status === "running";
   const canSteer = Boolean(activeSteeringTurn());
+  const changesTurnSettings = hasModelOrEffortOverride(readChatTurnControls(s));
   if (stopBtn) stopBtn.hidden = !state.activeRunId;
   if (steerBtn) {
     steerBtn.hidden = s.harness !== "copilot" || !canSteer;
-    steerBtn.disabled = chatSubmitInFlight || followupQueue.isSending(sessionKeyOf(s));
+    steerBtn.disabled = chatSubmitInFlight || changesTurnSettings || followupQueue.isSending(sessionKeyOf(s));
   }
   if (sendBtn) {
     sendBtn.disabled = !state.activeCanReply || chatSubmitInFlight;
-    sendBtn.textContent = canSteer && s.harness !== "copilot" ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
+    const willSteer = canSteer && s.harness !== "copilot" && !changesTurnSettings;
+    sendBtn.textContent = willSteer ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
   }
   followupQueue.render();
 }
@@ -2162,6 +2240,7 @@ async function sendMessage({
   sandbox = "",
   claudeMode = "",
   agyPermission = "",
+  agentId = "",
   title = "",
   images,
   keepFocus = false,
@@ -2185,6 +2264,7 @@ async function sendMessage({
         sandbox: sandbox || undefined,
         claudeMode: claudeMode || undefined,
         agyPermission: agyPermission || undefined,
+        agentId: agentId || undefined,
         title: title || undefined,
         ...(images?.length ? { images } : {})
       })
@@ -2208,7 +2288,8 @@ async function sendMessage({
         title: title || summaryText.slice(0, 64),
         preview: summaryText.slice(0, 120),
         cwd,
-        model,
+        model: res?.model || model,
+        ...(res?.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
         status: "running",
         updatedAtMs: Date.now(),
         createdAtMs: Date.now()
@@ -2223,6 +2304,7 @@ async function sendMessage({
       state.activeRunId = res?.runId || state.activeRunId;
       state.activeTurnId = res?.turnId || state.activeTurnId;
       state.activeTerminalTurn = null;
+      if (res) applySessionModelReadback(state.activeSession, res);
       state.activeSession.status = "running";
       upsertSessionSummary({ ...state.activeSession, status: "running", updatedAtMs: Date.now() });
       renderRail();
@@ -2849,6 +2931,7 @@ function handleSsePayload(evt) {
     syncAttentionUi();
     if (isCurrentSession) {
       transcriptRevision += 1;
+      applySessionModelReadback(state.activeSession, evt);
       state.activeSession.status = "running";
       state.activeRunId = evt.runId || state.activeRunId;
       state.activeTurnId = evt.turnId || state.activeTurnId;
@@ -3054,11 +3137,12 @@ function handleSsePayload(evt) {
         ...(evt.meta.groupId !== undefined ? { groupId: evt.meta.groupId } : {})
       });
     }
-    if (isCurrentSession && (evt.session?.nativeSessionId || evt.session?.title || evt.meta?.title)) {
+    if (isCurrentSession && (evt.session || evt.meta?.title)) {
       if (evt.session?.nativeSessionId) {
         const { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand } = evt.session;
         Object.assign(state.activeSession, { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand });
       }
+      if (evt.session) applySessionModelReadback(state.activeSession, evt.session);
       if (evt.session?.title || evt.meta?.title) state.activeSession.title = evt.session?.title || evt.meta.title;
       renderChatHeader();
     }
@@ -3375,10 +3459,25 @@ function bindEvents() {
   });
   $("lpModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(false));
   $("chatModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(true));
-  $("lpModelSelect")?.addEventListener("change", () => populateEffortSelect(false));
+  $("lpModelSelect")?.addEventListener("change", () => {
+    clearComposerThinkingOverride(false);
+    populateEffortSelect(false);
+  });
+  $("lpAgentSelect")?.addEventListener("change", () => {
+    if ($("lpModelSelect")?.value) return;
+    clearComposerThinkingOverride(false);
+    populateEffortSelect(false);
+  });
   $("chatModelSelect")?.addEventListener("change", (event) => {
     event.target.dataset.override = event.target.value;
+    clearComposerThinkingOverride(true);
     populateEffortSelect(true);
+    renderChatComposerState();
+  });
+  $("lpEffortSelect")?.addEventListener("change", () => clearComposerThinkingOverride(false));
+  $("chatEffortSelect")?.addEventListener("change", () => {
+    clearComposerThinkingOverride(true);
+    renderChatComposerState();
   });
 
   $("lpStarters")?.addEventListener("click", (e) => {
@@ -3441,10 +3540,7 @@ function bindEvents() {
     const harness = state.selectedLaunchHarness;
     if ((!prompt && !pending.entries.length) || !harness || sendBtn.disabled) return;
     const cwd = String($("lpCwdInput")?.value || "").trim();
-    const model = $("lpModelSelect")?.value || "";
-    const mode = lpSlashOverrides.mode || $("lpModeSelect")?.value || "";
-    const effort = $("lpEffortSelect")?.value || "";
-    const slash = { ...lpSlashOverrides };
+    const controls = readLaunchTurnControls();
     const titleEl = $("lpTitleInput");
     const titleDraft = titleEl.value;
     sendBtn.disabled = true;
@@ -3455,15 +3551,7 @@ function bindEvents() {
         harness,
         cwd,
         prompt,
-        model,
-        mode,
-        effort,
-        collaborationMode: slash.collaborationMode || "",
-        agyMode: slash.agyMode || "",
-        thinking: slash.thinking || "",
-        sandbox: slash.sandbox || "",
-        claudeMode: slash.claudeMode || "",
-        agyPermission: slash.agyPermission || "",
+        ...controls,
         title: titleDraft.trim(),
         images
       });
@@ -3628,8 +3716,9 @@ function bindEvents() {
     const queueFirst = s.harness === "copilot" && e.submitter?.id === "btnChatQueueFirst";
     const desktopSteer = s.harness === "copilot" && e.submitter?.id === "btnChatSteer";
     const before = state.activeNativeTurnDetail;
-    const steerTurnId = s.harness !== "copilot" || desktopSteer ? activeSteeringTurn() : null;
     const controls = readChatTurnControls(s);
+    const steerTurnId = (desktopSteer || s.harness !== "copilot") && !hasModelOrEffortOverride(controls)
+      ? activeSteeringTurn() : null;
     if (desktopSteer && (!steerTurnId || pending.entries.length || followupQueue.isSending(key))) {
       showToast(t(pending.entries.length ? "chat.steerTextOnly" : "chat.steerChanged"), "error");
       return;

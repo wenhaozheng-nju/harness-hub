@@ -242,6 +242,7 @@ function sessionFromThread(thread, previous = {}) {
     id,
     harness: "codex",
     title: toPlainPreview(thread.name || previous.title || thread.preview, 80) || "Codex " + id.slice(0, 12),
+    nativeTitle: toPlainPreview(thread.name, 80),
     preview: toPlainPreview(thread.preview || previous.preview, 140),
     cwd: stripWinVerbatimPrefix(thread.cwd || previous.cwd || ""),
     model: thread.model || previous.model || "",
@@ -528,7 +529,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     finally { client.close(); }
   }
 
-  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, collaborationMode, networkAccess, onEvent }) {
+  async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, collaborationMode, networkAccess, onEvent, validateReasoningEffort }) {
     const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) throw httpError("Prompt is required", 400);
@@ -536,6 +537,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     if (effort && !/^[a-z][a-z0-9_-]{0,31}$/.test(effort)) throw httpError("Invalid Codex reasoning effort", 400);
     if (model != null && typeof model !== "string") throw httpError("Invalid Codex model", 400);
     const requestedModel = model?.trim() || "";
+    if (requestedModel && effort) await validateReasoningEffort?.(requestedModel, effort);
     const requestedCollabMode = normalizeCodexCollaborationMode(collaborationMode);
     const safeMode = ["read-only", "danger-full-access"].includes(mode) ? mode : "workspace-write";
     if (networkAccess === false && safeMode === "danger-full-access") {
@@ -636,6 +638,7 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       const nativeModel = [threadResponse.model, thread.model]
         .find((value) => typeof value === "string" && value.trim())?.trim() || "";
       const effectiveModel = requestedModel || (sessionId ? nativeModel : "");
+      if (!requestedModel && effort) await validateReasoningEffort?.(nativeModel, effort);
       let collaboration;
       if (requestedCollabMode) {
         const collaborationModel = effectiveModel || nativeModel;
@@ -671,7 +674,8 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       });
       run.turnId = safeSessionId(result?.turn?.id);
       if (effectiveModel) session.model = effectiveModel;
-      const effectiveEffort = collaboration?.settings.reasoning_effort || effort;
+      const effectiveEffort = result?.turn?.reasoningEffort || result?.turn?.effort ||
+        collaboration?.settings.reasoning_effort || effort || threadResponse.reasoningEffort;
       if (effectiveEffort) session.reasoningEffort = effectiveEffort;
       emit({ type: "turn.started", session, model: session.model, mode: safeMode });
       emit({ type: "session.updated", session });

@@ -672,7 +672,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     record.messages.push(userMsg, assistantMsg);
     record.session.status = "running";
     record.session.model = resolvedModel;
-    if (effort) record.session.reasoningEffort = effort;
+    record.session.reasoningEffort = effort;
     record.session.updatedAtMs = turnStartMs;
 
     let pendingSave = Promise.resolve();
@@ -687,7 +687,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
 
     const announce = () => {
       emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId,
-        model: resolvedModel, mode: safeMode, ...(effort ? { reasoningEffort: effort } : {}), timestampMs: now });
+        model: resolvedModel, mode: safeMode, reasoningEffort: effort, timestampMs: now });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });

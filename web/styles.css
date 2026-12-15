@@ -2394,6 +2394,36 @@ button {
   color: var(--text-soft);
 }
 
+.model-capability {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.model-capability-heading,
+.model-capability-dimensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+}
+
+.model-capability-dimensions {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+
+.model-capability-dimensions > div {
+  display: flex;
+  gap: 4px;
+}
+
+.model-capability-dimensions dd {
+  margin: 0;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Git Diff Drawer */
 .diff-drawer {
   position: fixed;

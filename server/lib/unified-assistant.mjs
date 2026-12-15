@@ -4,8 +4,10 @@ import crypto from "node:crypto";
 import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
+import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPromptDerivedTitle } from "./session-titles.mjs";
 import { isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
+import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject } from "./assistant-task-intent.mjs";
 
 const HUB_REPO_ROOT = path.resolve(import.meta.dirname, "../..");
@@ -58,6 +60,7 @@ const EFFORT_RANK = Object.freeze({
   high: 4,
   xhigh: 5,
   max: 6,
+  ultra: 7,
 });
 
 export const HARNESS_PROFILES = Object.freeze({
@@ -229,10 +232,12 @@ export function extractJsonObjectFromText(rawText) {
   return null;
 }
 
-export function classifyModelTier(harness, modelId) {
+export function classifyModelTier(harness, modelId, modelScoring) {
   const id = String(modelId || "").toLowerCase();
   if (!id) return "tier2";
   if (harness === "demo") return "tier1";
+  const rating = scoreModel(harness, id, "expert", modelScoring).rating;
+  if (rating) return rating;
   if (
     /(?:opus|o3(?![0-9])|gpt-5(?!-mini|-nano)|gpt-4\.1(?!-mini|-nano)|codex|gemini-2\.5-pro|gemini-pro|deepseek-r1|qwen3-coder|70b|72b|120b|405b)/i.test(
       id
@@ -395,6 +400,7 @@ export function rankExistingSessions({
       projectName,
       cwd,
       model: s.model || "",
+      reasoningEffort: s.reasoningEffort || s.thinking || "",
       status: s.status || "idle",
       updatedAtMs: Number(s.updatedAtMs || 0),
       ageHours: Number(ageHours.toFixed(1)),
@@ -432,21 +438,54 @@ function normalizeModelList(rawModels) {
   return rawModels
     .map((m) => {
       if (typeof m === "string") {
-        return { id: m, name: m, efforts: ["low", "medium", "high"] };
+        return { id: m, name: m };
       }
       if (!m || !m.id) return null;
+      const levels = [m.efforts, m.reasoningEfforts, m.supportedReasoningEfforts].find(Array.isArray);
       return {
+        ...m,
         id: String(m.id),
-        name: String(m.displayName || m.name || m.id),
-        efforts: Array.isArray(m.efforts) ? m.efforts : ["low", "medium", "high", "max"],
+        name: String(m.displayName || m.name || m.label || m.id),
+        efforts: m.reasoning === false ? [] : levels
+          ? [...new Set(levels.map((level) =>
+              normalizeRequestedEffort(level?.reasoningEffort || level?.effort || level?.id || level)).filter(Boolean))]
+          : undefined,
       };
     })
     .filter(Boolean);
 }
 
+function normalizeRequestedEffort(value) {
+  const effort = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return ["auto", "default"].includes(effort) ? "" : effort;
+}
+
+function resolveWorkerEffort({ requested, model, adapter, difficulty, explicit, lang }) {
+  const effort = normalizeRequestedEffort(requested);
+  const supported = Array.isArray(model?.efforts) ? model.efforts : null;
+  if (explicit) {
+    if (!effort) return "";
+    const transportLevels = adapter?.reasoningEfforts;
+    if ((supported || transportLevels)?.includes(effort)) return effort;
+    throw Object.assign(new Error(L(lang,
+      "The selected model or harness does not advertise this reasoning effort: " + effort,
+      "所选模型或引擎未提供此推理等级：" + effort
+    )), { statusCode: 400 });
+  }
+  if (!supported?.length) return "";
+  const desired = desiredEffortForDifficulty(difficulty, adapter?.id);
+  if (!desired) return "";
+  const rank = EFFORT_RANK[effort];
+  if (effort && supported.includes(effort) &&
+      (!["hard", "expert"].includes(difficulty) || rank === undefined || rank >= (EFFORT_RANK[desired] ?? 0))) {
+    return effort;
+  }
+  return pickClosestEffort(supported, desired);
+}
+
 function desiredEffortForDifficulty(difficulty, harness) {
   if (harness === "ollama") return "";
-  if (difficulty === "expert") return "max";
+  if (difficulty === "expert") return "ultra";
   if (difficulty === "hard") return "high";
   if (difficulty === "medium") return "medium";
   return "low";
@@ -462,26 +501,22 @@ function pickClosestEffort(validEfforts, desired) {
   return atOrAbove || sorted[sorted.length - 1];
 }
 
-function pickBestModelForHarness(harness, modelsByHarness, difficulty) {
+function pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring) {
   const models = normalizeModelList(modelsByHarness?.[harness]);
   if (!models.length) {
     return {
       model: "",
-      effort: desiredEffortForDifficulty(difficulty, harness),
+      effort: "",
     };
   }
-  const tier1 = models.filter((m) => classifyModelTier(harness, m.id) === "tier1");
-  const tier2 = models.filter((m) => classifyModelTier(harness, m.id) === "tier2");
-  const tier3 = models.filter((m) => classifyModelTier(harness, m.id) === "tier3");
-
-  let chosen = null;
-  if (difficulty === "expert" || difficulty === "hard") {
-    chosen = tier1[0] || tier2[0] || models[0];
-  } else if (difficulty === "medium") {
-    chosen = tier2[0] || tier1[0] || models[0];
-  } else {
-    chosen = tier3[0] || tier2[0] || models[0];
-  }
+  const eligible = models.filter((model) => !isModelQuotaExhausted(model));
+  const pool = eligible.length ? eligible : models;
+  const ranked = rankModelsByCapability(harness, pool, difficulty, modelScoring);
+  const preferredTiers = difficulty === "simple" ? ["tier3", "tier2"] : ["tier1", "tier2"];
+  const chosen = ranked[0]?.modelScore.score != null
+    ? ranked[0].model
+    : preferredTiers.map((tier) => pool.find((model) => classifyModelTier(harness, model.id, modelScoring) === tier))
+      .find(Boolean) || pool[0];
 
   return {
     model: chosen.id,
@@ -566,6 +601,8 @@ function chooseBestCapableHarness({
   telemetry = {},
   profile = {},
   preferredHarness = "",
+  modelsByHarness = {},
+  modelScoring,
 }) {
   const available = (adapters || []).filter((a) => a && a.available);
   if (!available.length) {
@@ -590,13 +627,18 @@ function chooseBestCapableHarness({
   const scored = pool.map((a) => {
     const idx = baseOrder.indexOf(a.id);
     let score = idx >= 0 ? 100 - idx * 8 : a.remote ? 45 : 50;
+    const models = normalizeModelList(modelsByHarness[a.id]);
+    const eligible = models.filter((model) => !isModelQuotaExhausted(model));
+    const exhausted = models.length > 0 && eligible.length === 0;
+    const capability = rankModelsByCapability(a.id, eligible, profile.inferredDifficulty, modelScoring)[0]?.modelScore.score;
     const usage = telemetry?.byHarness?.[a.id];
     if (usage && usage.tokens24h > 0) {
       score -= Math.min(12, Math.log10(usage.tokens24h + 1) * 1.5);
     }
-    return { id: a.id, score };
+    return { id: a.id, score, capability, exhausted };
   });
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((a, b) => Number(a.exhausted) - Number(b.exhausted) ||
+    (b.capability ?? -1) - (a.capability ?? -1) || b.score - a.score);
   return scored[0].id;
 }
 
@@ -606,23 +648,22 @@ export function buildDefaultEscalationBackup({
   currentEffort,
   adapters = [],
   modelsByHarness = {},
+  modelScoring,
   failureKind = "reasoning_gap",
   lang = "en",
 }) {
   const curModels = normalizeModelList(modelsByHarness?.[currentHarness]);
   const curModelObj = curModels.find((m) => m.id === currentModel);
-  const curEfforts = Array.isArray(curModelObj?.efforts)
-    ? curModelObj.efforts
-    : ["low", "medium", "high", "max"];
-  const curTier = classifyModelTier(currentHarness, currentModel);
+  const curEfforts = curModelObj?.efforts || [];
+  const curTier = classifyModelTier(currentHarness, currentModel, modelScoring);
 
   if (failureKind !== "runtime_error" && curTier !== "tier1") {
-    const top = pickBestModelForHarness(currentHarness, modelsByHarness, "expert");
+    const top = pickBestModelForHarness(currentHarness, modelsByHarness, "expert", modelScoring);
     if (top.model && top.model !== currentModel) {
       return {
         harness: currentHarness,
         model: top.model,
-        reasoningEffort: top.effort || "high",
+        reasoningEffort: top.effort,
         reason: L(
           lang,
           "Upgrade to the flagship model tier with higher reasoning effort on the same harness.",
@@ -657,12 +698,16 @@ export function buildDefaultEscalationBackup({
       getHarnessProfile(a.id, a).canEditLocalFiles
   );
   if (alternatives.length > 0) {
-    const alt = alternatives[0];
-    const top = pickBestModelForHarness(alt.id, modelsByHarness, "expert");
+    const target = chooseBestCapableHarness({
+      adapters: alternatives, modelsByHarness, modelScoring,
+      profile: { needsCodeExecution: true, inferredDifficulty: "expert" },
+    });
+    const alt = alternatives.find((adapter) => adapter.id === target);
+    const top = pickBestModelForHarness(alt.id, modelsByHarness, "expert", modelScoring);
     return {
       harness: alt.id,
       model: top.model,
-      reasoningEffort: top.effort || "high",
+      reasoningEffort: top.effort,
       reason: L(
         lang,
         "Switch to an independent available harness (" + (alt.name || alt.id) + ") with a flagship model to recover.",
@@ -674,7 +719,7 @@ export function buildDefaultEscalationBackup({
   return {
     harness: currentHarness,
     model: currentModel,
-    reasoningEffort: maxEffort || currentEffort || "high",
+    reasoningEffort: maxEffort,
     reason: L(
       lang,
       "Retry with maximum reasoning effort and failure handoff context.",
@@ -729,11 +774,14 @@ export function validateAndNormalizeRoutingDecision({
   prompt,
   adapters = [],
   modelsByHarness = {},
+  modelScoring,
   workspaces = [],
   telemetry = {},
   candidates = [],
   explicitWorkspace = false,
   explicitMode = false,
+  explicitModel = false,
+  explicitEffort = false,
   lang = "en",
 }) {
   const adjustments = [];
@@ -793,7 +841,7 @@ export function validateAndNormalizeRoutingDecision({
         score: c.score,
       })),
       promptToWorker: "",
-      titleForNewSession: "",
+      titleForNewSession: cleanGeneratedTitle(d.titleForNewSession),
       rationale:
         safeTrim(d.rationale, 400) ||
         L(
@@ -870,7 +918,7 @@ export function validateAndNormalizeRoutingDecision({
   const chosenProfile = getHarnessProfile(harness, adapterById.get(harness));
   if (profile.needsCodeExecution && (!harness || !chosenProfile.canEditLocalFiles)) {
     const prev = harness || "none";
-    harness = chooseBestCapableHarness({ adapters, telemetry, profile });
+    harness = chooseBestCapableHarness({ adapters, telemetry, profile, modelsByHarness, modelScoring });
     if (action === "continue_session" && targetSession && targetSession.harness !== harness) {
       action = "create_session";
       targetSession = null;
@@ -886,7 +934,7 @@ export function validateAndNormalizeRoutingDecision({
 
   if (!harness || (availableSet.size > 0 && !availableSet.has(harness))) {
     const prev = harness;
-    harness = chooseBestCapableHarness({ adapters, telemetry, profile });
+    harness = chooseBestCapableHarness({ adapters, telemetry, profile, modelsByHarness, modelScoring });
     if (prev && prev !== harness) {
       adjustments.push(
         L(
@@ -920,7 +968,7 @@ export function validateAndNormalizeRoutingDecision({
         throw err;
       }
       const prev = harness || "none";
-      harness = chooseBestCapableHarness({ adapters: readOnlyAdapters, telemetry, profile });
+      harness = chooseBestCapableHarness({ adapters: readOnlyAdapters, telemetry, profile, modelsByHarness, modelScoring });
       if (action === "continue_session" && targetSession?.harness !== harness) {
         action = "create_session";
         targetSession = null;
@@ -945,16 +993,25 @@ export function validateAndNormalizeRoutingDecision({
       : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt, explicitWorkspace);
 
   const availModels = normalizeModelList(modelsByHarness?.[harness]);
-  const reqModel = safeTrim(d.model);
+  const reqModel = safeTrim(d.model ?? targetSession?.model);
   let matchedModel =
     availModels.find((m) => m.id.toLowerCase() === reqModel.toLowerCase()) ||
     availModels.find((m) => m.name.toLowerCase() === reqModel.toLowerCase()) ||
     null;
 
-  if (!matchedModel && availModels.length > 0) {
-    const picked = pickBestModelForHarness(harness, modelsByHarness, difficulty);
+  const quotaFallback = !explicitModel && !targetSession && isModelQuotaExhausted(matchedModel) &&
+    availModels.some((model) => !isModelQuotaExhausted(model));
+  if (quotaFallback) {
+    adjustments.push(L(lang,
+      "Selected another model because " + matchedModel.id + " has at most 5% reported quota remaining.",
+      matchedModel.id + " 已知剩余额度不超过 5%，已改选其他模型。"));
+    matchedModel = null;
+  }
+
+  if (!matchedModel && !explicitModel && availModels.length > 0) {
+    const picked = pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring);
     matchedModel = availModels.find((m) => m.id === picked.model) || availModels[0];
-    if (reqModel) {
+    if (reqModel && !quotaFallback) {
       adjustments.push(
         L(
           lang,
@@ -966,13 +1023,13 @@ export function validateAndNormalizeRoutingDecision({
   }
 
   let finalModel = matchedModel?.id || reqModel || "";
-  const tier = classifyModelTier(harness, finalModel);
-  if ((difficulty === "hard" || difficulty === "expert") && tier !== "tier1" && availModels.length > 0) {
-    const upgraded = pickBestModelForHarness(harness, modelsByHarness, difficulty);
+  const tier = classifyModelTier(harness, finalModel, modelScoring);
+  if (!explicitModel && !targetSession && (difficulty === "hard" || difficulty === "expert") && tier !== "tier1" && availModels.length > 0) {
+    const upgraded = pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring);
     if (
       upgraded.model &&
       upgraded.model !== finalModel &&
-      classifyModelTier(harness, upgraded.model) === "tier1"
+      classifyModelTier(harness, upgraded.model, modelScoring) === "tier1"
     ) {
       adjustments.push(
         L(
@@ -984,8 +1041,8 @@ export function validateAndNormalizeRoutingDecision({
       finalModel = upgraded.model;
       matchedModel = availModels.find((m) => m.id === finalModel) || matchedModel;
     }
-  } else if (difficulty === "medium" && profile.needsCodeExecution && tier === "tier3" && availModels.length > 0) {
-    const upgraded = pickBestModelForHarness(harness, modelsByHarness, "medium");
+  } else if (!explicitModel && !targetSession && difficulty === "medium" && profile.needsCodeExecution && tier === "tier3" && availModels.length > 0) {
+    const upgraded = pickBestModelForHarness(harness, modelsByHarness, "medium", modelScoring);
     if (upgraded.model && upgraded.model !== finalModel) {
       adjustments.push(
         L(
@@ -999,34 +1056,22 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
-  const validEfforts = matchedModel?.efforts || ["low", "medium", "high", "max"];
-  let finalEffort = safeTrim(d.reasoningEffort || d.thinking || "").toLowerCase();
-  const minDesired = desiredEffortForDifficulty(difficulty, harness);
-  if (validEfforts.length > 0 && harness !== "ollama") {
-    const reqRank = finalEffort ? EFFORT_RANK[finalEffort] ?? 3 : -1;
-    const minRank = EFFORT_RANK[minDesired] ?? 3;
-    if (!finalEffort) {
-      finalEffort = pickClosestEffort(validEfforts, minDesired);
-    } else if ((difficulty === "hard" || difficulty === "expert") && reqRank < minRank) {
-      const bumped = pickClosestEffort(validEfforts, minDesired);
-      if (bumped !== finalEffort) {
-        adjustments.push(
-          L(
-            lang,
-            "Raised reasoning effort from " + finalEffort + " to " + bumped + " for a " + difficulty + " task.",
-            "高难度任务推理深度保底，已将推理档位从 " + finalEffort + " 提升至 " + bumped + "。"
-          )
-        );
-      }
-      finalEffort = bumped;
-    } else if (!validEfforts.includes(finalEffort)) {
-      finalEffort = pickClosestEffort(validEfforts, finalEffort);
-    }
-  } else {
-    finalEffort = "";
-  }
-
   const adapterDesc = adapterById.get(harness);
+  const requestedEffort = normalizeRequestedEffort(d.reasoningEffort ?? d.thinking);
+  const finalEffort = resolveWorkerEffort({
+    requested: requestedEffort,
+    model: matchedModel,
+    adapter: adapterDesc,
+    difficulty,
+    explicit: explicitEffort,
+    lang,
+  });
+  if (requestedEffort && requestedEffort !== finalEffort) {
+    adjustments.push(L(lang,
+      "Adjusted reasoning effort for the selected model: " + requestedEffort + " → " + (finalEffort || "default") + ".",
+      "已按所选模型调整推理等级：" + requestedEffort + " → " + (finalEffort || "默认") + "。"
+    ));
+  }
   const advertisedModes = adapterDesc?.safeModes || adapterDesc?.modes;
   const supportedModes = Array.isArray(advertisedModes)
     ? advertisedModes.map((m) => m.id || m)
@@ -1088,6 +1133,7 @@ export function validateAndNormalizeRoutingDecision({
     currentEffort: finalEffort,
     adapters,
     modelsByHarness,
+    modelScoring,
     lang,
   });
 
@@ -1105,6 +1151,7 @@ export function validateAndNormalizeRoutingDecision({
     projectCwd: ws.cwd,
     projectName: ws.projectName,
     model: finalModel,
+    ...(finalModel ? { modelScore: scoreModel(harness, finalModel, difficulty, modelScoring) } : {}),
     reasoningEffort: finalEffort,
     mode,
     ...(networkAccess !== undefined ? { networkAccess } : {}),
@@ -1118,7 +1165,7 @@ export function validateAndNormalizeRoutingDecision({
       score: c.score,
     })),
     promptToWorker: workerPromptWithLinks(promptToWorker, prompt, lang),
-    titleForNewSession: safeTrim(redactHttpUrls(d.titleForNewSession), 48),
+    titleForNewSession: cleanGeneratedTitle(d.titleForNewSession),
     rationale:
       safeTrim(d.rationale, 500) ||
       L(
@@ -1168,6 +1215,7 @@ export function buildHeuristicRoutingDecision({
   prompt,
   adapters = [],
   modelsByHarness = {},
+  modelScoring,
   workspaces = [],
   telemetry = {},
   candidates = [],
@@ -1185,7 +1233,8 @@ export function buildHeuristicRoutingDecision({
     const picked = pickBestModelForHarness(
       topCand.harness,
       modelsByHarness,
-      profile.inferredDifficulty
+      profile.inferredDifficulty,
+      modelScoring
     );
     return {
       action: "continue_session",
@@ -1193,7 +1242,7 @@ export function buildHeuristicRoutingDecision({
       harness: topCand.harness,
       targetSessionId: topCand.sessionId,
       model: topCand.model || picked.model,
-      reasoningEffort: picked.effort,
+      reasoningEffort: topCand.reasoningEffort || "",
       contextMatchReason: L(
         lang,
         'Matched existing session "' + topCand.title + '" (score ' + topCand.score + (topCand.matchedTokens.length ? ", keywords: " + topCand.matchedTokens.join(", ") : "") + ").",
@@ -1221,8 +1270,8 @@ export function buildHeuristicRoutingDecision({
     };
   }
 
-  const harness = chooseBestCapableHarness({ adapters, telemetry, profile });
-  const picked = pickBestModelForHarness(harness, modelsByHarness, profile.inferredDifficulty);
+  const harness = chooseBestCapableHarness({ adapters, telemetry, profile, modelsByHarness, modelScoring });
+  const picked = pickBestModelForHarness(harness, modelsByHarness, profile.inferredDifficulty, modelScoring);
   const ws = resolveWorkspacePath("", workspaces, prompt);
   const desc = adapters.find((a) => a.id === harness);
   const label = desc?.name || harness;
@@ -1234,7 +1283,7 @@ export function buildHeuristicRoutingDecision({
     projectCwd: ws.cwd,
     model: picked.model,
     reasoningEffort: picked.effort,
-    titleForNewSession: promptTitle(prompt, 32),
+    titleForNewSession: buildSessionTitle(prompt, lang),
     promptToWorker: prompt,
     rationale: L(
       lang,
@@ -1258,13 +1307,15 @@ export function buildHeuristicRoutingDecision({
   };
 }
 
-function buildCompactCatalogPrompt(adapters = [], modelsByHarness = {}, workspaces = []) {
+function buildCompactCatalogPrompt(adapters = [], modelsByHarness = {}, workspaces = [], difficulty, modelScoring) {
   const lines = [];
   for (const ad of adapters || []) {
     const prof = getHarnessProfile(ad.id, ad);
-    const models = normalizeModelList(modelsByHarness?.[ad.id])
+    const models = rankModelsByCapability(ad.id, normalizeModelList(modelsByHarness?.[ad.id]), difficulty, modelScoring)
       .slice(0, 12)
-      .map((m) => m.id + (m.efforts?.length ? "[" + m.efforts.join("/") + "]" : ""))
+      .map(({ model, modelScore }) =>
+        model.id + (model.efforts?.length ? "[" + model.efforts.join("/") + "]" : "") +
+        (modelScore.score == null ? "" : "{" + modelScore.score + "/100 " + modelScore.source + "}"))
       .join(", ");
     lines.push(
       "- " +
@@ -1293,6 +1344,7 @@ function buildRoutingMessages({
   thread,
   adapters,
   modelsByHarness,
+  modelScoring,
   workspaces,
   telemetry,
   candidates,
@@ -1357,6 +1409,7 @@ function buildRoutingMessages({
     "1. Capability Gate: Tasks involving local code edits, debugging, tests, git, or shell execution MUST go to an available coding-capable harness.",
     "2. Difficulty Floor: Hard/expert tasks MUST use a Tier-1 flagship model and high/max reasoning effort. Medium tasks use strong balanced models. Simple tasks may use fast models or local free Ollama.",
     "3. Load & Token Awareness: Prefer healthy available harnesses and balance load when multiple equally capable harnesses exist; never downgrade solving power on hard tasks.",
+    "Capability scores are advisory estimates weighted for the request. Compare scored models across providers after checking tools, permissions and context.",
     "4. Context Reuse: If an online, capable candidate session already covers the same topic/workspace (especially one recently dispatched from this thread), choose action=\"continue_session\" with exact targetSessionId.",
     "5. Direct Reply: Only use action=\"direct_reply\" for trivial meta-questions or pure chat that requires no workspace or tool execution.",
     "6. Write all human-readable fields (rationale, quotaRationale, contextMatchReason, outcomeCriteria, assistantReply, titleForNewSession) in " + responseLang + ".",
@@ -1370,7 +1423,7 @@ function buildRoutingMessages({
     '  "harness": "<available harness id>",',
     '  "projectCwd": "<exact workspace path if applicable>",',
     '  "model": "<valid model id for that harness>",',
-    '  "reasoningEffort": "low" | "medium" | "high" | "max" | "",',
+    "  \"reasoningEffort\": \"<exact level from the selected model's catalog, or empty to use its default>\",",
     '  "mode": "<optional supported policy/mode>",',
     '  "targetSessionId": "<only for continue_session>",',
     '  "contextMatchReason": "<why continuing or creating new>",',
@@ -1395,7 +1448,7 @@ function buildRoutingMessages({
       (telemetry.totalTokens24h || 0),
     "",
     "[Available Harnesses, Models & Workspaces]",
-    buildCompactCatalogPrompt(adapters, modelsByHarness, workspaces),
+    buildCompactCatalogPrompt(adapters, modelsByHarness, workspaces, inferTaskProfile(prompt).inferredDifficulty, modelScoring),
     "",
     "[Recent Turns in This Assistant Thread]",
     recentTurns || "(New thread)",
@@ -1981,6 +2034,18 @@ export function createUnifiedAssistantManager({
     return list.find((m) => m.provider === "builtin") || list[0];
   }
 
+  async function suggestConversationTitle(prompt, reply, lang) {
+    const providers = await ensureProviders();
+    const spec = resolveEffectiveMasterSpec(store.preferences.masterModel, providers);
+    if (!spec || spec.provider === "builtin") return "";
+    const result = await callMasterLlm({
+      spec,
+      messages: buildSessionTitleMessages(prompt, reply, lang),
+      timeoutMs: 8000,
+    });
+    return cleanGeneratedTitle(result?.text);
+  }
+
   function summarizeThread(th) {
     const turns = Array.isArray(th.turns) ? th.turns : [];
     const lastTurn = turns[turns.length - 1] || null;
@@ -2032,6 +2097,7 @@ export function createUnifiedAssistantManager({
 
   function createThread({ title = "" } = {}) {
     const th = newThreadRecord(title);
+    if (th.title) th.titleLocked = true;
     store.threads.unshift(th);
     saveStore();
     emit("assistant.thread.updated", { thread: summarizeThread(th) });
@@ -2143,6 +2209,7 @@ export function createUnifiedAssistantManager({
       effectiveMasterModel: effective?.id || "builtin:heuristic",
       masterModels: providers.publicModels,
       masterHealth: providers.health,
+      modelScores: summarizeModelScores(ctx.models, assistantConfig.modelScoring),
       telemetry,
       adapters: (ctx.adapters || []).map((a) => ({
         id: a.id,
@@ -2172,6 +2239,34 @@ export function createUnifiedAssistantManager({
     if (idx >= 0) th.linkedSessions[idx] = rec;
     else th.linkedSessions.unshift(rec);
     if (th.linkedSessions.length > 20) th.linkedSessions = th.linkedSessions.slice(0, 20);
+  }
+
+  function updateLinkedSessionTitle(harness, sessionId, title) {
+    const changed = [];
+    for (const thread of store.threads) {
+      let dirty = false;
+      for (const linked of thread.linkedSessions || []) {
+        if (linked.harness === harness && linked.sessionId === sessionId && linked.title !== title) {
+          linked.title = title;
+          dirty = true;
+        }
+      }
+      for (const turn of thread.turns || []) {
+        let updated = false;
+        for (const dispatch of turn.dispatches || []) {
+          if (dispatch.harness === harness && dispatch.sessionId === sessionId && dispatch.sessionTitle !== title) {
+            dispatch.sessionTitle = title;
+            updated = true;
+          }
+        }
+        if (updated) changed.push({ threadId: thread.id, turn });
+        dirty ||= updated;
+      }
+      if (dirty) changed.push({ thread: summarizeThread(thread) });
+    }
+    if (!changed.length) return;
+    saveStore();
+    for (const event of changed) emit(event.turn ? "assistant.turn.updated" : "assistant.thread.updated", event);
   }
 
   async function enrichTopCandidatesWithSnippets(candidates, topN = 6) {
@@ -2298,8 +2393,8 @@ export function createUnifiedAssistantManager({
         promptTitle(turn.userPrompt, 30),
       projectName: routing.projectName || "",
       cwd: routing.projectCwd || "",
-      model: routing.model || "",
-      reasoningEffort: routing.reasoningEffort || "",
+      model: runRecord?.model || routing.model || "",
+      reasoningEffort: runRecord?.reasoningEffort ?? routing.reasoningEffort ?? "",
       runId,
       status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "running",
       startedAtMs: Number(runRecord?.startedAtMs || nowMs()),
@@ -2477,6 +2572,7 @@ export function createUnifiedAssistantManager({
       currentEffort: dispatch.reasoningEffort,
       adapters: compatibleAdapters,
       modelsByHarness: ctx.models || {},
+      modelScoring: assistantConfig.modelScoring,
       failureKind: dispatch.status === "error" ? "runtime_error" : "reasoning_gap",
       lang,
     });
@@ -2694,7 +2790,13 @@ export function createUnifiedAssistantManager({
         projectCwd: plan.projectCwd,
         projectName: plan.projectName,
         model: plan.model,
-        reasoningEffort: plan.reasoningEffort,
+        reasoningEffort: resolveWorkerEffort({
+          requested: plan.reasoningEffort,
+          model: normalizeModelList(ctx.models?.[plan.harness]).find(({ id }) => id === plan.model),
+          adapter: compatibleAdapters.find(({ id }) => id === plan.harness),
+          difficulty: turn.routing?.difficulty || "hard",
+          lang,
+        }),
         mode: nextMode,
         networkAccess: workerNetworkAccess(intent, plan.harness, nextMode),
         promptToWorker: plan.handoffPrompt,
@@ -2770,6 +2872,18 @@ export function createUnifiedAssistantManager({
       urgent = true;
     }
     const type = String(evt.type || "");
+    if (type === "session.updated" && evt.session) {
+      const model = evt.session.model;
+      const reasoningEffort = evt.session.reasoningEffort ?? evt.session.thinking;
+      if (model && dispatch.model !== model) {
+        dispatch.model = model;
+        changed = true;
+      }
+      if (typeof reasoningEffort === "string" && dispatch.reasoningEffort !== reasoningEffort) {
+        dispatch.reasoningEffort = reasoningEffort;
+        changed = true;
+      }
+    }
     if (type === "message.delta" && typeof evt.text === "string") {
       updateReplyPreview(dispatch, evt.text, lang);
       dispatch.progressText = toPlainPreview(evt.text, 110);
@@ -2851,6 +2965,7 @@ export function createUnifiedAssistantManager({
           thread: th,
           adapters,
           modelsByHarness,
+          modelScoring: assistantConfig.modelScoring,
           workspaces,
           telemetry,
           candidates: enriched,
@@ -2886,6 +3001,7 @@ export function createUnifiedAssistantManager({
           prompt: turn.userPrompt,
           adapters,
           modelsByHarness,
+          modelScoring: assistantConfig.modelScoring,
           workspaces,
           telemetry,
           candidates: enriched,
@@ -2907,6 +3023,7 @@ export function createUnifiedAssistantManager({
         prompt: turn.userPrompt,
         adapters,
         modelsByHarness,
+        modelScoring: assistantConfig.modelScoring,
         workspaces,
         telemetry,
         candidates: enriched,
@@ -2917,7 +3034,8 @@ export function createUnifiedAssistantManager({
       turn.routing = normalized;
       turn.assistantReply = normalized.assistantReply;
       if (!th.titleLocked && th.turns.length === 1) {
-        th.title = normalized.titleForNewSession || promptTitle(turn.userPrompt, 32) || th.title;
+        const generated = normalized.titleForNewSession;
+        if (generated && !isPromptDerivedTitle(generated, turn.userPrompt)) th.title = generated;
       }
 
       if (normalized.action === "direct_reply") {
@@ -2965,7 +3083,7 @@ export function createUnifiedAssistantManager({
     }
     const lang = isZh(body.lang) ? "zh" : "en";
     const existing = threadId ? getThread(threadId) : null;
-    const title = promptTitle(prompt, 32) || L(lang, "Image message", "图片消息");
+    const title = prompt ? buildSessionTitle(prompt, lang) : L(lang, "Image message", "图片消息");
     const th = existing || newThreadRecord(title);
 
     const masterModel = safeTrim(body.masterModel) || store.preferences.masterModel;
@@ -3062,6 +3180,7 @@ export function createUnifiedAssistantManager({
             targetSessionId: "",
             targetSessionTitle: "",
             model: overrides.model || "",
+            reasoningEffort: "",
             mode: overrides.mode || "",
             networkAccess: undefined,
           }
@@ -3069,7 +3188,10 @@ export function createUnifiedAssistantManager({
       ...(overrides.action && !switchedHarness ? { action: overrides.action } : {}),
       ...(overrides.harness ? { harness: overrides.harness } : {}),
       ...(overrides.projectCwd !== undefined ? { projectCwd: overrides.projectCwd } : {}),
-      ...(overrides.model ? { model: overrides.model } : {}),
+      ...(overrides.model !== undefined ? {
+        model: overrides.model,
+        ...(overrides.model !== turn.routing.model ? { reasoningEffort: "" } : {}),
+      } : {}),
       ...(overrides.reasoningEffort !== undefined
         ? { reasoningEffort: overrides.reasoningEffort }
         : {}),
@@ -3099,6 +3221,9 @@ export function createUnifiedAssistantManager({
         mergedRaw.action = "create_session";
         mergedRaw.targetSessionId = "";
         mergedRaw.targetSessionTitle = "";
+      } else if (liveCheck?.session) {
+        candidates[0].model = liveCheck.session.model;
+        candidates[0].reasoningEffort = liveCheck.session.reasoningEffort || liveCheck.session.thinking;
       }
     }
     const normalized = validateAndNormalizeRoutingDecision({
@@ -3107,11 +3232,14 @@ export function createUnifiedAssistantManager({
       prompt: turn.userPrompt,
       adapters: assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness),
       modelsByHarness: ctx.models || {},
+      modelScoring: assistantConfig.modelScoring,
       workspaces: ctx.workspaces || [],
       telemetry: extractTelemetrySnapshot(ctx),
       candidates,
       explicitWorkspace: overrides.projectCwd !== undefined || overrides.targetSessionId !== undefined,
       explicitMode: Boolean(overrides.mode),
+      explicitModel: overrides.model !== undefined,
+      explicitEffort: overrides.reasoningEffort !== undefined,
       lang: turn.lang || "en",
     });
     turn.routing = normalized;
@@ -3180,6 +3308,7 @@ export function createUnifiedAssistantManager({
       currentEffort: lastDispatch?.reasoningEffort || turn.routing?.reasoningEffort || "",
       adapters: escalationAdapters,
       modelsByHarness: ctx.models || {},
+      modelScoring: assistantConfig.modelScoring,
       failureKind: lastDispatch?.status === "error" ? "runtime_error" : "reasoning_gap",
       lang,
     });
@@ -3217,22 +3346,26 @@ export function createUnifiedAssistantManager({
     const crossHarness = Boolean(
       targetHarness && previousPlanHarness && targetHarness !== previousPlanHarness
     );
-    const targetModel =
-      safeTrim(overrides.model) ||
+    const targetModel = overrides.model !== undefined ? safeTrim(overrides.model) :
       suggested?.model ||
       (targetHarness === fallback.harness
         ? fallback.model
         : pickBestModelForHarness(
             targetHarness,
             ctx.models || {},
-            turn.routing?.difficulty || "hard"
+            turn.routing?.difficulty || "hard",
+            assistantConfig.modelScoring
           ).model);
-    const targetEffort =
-      overrides.reasoningEffort !== undefined
-        ? safeTrim(overrides.reasoningEffort)
-        : suggested?.reasoningEffort ||
-          (targetHarness === fallback.harness ? fallback.reasoningEffort : "") ||
-          "high";
+    const targetEffort = resolveWorkerEffort({
+      requested: overrides.reasoningEffort ?? (targetModel === suggested?.model && targetHarness === suggested?.harness
+        ? suggested.reasoningEffort
+        : targetModel === fallback.model && targetHarness === fallback.harness ? fallback.reasoningEffort : ""),
+      model: normalizeModelList(ctx.models?.[targetHarness]).find(({ id }) => id === targetModel),
+      adapter: targetDesc,
+      difficulty: turn.routing?.difficulty || "hard",
+      explicit: overrides.reasoningEffort !== undefined,
+      lang,
+    });
     const reason = safeTrim(overrides.reason) || suggested?.reason || fallback.reason;
     const handoffPrompt =
       safeTrim(overrides.promptToWorker) ||
@@ -3268,6 +3401,9 @@ export function createUnifiedAssistantManager({
       projectCwd: ws.cwd,
       projectName: ws.projectName,
       model: targetModel,
+      modelScore: targetModel
+        ? scoreModel(targetHarness, targetModel, turn.routing?.difficulty || "hard", assistantConfig.modelScoring)
+        : undefined,
       reasoningEffort: targetEffort,
       mode: nextMode,
       networkAccess: workerNetworkAccess(intent, targetHarness, nextMode),
@@ -3351,6 +3487,8 @@ export function createUnifiedAssistantManager({
 
   return {
     getStateSnapshot,
+    suggestConversationTitle,
+    updateLinkedSessionTitle,
     getThread,
     createThread,
     renameThread,

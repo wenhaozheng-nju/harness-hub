@@ -1,6 +1,8 @@
 import { formatRelativeTime, getLang, t } from "./i18n.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
+import { formatModelEffort, getModelEffortOptions } from "./model-effort.js";
+import { formatModelCapability } from "./model-capability.js";
 import { bindRichMediaHandlers, copyTextToClipboard, escapeHtml, hydrateMermaidBlocks, renderMarkdown, renderMessageImagesHtml, shortenHomePath } from "./rich-render.js";
 
 function fmtElapsed(startMs, endMs) {
@@ -603,15 +605,12 @@ export function createAssistantViewController({
   function buildModelOptionsHtml(harness, selectedModel) {
     const modelsMap = getModels?.() || {};
     const list = Array.isArray(modelsMap[harness]) ? modelsMap[harness] : [];
-    const opts = [];
+    const opts = ['<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>"];
     const normalized = list
       .map((m) => (typeof m === "string" ? { id: m, name: m } : m))
       .filter((m) => m && m.id);
     if (selectedModel && !normalized.some((m) => m.id === selectedModel)) {
       opts.push('<option value="' + escapeHtml(selectedModel) + '" selected>' + escapeHtml(selectedModel) + "</option>");
-    }
-    if (!normalized.length && !selectedModel) {
-      opts.push('<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>");
     }
     for (const m of normalized) {
       opts.push(
@@ -627,20 +626,24 @@ export function createAssistantViewController({
     return opts.join("");
   }
 
-  function buildEffortOptionsHtml(harness, selectedEffort) {
-    if (harness === "ollama") {
-      return '<option value="">' + escapeHtml(t("assistant.effortAuto")) + "</option>";
-    }
-    const levels = ["", "low", "medium", "high", "max"];
+  function getEffortOptions(harness, model) {
+    return getModelEffortOptions(getModels?.()?.[harness], model, getKnownAdapters().find((item) => item.id === harness));
+  }
+
+  function buildEffortOptionsHtml(harness, model, selectedEffort) {
+    const { efforts, defaultEffort } = getEffortOptions(harness, model);
+    const levels = ["", ...efforts];
+    const selected = efforts.includes(selectedEffort) ? selectedEffort : "";
+    const autoLabel = t("assistant.effortAuto") + (defaultEffort ? " · " + formatModelEffort(defaultEffort) : "");
     return levels
       .map(
         (lv) =>
           '<option value="' +
           escapeHtml(lv) +
           '"' +
-          (lv === (selectedEffort || "") ? " selected" : "") +
+          (lv === selected ? " selected" : "") +
           ">" +
-          escapeHtml(lv || t("assistant.effortAuto")) +
+          escapeHtml(lv ? formatModelEffort(lv) : autoLabel) +
           "</option>"
       )
       .join("");
@@ -660,12 +663,18 @@ export function createAssistantViewController({
     if (!(sel instanceof HTMLSelectElement)) return;
     const formBox = sel.closest(".ast-override-form");
     if (!formBox) return;
-    if (sel.dataset.overrideField === "harness") {
-      const nextHarness = sel.value;
-      const modelSel = formBox.querySelector('[data-override-field="model"]');
-      const effSel = formBox.querySelector('[data-override-field="effort"]');
-      if (modelSel) modelSel.innerHTML = buildModelOptionsHtml(nextHarness, "");
-      if (effSel) effSel.innerHTML = buildEffortOptionsHtml(nextHarness, "high");
+    const field = sel.dataset.overrideField;
+    if (field === "harness" || field === "model") {
+      const modelSelect = formBox.querySelector('[data-override-field="model"]');
+      const effortSelect = formBox.querySelector('[data-override-field="effort"]');
+      const harness = formBox.querySelector('[data-override-field="harness"]')?.value || "";
+      if (field === "harness" && modelSelect) modelSelect.innerHTML = buildModelOptionsHtml(harness, "");
+      if (effortSelect) {
+        const model = modelSelect?.value || "";
+        const effort = field === "model" ? effortSelect.value : "";
+        effortSelect.innerHTML = buildEffortOptionsHtml(harness, model, effort);
+        effortSelect.disabled = getEffortOptions(harness, model).efforts.length === 0;
+      }
     }
     const button = formBox.querySelector("[data-ast-action]");
     if (!button) return;
@@ -726,7 +735,7 @@ export function createAssistantViewController({
         const payload = {};
         if (harness) payload.harness = harness;
         if (projectCwd !== undefined) payload.projectCwd = projectCwd;
-        if (model) payload.model = model;
+        if (model !== undefined) payload.model = model;
         if (effort !== undefined) payload.reasoningEffort = effort;
         return payload;
       };
@@ -1052,6 +1061,7 @@ export function createAssistantViewController({
     if (hasImages && !choices.some((adapter) => adapter.id === harness)) {
       harness = choices[0].id;
       model = "";
+      effort = "";
     }
     return (
       '<div class="ast-override-form">' +
@@ -1073,8 +1083,9 @@ export function createAssistantViewController({
       "</select></div>" +
       '    <div class="ast-field"><label>' +
       escapeHtml(t("assistant.fieldEffort")) +
-      '</label><select data-override-field="effort">' +
-      buildEffortOptionsHtml(harness, effort) +
+      '</label><select data-override-field="effort"' +
+      (getEffortOptions(harness, model).efforts.length ? "" : " disabled") + ">" +
+      buildEffortOptionsHtml(harness, model, effort) +
       "</select></div>" +
       "  </div>" +
       '  <div class="ast-override-actions">' +
@@ -1202,6 +1213,10 @@ export function createAssistantViewController({
             })
           : "";
 
+      const capability = formatModelCapability(r.modelScore);
+      const capabilityHint = capability && [
+        capability.source, ...capability.dimensions.map(({ label, score }) => label + " " + score),
+      ].filter(Boolean).join(" · ");
       parts.push(
         '<div class="ast-route-card">' +
           '  <div class="ast-route-head"><div class="ast-pill-group">' +
@@ -1222,6 +1237,10 @@ export function createAssistantViewController({
             ? '<span class="ast-pill">' +
               escapeHtml(t("assistant.effortLabel", { effort: r.reasoningEffort })) +
               "</span>"
+            : "") +
+          (capability
+            ? '<span class="ast-pill" title="' + escapeHtml(capabilityHint) + '">' +
+              escapeHtml(capability.label) + "</span>"
             : "") +
           "  </div></div>" +
           '  <div class="ast-route-body">' +
@@ -1348,7 +1367,7 @@ export function createAssistantViewController({
               harness: plan?.harness || d.harness || "demo",
               projectCwd: plan?.projectCwd || d.cwd || "",
               model: plan?.model || d.model || "",
-              effort: plan?.reasoningEffort || "high",
+              effort: plan?.reasoningEffort || "",
               hasImages,
             });
           }
@@ -1374,7 +1393,7 @@ export function createAssistantViewController({
                   harness: d.harness || "demo",
                   projectCwd: d.cwd || "",
                   model: d.model || "",
-                  effort: "max",
+                  effort: "",
                   hasImages,
                 })
               : "");

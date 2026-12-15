@@ -3,6 +3,7 @@
 // 2. Unified Model Catalog aggregated directly from discovered local and LAN harnesses (zero reverse proxy).
 
 import { getLang, t } from "./i18n.js";
+import { formatModelCapability } from "./model-capability.js";
 import * as richRender from "./rich-render.js";
 
 const { bindCodeCopyHandlers, escapeHtml, renderMarkdown, shortenHomePath } = richRender;
@@ -78,6 +79,7 @@ export function createSkillsViewController({
   showToast,
   getAdapters,
   getModels,
+  getModelScores,
   onLaunchModel
 }) {
   let skillsData = null;
@@ -222,6 +224,7 @@ export function createSkillsViewController({
   function collectModels() {
     const adapters = typeof getAdapters === "function" ? (getAdapters() || []) : [];
     const modelsMap = typeof getModels === "function" ? (getModels() || {}) : {};
+    const scoresByHarness = getModelScores?.()?.modelsByHarness || {};
     const adapterById = new Map();
     const orderedIds = [];
 
@@ -240,6 +243,8 @@ export function createSkillsViewController({
     for (const harnessId of orderedIds) {
       const rawList = Array.isArray(modelsMap[harnessId]) ? modelsMap[harnessId] : [];
       if (!rawList.length) continue;
+      const scores = Array.isArray(scoresByHarness[harnessId]) ? scoresByHarness[harnessId] : [];
+      const scoreById = new Map(scores.filter((row) => row?.id).map((row) => [row.id, row]));
       const readOnly = harnessId === "antigravity" && !adapterById.has(harnessId);
       const adapter = adapterById.get(harnessId) || {
         id: harnessId,
@@ -272,6 +277,7 @@ export function createSkillsViewController({
           label,
           provider,
           readOnly,
+          capability: scoreById.get(modelId),
           quotaPct: Number.isInteger(raw?.quotaPct) && raw.quotaPct >= 0 && raw.quotaPct <= 100
             ? raw.quotaPct
             : null,
@@ -323,6 +329,19 @@ export function createSkillsViewController({
     const statusLabel = item.running
       ? t("status.running")
       : (item.available ? t("status.available") : t("status.offline"));
+    const capability = formatModelCapability(item.capability);
+    const capabilityHtml = !capability ? "" : (
+      '<div class="model-capability">' +
+        '<div class="model-capability-heading">' +
+          "<strong>" + escapeHtml(capability.label) + "</strong>" +
+          (capability.source ? '<span class="entity-sub">' + escapeHtml(capability.source) + "</span>" : "") +
+        "</div>" +
+        (capability.dimensions.length ? '<dl class="model-capability-dimensions">' +
+          capability.dimensions.map(({ label, score }) => (
+            '<div><dt>' + escapeHtml(label) + "</dt><dd>" + escapeHtml(score) + "</dd></div>"
+          )).join("") + "</dl>" : "") +
+      "</div>"
+    );
 
     return (
       '<article class="entity-card model-card' + (item.available ? "" : " is-muted") + '">' +
@@ -355,6 +374,7 @@ export function createSkillsViewController({
               : t("skills.modelQuota", { percent: item.quotaPct })) + "</span>"
             : "") +
         "</div>" +
+        capabilityHtml +
         (item.readOnly ? "" : '<div class="entity-actions">' +
           '<button type="button" class="btn btn-primary btn-sm" data-launch-model-harness="' + escapeHtml(item.harnessId) + '" data-launch-model-id="' + escapeHtml(item.modelId) + '"' + (item.available ? "" : " disabled") + ">" +
             escapeHtml(t("skills.startSession")) +

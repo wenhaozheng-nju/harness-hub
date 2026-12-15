@@ -125,6 +125,42 @@ await test("outcome-first capability guardrail blocks toolless harness & weak mo
   assert.ok(upgraded.guardrailAdjustments.length >= 1);
 });
 
+await test("assistant dispatch respects the exact model effort catalog and explicit choice", () => {
+  const modelsByHarness = {
+    codex: [
+      { id: "gpt-5-codex", efforts: ["low", "high", "xhigh", "ultra"] },
+      { id: "gpt-4.1-mini", efforts: [] },
+      { id: "fixture-unprofiled" },
+    ],
+    antigravity: [{ id: "fixture-high" }],
+  };
+  const opts = {
+    prompt: "Fix a complex race condition and verify the result end-to-end",
+    modelsByHarness,
+    adapters: [...fixtureAdapters(), { id: "antigravity", available: true, safeModes: ["default"] }],
+    explicitModel: true,
+  };
+  const decision = (model, reasoningEffort, extra = {}) => validateAndNormalizeRoutingDecision({
+    ...opts,
+    rawDecision: { action: "create_session", difficulty: "expert", harness: "codex", model, reasoningEffort },
+    ...extra,
+  });
+  assert.equal(decision("gpt-5-codex", "high").reasoningEffort, "ultra");
+  assert.equal(decision("gpt-5-codex", "low", { explicitEffort: true }).reasoningEffort, "low");
+  assert.equal(decision("gpt-5-codex", "", { explicitEffort: true }).reasoningEffort, "");
+  const lightweight = decision("gpt-4.1-mini", "");
+  assert.equal(lightweight.model, "gpt-4.1-mini");
+  assert.equal(lightweight.reasoningEffort, "");
+  assert.throws(() => decision("gpt-4.1-mini", "low", { explicitEffort: true }), { statusCode: 400 });
+  assert.equal(decision("fixture-unprofiled", "max").reasoningEffort, "");
+  const variant = validateAndNormalizeRoutingDecision({
+    ...opts, prompt: "Review the tradeoffs",
+    rawDecision: { action: "create_session", difficulty: "hard", harness: "antigravity", model: "fixture-high", reasoningEffort: "high" },
+  });
+  assert.equal(variant.model, "fixture-high");
+  assert.equal(variant.reasoningEffort, "");
+});
+
 await test("rankExistingSessions prioritizes matching project, recency, and current assistant thread links", () => {
   const now = Date.now();
   const ranked = rankExistingSessions({
@@ -317,15 +353,20 @@ await test("manager executes continue_session, acceptance verification, runtime-
     await sub3.done;
     assert.equal(sub3.turn.status, "awaiting_confirm");
     assert.equal(launched.length, 4);
+    await assert.rejects(mgr.confirmTurnDispatch(sub1.thread.id, sub3.turn.id, {
+      harness: "claude", model: "claude-haiku-3.5", reasoningEffort: "ultra",
+    }), { statusCode: 400 });
+    assert.equal(launched.length, 4);
     await mgr.confirmTurnDispatch(sub1.thread.id, sub3.turn.id, {
       harness: "claude",
       model: "claude-opus-4",
-      reasoningEffort: "max",
+      reasoningEffort: "low",
       promptToWorker: "Add structured logging to web-app.",
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(launched.length, 5);
     assert.equal(launched[4].harness, "claude");
+    assert.equal(launched[4].body.reasoningEffort, "low");
     assert.equal(launched[4].body.model, "claude-opus-4");
     assert.ok(!launched[4].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
 
@@ -858,6 +899,29 @@ await test("startup rechecks pending acceptance and reconciles an authoritative 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+await test("direct replies use generated thread titles while explicit thread titles stay locked", async () => {
+  const model = { id: "fixture", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture" };
+  const manager = createUnifiedAssistantManager({
+    getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels() }),
+    listSessions: async () => [],
+    discoverProviders: async () => ({ models: [model], publicModels: [], health: {} }),
+    callMasterLlm: async () => ({
+      text: JSON.stringify({
+        action: "direct_reply", difficulty: "simple", assistantReply: "Fixture explanation",
+        titleForNewSession: "How the lunar calendar works",
+      }),
+      modelUsed: "fixture",
+    }),
+  });
+  const automatic = manager.submitUserMessage("", { prompt: "Please explain how a lunar calendar works?", lang: "en" });
+  await automatic.done;
+  assert.equal(automatic.turn.status, "direct_replied");
+  assert.equal(automatic.thread.title, "How the lunar calendar works");
+  const manual = manager.createThread({ title: "Keep my title" });
+  await manager.submitUserMessage(manual.id, { prompt: "Please explain the lunar calendar?", lang: "en" }).done;
+  assert.equal(manual.title, "Keep my title");
 });
 
 const failed = results.filter((r) => !r.ok);

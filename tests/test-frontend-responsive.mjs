@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import { stripRawProtocolNoise } from "../web/rich-render.js";
+import { escapeHtml, stripRawProtocolNoise } from "../web/rich-render.js";
+import { formatModelEffort, getModelEffortOptions } from "../web/model-effort.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -31,6 +32,7 @@ function transcriptHarness() {
   const context = {
     state,
     document: { visibilityState: "visible" },
+    applySessionModelReadback() {},
     transcriptRevision: 0,
     sessionSelection: 1,
     focusedRefreshTimer: null,
@@ -632,6 +634,7 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
   let steerError;
   let attachments = [];
   let refreshes = 0;
+  let controls = { model: "selected-model", effort: "high" };
   const queue = createFollowupQueueController({
     isSessionRunning: (k) => k === key && state.activeSession.status === "running",
     storage: { getItem: name => storage.get(name), setItem: (name, value) => storage.set(name, value) },
@@ -650,7 +653,8 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
     chatImages: { snapshot: () => ({ entries: attachments }), encode: async () => attachments, setBusy() {}, clear() {} },
     activeSteeringTurn: () => canSteer ? nativeTurn.activeTurnId : null,
     sessionKeyOf: ({ harness, id }) => harness + ":" + id,
-    readChatTurnControls: () => ({ model: "selected-model", effort: "high" }),
+    readChatTurnControls: () => ({ ...controls }),
+    hasModelOrEffortOverride: (controls) => Boolean(controls.model || controls.effort || controls.thinking),
     renderChatComposerState() {},
     sendMessage: async () => {
       if (busyReply) throw Object.assign(new Error("Desktop busy"), { code: "COPILOT_DESKTOP_BUSY", activeTurnId: busyReply });
@@ -683,6 +687,11 @@ await test("Copilot Desktop composer inserts directly at the front and drains on
   assert.deepEqual(sent, []);
   assert.deepEqual(steering, []);
 
+  input.value = "Do not silently ignore the selected effort";
+  await submit({ preventDefault() {}, submitter: { id: "btnChatSteer" } });
+  assert.equal(input.value, "Do not silently ignore the selected effort");
+  assert.deepEqual(steering, []);
+  controls = {};
   input.value = "Keep this draft";
   steerError = new Error("Desktop did not confirm");
   await submit({ preventDefault() {}, submitter: { id: "btnChatSteer" } });
@@ -779,6 +788,64 @@ await test("Assistant guards thread switch races and preserves unsent composer d
   assert.ok(astSrc.includes("await openThread(fallbackThreadId"), "assistant-view.js activate must load fallback threads[0] via openThread");
 });
 
+await test("reasoning choices follow model metadata and the native session readback", () => {
+  const models = [
+    { id: "sample-balanced", default: true, efforts: ["low", "high"], defaultEffort: "low" },
+    { id: "sample-deep", reasoningEfforts: ["xhigh", "max"], defaultReasoningEffort: "max" },
+    { id: "sample-plain", efforts: [] },
+    { id: "sample-generic" },
+  ];
+  const adapter = { reasoningEfforts: ["minimal", "medium", "default"] };
+  assert.deepEqual(getModelEffortOptions(models, "", adapter), { efforts: ["low", "high"], defaultEffort: "low" });
+  assert.deepEqual(getModelEffortOptions(models, "sample-deep", adapter), { efforts: ["xhigh", "max"], defaultEffort: "max" });
+  assert.deepEqual(getModelEffortOptions(models, "sample-plain", adapter).efforts, []);
+  assert.deepEqual(getModelEffortOptions(models, "sample-generic", adapter).efforts, ["minimal", "medium"]);
+  assert.deepEqual(getModelEffortOptions(models, "unlisted", adapter).efforts, []);
+  assert.equal(formatModelEffort("xhigh", "en"), "Extra high");
+  assert.equal(formatModelEffort("off", "zh"), "关闭 (Off)");
+
+  const app = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  const selectStart = app.indexOf("function populateEffortSelect(");
+  const selectEnd = app.indexOf("function buildExternalHandoffContext(", selectStart);
+  const readbackStart = app.indexOf("function applySessionModelReadback(");
+  const readbackEnd = app.indexOf("function renderChatHeader(", readbackStart);
+  const session = { id: "sample", harness: "fixture", model: "sample-deep", reasoningEffort: "xhigh" };
+  const fields = {
+    chatEffortSelect: { value: "" }, chatModelSelect: { value: "sample-deep" },
+    lpEffortSelect: { value: "" }, lpModelSelect: { value: "sample-balanced" },
+  };
+  const controls = runInNewContext(app.slice(selectStart, selectEnd) + app.slice(readbackStart, readbackEnd) +
+    "({ populateEffortSelect, readChatTurnControls, readLaunchTurnControls, applySessionModelReadback })", {
+    $: (id) => fields[id], getAdapterModels: () => models, getAdapter: () => adapter,
+    getModelEffortOptions, formatModelEffort: (effort) => formatModelEffort(effort, "en"),
+    state: { activeSession: session, selectedLaunchHarness: "fixture" },
+    chatSlashOverrides: new Map(), lpSlashOverrides: {}, sessionKeyOf: () => "fixture:sample",
+    escapeHtml: (value) => value, t: (key) => key.endsWith("KeepCurrent") ? "Keep current" : "Default",
+  });
+  controls.populateEffortSelect(true, "max");
+  assert.match(fields.chatEffortSelect.innerHTML, /Keep current · Extra high/);
+  assert.doesNotMatch(fields.chatEffortSelect.innerHTML, /value="medium"/);
+  assert.equal(controls.readChatTurnControls(session).effort, "max");
+  assert.equal(controls.readChatTurnControls(session).model, "", "the native model is left in place");
+  fields.chatModelSelect.value = "";
+  controls.populateEffortSelect(true, "max");
+  assert.equal(controls.readChatTurnControls(session).effort, "max", "default selection uses the resumed model's catalog");
+  fields.chatModelSelect.value = "sample-plain";
+  controls.populateEffortSelect(true, "max");
+  assert.equal(fields.chatEffortSelect.disabled, true);
+  assert.equal(controls.readChatTurnControls(session).effort, "");
+  assert.equal(controls.readChatTurnControls(session).model, "sample-plain");
+  controls.applySessionModelReadback(session, { model: "sample-balanced" });
+  assert.equal(session.reasoningEffort, undefined, "native model change clears the old model's recorded effort");
+  controls.applySessionModelReadback(session, { reasoningEffort: "high" });
+  assert.equal(session.reasoningEffort, "high");
+  controls.applySessionModelReadback(session, { thinking: "off" });
+  assert.equal(session.reasoningEffort, undefined);
+  assert.equal(session.thinking, "off");
+  controls.populateEffortSelect(false, "high");
+  assert.equal(controls.readLaunchTurnControls().effort, "high");
+});
+
 await test("Assistant isolates live dispatches and keeps confirmation edits and the Workspace hash", async () => {
   const { createAssistantViewController } = await import("../web/assistant-view.js");
   const turn = (id, status, startedAtMs) => ({
@@ -792,7 +859,7 @@ await test("Assistant isolates live dispatches and keeps confirmation edits and 
       turn("finished", "completed", 1),
       turn("older", "running", 2),
       turn("latest", "running", 3),
-      { id: "confirm", status: "awaiting_confirm", routing: { harness: "codex", reasoningEffort: "medium" } },
+      { id: "confirm", status: "awaiting_confirm", routing: { harness: "codex", model: "sample-deep", reasoningEffort: "medium" } },
     ],
   };
   const hashes = [];
@@ -816,6 +883,11 @@ await test("Assistant isolates live dispatches and keeps confirmation edits and 
     const ctrl = createAssistantViewController({
       containerEl: container,
       apiFetch: async () => ({ ok: true, activeThread: structuredClone(thread) }),
+      getAdapters: () => [{ id: "codex", available: true }, { id: "ollama", available: true }],
+      getModels: () => ({
+        codex: [{ id: "sample-deep", efforts: ["medium", "xhigh", "max"] }, { id: "sample-plain", efforts: [] }],
+        ollama: [{ id: "sample-local", default: true, efforts: [] }],
+      }),
       showToast: (message) => assert.fail(message),
       getLiveSession: (harness, id) => harness === "codex" && id === "shared" ? live : null,
       syncBrowserHash: (route) => hashes.push(route),
@@ -825,14 +897,19 @@ await test("Assistant isolates live dispatches and keeps confirmation edits and 
     assert.match(article("finished"), /finished saved/);
     assert.match(article("older"), /older saved/);
     assert.match(article("latest"), /Live status/);
+    assert.match(article("confirm"), /value="medium" selected/);
+    assert.match(article("confirm"), /value="xhigh"/);
+    assert.doesNotMatch(article("confirm"), /value="low"/);
 
     const effort = Object.assign(new HTMLSelectElement(), { value: "max", dataset: { overrideField: "effort" } });
+    const model = Object.assign(new HTMLSelectElement(), { value: "sample-deep", dataset: { overrideField: "model" } });
     const fields = {
       '[data-override-field="harness"]': { value: "codex" },
+      '[data-override-field="model"]': model,
       '[data-override-field="effort"]': effort,
       "[data-ast-action]": { dataset: { turnId: "confirm", astAction: "confirm-dispatch" } },
     };
-    effort.closest = () => ({ querySelector: (selector) => fields[selector] });
+    effort.closest = model.closest = () => ({ querySelector: (selector) => fields[selector] });
     listeners.change({ target: effort });
     live = { status: "waiting_input", progressText: "Unrelated session activity", activeRunId: "another-run" };
     ctrl.syncLiveSessions();
@@ -843,6 +920,10 @@ await test("Assistant isolates live dispatches and keeps confirmation edits and 
     assert.match(article("older"), /Matched run/);
     assert.doesNotMatch(article("latest"), /Matched run/);
     assert.match(article("confirm"), /value="max" selected/);
+    model.value = "sample-plain";
+    listeners.change({ target: model });
+    assert.equal(effort.disabled, true);
+    assert.doesNotMatch(effort.innerHTML, /value="max"/);
 
     container.hidden = true;
     ctrl.handleSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
@@ -874,6 +955,39 @@ await test("app.js and cross-harness-sheet.js wire session cleanup, background q
   assert.ok(chJs.includes('status === "waiting_input"'), "cross-harness-sheet.js must render waiting_input relay status");
   assert.ok(chJs.includes("?wait=1&timeoutMs="), "cross-harness-sheet.js must support ?wait=1 continue waiting");
   assert.ok(chJs.includes('data-ch-act="wait-relay"'), "cross-harness-sheet.js must provide Continue Waiting button");
+});
+
+await test("Workspace agent menu preserves the selected OpenClaw agent and never sends it to another harness", () => {
+  const source = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  const functionText = (name) => {
+    const start = source.indexOf("function " + name + "(");
+    return source.slice(start, source.indexOf("\n}", start) + 2);
+  };
+  const state = {
+    selectedLaunchHarness: "openclaw",
+    openClawAgents: [{ id: "research", name: "Research <team>" }],
+  };
+  const fields = { lpAgentField: { hidden: true }, lpAgentSelect: { value: "" } };
+  const { populate, read } = runInNewContext([
+    functionText("renderLaunchAgentSelect"),
+    functionText("readLaunchTurnControls"),
+    "({ populate: renderLaunchAgentSelect, read: readLaunchTurnControls })",
+  ].join("\n"), {
+    state, $: (id) => fields[id], escapeHtml, t: (key) => key,
+    readTurnControls: () => ({ model: "" }),
+  });
+  populate();
+  assert.equal(fields.lpAgentField.hidden, false);
+  assert.match(fields.lpAgentSelect.innerHTML, /Research &lt;team&gt;/);
+  assert.equal(read().agentId, undefined);
+  fields.lpAgentSelect.value = "research";
+  populate();
+  assert.equal(read().agentId, "research");
+  assert.equal(read().model, "");
+  state.selectedLaunchHarness = "codex";
+  assert.equal(read().agentId, undefined);
+  populate();
+  assert.equal(fields.lpAgentField.hidden, true);
 });
 
 const failed = results.filter((r) => !r.ok);

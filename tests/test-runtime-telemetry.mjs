@@ -692,11 +692,10 @@ console.log(JSON.stringify({
     assert.ok(turn.reply.includes("--model openai/gpt-5"));
     assert.ok(!turn.reply.includes("<system-reminder>"));
 
-    const turnUnsafe = await adapter.startTurn({
+    await assert.rejects(adapter.startTurn({
       prompt: "Check unsafe thinking",
       thinking: "--evil-flag",
-    });
-    assert.ok(!turnUnsafe.reply.includes("--thinking"), "Invalid thinking value must not be forwarded");
+    }), { statusCode: 400, message: "Invalid OpenClaw reasoning effort" });
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

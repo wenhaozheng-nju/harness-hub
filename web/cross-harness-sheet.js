@@ -4,6 +4,7 @@
 // Zero external dependencies; bilingual EN/ZH with graceful fallback strings.
 
 import { getLang, t } from "./i18n.js";
+import { formatModelEffort, getModelEffortOptions } from "./model-effort.js";
 import {
   bindCodeCopyHandlers,
   copyTextToClipboard,
@@ -13,7 +14,6 @@ import {
 } from "./rich-render.js";
 
 const UNSAFE_MODE_RE = /bypass|danger|yolo|unrestricted|full[-_ ]?auto|never/i;
-const DEFAULT_REASONING_EFFORTS = ["low", "medium", "high"];
 const RECENT_TURN_OPTIONS = [4, 6, 8, 12, 16];
 const RELAY_TIMEOUT_MS = 120_000;
 const RELAY_WAIT_MORE_MS = 60_000;
@@ -189,19 +189,6 @@ function getModelsForHarness(modelsMap, harnessId) {
   if (!modelsMap || typeof modelsMap !== "object" || !harnessId) return [];
   const list = modelsMap[harnessId];
   return Array.isArray(list) ? list : [];
-}
-
-function getReasoningEfforts(modelsMap, harnessId, modelId, adapter) {
-  const modelList = getModelsForHarness(modelsMap, harnessId);
-  const foundModel = modelList.find((m) => (typeof m === "string" ? m : m?.id) === modelId);
-  const candidate =
-    (foundModel && typeof foundModel === "object" && (foundModel.reasoningEfforts || foundModel.efforts)) ||
-    adapter?.reasoningEfforts ||
-    DEFAULT_REASONING_EFFORTS;
-  const list = Array.isArray(candidate)
-    ? candidate.map((e) => (typeof e === "string" ? e.trim() : String(e?.id || e?.value || "").trim())).filter(Boolean)
-    : [];
-  return list.length ? list : DEFAULT_REASONING_EFFORTS;
 }
 
 function formatAdapterDisplayName(adapter, fallbackId, lang) {
@@ -603,17 +590,22 @@ export function openCrossHarnessSheet({
   }
 
   function renderEffortOptions(harnessId, selectedModel, selectedEffort, currentLang) {
-    const adapter = getAdapterById(harnessId);
-    const efforts = getReasoningEfforts(models, harnessId, selectedModel, adapter);
-    const opts = ['<option value="">' + escapeHtml(tr("ch.handoff.effortDefault", null, currentLang)) + "</option>"];
+    const { efforts, defaultEffort } = getEffortOptions(harnessId, selectedModel);
+    const autoLabel = tr("ch.handoff.effortDefault", null, currentLang) +
+      (defaultEffort ? " · " + formatModelEffort(defaultEffort, currentLang) : "");
+    const opts = ['<option value="">' + escapeHtml(autoLabel) + "</option>"];
     for (const effort of efforts) {
       opts.push(
         '<option value="' + escapeHtml(effort) + '"' + (effort === selectedEffort ? " selected" : "") + ">" +
-          escapeHtml(effort) +
+          escapeHtml(formatModelEffort(effort, currentLang)) +
         "</option>"
       );
     }
     return opts.join("");
+  }
+
+  function getEffortOptions(harnessId, modelId) {
+    return getModelEffortOptions(getModelsForHarness(models, harnessId), modelId, getAdapterById(harnessId));
   }
 
   function renderHandoffTab(currentLang) {
@@ -679,7 +671,8 @@ export function openCrossHarnessSheet({
           "</label>" +
           '<label class="form-field">' +
             '<span>' + escapeHtml(tr("ch.handoff.reasoningEffort", null, currentLang)) + "</span>" +
-            '<select class="field-select" data-ch-field="handoffReasoningEffort"' + (handoffSubmitting ? " disabled" : "") + ">" +
+            '<select class="field-select" data-ch-field="handoffReasoningEffort"' +
+              (handoffSubmitting || !getEffortOptions(handoffTarget, handoffModel).efforts.length ? " disabled" : "") + ">" +
               renderEffortOptions(handoffTarget, handoffModel, handoffReasoningEffort, currentLang) +
             "</select>" +
           "</label>" +
@@ -991,7 +984,9 @@ export function openCrossHarnessSheet({
       model: handoffModel || undefined,
       targetModel: handoffModel || undefined,
       targetMode: handoffSafeMode || undefined,
-      reasoningEffort: handoffReasoningEffort || undefined,
+      reasoningEffort: getEffortOptions(handoffTarget, handoffModel).efforts.includes(handoffReasoningEffort)
+        ? handoffReasoningEffort
+        : undefined,
       mode: contextStrategy,
       maxTurns: recentTurns,
       recentTurns,
