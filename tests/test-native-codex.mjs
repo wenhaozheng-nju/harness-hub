@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createCodexAdapter } from "../server/adapters/codex.mjs";
 import { createCodexAppServer } from "../server/lib/codex-app-server.mjs";
+import { createInteractionStore } from "../server/lib/interactions.mjs";
 
 const workspace = process.cwd();
 const threadId = "fixture-native-thread";
@@ -389,4 +393,567 @@ finish();
     await pending?.catch(() => {});
     await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
+});
+
+function startMockWsJsonRpcServer(onConnection) {
+  const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  const sockets = new Set();
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1").update(String(key || "") + WS_GUID).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "\r\n",
+      ].join("\r\n")
+    );
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+
+    const sendJson = (obj) => {
+      if (socket.destroyed) return;
+      const payload = Buffer.from(JSON.stringify(obj), "utf8");
+      let header;
+      if (payload.length < 126) {
+        header = Buffer.from([0x81, payload.length]);
+      } else if (payload.length < 65536) {
+        header = Buffer.alloc(4);
+        header[0] = 0x81;
+        header[1] = 126;
+        header.writeUInt16BE(payload.length, 2);
+      } else {
+        header = Buffer.alloc(10);
+        header[0] = 0x81;
+        header[1] = 127;
+        header.writeBigUInt64BE(BigInt(payload.length), 2);
+      }
+      socket.write(Buffer.concat([header, payload]));
+    };
+
+    const peer = new EventEmitter();
+    peer.send = sendJson;
+    peer.close = () => socket.end();
+
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f;
+        const masked = Boolean(buf[1] & 0x80);
+        let len = buf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskBytes = masked ? 4 : 0;
+        if (buf.length < offset + maskBytes + len) return;
+        let payload = buf.subarray(offset + maskBytes, offset + maskBytes + len);
+        if (masked) {
+          const mask = buf.subarray(offset, offset + 4);
+          const unmasked = Buffer.alloc(len);
+          for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i % 4];
+          payload = unmasked;
+        }
+        buf = buf.subarray(offset + maskBytes + len);
+        if (opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (opcode === 0x9) {
+          socket.write(Buffer.from([0x8a, 0x00]));
+          continue;
+        }
+        if (opcode === 0x1) {
+          peer.emit("message", JSON.parse(payload.toString("utf8")));
+        }
+      }
+    });
+    socket.on("close", () => peer.emit("close"));
+    onConnection(peer);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const port = server.address().port;
+      resolve({
+        url: `ws://127.0.0.1:${port}`,
+        close: () =>
+          new Promise((done) => {
+            for (const s of sockets) s.destroy();
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+test("Codex App Server handles live user_input, typed elicitation, approvals, and serverRequest/resolved", async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-codex-rpc-interactions-"));
+  const oldDisabled = process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER;
+  process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER = "1";
+  const initializeCaps = [];
+  const serverResponses = [];
+  const peers = [];
+
+  const wsServer = await startMockWsJsonRpcServer((peer) => {
+    peers.push(peer);
+    peer.on("message", (msg) => {
+      if (msg.method === "initialize") {
+        initializeCaps.push(msg.params?.capabilities);
+        peer.send({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock-codex" } } });
+        return;
+      }
+      if (msg.method === "initialized") return;
+      if (msg.method === "thread/start") {
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            thread: { id: "live-rpc-thread", cwd: tmp, status: { type: "idle" }, turns: [] },
+            model: "gpt-5.4",
+            reasoningEffort: "medium",
+          },
+        });
+        return;
+      }
+      if (msg.method === "turn/start") {
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { turn: { id: "live-rpc-turn", status: "inProgress", items: [] } },
+        });
+        // Push server-to-client interactive JSON-RPC requests on the active turn connection
+        setImmediate(() => {
+          peer.send({
+            jsonrpc: "2.0",
+            id: 101,
+            method: "item/tool/requestUserInput",
+            params: {
+              threadId: "live-rpc-thread",
+              turnId: "live-rpc-turn",
+              itemId: "item-q1",
+              questions: [
+                {
+                  id: "target_mode",
+                  header: "Mode",
+                  question: "Select deployment mode",
+                  options: [
+                    { label: "Canary", description: "Gradual rollout" },
+                    { label: "Full", description: "Immediate rollout" },
+                  ],
+                },
+              ],
+            },
+          });
+          peer.send({
+            jsonrpc: "2.0",
+            id: 102,
+            method: "mcpServer/elicitation/request",
+            params: {
+              threadId: "live-rpc-thread",
+              turnId: "live-rpc-turn",
+              serverName: "deploy-mcp",
+              mode: "form",
+              message: "Configure replicas and dry-run flag",
+              requestedSchema: {
+                type: "object",
+                properties: {
+                  replicas: { type: "integer" },
+                  ratio: { type: "number" },
+                  dryRun: { type: "boolean" },
+                },
+                required: ["replicas"],
+              },
+            },
+          });
+          peer.send({
+            jsonrpc: "2.0",
+            id: 103,
+            method: "item/commandExecution/requestApproval",
+            params: {
+              threadId: "live-rpc-thread",
+              turnId: "live-rpc-turn",
+              itemId: "cmd-1",
+              command: "kubectl apply -f deploy.yaml",
+              cwd: tmp,
+              proposedExecpolicyAmendment: ["kubectl", "apply"],
+            },
+          });
+          peer.send({
+            jsonrpc: "2.0",
+            id: 104,
+            method: "item/permissions/requestApproval",
+            params: {
+              threadId: "live-rpc-thread",
+              turnId: "live-rpc-turn",
+              reason: "Grant temporary network write permission",
+              permissions: { network: { enabled: true } },
+            },
+          });
+        });
+        return;
+      }
+      if (msg.id !== undefined && msg.result !== undefined) {
+        serverResponses.push({ id: msg.id, result: msg.result });
+        if (serverResponses.length === 3) {
+          // Resolve request 104 natively via serverRequest/resolved notification, then finish turn
+          peer.send({
+            jsonrpc: "2.0",
+            method: "serverRequest/resolved",
+            params: { threadId: "live-rpc-thread", requestId: 104 },
+          });
+          peer.send({
+            jsonrpc: "2.0",
+            method: "item/agentMessage/delta",
+            params: {
+              threadId: "live-rpc-thread",
+              turnId: "live-rpc-turn",
+              itemId: "final-msg",
+              delta: "Interactive deployment configured.",
+            },
+          });
+          peer.send({
+            jsonrpc: "2.0",
+            method: "turn/completed",
+            params: {
+              threadId: "live-rpc-thread",
+              turn: { id: "live-rpc-turn", status: "completed", items: [] },
+            },
+          });
+        }
+      }
+    });
+  });
+
+  t.after(async () => {
+    if (oldDisabled === undefined) delete process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER;
+    else process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER = oldDisabled;
+    await wsServer.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  const interactions = createInteractionStore();
+  const storeEvents = [];
+  let fourRequested;
+  const waitFourRequested = new Promise((resolve) => {
+    fourRequested = resolve;
+  });
+  interactions.subscribe((evt) => {
+    storeEvents.push(evt);
+    if (evt.type === "interaction.requested") {
+      interactions.upsert(evt.interaction);
+      if (interactions.list().length === 4) fourRequested();
+    } else if (evt.type === "interaction.resolved") {
+      interactions.resolve(evt.requestId, { reason: evt.reason });
+    }
+  });
+
+  const adapter = createCodexAdapter({
+    config: {
+      codexAppServerUrl: wsServer.url,
+      codexHome: tmp,
+      stateDir: tmp,
+      allowedRoots: [tmp],
+    },
+    interactions,
+  });
+
+  const turnEvents = [];
+  const turnPromise = adapter.startTurn({
+    runId: "run-live-codex",
+    cwd: tmp,
+    prompt: "Deploy interactive service",
+    onEvent: (evt) => turnEvents.push(evt),
+  });
+
+  await Promise.race([
+    waitFourRequested,
+    delay(4000).then(() => {
+      throw new Error("Did not receive all 4 Codex interactive requests");
+    }),
+  ]);
+
+  assert.deepEqual(initializeCaps[0], {
+    experimentalApi: true,
+    mcpServerOpenaiFormElicitation: true,
+  });
+  assert.equal(adapter.isSessionIdle("live-rpc-thread"), false);
+
+  const pending = adapter.listPendingInteractions({ sessionId: "live-rpc-thread" });
+  assert.equal(pending.length, 4);
+
+  const qReq = pending.find((item) => item.rawRequestId === 101);
+  const elicitReq = pending.find((item) => item.rawRequestId === 102);
+  const cmdReq = pending.find((item) => item.rawRequestId === 103);
+  const permReq = pending.find((item) => item.rawRequestId === 104);
+  assert.ok(qReq && elicitReq && cmdReq && permReq);
+
+  const r1 = await adapter.respondToInteraction({
+    sessionId: "live-rpc-thread",
+    requestId: qReq.requestId,
+    body: { answers: { target_mode: ["Canary"] } },
+  });
+  assert.equal(r1.ok, true);
+
+  const r2 = await adapter.respondToInteraction({
+    sessionId: "live-rpc-thread",
+    requestId: elicitReq.requestId,
+    body: {
+      action: "accept",
+      content: { replicas: "3", ratio: "0.25", dryRun: "true" },
+    },
+  });
+  assert.equal(r2.ok, true);
+
+  const r3 = await adapter.respondToInteraction({
+    sessionId: "live-rpc-thread",
+    requestId: cmdReq.requestId,
+    body: {
+      decision: "acceptWithExecpolicyAmendment",
+      execpolicyAmendment: ["kubectl", "apply"],
+    },
+  });
+  assert.equal(r3.ok, true);
+
+  const completed = await turnPromise;
+  assert.equal(completed.reply, "Interactive deployment configured.");
+  assert.equal(adapter.listPendingInteractions().length, 0);
+  assert.equal(adapter.isSessionIdle("live-rpc-thread"), true);
+
+  assert.deepEqual(serverResponses, [
+    {
+      id: 101,
+      result: { answers: { target_mode: { answers: ["Canary"] } } },
+    },
+    {
+      id: 102,
+      result: { action: "accept", content: { replicas: 3, ratio: 0.25, dryRun: true } },
+    },
+    {
+      id: 103,
+      result: {
+        decision: {
+          acceptWithExecpolicyAmendment: { execpolicy_amendment: ["kubectl", "apply"] },
+        },
+      },
+    },
+  ]);
+
+  assert.ok(
+    storeEvents.some(
+      (evt) => evt.type === "interaction.resolved" && evt.requestId === permReq.requestId
+    ),
+    "serverRequest/resolved clears pending interaction and emits interaction.resolved"
+  );
+  assert.ok(
+    turnEvents.some((evt) => evt.type === "interaction.requested"),
+    "active startTurn also receives interaction.requested via onEvent"
+  );
+});
+
+test("Codex persistent observer discovers older thread/loaded/list session waiting on user input outside thread/list", async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-codex-observer-loaded-"));
+  const oldDisabled = process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER;
+  delete process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER;
+
+  const olderWaitingThreadId = "older-waiting-desktop-thread";
+  const loadedIds = [
+    ...Array.from({ length: 6 }, (_, i) => `idle-loaded-${i + 1}`),
+    olderWaitingThreadId,
+  ];
+  const rpcLog = [];
+  const observerReplies = [];
+  let rejectExcludeTurnsOnce = true;
+
+  const wsServer = await startMockWsJsonRpcServer((peer) => {
+    peer.on("message", (msg) => {
+      if (msg.method) {
+        rpcLog.push({ method: msg.method, params: msg.params });
+      }
+      if (msg.method === "initialize") {
+        peer.send({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock-codex" } } });
+        return;
+      }
+      if (msg.method === "initialized") return;
+      if (msg.method === "thread/list") {
+        // Older desktop thread is NOT in recent thread/list page
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            data: [
+              { id: "recent-idle-thread", cwd: tmp, status: { type: "idle" }, turns: [] },
+            ],
+          },
+        });
+        return;
+      }
+      if (msg.method === "thread/loaded/list") {
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { data: loadedIds },
+        });
+        return;
+      }
+      if (msg.method === "thread/read") {
+        const tid = msg.params?.threadId;
+        const isWaiting = tid === olderWaitingThreadId && observerReplies.length === 0;
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            thread: {
+              id: tid,
+              cwd: tmp,
+              preview: tid === olderWaitingThreadId ? "Desktop session waiting on answer" : "Idle",
+              status: isWaiting
+                ? { type: "active", activeFlags: ["waitingOnUserInput"] }
+                : { type: "idle" },
+              turns: [],
+            },
+          },
+        });
+        return;
+      }
+      if (msg.method === "thread/resume") {
+        if (msg.params?.excludeTurns && rejectExcludeTurnsOnce) {
+          rejectExcludeTurnsOnce = false;
+          peer.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32602, message: "unknown field `excludeTurns`" },
+          });
+          return;
+        }
+        peer.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            thread: {
+              id: msg.params.threadId,
+              cwd: tmp,
+              status: { type: "active", activeFlags: ["waitingOnUserInput"] },
+              turns: [],
+            },
+          },
+        });
+        if (msg.params?.threadId === olderWaitingThreadId) {
+          setImmediate(() => {
+            peer.send({
+              jsonrpc: "2.0",
+              id: "desktop-req-77",
+              method: "item/tool/requestUserInput",
+              params: {
+                threadId: olderWaitingThreadId,
+                turnId: "desktop-turn-9",
+                itemId: "ask-item-9",
+                questions: [
+                  {
+                    id: "branch_choice",
+                    question: "Which branch should be merged?",
+                    options: [{ label: "main" }, { label: "release" }],
+                  },
+                ],
+              },
+            });
+          });
+        }
+        return;
+      }
+      if (msg.id === "desktop-req-77" && msg.result) {
+        observerReplies.push(msg);
+      }
+    });
+  });
+
+  const interactions = createInteractionStore();
+  let gotObserverPrompt;
+  const waitObserverPrompt = new Promise((resolve) => {
+    gotObserverPrompt = resolve;
+  });
+  interactions.subscribe((evt) => {
+    if (evt.type === "interaction.requested" && evt.sessionId === olderWaitingThreadId) {
+      gotObserverPrompt(evt.interaction);
+    }
+  });
+
+  const adapter = createCodexAdapter({
+    config: {
+      codexAppServerUrl: wsServer.url,
+      codexHome: tmp,
+      stateDir: tmp,
+      allowedRoots: [tmp],
+    },
+    interactions,
+  });
+
+  t.after(async () => {
+    adapter.stopObserver();
+    if (oldDisabled === undefined) delete process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER;
+    else process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER = oldDisabled;
+    await wsServer.close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+
+  adapter.startObserver();
+  const observedInteraction = await Promise.race([
+    waitObserverPrompt,
+    delay(5000).then(() => {
+      throw new Error("Observer did not discover older waiting thread from thread/loaded/list");
+    }),
+  ]);
+
+  assert.equal(observedInteraction.kind, "user_input");
+  assert.equal(observedInteraction.sessionId, olderWaitingThreadId);
+  assert.equal(observedInteraction.source, "observer");
+  assert.equal(adapter.isSessionIdle(olderWaitingThreadId), false);
+
+  // Verify thread/loaded/list and bounded thread/read(includeTurns: false) were used, plus thread/resume fallback
+  assert.ok(rpcLog.some((entry) => entry.method === "thread/loaded/list"));
+  assert.ok(
+    rpcLog.some(
+      (entry) =>
+        entry.method === "thread/read" &&
+        entry.params?.threadId === olderWaitingThreadId &&
+        entry.params?.includeTurns === false
+    )
+  );
+  const resumeCalls = rpcLog.filter(
+    (entry) => entry.method === "thread/resume" && entry.params?.threadId === olderWaitingThreadId
+  );
+  assert.equal(resumeCalls.length, 2, "retried thread/resume without excludeTurns after -32602");
+
+  // Also verify older observed active session surfaces in listSessions()
+  const sessions = await adapter.listSessions();
+  assert.ok(sessions.some((s) => s.id === olderWaitingThreadId));
+
+  // Reply to the desktop interaction over the observer WebSocket
+  const replyOutcome = await adapter.respondToInteraction({
+    sessionId: olderWaitingThreadId,
+    requestId: observedInteraction.requestId,
+    body: { answers: { branch_choice: ["release"] } },
+  });
+  assert.equal(replyOutcome.ok, true);
+
+  await delay(50);
+  assert.equal(observerReplies.length, 1);
+  assert.deepEqual(observerReplies[0], {
+    id: "desktop-req-77",
+    result: { answers: { branch_choice: { answers: ["release"] } } },
+  });
 });

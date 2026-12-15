@@ -43,7 +43,21 @@ function endpointFor(value) {
   return url.href;
 }
 
-async function connect(config, onNotification = () => {}, { passive = false } = {}) {
+export const CODEX_INTERACTION_CAPABILITIES = Object.freeze({
+  experimentalApi: true,
+  mcpServerOpenaiFormElicitation: true,
+});
+
+async function connect(
+  config,
+  onNotification = () => {},
+  {
+    passive = false,
+    onServerRequest = null,
+    clientName = "harness-hub",
+    clientTitle = "Harness Hub",
+  } = {}
+) {
   const endpoint = endpointFor(config.codexAppServerUrl);
   const headers = {};
   if (config.codexAppServerTokenFile) {
@@ -76,6 +90,9 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
   let notifyClose;
   const unexpectedClose = new Promise((resolve) => { notifyClose = resolve; });
   const pending = new Map();
+  function isOpen() {
+    return !closed && ws.readyState === WebSocket.OPEN;
+  }
   function disconnect() {
     if (closed) return;
     closed = true;
@@ -88,8 +105,8 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
     pending.clear();
     ws.close();
   }
-  function call(method, params) {
-    if (closed || ws.readyState !== WebSocket.OPEN) {
+  function call(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+    if (!isOpen()) {
       return Promise.reject(httpError("Codex App Server is unavailable", 503));
     }
     const id = ++nextId;
@@ -97,7 +114,7 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(httpError("Codex App Server request timed out: " + method, 504));
-      }, RPC_TIMEOUT_MS);
+      }, timeoutMs);
       pending.set(id, { resolve, reject, timer });
       try {
         ws.send(JSON.stringify({ id, method, params }));
@@ -106,6 +123,26 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
       }
     });
   }
+  function sendResponse(id, result) {
+    if (!isOpen()) return false;
+    try {
+      ws.send(JSON.stringify({ id, result }));
+      return true;
+    } catch {
+      disconnect();
+      return false;
+    }
+  }
+  function sendError(id, code = -32601, message = "This Hub connection cannot answer interactive Codex requests.") {
+    if (!isOpen()) return false;
+    try {
+      ws.send(JSON.stringify({ id, error: { code, message } }));
+      return true;
+    } catch {
+      disconnect();
+      return false;
+    }
+  }
 
   ws.addEventListener("close", disconnect);
   ws.addEventListener("error", disconnect);
@@ -113,17 +150,26 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
     if (typeof data !== "string" || data.length > MAX_MESSAGE_BYTES) return;
     let message;
     try { message = JSON.parse(data); } catch { return; }
-    if (message?.id != null && typeof message.method === "string") {
+    if (message?.id !== undefined && message?.id !== null && typeof message.method === "string") {
+      if (typeof onServerRequest === "function") {
+        Promise.resolve()
+          .then(() => onServerRequest(message, sendResponse, sendError))
+          .then((handled) => {
+            if (handled === false && !passive) {
+              sendError(message.id, -32601, "This Hub connection cannot answer interactive Codex requests.");
+            }
+          })
+          .catch(() => {
+            if (!passive) {
+              sendError(message.id, -32603, "Failed to process interactive Codex request.");
+            }
+          });
+        return;
+      }
       if (passive) return;
       // The daemon may ask even with the non-interactive approval policy. Fail the
       // request explicitly. Never grant permissions or invent a user response.
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ id: message.id, error: {
-            code: -32601, message: "This Hub connection cannot answer interactive Codex requests.",
-          } }));
-        } catch { disconnect(); }
-      }
+      sendError(message.id, -32601, "This Hub connection cannot answer interactive Codex requests.");
       return;
     }
     if (message?.id != null) {
@@ -154,11 +200,11 @@ async function connect(config, onNotification = () => {}, { passive = false } = 
       }),
     ]);
     await call("initialize", {
-      clientInfo: { name: "harness-hub", title: "Harness Hub", version: "1.0.0" },
-      capabilities: { experimentalApi: true },
+      clientInfo: { name: clientName, title: clientTitle, version: "1.0.0" },
+      capabilities: { ...CODEX_INTERACTION_CAPABILITIES },
     });
     ws.send(JSON.stringify({ method: "initialized" }));
-    return { call, close: disconnect, unexpectedClose };
+    return { call, sendResponse, sendError, isOpen, close: disconnect, unexpectedClose };
   } catch (error) {
     disconnect();
     throw error;
@@ -258,7 +304,20 @@ function sessionFromThread(thread, previous = {}) {
   };
 }
 
-export function createCodexAppServer({ config, resolveNativeId, readArchived, connectClient = connect }) {
+export function sessionFromCodexThread(thread, previous = {}) {
+  return sessionFromThread(thread, previous);
+}
+
+export function createCodexAppServer({
+  config,
+  resolveNativeId,
+  readArchived,
+  connectClient = connect,
+  onServerRequest = null,
+  onServerNotification = null,
+  onClientClosed = null,
+  getObservedSessions = null,
+}) {
   const activeByThread = new Map();
   const activeByRun = new Map();
   const pendingThreads = new Set();
@@ -268,6 +327,29 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     const cleaned = stripWinVerbatimPrefix(expandUserPath(typeof cwd === "string" ? cwd : ""));
     if (!cleaned || !path.isAbsolute(cleaned)) throw httpError("Codex session has no valid workspace", 409);
     return config.allowedRoots?.length ? assertPathUnderRoots(cleaned, config.allowedRoots) : canonicalizeExistingPath(cleaned);
+  }
+
+  function isWorkspaceAllowed(cwd) {
+    if (!cwd) return !config.allowedRoots?.length;
+    try {
+      requireWorkspace(cwd);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function hasActiveTurn(threadId) {
+    return Boolean(threadId && (pendingThreads.has(threadId) || activeByThread.has(threadId)));
+  }
+
+  function connectObserver({ onNotification, onServerRequest: handleRequest } = {}) {
+    return connectClient(config, onNotification, {
+      passive: true,
+      onServerRequest: handleRequest,
+      clientName: "harness-hub-observer",
+      clientTitle: "Harness Hub Observer",
+    });
   }
 
   async function readThread(client, threadId, includeTurns = true) {
@@ -388,7 +470,15 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       if (currentTurn && watch.turnId !== currentTurn) watch.messages.clear();
       watch.turnId = currentTurn || watch.turnId;
       watch.ready = true;
-      await client.call("thread/resume", { threadId: watch.threadId, excludeTurns: true });
+      try {
+        await client.call("thread/resume", { threadId: watch.threadId, excludeTurns: true });
+      } catch (err) {
+        if (err?.rpcCode === -32602 || /unknown|unexpected|excludeTurns|invalid params/i.test(String(err?.message || ""))) {
+          await client.call("thread/resume", { threadId: watch.threadId });
+        } else {
+          throw err;
+        }
+      }
       scheduleWatchNotice(watch);
       await client.unexpectedClose;
     } catch { /* An observation never retries a mutation. */ }
@@ -420,10 +510,17 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
           sessions.set(session.id, live ? { ...session, status: "running" } : session);
         } catch { /* Skip malformed or out-of-scope daemon records. */ }
       }
+      const term = search.trim().toLowerCase();
       for (const { session } of activeByThread.values()) {
-        const term = search.trim().toLowerCase();
         if (!sessions.has(session.id) && (!term || [session.title, session.preview, session.cwd]
-          .some((value) => value.toLowerCase().includes(term)))) sessions.set(session.id, { ...session });
+          .some((value) => String(value || "").toLowerCase().includes(term)))) sessions.set(session.id, { ...session });
+      }
+      for (const observed of getObservedSessions?.() || []) {
+        if (!observed?.id || sessions.has(observed.id)) continue;
+        if (!term || [observed.title, observed.preview, observed.cwd]
+          .some((value) => String(value || "").toLowerCase().includes(term))) {
+          sessions.set(observed.id, { ...observed });
+        }
       }
       return [...sessions.values()].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, limit);
     } finally { client.close(); }
@@ -566,6 +663,17 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     const emit = (event) => emitEvent({ runId: key, harness: "codex", sessionId: threadId, turnId: run?.turnId, ...event });
 
     function onNotification(method, params) {
+      if (method === "serverRequest/resolved") {
+        if (!params.threadId || !threadId || params.threadId === threadId) {
+          onServerNotification?.(method, params, {
+            threadId: params.threadId || threadId,
+            runId: key,
+            turnId: run?.turnId || "",
+            onEvent: emit,
+          });
+        }
+        return;
+      }
       if (!requestSent || params.threadId !== threadId) return;
       if (!run?.turnId) {
         if (method === "turn/completed") {
@@ -597,12 +705,31 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
         if (message.role === "assistant" && method === "item/completed") reply = message.text;
         emit({ type: method === "item/started" ? "message.created" : "message.completed", message });
       } else if (method === "turn/completed") {
+        onServerNotification?.(method, params, {
+          threadId,
+          runId: key,
+          turnId: run.turnId,
+          onEvent: emit,
+        });
         settleTurn(params.turn);
       }
     }
 
     try {
-      client = await connectClient(config, onNotification);
+      client = await connectClient(config, onNotification, {
+        onServerRequest: onServerRequest
+          ? (message, sendResponse, sendError) =>
+              onServerRequest(message, sendResponse, {
+                client,
+                fallbackThreadId: threadId,
+                runId: key,
+                turnId: run?.turnId || "",
+                source: "hub",
+                onEvent: emit,
+                sendError,
+              })
+          : undefined,
+      });
       let workingDir;
       let threadResponse;
       if (threadId) {
@@ -716,6 +843,15 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
       if (lockedThread) pendingThreads.delete(lockedThread);
       if (run && activeByThread.get(threadId) === run) activeByThread.delete(threadId);
       activeByRun.delete(key);
+      if (client) {
+        onClientClosed?.(client, {
+          threadId,
+          runId: key,
+          turnId: run?.turnId || "",
+          onEvent: emit,
+          reason: run?.detached ? "detached" : "turn_ended",
+        });
+      }
       client?.close();
     }
   }
@@ -740,5 +876,31 @@ export function createCodexAppServer({ config, resolveNativeId, readArchived, co
     return { ok: true };
   }
 
-  return { listModels, listSessions, getSessionDetail, watchSession, steerTurn, renameSession, archiveThread, startTurn, interruptTurn };
+  async function checkThreadIdle(id) {
+    const threadId = await resolveNativeId(id);
+    if (hasActiveTurn(threadId)) return false;
+    const client = await connectClient(config, undefined, { passive: true });
+    try {
+      const thread = await readThread(client, threadId, false);
+      return nativeStatus(thread) !== "running";
+    } finally {
+      client.close();
+    }
+  }
+
+  return {
+    listModels,
+    listSessions,
+    getSessionDetail,
+    watchSession,
+    steerTurn,
+    renameSession,
+    archiveThread,
+    startTurn,
+    interruptTurn,
+    connectObserver,
+    isWorkspaceAllowed,
+    hasActiveTurn,
+    checkThreadIdle,
+  };
 }

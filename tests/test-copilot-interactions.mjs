@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { EventEmitter, once } from "node:events";
+import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-copilot-acp-"));
+const copilotHome = path.join(root, "copilot-home");
+const stateDir = path.join(root, "hub-state");
+const copilotBin = path.join(root, "copilot-fixture");
+fs.mkdirSync(copilotHome, { recursive: true });
+fs.mkdirSync(stateDir, { recursive: true });
+
+fs.writeFileSync(
+  copilotBin,
+  `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+if (process.argv.includes("--help")) {
+  console.log("Usage: copilot [options]\\n  --acp  Start Agent Client Protocol server\\n  --disable-client-telemetry  Disable telemetry");
+  process.exit(0);
+}
+if (!process.argv.includes("--acp")) {
+  fs.writeFileSync("legacy-invoked", "true");
+  process.exit(1);
+}
+const send = (packet) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...packet }) + "\\n");
+const request = (id, method, params) => send({ id, method, params });
+const receipt = (id, result) => send({ id, result });
+let promptId;
+const replies = [];
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  if (!line.trim()) return;
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === "initialize" && fs.existsSync("reject-initialize")) {
+    send({ id, error: { code: -32601, message: "ACP initialization rejected" } });
+  } else if (method === "initialize") {
+    receipt(id, { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } });
+  } else if (method === "session/new") {
+    receipt(id, { sessionId: "native-fixture" });
+  } else if (method === "session/prompt") {
+    promptId = id;
+    request(41, "elicitation/create", {
+      sessionId: params.sessionId,
+      mode: "form",
+      message: "Choose one synthetic marker",
+      toolCallId: "tool-form",
+      requestedSchema: {
+        type: "object",
+        properties: { marker: { type: "string", enum: ["A", "B"] } },
+        required: ["marker"]
+      }
+    });
+    request(42, "session/request_permission", {
+      sessionId: params.sessionId,
+      toolCall: { toolCallId: "tool-approval", title: "Synthetic permission" },
+      options: [{ optionId: "decline-fixture", name: "Reject", kind: "reject_once" }],
+    });
+    send({
+      method: "github.com/copilot/sessionEvent",
+      params: { type: "elicitation.completed", data: { requestId: "different-request" } }
+    });
+    send({
+      method: "session/update",
+      params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "Ready to answer." } } }
+    });
+  } else if (!method && (id === 41 || id === 42)) {
+    replies.push({ id, result });
+    if (replies.length === 2) {
+      fs.writeFileSync("replies.json", JSON.stringify(replies));
+      receipt(promptId, { stopReason: "end_turn" });
+    }
+  } else if (id !== undefined) {
+    receipt(id, {});
+  }
+});
+`,
+  { mode: 0o700 }
+);
+
+test("Copilot ACP choices remain pending until the exact response is delivered", { timeout: 10000 }, async () => {
+  const events = new EventEmitter();
+  const seen = [];
+  const adapter = createCopilotAdapter({
+    config: { copilotBin, copilotHome, stateDir },
+    interactions: { emit: (event) => seen.push(event) },
+  });
+  const ready = once(events, "message.delta");
+  const runId = "run-fixture";
+  const turnPromise = adapter.startTurn({
+    cwd: root,
+    runId,
+    prompt: "Prompt fixture.",
+    onEvent: (event) => events.emit(event.type, event),
+  });
+  try {
+    const [deltaEvt] = await ready;
+    const sessionId = deltaEvt.sessionId;
+    assert.equal(await adapter.isSessionIdle(sessionId), false);
+    const [form, approval] = adapter.listPendingInteractions();
+    assert.equal(form.kind, "form_elicitation");
+    assert.deepEqual(form.schema.properties.marker.enum, ["A", "B"]);
+    assert.equal(approval.kind, "approval");
+    assert.equal(seen.length, 2, "Unrelated Copilot completion must leave both requests pending");
+
+    const response = (requestId, body, targetRunId = runId) =>
+      adapter.respondToInteraction({
+        sessionId,
+        runId: targetRunId,
+        requestId,
+        body,
+      });
+
+    assert.equal((await response("unknown", { action: "cancel" })).notFound, true);
+    assert.equal((await response(form.requestId, { action: "accept", content: { marker: "B" } }, "other")).notFound, true);
+    assert.equal((await response(form.requestId, { action: "accept", content: { marker: "invalid" } })).ok, false);
+    assert.equal((await response(form.requestId, { action: "accept", content: { marker: "B", extra: "x" } })).ok, false);
+    assert.equal(adapter.listPendingInteractions().length, 2, "An invalid response must allow retry");
+
+    const duplicate = await Promise.all([
+      response(form.requestId, { action: "accept", content: { marker: "B" } }),
+      response(form.requestId, { action: "accept", content: { marker: "A" } }),
+    ]);
+    assert.equal(duplicate.filter((receipt) => receipt.ok).length, 1);
+
+    assert.equal((await response(approval.requestId, { decision: "invalid" })).ok, false);
+    assert.equal((await response(approval.requestId, { decision: "decline-fixture" })).ok, true);
+
+    const turnResult = await turnPromise;
+    assert.equal(turnResult.reply, "Ready to answer.");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, "replies.json"), "utf8")), [
+      { id: 41, result: { action: "accept", content: { marker: "B" } } },
+      { id: 42, result: { outcome: { outcome: "selected", optionId: "decline-fixture" } } },
+    ]);
+    assert.deepEqual(
+      seen.filter((event) => event.type === "interaction.resolved").map((event) => event.requestId),
+      [form.requestId, approval.requestId]
+    );
+    assert.deepEqual(adapter.listPendingInteractions(), []);
+    assert.equal(await adapter.isSessionIdle(sessionId), true);
+  } finally {
+    await adapter.interruptTurn({ runId }).catch(() => {});
+  }
+});
+
+test("failed ACP setup does not silently start an unanswerable print-mode turn", { timeout: 10000 }, async () => {
+  fs.writeFileSync(path.join(root, "reject-initialize"), "");
+  const adapter = createCopilotAdapter({
+    config: { copilotBin, copilotHome, stateDir },
+  });
+  try {
+    await assert.rejects(
+      adapter.startTurn({ cwd: root, prompt: "Fixture.", runId: "rejected-run" }),
+      /ACP initialization rejected/
+    );
+    assert.equal(fs.existsSync(path.join(root, "legacy-invoked")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

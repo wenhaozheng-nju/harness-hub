@@ -100,3 +100,86 @@ test("an archive race on CLI resume rejects before a turn is announced", async (
   assert.deepEqual(events, []);
   assert.equal((await codex.getSessionDetail("race-thread")).messages.length, 1);
 });
+
+test("rollout request_user_input calls and outputs render readable Q&A summaries", async (t) => {
+  const { archivedRoot, addThread, codex } = await createFixture(t);
+  const rolloutPath = path.join(archivedRoot, "rollout-qna.jsonl");
+  const lines = [
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-04-18T10:00:00.000Z",
+      payload: {
+        type: "function_call",
+        name: "request_user_input",
+        call_id: "call-qna-1",
+        arguments: JSON.stringify({
+          questions: [
+            {
+              id: "deploy_env",
+              header: "Target Env",
+              question: "Which environment should receive the release?",
+              options: [
+                { label: "Staging", description: "Canary verification cluster" },
+                { label: "Production", description: "Primary customer cluster" },
+              ],
+            },
+          ],
+        }),
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-04-18T10:00:05.000Z",
+      payload: {
+        type: "function_call_output",
+        call_id: "call-qna-1",
+        output: JSON.stringify({
+          answers: {
+            deploy_env: { answers: ["Staging"] },
+          },
+        }),
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-04-18T10:00:08.000Z",
+      payload: {
+        type: "custom_tool_call",
+        name: "functions.request_user_input_async",
+        call_id: "call-qna-2",
+        input: JSON.stringify({
+          questions: [{ id: "confirm_note", question: "Provide release tag" }],
+        }),
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      timestamp: "2026-04-18T10:00:10.000Z",
+      payload: {
+        type: "custom_tool_call_output",
+        call_id: "call-qna-2",
+        output: JSON.stringify({
+          answers: { confirm_note: ["v1.4.0-rc1"] },
+        }),
+      },
+    }),
+  ];
+  await fs.writeFile(rolloutPath, lines.join("\n") + "\n");
+  addThread("qna-thread", rolloutPath, 0);
+
+  const detail = await codex.getSessionDetail("qna-thread");
+  assert.equal(detail.messages.length, 2);
+
+  assert.equal(detail.messages[0].role, "assistant");
+  assert.equal(detail.messages[0].title, "Interactive Question");
+  assert.equal(detail.messages[0].collapsible, false);
+  assert.match(detail.messages[0].text, /\*\*Interactive Question\*\*/);
+  assert.match(detail.messages[0].text, /1\. \[Target Env\] Which environment should receive the release\?/);
+  assert.match(detail.messages[0].text, /- \*\*Staging\*\* — Canary verification cluster/);
+  assert.match(detail.messages[0].text, /- Answer: Staging/);
+
+  assert.equal(detail.messages[1].role, "assistant");
+  assert.equal(detail.messages[1].title, "Interactive Question");
+  assert.match(detail.messages[1].text, /1\. Provide release tag/);
+  assert.match(detail.messages[1].text, /- Answer: v1\.4\.0-rc1/);
+});

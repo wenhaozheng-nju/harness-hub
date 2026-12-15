@@ -49,13 +49,16 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   localAdapters.set("gemini", geminiAdapter);
   localAdapters.set("openclaw", openclawAdapter);
   localAdapters.set("ollama", ollamaAdapter);
-  if (enableAntigravity) localAdapters.set("antigravity", createAntigravityAdapter({ config: executionConfig, discovery }));
+  if (enableAntigravity) {
+    localAdapters.set("antigravity", createAntigravityAdapter({ config: executionConfig, discovery, interactions }));
+  }
   if (!config.demo) {
     localAdapters.set("demo", demoAdapter);
   }
 
   const remoteAdapterCache = new Map();
   const activeRuns = new Map();
+  let observerOptions = null;
 
   const syncRemoteAdapters = () => {
     const peers = discovery?.getConnectedNodes?.() || [];
@@ -70,16 +73,27 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
         const id = formatRemoteHarnessId(peer.nodeId, remoteHarness);
         activeIds.add(id);
         if (!remoteAdapterCache.has(id)) {
-          remoteAdapterCache.set(
-            id,
-            createRemoteNodeAdapter({ node: peer, remoteHarness, discovery })
-          );
+          const remoteAdapter = createRemoteNodeAdapter({
+            node: peer,
+            remoteHarness,
+            discovery,
+            interactions,
+          });
+          remoteAdapterCache.set(id, remoteAdapter);
+          if (observerOptions && typeof remoteAdapter.startObserver === "function") {
+            try {
+              remoteAdapter.startObserver(observerOptions);
+            } catch {}
+          }
         }
       }
     }
 
-    for (const id of remoteAdapterCache.keys()) {
+    for (const [id, remoteAdapter] of remoteAdapterCache.entries()) {
       if (!activeIds.has(id)) {
+        try {
+          remoteAdapter?.stopObserver?.();
+        } catch {}
         remoteAdapterCache.delete(id);
       }
     }
@@ -109,9 +123,15 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
         const adapter = createRemoteNodeAdapter({
           node: peer,
           remoteHarness: parsed.remoteHarness,
-          discovery
+          discovery,
+          interactions,
         });
         remoteAdapterCache.set(adapter.id, adapter);
+        if (observerOptions && typeof adapter.startObserver === "function") {
+          try {
+            adapter.startObserver(observerOptions);
+          } catch {}
+        }
         return adapter;
       }
     }
@@ -329,6 +349,70 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return adapter.renameSession(safeSessionId(sessionId), title);
   };
 
+  const respondToInteraction = async (harness, params = {}) => {
+    const adapter = getAdapter(harness);
+    if (!adapter?.respondToInteraction) {
+      return { ok: false, unsupported: true, statusCode: 501, error: "This harness adapter does not support interactive replies" };
+    }
+    return adapter.respondToInteraction(params);
+  };
+
+  const isSessionIdle = async (harness, sessionId, opts = {}) => {
+    const adapter = getAdapter(harness);
+    if (typeof adapter?.isSessionIdle === "function") {
+      return adapter.isSessionIdle(sessionId, opts);
+    }
+    return null;
+  };
+
+  const startObservers = (opts = {}) => {
+    observerOptions = opts;
+    for (const adapter of localAdapters.values()) {
+      if (adapter.id === "demo" && !config.demo) continue;
+      if (config.demo && adapter.id !== "demo") continue;
+      try {
+        adapter.startObserver?.(opts);
+      } catch {}
+    }
+    syncRemoteAdapters();
+    for (const remote of remoteAdapterCache.values()) {
+      try {
+        remote.startObserver?.(opts);
+      } catch {}
+    }
+  };
+
+  const syncRemoteObservers = () => {
+    syncRemoteAdapters();
+  };
+
+  const pollRemoteInteractions = async (harnessFilter = "") => {
+    syncRemoteAdapters();
+    const target = String(harnessFilter || "").trim().toLowerCase();
+    const tasks = [];
+    for (const [id, remote] of remoteAdapterCache.entries()) {
+      if (target && id.toLowerCase() !== target) continue;
+      if (typeof remote?.pollPendingInteractions === "function") {
+        tasks.push(remote.pollPendingInteractions().catch(() => []));
+      }
+    }
+    if (tasks.length > 0) await Promise.all(tasks);
+  };
+
+  const stopObservers = () => {
+    observerOptions = null;
+    for (const adapter of localAdapters.values()) {
+      try {
+        adapter.stopObserver?.();
+      } catch {}
+    }
+    for (const remote of remoteAdapterCache.values()) {
+      try {
+        remote.stopObserver?.();
+      } catch {}
+    }
+  };
+
   return {
     listAdapters,
     getAdapter,
@@ -338,6 +422,12 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     watchSession,
     steerTurn,
     renameSession,
+    respondToInteraction,
+    isSessionIdle,
+    startObservers,
+    syncRemoteObservers,
+    pollRemoteInteractions,
+    stopObservers,
     startTurn,
     interruptTurn,
     deleteSession

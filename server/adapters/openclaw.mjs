@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
+  execCliFile,
   spawnCli,
   terminateChildProcessTree,
   writeFileAtomic
@@ -298,7 +299,235 @@ function sanitizeSessionSummary(session) {
   };
 }
 
-export function createOpenClawAdapter({ config = {}, discovery } = {}) {
+function safeOpenClawIdSegment(val) {
+  return String(val ?? "").replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 120);
+}
+
+function resolveStandaloneOpenClawSessionId(agentId, sessionKey, rec, openclawHome = "") {
+  const aid = isSafeAgentId(agentId) ? String(agentId).trim() : "main";
+  const sk = String(sessionKey || "").trim();
+  if (sk) {
+    const dashPrefix = `agent:${aid}:dashboard:`;
+    if (sk.startsWith(dashPrefix) && sk.slice(dashPrefix.length)) {
+      return buildCompositeSafeId(aid, sk.slice(dashPrefix.length));
+    }
+    if (openclawHome) {
+      try {
+        const dbPath = path.join(openclawHome, "agents", aid, "state.db");
+        if (fsSync.existsSync(dbPath)) {
+          const db = new DatabaseSync(dbPath, { readOnly: true });
+          try {
+            const row = db
+              .prepare("SELECT current_session_id FROM session_nodes WHERE session_key = ? LIMIT 1")
+              .get(sk);
+            if (row?.current_session_id) {
+              return buildCompositeSafeId(aid, String(row.current_session_id));
+            }
+          } finally {
+            db.close();
+          }
+        }
+      } catch {}
+    }
+  }
+  const rawSid = String(rec?.sessionId || "").trim();
+  if (rawSid) {
+    const parsed = parseCompositeSessionId(rawSid);
+    if (parsed.isComposite) return buildCompositeSafeId(parsed.agentId, parsed.targetId);
+    return buildCompositeSafeId(aid, rawSid);
+  }
+  return sk ? buildCompositeSafeId(aid, sk) : buildCompositeSafeId(aid, "main");
+}
+
+function normalizeOpenClawApprovalInteraction(app, { resolveSession = null, openclawHome = "" } = {}) {
+  if (!app || typeof app !== "object" || !app.id) return null;
+  if (app.status && app.status !== "pending" && app.status !== "open") return null;
+  const expiresAtMs = Number(app.expiresAtMs || app.expiresAt || 0);
+  if (expiresAtMs > 0 && expiresAtMs < Date.now()) return null;
+  const sessionKey = String(app.sessionKey || app.request?.sessionKey || "");
+  const rawAgent = String(app.agentId || /^agent:([^:]+):/.exec(sessionKey)?.[1] || "main");
+  const agentId = isSafeAgentId(rawAgent) ? rawAgent : "main";
+  const resolved = typeof resolveSession === "function" ? resolveSession(agentId, sessionKey, app) : null;
+  const sessionId =
+    resolved?.sessionId || resolveStandaloneOpenClawSessionId(agentId, sessionKey, app, openclawHome);
+  const matchedRunId = resolved?.runId || "";
+  const kindLabel =
+    app.kind === "plugin" ? "Plugin" : app.kind === "system-agent" ? "System Agent" : "Command Execution";
+  const summary = String(
+    app.summary ||
+      (Array.isArray(app.request?.command) ? app.request.command.join(" ") : app.request?.command) ||
+      app.command ||
+      ""
+  );
+  const rawId = String(app.id);
+
+  return {
+    interaction: {
+      requestId: `openclaw:a:${safeOpenClawIdSegment(rawId)}`,
+      rawRequestId: rawId,
+      harness: "openclaw",
+      sessionId,
+      runId: matchedRunId,
+      turnId: matchedRunId,
+      method: "approval.requested",
+      kind: "approval",
+      title: `OpenClaw Approval · ${kindLabel}`,
+      message: summary || "Awaiting approval confirmation",
+      ...(summary ? { command: summary } : {}),
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "allow-once", label: "Allow Once", style: "primary" },
+        { id: "allow-always", label: "Allow Always", style: "secondary" },
+        { id: "deny", label: "Deny", style: "danger" },
+      ],
+      details: {
+        approvalKind: String(app.kind || "exec"),
+        agentId,
+        sessionKey,
+        command: summary,
+        expiresAtMs,
+      },
+      isBlocking: true,
+      source: matchedRunId ? "hub" : "observer",
+      createdAtMs: Number(app.createdAtMs || app.createdAt || Date.now()),
+    },
+    meta: {
+      entryType: "approval",
+      rawId,
+      agentId,
+      sessionKey,
+    },
+  };
+}
+
+export function normalizeOpenClawQuestionInteraction(rec, { resolveSession = null, openclawHome = "" } = {}) {
+  if (!rec || typeof rec !== "object" || !rec.id) return null;
+  if (rec.status !== undefined && rec.status !== "pending") return null;
+  const expiresAtMs = Number(rec.expiresAtMs || rec.expiresAt || 0);
+  if (expiresAtMs > 0 && expiresAtMs < Date.now()) return null;
+  const sessionKey = String(rec.sessionKey || rec.request?.sessionKey || "");
+  const rawAgent = String(rec.agentId || /^agent:([^:]+):/.exec(sessionKey)?.[1] || "main");
+  const agentId = isSafeAgentId(rawAgent) ? rawAgent : "main";
+  const resolved = typeof resolveSession === "function" ? resolveSession(agentId, sessionKey, rec) : null;
+  const sessionId =
+    resolved?.sessionId || resolveStandaloneOpenClawSessionId(agentId, sessionKey, rec, openclawHome);
+  const matchedRunId = resolved?.runId || "";
+
+  const rawQs = Array.isArray(rec.questions) ? rec.questions : [];
+  const questions = rawQs
+    .map((q, idx) => {
+      const options = Array.isArray(q?.options)
+        ? q.options
+            .map((o) => ({
+              label: String(typeof o === "string" ? o : o?.label || o?.value || "").trim(),
+              value: String(typeof o === "string" ? o : o?.value ?? o?.label ?? "").trim(),
+              description: String(o?.description || ""),
+            }))
+            .filter((o) => o.label)
+        : [];
+      const allowFreeform =
+        q?.allowFreeform !== undefined ? Boolean(q.allowFreeform) : q?.isOther !== false;
+      return {
+        id: String(q?.questionId || q?.id || `q${idx + 1}`),
+        header: String(q?.header || ""),
+        question: String(q?.question || "").trim(),
+        options,
+        allowFreeform,
+        isOther: allowFreeform,
+        isSecret: Boolean(q?.isSecret),
+        multiSelect: q?.multiSelect === true,
+        allowEmpty: q?.allowEmpty === true,
+      };
+    })
+    .filter((q) => q.question);
+  if (!questions.length) return null;
+
+  const rawId = String(rec.id);
+  const message = String(rec.message || rec.prompt || questions[0]?.question || "");
+  const canCancel = rec.canCancel !== false && rec.canDismiss !== false;
+
+  return {
+    interaction: {
+      requestId: `openclaw:q:${safeOpenClawIdSegment(rawId)}`,
+      rawRequestId: rawId,
+      harness: "openclaw",
+      sessionId,
+      runId: matchedRunId,
+      turnId: matchedRunId,
+      method: "question.requested",
+      kind: "user_input",
+      title: String(rec.title || "OpenClaw awaits your answer"),
+      message,
+      prompt: message,
+      questions,
+      schema: null,
+      actions: canCancel ? [{ id: "cancel", label: "Cancel", style: "secondary" }] : [],
+      details: {
+        agentId,
+        sessionKey,
+        expiresAtMs,
+      },
+      isBlocking: true,
+      source: matchedRunId ? "hub" : "observer",
+      createdAtMs: Number(rec.createdAtMs || rec.createdAt || Date.now()),
+    },
+    meta: {
+      entryType: "question",
+      rawId,
+      agentId,
+      sessionKey,
+    },
+  };
+}
+
+export function normalizeOpenClawAnswersPayload(rawAnswers, questions = []) {
+  const toList = (val) => {
+    if (val == null) return [];
+    if (Array.isArray(val)) return val.map((x) => String(x ?? "").trim()).filter(Boolean);
+    if (typeof val === "object" && Array.isArray(val.answers)) {
+      return val.answers.map((x) => String(x ?? "").trim()).filter(Boolean);
+    }
+    if (typeof val === "object" && typeof val.value === "string") {
+      const s = val.value.trim();
+      return s ? [s] : [];
+    }
+    const s = typeof val === "string" ? val.trim() : "";
+    return s ? [s] : [];
+  };
+  const source =
+    typeof rawAnswers === "string" || Array.isArray(rawAnswers)
+      ? { [questions[0]?.id]: rawAnswers }
+      : rawAnswers;
+  return Object.fromEntries(
+    (Array.isArray(questions) ? questions : []).map((question) => {
+      const hasExplicit = Boolean(source && typeof source === "object" && Object.hasOwn(source, question.id));
+      const rawVal = hasExplicit ? source[question.id] : undefined;
+      const answers = toList(rawVal).map(
+        (answer) =>
+          question.options?.find((option) => option.value === answer)?.value ||
+          question.options?.find((option) => option.label === answer)?.value ||
+          answer
+      );
+      if (
+        (!question.allowEmpty && !answers.length) ||
+        (!question.multiSelect && answers.length > 1) ||
+        (!question.allowFreeform &&
+          Array.isArray(question.options) &&
+          question.options.length > 0 &&
+          answers.some((answer) => !question.options.some((option) => (option.value ?? option.label) === answer)))
+      ) {
+        throw Object.assign(
+          new Error(`Invalid option value or missing answer for OpenClaw question "${question.id}"`),
+          { statusCode: 400 }
+        );
+      }
+      return [question.id, answers];
+    })
+  );
+}
+
+export function createOpenClawAdapter({ config = {}, discovery, interactions } = {}) {
   const home = os.homedir();
   const explicitHome = config.openclawHome || process.env.OPENCLAW_STATE_DIR || process.env.OPENCLAW_HOME;
   const openclawHome = explicitHome || path.join(home, ".openclaw");
@@ -311,6 +540,11 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
   const allowedRoots = [hubStoreDir];
   const openclawAllowedRoots = [openclawHome];
   const activeProcs = new Map();
+  const pendingInteractions = new Map();
+  const respondingIds = new Set();
+  let interactionRevision = 0;
+  let observerTimer = null;
+  let pollInFlight = null;
   const probeSessionKeyFlag = createCliFlagProbe(["agent"], "--session-key");
   const supportsSessionKey = async (binary) => {
     if (/\.(?:mjs|cjs|js)$/i.test(binary) && !(await hasShebang(binary))) return false;
@@ -1260,7 +1494,15 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
       let stderrBuf = "";
       let finished = false;
       let startedSave = Promise.resolve();
+      const fastPollTimer =
+        !config.demo && config.mode !== "node" && process.env.HARNESS_HUB_DISABLE_OPENCLAW_OBSERVER !== "1"
+          ? setInterval(() => {
+              void pollPendingInteractions();
+            }, Math.max(400, Number(config.openclawTurnPollMs) || 1200))
+          : null;
+      fastPollTimer?.unref?.();
       const saveFinal = async () => {
+        if (fastPollTimer) clearInterval(fastPollTimer);
         await startedSave;
         await saveSession(runRecord).catch(() => {});
         activeProcs.delete(activeKey);
@@ -1325,6 +1567,7 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
         sessionKey: knownKey || sessionKey,
         record: runRecord,
         turnId,
+        onEvent: emit,
         interrupted: false
       });
       startedSave = saveSession(structuredClone(runRecord)).catch(() => {});
@@ -1424,6 +1667,363 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     }
   };
 
+  const emitInteractionEvent = (evt) => {
+    try {
+      interactions?.emit?.(evt);
+    } catch {}
+    for (const [key, run] of activeProcs.entries()) {
+      if ((evt.runId && key === evt.runId) || (evt.sessionId && run.sessionId === evt.sessionId)) {
+        try {
+          run.onEvent?.(evt);
+        } catch {}
+      }
+    }
+  };
+
+  const resolveInteractionSession = (agentId, sessionKey, rec) => {
+    const key = String(sessionKey || "").trim();
+    const rawRunId = String(rec?.runId || "").trim();
+    for (const [runId, run] of activeProcs.entries()) {
+      if ((rawRunId && runId === rawRunId) || (key && run.sessionKey && run.sessionKey === key)) {
+        return { sessionId: run.sessionId, runId };
+      }
+    }
+    const standalone = resolveStandaloneOpenClawSessionId(agentId, key, rec, openclawHome);
+    if (standalone) {
+      for (const [runId, run] of activeProcs.entries()) {
+        if (run.sessionId === standalone) {
+          return { sessionId: standalone, runId };
+        }
+      }
+      return { sessionId: standalone, runId: "" };
+    }
+    return null;
+  };
+
+  const runOpenClawCliJson = async (args, timeoutMs = 6000) => {
+    const binPath = await findBinaryOnPath(
+      config.openclawBin || process.env.HARNESS_HUB_OPENCLAW_BIN || "openclaw",
+      [path.join(home, ".local", "bin")]
+    );
+    if (!binPath) {
+      throw Object.assign(new Error("OpenClaw CLI is not installed on PATH"), { statusCode: 503 });
+    }
+    const envExtra = explicitHome ? { OPENCLAW_STATE_DIR: openclawHome } : {};
+    try {
+      const { stdout } = await execCliFile(binPath, args, {
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        env: sanitizeChildEnv(envExtra),
+        windowsHide: true,
+      });
+      const raw = String(stdout || "").trim();
+      if (!raw) return {};
+      try {
+        return JSON.parse(raw);
+      } catch {
+        const idx = raw.indexOf("{");
+        const end = raw.lastIndexOf("}");
+        if (idx >= 0 && end > idx) return JSON.parse(raw.slice(idx, end + 1));
+        throw new Error(`Invalid JSON returned by OpenClaw CLI (${args.slice(0, 3).join(" ")})`);
+      }
+    } catch (err) {
+      const detail = scrubSecrets(String(err?.stderr || err?.stdout || err?.message || "OpenClaw CLI call failed").trim());
+      throw new Error(detail.slice(0, 320));
+    }
+  };
+
+  const listPendingInteractions = () =>
+    Array.from(pendingInteractions.values())
+      .map((entry) => entry.interaction)
+      .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+
+  const pollPendingInteractions = async () => {
+    if (pollInFlight) return pollInFlight;
+    const revision = interactionRevision;
+    pollInFlight = (async () => {
+      try {
+        const [qRes, aRes] = await Promise.all([
+          runOpenClawCliJson(["gateway", "call", "question.list", "--json"], 6000).catch(() => null),
+          runOpenClawCliJson(["approvals", "pending", "--json"], 6000).catch(() => null),
+        ]);
+        if (revision !== interactionRevision) return listPendingInteractions();
+
+        const seenIds = new Set();
+        const nextEntries = [];
+
+        if (qRes && Array.isArray(qRes.questions)) {
+          for (const q of qRes.questions) {
+            const built = normalizeOpenClawQuestionInteraction(q, {
+              resolveSession: resolveInteractionSession,
+              openclawHome,
+            });
+            if (built) nextEntries.push(built);
+          }
+        }
+        if (aRes && Array.isArray(aRes.approvals)) {
+          for (const a of aRes.approvals) {
+            const built = normalizeOpenClawApprovalInteraction(a, {
+              resolveSession: resolveInteractionSession,
+              openclawHome,
+            });
+            if (built) nextEntries.push(built);
+          }
+        }
+
+        for (const built of nextEntries) {
+          const reqId = built.interaction.requestId;
+          seenIds.add(reqId);
+          if (respondingIds.has(reqId)) continue;
+          const prev = pendingInteractions.get(reqId);
+          const changed = !prev || JSON.stringify(prev.interaction) !== JSON.stringify(built.interaction);
+          pendingInteractions.set(reqId, built);
+          if (changed) {
+            emitInteractionEvent({
+              type: "interaction.requested",
+              harness: "openclaw",
+              sessionId: built.interaction.sessionId || "",
+              runId: built.interaction.runId || "",
+              interaction: built.interaction,
+            });
+          }
+        }
+
+        const qChecked = Boolean(qRes && Array.isArray(qRes.questions));
+        const aChecked = Boolean(aRes && Array.isArray(aRes.approvals));
+        for (const [reqId, entry] of Array.from(pendingInteractions.entries())) {
+          if (seenIds.has(reqId) || respondingIds.has(reqId)) continue;
+          if (entry.meta.entryType === "question" && !qChecked) continue;
+          if (entry.meta.entryType === "approval" && !aChecked) continue;
+          pendingInteractions.delete(reqId);
+          emitInteractionEvent({
+            type: "interaction.resolved",
+            harness: "openclaw",
+            sessionId: entry.interaction.sessionId || "",
+            runId: entry.interaction.runId || "",
+            requestId: reqId,
+            reason: "resolved",
+          });
+        }
+        return listPendingInteractions();
+      } finally {
+        pollInFlight = null;
+      }
+    })();
+    return pollInFlight;
+  };
+
+  const respondToInteraction = async ({ sessionId = "", runId = "", requestId = "", interaction: passedInteraction = null, body = {} } = {}) => {
+    const key = String(requestId || passedInteraction?.requestId || "").trim();
+    if (!key) {
+      return { ok: false, notFound: true, statusCode: 404, error: "Missing OpenClaw interaction requestId" };
+    }
+    let entry = pendingInteractions.get(key);
+    if (!entry) {
+      await pollPendingInteractions().catch(() => {});
+      entry = pendingInteractions.get(key);
+    }
+    if (!entry && passedInteraction && typeof passedInteraction === "object") {
+      const entryType = passedInteraction.kind === "approval" ? "approval" : "question";
+      const rawId = String(
+        passedInteraction.rawRequestId ||
+          String(passedInteraction.requestId || key).replace(/^openclaw:(?:q|a|question|approval):/, "")
+      );
+      if (rawId) {
+        entry = {
+          interaction: passedInteraction,
+          meta: {
+            entryType,
+            rawId,
+            agentId: String(passedInteraction.details?.agentId || "main"),
+            sessionKey: String(passedInteraction.details?.sessionKey || ""),
+          },
+        };
+      }
+    }
+    if (
+      !entry ||
+      (sessionId && entry.interaction.sessionId && entry.interaction.sessionId !== sessionId) ||
+      (runId && entry.interaction.runId && entry.interaction.runId !== runId)
+    ) {
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 404,
+        error: "OpenClaw interaction request was not found or has already completed.",
+      };
+    }
+
+    const { meta, interaction } = entry;
+    if (respondingIds.has(key)) {
+      return { ok: false, statusCode: 409, error: "An OpenClaw interaction reply is already in flight." };
+    }
+    respondingIds.add(key);
+    interactionRevision += 1;
+    let receipt = null;
+    let resolvedReason = "answered";
+    try {
+      if (meta.entryType === "question") {
+        const act = String(body?.action || body?.decision || "submit").toLowerCase();
+        const isCancel = act === "cancel" || act === "dismiss";
+        let paramsObj;
+        if (isCancel) {
+          resolvedReason = "dismissed";
+          paramsObj = { id: meta.rawId, cancel: true, resolvedBy: "harness-hub" };
+        } else {
+          let answersPayload;
+          try {
+            answersPayload = normalizeOpenClawAnswersPayload(body?.answers, interaction.questions);
+          } catch (validationErr) {
+            return {
+              ok: false,
+              statusCode: validationErr?.statusCode || 400,
+              error: validationErr?.message || String(validationErr),
+            };
+          }
+          paramsObj = {
+            id: meta.rawId,
+            answers: { answers: answersPayload },
+            resolvedBy: "harness-hub",
+          };
+        }
+        receipt = await runOpenClawCliJson(
+          ["gateway", "call", "question.resolve", "--json", "--params", JSON.stringify(paramsObj)],
+          10_000
+        );
+        if (receipt?.status && receipt.status !== (paramsObj.cancel ? "cancelled" : "answered")) {
+          return {
+            ok: false,
+            statusCode: 502,
+            error: "OpenClaw did not confirm acceptance of this answer.",
+          };
+        }
+      } else {
+        const rawDecision = String(body?.decision || body?.action || "").trim();
+        const decisionMap = {
+          accept: "allow-once",
+          approve: "allow-once",
+          allow: "allow-once",
+          allow_once: "allow-once",
+          acceptForSession: "allow-always",
+          allow_always: "allow-always",
+          decline: "deny",
+          cancel: "deny",
+          dismiss: "deny",
+          reject: "deny",
+          reject_once: "deny",
+        };
+        const decision = decisionMap[rawDecision] || rawDecision;
+        if (!["allow-once", "allow-always", "deny"].includes(decision)) {
+          return {
+            ok: false,
+            statusCode: 400,
+            error: `Unsupported OpenClaw approval action: ${rawDecision || "(empty)"}`,
+          };
+        }
+        if (decision === "deny") resolvedReason = "dismissed";
+        receipt = await runOpenClawCliJson(["approvals", "resolve", meta.rawId, decision, "--json"], 10_000);
+        if (receipt?.approval?.decision && receipt.approval.decision !== decision) {
+          return {
+            ok: false,
+            statusCode: 502,
+            error: "OpenClaw did not confirm this approval decision.",
+          };
+        }
+      }
+    } catch (err) {
+      const msg = scrubSecrets(err?.message || "OpenClaw interaction reply failed");
+      const expired = /not found|expired|already resolved/i.test(msg);
+      if (expired) {
+        pendingInteractions.delete(interaction.requestId);
+        emitInteractionEvent({
+          type: "interaction.resolved",
+          harness: "openclaw",
+          sessionId: interaction.sessionId || "",
+          runId: interaction.runId || runId || "",
+          requestId: interaction.requestId,
+          reason: "expired",
+        });
+      }
+      return {
+        ok: false,
+        statusCode: expired ? 404 : 502,
+        ...(expired ? { notFound: true } : {}),
+        error: toPlainPreview(msg, 240),
+      };
+    } finally {
+      interactionRevision += 1;
+      respondingIds.delete(key);
+    }
+
+    pendingInteractions.delete(interaction.requestId);
+    emitInteractionEvent({
+      type: "interaction.resolved",
+      harness: "openclaw",
+      sessionId: interaction.sessionId || "",
+      runId: interaction.runId || runId || "",
+      requestId: interaction.requestId,
+      reason: resolvedReason,
+    });
+    return {
+      ok: true,
+      requestId: interaction.requestId,
+      harness: "openclaw",
+      sessionId: interaction.sessionId || "",
+      ...(receipt !== null ? { response: receipt } : {}),
+    };
+  };
+
+  const isSessionIdle = async (sessionId) => {
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return true;
+    }
+    if (findActive([cleanId])) return false;
+    for (const entry of pendingInteractions.values()) {
+      if (entry.interaction.sessionId === cleanId) return false;
+    }
+    return true;
+  };
+
+  const startObserver = ({ shouldPoll } = {}) => {
+    if (
+      observerTimer ||
+      config.demo ||
+      config.mode === "node" ||
+      process.env.HARNESS_HUB_DISABLE_OPENCLAW_OBSERVER === "1"
+    ) {
+      return;
+    }
+    const pollMs = Math.max(500, Number(config.openclawObserverPollMs) || 3500);
+    const tick = () => {
+      if (typeof shouldPoll === "function" && shouldPoll() === false) return;
+      void pollPendingInteractions();
+    };
+    tick();
+    observerTimer = setInterval(tick, pollMs);
+    observerTimer.unref?.();
+  };
+
+  const stopObserver = () => {
+    if (observerTimer) {
+      clearInterval(observerTimer);
+      observerTimer = null;
+    }
+    for (const [reqId, entry] of Array.from(pendingInteractions.entries())) {
+      pendingInteractions.delete(reqId);
+      emitInteractionEvent({
+        type: "interaction.resolved",
+        harness: "openclaw",
+        sessionId: entry.interaction.sessionId || "",
+        runId: entry.interaction.runId || "",
+        requestId: reqId,
+        reason: "observer_stopped",
+      });
+    }
+  };
+
   return {
     id: "openclaw",
     getDescriptor,
@@ -1433,6 +2033,12 @@ export function createOpenClawAdapter({ config = {}, discovery } = {}) {
     getSessionDetail,
     startTurn,
     interruptTurn,
+    respondToInteraction,
+    listPendingInteractions,
+    pollPendingInteractions,
+    isSessionIdle,
+    startObserver,
+    stopObserver,
     deleteSession
   };
 }

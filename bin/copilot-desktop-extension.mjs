@@ -16,7 +16,6 @@ const socketName = path.join(socketDirectory, sessionId + "." + process.pid + ".
 const MAX_REQUEST_BYTES = 100 * 1024;
 let activeInteractionId = "";
 let sending = false;
-
 const stopListening = session.on((event) => {
   const data = event.data || {};
   if (event.agentId || data.parentToolCallId) return;
@@ -31,12 +30,53 @@ function replyError(socket, code, error, statusCode = 409) {
   socket.end(JSON.stringify({ ok: false, code, error, statusCode }) + "\n");
 }
 
+async function handleInteractionRequest(socket, request) {
+  const ui = session.rpc?.ui;
+  const operation = request.operation;
+  try {
+    if (operation === "listInteractions" && typeof ui?.snapshot === "function") {
+      const current = await ui.snapshot();
+      socket.end(JSON.stringify({
+        ok: true,
+        elicitation: current?.pendingElicitationRequests || [],
+        userInput: current?.pendingUserInputRequests || [],
+      }) + "\n");
+      return;
+    }
+    if (operation === "replyElicitation" || operation === "replyUserInput") {
+      const requestId = typeof request.requestId === "string" ? request.requestId.trim() : "";
+      if (!requestId || requestId.length > 300 || !request.result || typeof request.result !== "object") {
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_INVALID", "Invalid Copilot Desktop interaction request or reply.", 400);
+        return;
+      }
+      const answered = operation === "replyElicitation"
+        ? await ui?.handlePendingElicitation?.({ requestId, result: request.result })
+        : await ui?.handlePendingUserInput?.({ requestId, response: request.result });
+      if (answered?.success === true) {
+        socket.end(JSON.stringify({ ok: true }) + "\n");
+        return;
+      }
+      if (answered?.success === false) {
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_GONE", "This Copilot Desktop interaction has expired or was already handled.", 404);
+        return;
+      }
+    }
+    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native interaction RPC for this session.", 501);
+  } catch {
+    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED", "Copilot Desktop did not confirm the interaction request.", 502);
+  }
+}
+
 async function handleRequest(socket, raw) {
   let request;
   try {
     request = JSON.parse(raw);
   } catch {
     replyError(socket, "COPILOT_DESKTOP_STEER_INVALID", "Copilot App 引导请求格式错误。");
+    return;
+  }
+  if (request?.operation && typeof request.operation === "string" && request.sessionId === sessionId) {
+    await handleInteractionRequest(socket, request);
     return;
   }
   const prompt = typeof request?.prompt === "string" ? request.prompt.trim() : "";

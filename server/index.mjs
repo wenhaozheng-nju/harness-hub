@@ -598,8 +598,15 @@ export async function createHubServer(opts = {}) {
   function broadcastEvent(rawEvent) {
     if (!rawEvent || typeof rawEvent !== "object") return;
     const seq = ++eventSeq;
+    const rawType = String(rawEvent.type || "");
     const payload = {
       ...rawEvent,
+      ...(rawType === "sessions.sync" && rawEvent.pendingInteractions === undefined
+        ? {
+            pendingInteractions: interactions.list(),
+            pendingInteractionsSeq: seq,
+          }
+        : {}),
       seq,
       timestampMs: Number(rawEvent.timestampMs) || Date.now(),
     };
@@ -718,12 +725,17 @@ export async function createHubServer(opts = {}) {
     }
 
     const helloSeq = replayFrames.length > 0 && !replayReset ? afterSeq : eventSeq;
+    const visibleInteractions = nodeScope
+      ? interactions.list().filter((i) => !isRemoteHarness(i.harness))
+      : interactions.list();
     const helloPayload = {
       type: "hello",
       seq: helloSeq,
       clientId,
       mode: config.mode,
       serverTimeMs: Date.now(),
+      pendingInteractions: visibleInteractions,
+      pendingInteractionsSeq: eventSeq,
       ...(replayReset ? { replayReset: true } : {}),
     };
     const heartbeat = setInterval(() => writeSseFrame(clientId, ": keepalive\n\n"), SSE_HEARTBEAT_MS);
@@ -842,10 +854,19 @@ export async function createHubServer(opts = {}) {
     return Boolean(adapter?.getDescriptor?.()?.remote);
   }
 
-  function clearRunInteractions(runId, reason = "run_ended") {
-    if (!runId) return;
-    const cleared = interactions.clearForRun(runId, { reason });
-    for (const item of cleared) {
+  const interactionReplies = new Set();
+
+  function clearRunInteractions(runId, reason = "run_ended", { harness = "", sessionId = "", turnId = "" } = {}) {
+    if (!runId && !sessionId) return;
+    const clearedByRun = runId ? interactions.clearForRun(runId, { reason }) : [];
+    const clearedByTurn =
+      harness && sessionId
+        ? interactions.resolveBySession(harness, sessionId, { reason, runId, turnId })
+        : [];
+    const seen = new Set();
+    for (const item of [...clearedByRun, ...clearedByTurn]) {
+      if (!item || seen.has(item.requestId)) continue;
+      seen.add(item.requestId);
       broadcastEvent({
         type: "interaction.resolved",
         requestId: item.requestId,
@@ -854,6 +875,235 @@ export async function createHubServer(opts = {}) {
         runId: item.runId || runId,
         reason,
       });
+    }
+  }
+
+  function handleAdapterInteractionEvent(evt) {
+    if (!evt || typeof evt !== "object" || closed) return;
+    const evtType = String(evt.type || "");
+    if (
+      evtType === "interaction.requested" ||
+      evtType === "interaction.request" ||
+      evtType === "interaction_request" ||
+      evtType === "interaction.created"
+    ) {
+      const raw =
+        evt.interaction && typeof evt.interaction === "object"
+          ? {
+              ...evt.interaction,
+              harness: evt.interaction.harness || evt.harness || "",
+              sessionId: evt.interaction.sessionId || evt.sessionId || "",
+              runId: evt.interaction.runId || evt.runId || "",
+              ...(typeof evt.onRespond === "function" && !evt.interaction.onRespond ? { onRespond: evt.onRespond } : {}),
+            }
+          : evt;
+      let upserted;
+      try {
+        upserted = interactions.upsert(raw);
+      } catch {
+        return;
+      }
+      if (!upserted || (!upserted.created && !upserted.changed)) return;
+      const item = upserted.item;
+      broadcastEvent({
+        type: "interaction.requested",
+        interaction: item,
+        harness: item.harness,
+        sessionId: item.sessionId,
+        runId: item.runId || "",
+      });
+      return;
+    }
+
+    if (evtType === "interaction.resolved") {
+      const removed = interactions.resolve(evt.requestId, {
+        reason: evt.reason || "resolved",
+        harness: evt.harness || "",
+        sessionId: evt.sessionId || "",
+      });
+      if (!removed) return;
+      broadcastEvent({
+        type: "interaction.resolved",
+        requestId: removed.requestId,
+        harness: removed.harness,
+        sessionId: removed.sessionId,
+        runId: removed.runId || evt.runId || "",
+        reason: removed.resolvedReason || evt.reason || "resolved",
+      });
+    }
+  }
+
+  const unsubscribeInteractions = interactions.subscribe(handleAdapterInteractionEvent);
+
+  async function respondToPendingInteraction(
+    res,
+    rawRequestId,
+    req,
+    { expectedHarness = "", expectedSessionId = "", nodeScope = false } = {}
+  ) {
+    const requestId = String(rawRequestId || "").trim();
+    if (!requestId || requestId.length > 512 || /[\0\r\n]/.test(requestId)) {
+      sendJson(res, 400, { ok: false, error: "Invalid interaction requestId" });
+      return;
+    }
+    const existing = interactions.get(requestId);
+    if (!existing) {
+      sendJson(res, 404, { ok: false, error: "Interaction not found or already resolved" });
+      return;
+    }
+    if (nodeScope && isRemoteHarness(existing.harness)) {
+      sendJson(res, 403, { ok: false, error: "Remote proxy chaining is disabled" });
+      return;
+    }
+    if (
+      (expectedHarness && existing.harness && existing.harness !== expectedHarness) ||
+      (expectedSessionId && existing.sessionId && existing.sessionId !== expectedSessionId)
+    ) {
+      sendJson(res, 404, { ok: false, error: "Interaction does not belong to this session" });
+      return;
+    }
+    const body = (await readJsonBody(req)) || {};
+    if (interactions.get(requestId) !== existing) {
+      sendJson(res, 409, { ok: false, error: "Interaction was updated; please review the current card" });
+      return;
+    }
+    if (interactionReplies.has(requestId)) {
+      sendJson(res, 409, { ok: false, error: "Interaction response is already in progress" });
+      return;
+    }
+
+    const hasSecretQuestion = Array.isArray(existing.questions) && existing.questions.some((q) => q?.isSecret);
+    const redactResolvedInteraction = (item) => {
+      if (!item || typeof item !== "object" || !hasSecretQuestion) return item;
+      const copy = { ...item };
+      delete copy.answers;
+      delete copy.normalizedAnswers;
+      return copy;
+    };
+
+    interactionReplies.add(requestId);
+    try {
+      if (interactions.hasResponder(requestId)) {
+        let resolved;
+        try {
+          resolved = await interactions.respond(requestId, body);
+        } catch (err) {
+          if (err?.notFound) {
+            broadcastEvent({
+              type: "interaction.resolved",
+              requestId: existing.requestId,
+              harness: existing.harness,
+              sessionId: existing.sessionId,
+              runId: existing.runId,
+              reason: "expired",
+            });
+          }
+          sendJson(res, Number(err?.statusCode) || 409, {
+            ok: false,
+            error: err?.message || "Failed to respond to interaction",
+          });
+          return;
+        }
+        broadcastEvent({
+          type: "interaction.resolved",
+          requestId: resolved.requestId,
+          harness: resolved.harness,
+          sessionId: resolved.sessionId,
+          runId: resolved.runId,
+          decision: resolved.decision,
+          reason: "responded",
+        });
+        sendJson(res, 200, {
+          ok: true,
+          interaction: redactResolvedInteraction(resolved),
+          requestId: resolved.requestId,
+          harness: resolved.harness,
+          sessionId: resolved.sessionId,
+          pendingInteractionsSeq: eventSeq,
+        });
+        return;
+      }
+
+      const adapter = adapters?.getAdapter?.(existing.harness);
+      if (typeof adapter?.respondToInteraction === "function" || typeof adapters?.respondToInteraction === "function") {
+        const result = typeof adapter?.respondToInteraction === "function"
+          ? await adapter.respondToInteraction({
+              sessionId: existing.sessionId,
+              requestId: existing.requestId,
+              interaction: existing,
+              body,
+            })
+          : await adapters.respondToInteraction(existing.harness, {
+              sessionId: existing.sessionId,
+              requestId: existing.requestId,
+              interaction: existing,
+              body,
+            });
+        if (result?.ok !== true) {
+          if (result?.notFound) {
+            handleAdapterInteractionEvent({
+              type: "interaction.resolved",
+              requestId: existing.requestId,
+              harness: existing.harness,
+              sessionId: existing.sessionId,
+              runId: existing.runId,
+              reason: "expired",
+            });
+          }
+          sendJson(res, result?.statusCode || (result?.notFound ? 410 : 409), {
+            ok: false,
+            error: result?.error || "Failed to respond to interaction",
+          });
+          return;
+        }
+        const removed = interactions.resolve(existing.requestId, {
+          reason: "responded",
+          harness: existing.harness,
+          sessionId: existing.sessionId,
+        });
+        broadcastEvent({
+          type: "interaction.resolved",
+          requestId: existing.requestId,
+          harness: existing.harness,
+          sessionId: existing.sessionId,
+          runId: existing.runId,
+          decision: String(body.decision || body.action || "approve"),
+          reason: "responded",
+        });
+        sendJson(res, 200, {
+          ok: true,
+          interaction: redactResolvedInteraction(removed || { ...existing, resolvedReason: "responded" }),
+          requestId: existing.requestId,
+          harness: existing.harness,
+          sessionId: existing.sessionId,
+          pendingInteractionsSeq: eventSeq,
+          ...(result.response !== undefined && !hasSecretQuestion
+            ? { response: result.response }
+            : {}),
+        });
+        return;
+      }
+
+      const resolved = await interactions.respond(requestId, body);
+      broadcastEvent({
+        type: "interaction.resolved",
+        requestId: resolved.requestId,
+        harness: resolved.harness,
+        sessionId: resolved.sessionId,
+        runId: resolved.runId,
+        decision: resolved.decision,
+        reason: "responded",
+      });
+      sendJson(res, 200, {
+        ok: true,
+        interaction: redactResolvedInteraction(resolved),
+        requestId: resolved.requestId,
+        harness: resolved.harness,
+        sessionId: resolved.sessionId,
+        pendingInteractionsSeq: eventSeq,
+      });
+    } finally {
+      interactionReplies.delete(requestId);
     }
   }
 
@@ -1025,7 +1275,11 @@ export async function createHubServer(opts = {}) {
         runRecord.status = terminalStatus;
         runRecord.completedAtMs = Date.now();
         if (terminalStatus === "error") runRecord.error = evt.error || "Turn execution failed";
-        clearRunInteractions(runId, terminalStatus);
+        clearRunInteractions(runId, terminalStatus, {
+          harness: cleanHarness,
+          sessionId: evt.sessionId || runRecord.sessionId,
+          turnId: evt.turnId || runRecord.turnId,
+        });
       }
       if (evt.message?.role === "assistant" && evt.message?.id) {
         runRecord.assistantMessageId = String(evt.message.id);
@@ -1034,22 +1288,20 @@ export async function createHubServer(opts = {}) {
         persistRunReceipt(runRecord);
       }
 
-      if (evtType === "interaction.request" || evtType === "interaction_request") {
-        const upserted = interactions.upsert({
+      if (
+        evtType === "interaction.requested" ||
+        evtType === "interaction.request" ||
+        evtType === "interaction_request" ||
+        evtType === "interaction.created" ||
+        evtType === "interaction.resolved"
+      ) {
+        handleAdapterInteractionEvent({
           ...evt,
           harness: cleanHarness,
           sessionId: evt.sessionId || runRecord.sessionId,
-          runId,
+          runId: evt.runId || runId,
         });
-        if (upserted) {
-          broadcastEvent({
-            type: "interaction.created",
-            interaction: upserted.item,
-            harness: cleanHarness,
-            sessionId: upserted.item.sessionId,
-            runId,
-          });
-        }
+        return;
       }
 
       broadcastEvent({
@@ -1271,6 +1523,24 @@ export async function createHubServer(opts = {}) {
     removeTurnImages: (_refs, { threadId, turnId }) =>
       inputImageStore.removeSession("assistant", threadId, turnId),
     interruptRun: async (runId) => interruptActiveRunById(runId),
+    getLiveSessionStatus: (harness, sessionId) => {
+      if (!harness || !sessionId) return { status: "unknown", activeRunId: "", progressText: "" };
+      const pending = interactions.list({ harness, sessionId });
+      if (pending.length > 0) {
+        return {
+          status: "waiting_input",
+          activeRunId: pending[0]?.runId || "",
+          progressText: pending[0]?.title || pending[0]?.message || "",
+        };
+      }
+      const activeRun = [...activeRuns.values()].findLast(
+        (r) => r.status === "running" && r.harness === harness && r.sessionId === sessionId
+      );
+      if (activeRun) {
+        return { status: "running", activeRunId: activeRun.runId, progressText: "" };
+      }
+      return { status: "unknown", activeRunId: "", progressText: "" };
+    },
     broadcastEvent: (evt) => broadcastEvent(evt),
     ...(typeof opts.callMasterLlm === "function" ? { callMasterLlm: opts.callMasterLlm } : {}),
     ...(typeof opts.discoverMasterProviders === "function"
@@ -1572,6 +1842,27 @@ export async function createHubServer(opts = {}) {
           return;
         }
 
+        if (method === "GET" && pathname === "/api/node/interactions") {
+          const harness = url.searchParams.get("harness") || "";
+          const sessionId = url.searchParams.get("sessionId") || "";
+          const items = interactions
+            .list({ harness, sessionId })
+            .filter((item) => !isRemoteHarness(item.harness));
+          sendJson(res, 200, {
+            ok: true,
+            interactions: items,
+            pendingInteractionsSeq: eventSeq,
+          });
+          return;
+        }
+
+        const nodeInterRespondMatch = pathname.match(/^\/api\/node\/interactions\/([^/]+)\/respond$/);
+        if (method === "POST" && nodeInterRespondMatch) {
+          const requestId = safeDecodeSegment(nodeInterRespondMatch[1]);
+          await respondToPendingInteraction(res, requestId, req, { nodeScope: true });
+          return;
+        }
+
         const nodeSendMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/send$/);
         if (method === "POST" && nodeSendMatch) {
           const harness = safeDecodeSegment(nodeSendMatch[1]);
@@ -1602,10 +1893,13 @@ export async function createHubServer(opts = {}) {
           const sid = safeSessionId(safeDecodeSegment(nodeSessMatch[2]));
           const limit = Number(url.searchParams.get("limit")) || 200;
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
+          const resolvedSid = detail.session?.id || sid;
           sendJson(res, 200, {
             ...detail,
             session: decorateSingleSession(detail.session),
             messages: sanitizeMessagesForResponse(detail.messages),
+            pendingInteractions: interactions.list({ harness, sessionId: resolvedSid }),
+            pendingInteractionsSeq: eventSeq,
           });
           return;
         }
@@ -1679,6 +1973,7 @@ export async function createHubServer(opts = {}) {
           groups: sessionMeta.listGroups(),
           quickCommands: quickCommands.list(),
           pendingInteractions: interactions.list(),
+          pendingInteractionsSeq: eventSeq,
           memorySummary: {
             memoryDir: memOverview.memoryDir || config.memoryDir,
             stats: memOverview.stats || {},
@@ -1990,11 +2285,14 @@ export async function createHubServer(opts = {}) {
           const limit = Number(url.searchParams.get("limit")) || 200;
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
           repairPromptDerivedTitle(harness, sid, detail);
+          const resolvedSid = detail.session?.id || sid;
           sendJson(res, 200, {
             ...detail,
             ...getSessionRunState(harness, sid, detail),
             session: decorateSingleSession(detail.session),
             messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, Math.max(1, limit))),
+            pendingInteractions: interactions.list({ harness, sessionId: resolvedSid }),
+            pendingInteractionsSeq: eventSeq,
           });
           return;
         }
@@ -2028,7 +2326,16 @@ export async function createHubServer(opts = {}) {
             inputImageStore.removeSession(harness, sid);
             sessionMeta.removeSessionOrg(harness, sid);
           });
-          interactions.resolveBySession(harness, sid, { reason: "session_deleted" });
+          const removedInteractions = interactions.resolveBySession(harness, sid, { reason: "session_deleted" });
+          for (const rem of removedInteractions) {
+            broadcastEvent({
+              type: "interaction.resolved",
+              requestId: rem.requestId,
+              harness,
+              sessionId: sid,
+              reason: "session_deleted",
+            });
+          }
           broadcastEvent({ type: "session.deleted", harness, sessionId: sid });
           sendJson(res, 200, { ok: true });
           return;
@@ -2076,24 +2383,21 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/interactions") {
         const harness = url.searchParams.get("harness") || "";
         const sessionId = url.searchParams.get("sessionId") || "";
-        sendJson(res, 200, { interactions: interactions.list({ harness, sessionId }) });
+        if (sseClients.size === 0 && (!harness || isRemoteHarness(harness))) {
+          await adapters?.pollRemoteInteractions?.(harness);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          interactions: interactions.list({ harness, sessionId }),
+          pendingInteractionsSeq: eventSeq,
+        });
         return;
       }
 
       const interRespondMatch = pathname.match(/^\/api\/interactions\/([^/]+)\/respond$/);
       if (method === "POST" && interRespondMatch) {
-        const requestId = safeSessionId(safeDecodeSegment(interRespondMatch[1]));
-        const body = await readJsonBody(req);
-        const resolved = await interactions.respond(requestId, body);
-        broadcastEvent({
-          type: "interaction.resolved",
-          requestId,
-          harness: resolved.harness,
-          sessionId: resolved.sessionId,
-          runId: resolved.runId,
-          decision: resolved.decision,
-        });
-        sendJson(res, 200, { ok: true, interaction: resolved });
+        const requestId = safeDecodeSegment(interRespondMatch[1]);
+        await respondToPendingInteraction(res, requestId, req);
         return;
       }
 
@@ -2101,30 +2405,11 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && scopedInterRespondMatch) {
         const harness = safeHarnessId(safeDecodeSegment(scopedInterRespondMatch[1]));
         const sid = safeSessionId(safeDecodeSegment(scopedInterRespondMatch[2]));
-        const requestId = safeSessionId(safeDecodeSegment(scopedInterRespondMatch[3]));
-        const existing = interactions.get(requestId);
-        if (!existing) {
-          sendJson(res, 404, { ok: false, error: "Interaction not found" });
-          return;
-        }
-        if (
-          (existing.harness && existing.harness !== harness) ||
-          (existing.sessionId && existing.sessionId !== sid)
-        ) {
-          sendJson(res, 404, { ok: false, error: "Interaction does not belong to this session" });
-          return;
-        }
-        const body = await readJsonBody(req);
-        const resolved = await interactions.respond(requestId, body);
-        broadcastEvent({
-          type: "interaction.resolved",
-          requestId,
-          harness: resolved.harness,
-          sessionId: resolved.sessionId,
-          runId: resolved.runId,
-          decision: resolved.decision,
+        const requestId = safeDecodeSegment(scopedInterRespondMatch[3]);
+        await respondToPendingInteraction(res, requestId, req, {
+          expectedHarness: harness,
+          expectedSessionId: sid,
         });
-        sendJson(res, 200, { ok: true, interaction: resolved });
         return;
       }
 
@@ -2812,6 +3097,8 @@ export async function createHubServer(opts = {}) {
     closed = true;
     clearTimeout(recoveryTimer);
     stopping = (async () => {
+      try { unsubscribeInteractions?.(); } catch {}
+      try { adapters?.stopObservers?.(); } catch {}
       for (const cid of sseClients.keys()) cleanupSseClient(cid);
       if (typeof unsubscribeDiscovery === "function") {
         try { unsubscribeDiscovery(); } catch {}
@@ -2874,8 +3161,19 @@ export async function createHubServer(opts = {}) {
 
   if (typeof discovery.onChange === "function") {
     unsubscribeDiscovery = discovery.onChange((snapshot) => {
+      try {
+        adapters?.syncRemoteObservers?.();
+      } catch {}
       broadcastEvent({ type: "discovery.updated", discovery: snapshot });
     });
+  }
+
+  if (typeof adapters?.startObservers === "function") {
+    try {
+      adapters.startObservers({
+        shouldPoll: () => sseClients.size > 0 || countActiveRuns() > 0 || interactions.list().length > 0,
+      });
+    } catch {}
   }
 
   markStartupReady();

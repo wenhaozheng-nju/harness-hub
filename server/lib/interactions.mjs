@@ -66,6 +66,7 @@ export function normalizeQuestionOption(opt) {
     return { label: "", description: "", recommended: false };
   }
   const label = String(opt.label ?? opt.title ?? opt.value ?? "").trim();
+  const value = typeof opt.value === "string" && opt.value.trim() ? opt.value.trim() : undefined;
   const recommended =
     opt.recommended !== undefined
       ? Boolean(opt.recommended)
@@ -74,13 +75,14 @@ export function normalizeQuestionOption(opt) {
     label,
     description: String(opt.description || ""),
     recommended,
+    ...(value !== undefined ? { value } : {}),
   };
 }
 
 export function normalizeQuestion(q, idx = 0) {
   if (!q || typeof q !== "object") {
     return {
-      id: "q_" + (idx + 1),
+      id: "q" + (idx + 1),
       header: "",
       question: String(q || ""),
       options: [],
@@ -96,23 +98,25 @@ export function normalizeQuestion(q, idx = 0) {
     ? q.choices
     : [];
   const options = rawOpts.map(normalizeQuestionOption).filter((o) => o.label !== "");
-  const hasExplicitFreeform = q.allowFreeform !== undefined;
-  const hasExplicitOther = q.isOther !== undefined;
-  const allowFreeform = hasExplicitFreeform
-    ? Boolean(q.allowFreeform)
-    : hasExplicitOther
-    ? Boolean(q.isOther)
-    : options.length === 0;
-  const isOther = hasExplicitOther ? Boolean(q.isOther) : allowFreeform;
+  const isOther = q.isOther !== undefined ? Boolean(q.isOther) : true;
+  const allowFreeform =
+    q.allowFreeform !== undefined
+      ? Boolean(q.allowFreeform)
+      : options.length === 0
+      ? true
+      : isOther;
   return {
-    id: String(q.id || "q_" + (idx + 1)),
+    id: String(q.id || q.questionId || "q" + (idx + 1)),
     header: String(q.header || ""),
     question: String(q.question ?? q.prompt ?? ""),
     options,
     allowFreeform,
     isOther,
     isSecret: Boolean(q.isSecret),
-    required: q.required !== false,
+    required: q.required !== false && q.allowEmpty !== true,
+    ...(q.multiSelect === true ? { multiSelect: true } : {}),
+    ...(q.allowEmpty === true ? { allowEmpty: true } : {}),
+    ...(q.canDismiss === true ? { canDismiss: true } : {}),
   };
 }
 
@@ -182,7 +186,7 @@ export function normalizeApprovalDetails(raw, existing = null) {
 function normalizeSchemaField(name, prop, requiredSet) {
   const p = prop && typeof prop === "object" ? prop : {};
   const rawType = Array.isArray(p.type) ? p.type.find((t) => t !== "null") || "string" : p.type;
-  const type = String(rawType || (Array.isArray(p.enum) ? "string" : "string")).toLowerCase();
+  const type = String(rawType || (Array.isArray(p.enum) || Array.isArray(p.oneOf) ? "string" : "string")).toLowerCase();
   const format = String(p.format || "").trim();
   const secret =
     Boolean(p.secret || p.isSecret || p.writeOnly) ||
@@ -193,6 +197,10 @@ function normalizeSchemaField(name, prop, requiredSet) {
     title: String(p.title || name),
     description: String(p.description || ""),
     ...(Array.isArray(p.enum) ? { enum: p.enum.slice() } : {}),
+    ...(Array.isArray(p.oneOf) ? { oneOf: p.oneOf.slice() } : {}),
+    ...(Array.isArray(p.anyOf) ? { anyOf: p.anyOf.slice() } : {}),
+    ...(p.const !== undefined ? { const: p.const } : {}),
+    ...(p.items && typeof p.items === "object" ? { items: { ...p.items } } : {}),
     ...(p.default !== undefined ? { default: p.default } : {}),
     required: requiredSet.has(String(name)) || Boolean(p.required),
     secret,
@@ -249,9 +257,13 @@ export function normalizeFormSchema(rawSchema, rawFields = null) {
 }
 
 export function normalizeInteraction(raw, existing = null) {
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Invalid interaction payload");
+  }
   const requestId = String(raw.requestId || raw.id || "").trim();
-  if (!requestId) return null;
+  if (!requestId) {
+    throw new Error("Interaction requestId is required");
+  }
 
   const now = Date.now();
   const rawKind = String(raw.kind || existing?.kind || "approval").trim();
@@ -369,7 +381,7 @@ export function normalizeUserInputAnswers(rawAnswers, questions = []) {
   };
 
   if (typeof rawAnswers === "string" || Array.isArray(rawAnswers)) {
-    const firstId = questions[0]?.id || "q_1";
+    const firstId = questions[0]?.id || "q1";
     out[firstId] = { answers: toAnswerList(rawAnswers) };
     return out;
   }
@@ -383,20 +395,64 @@ export function normalizeUserInputAnswers(rawAnswers, questions = []) {
   return out;
 }
 
+function stableInteractionComparable(item) {
+  if (!item || typeof item !== "object") return null;
+  const { updatedAtMs: _ignored, ...rest } = item;
+  return rest;
+}
+
 export function createInteractionStore() {
   const byRequestId = new Map();
   const responders = new Map();
   const inFlight = new Set();
+  const listeners = new Set();
+
+  function subscribe(fn) {
+    if (typeof fn !== "function") return () => {};
+    listeners.add(fn);
+    return () => {
+      listeners.delete(fn);
+    };
+  }
+
+  function emit(event) {
+    if (!event || typeof event !== "object") return;
+    for (const fn of Array.from(listeners)) {
+      try {
+        fn(event);
+      } catch {
+        // Isolate subscriber errors from adapter event loops
+      }
+    }
+  }
 
   function upsert(raw) {
-    if (!raw || typeof raw !== "object") return null;
+    if (!raw || typeof raw !== "object") {
+      throw new Error("Invalid interaction payload");
+    }
     const requestId = String(raw.requestId || raw.id || "").trim();
-    if (!requestId) return null;
+    if (!requestId) {
+      throw new Error("Interaction requestId is required");
+    }
     const existing = byRequestId.get(requestId) || null;
-    const item = normalizeInteraction(raw, existing);
-    if (!item) return null;
-    const changed = !existing || JSON.stringify(existing) !== JSON.stringify(item);
-    byRequestId.set(requestId, item);
+    if (
+      existing &&
+      ((existing.harness && raw.harness && existing.harness !== String(raw.harness).trim()) ||
+        (existing.sessionId && raw.sessionId && existing.sessionId !== String(raw.sessionId).trim()))
+    ) {
+      const err = new Error("Interaction identifier is already bound to another session");
+      err.statusCode = 409;
+      throw err;
+    }
+    const candidate = normalizeInteraction(raw, existing);
+    const changed =
+      !existing ||
+      JSON.stringify(stableInteractionComparable(existing)) !==
+        JSON.stringify(stableInteractionComparable(candidate));
+    const item = !existing || changed ? candidate : existing;
+    if (!existing || changed) {
+      byRequestId.set(requestId, item);
+    }
     if (typeof raw.onRespond === "function") {
       responders.set(requestId, raw.onRespond);
     }
@@ -419,6 +475,10 @@ export function createInteractionStore() {
     if (key && typeof fn === "function") {
       responders.set(key, fn);
     }
+  }
+
+  function hasResponder(requestId) {
+    return responders.has(String(requestId || "").trim());
   }
 
   async function respond(requestId, payload = {}) {
@@ -463,8 +523,19 @@ export function createInteractionStore() {
     };
     inFlight.add(key);
     try {
+      let handlerResult;
       if (typeof handler === "function") {
-        await handler(resolution);
+        handlerResult = await handler(resolution);
+      }
+      if (handlerResult && typeof handlerResult === "object" && handlerResult.ok === false) {
+        if (handlerResult.notFound) {
+          byRequestId.delete(key);
+          responders.delete(key);
+        }
+        const err = new Error(handlerResult.error || "Failed to respond to interaction");
+        err.statusCode = handlerResult.statusCode || (handlerResult.notFound ? 410 : 409);
+        err.notFound = Boolean(handlerResult.notFound);
+        throw err;
       }
       byRequestId.delete(key);
       responders.delete(key);
@@ -474,21 +545,23 @@ export function createInteractionStore() {
     }
   }
 
-  function resolve(requestId, { reason = "resolved" } = {}) {
+  function resolve(requestId, { reason = "resolved", harness = "", sessionId = "" } = {}) {
     const key = String(requestId || "").trim();
     const item = byRequestId.get(key);
     if (!item) return null;
+    if (harness && item.harness && item.harness !== harness) return null;
+    if (sessionId && item.sessionId && item.sessionId !== sessionId) return null;
     byRequestId.delete(key);
     responders.delete(key);
     return { ...item, resolvedReason: reason, resolvedAtMs: Date.now() };
   }
 
-  function resolveBySession(harness, sessionId, { reason = "session_ended", runId = "" } = {}) {
+  function resolveBySession(harness, sessionId, { reason = "session_ended", runId = "", turnId = "" } = {}) {
     const removed = [];
     for (const [key, item] of byRequestId.entries()) {
       if (harness && item.harness !== harness) continue;
       if (sessionId && item.sessionId !== sessionId) continue;
-      if (runId && item.runId && item.runId !== runId) continue;
+      if (runId && item.runId !== runId && (item.runId || !turnId || item.turnId !== turnId)) continue;
       byRequestId.delete(key);
       responders.delete(key);
       removed.push({ ...item, resolvedReason: reason, resolvedAtMs: Date.now() });
@@ -567,6 +640,9 @@ export function createInteractionStore() {
     create,
     upsert,
     registerResponder,
+    hasResponder,
+    subscribe,
+    emit,
     respond,
     resolve,
     resolveBySession,

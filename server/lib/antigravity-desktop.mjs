@@ -6,15 +6,20 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { findAntigravityModelQuota, readAntigravityModelQuotas } from "./antigravity-quota.mjs";
+import { normalizeInteraction } from "./interactions.mjs";
 import { expandUserPath, samePath } from "./platform.mjs";
+import { toPlainPreview } from "./sanitize.mjs";
 import { sanitizeChildEnv } from "./security.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const DAEMON_FILE = /^hub_.*\.json$/i;
+const DAEMON_FILE = /^(?:hub|ls)_.*\.json$/i;
 const GET_USER_STATUS = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
+export const GET_ALL_CASCADE_TRAJECTORIES = "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories";
+export const GET_CASCADE_TRAJECTORY_STEPS = "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps";
+export const HANDLE_CASCADE_USER_INTERACTION = "/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction";
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
-const MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MODEL_ID = /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i;
 const DEFAULT_DAEMON_DIR = path.join(os.homedir(), ".gemini", "antigravity", "daemon");
 
@@ -236,3 +241,547 @@ export function createAntigravityDesktopCatalog({
     return inFlight;
   };
 }
+
+function parseStepTimeMs(raw, fallback = Date.now()) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+export function isWaitingTrajectoryStep(step) {
+  const status = String(step?.status || "").replace(/^CORTEX_STEP_STATUS_/, "");
+  return (
+    status === "WAITING" ||
+    ((status === "RUNNING" || status === "PENDING") &&
+      step?.requestedInteraction &&
+      typeof step.requestedInteraction === "object" &&
+      Object.keys(step.requestedInteraction).length > 0)
+  );
+}
+
+export async function readCascadeTrajectorySteps(callRpc, cascadeId, stepOffset = 0, timeoutMs = 4000) {
+  const response = await callRpc(
+    GET_CASCADE_TRAJECTORY_STEPS,
+    { cascadeId, ...(stepOffset > 0 ? { stepOffset } : {}) },
+    timeoutMs
+  );
+  if (!Array.isArray(response?.steps)) {
+    throw new Error("Antigravity did not return a trajectory snapshot");
+  }
+  return response.steps;
+}
+
+const CONFIRM_INTERACTION_VARIANTS = Object.freeze([
+  "runCommand",
+  "deploy",
+  "openBrowserUrl",
+  "runExtensionCode",
+  "executeBrowserJavascript",
+  "captureBrowserScreenshot",
+  "clickBrowserPixel",
+  "browserAction",
+  "openBrowserSetup",
+  "confirmBrowserSetup",
+  "sendCommandInput",
+]);
+
+export function extractStepInteraction(
+  conversationId,
+  trajectoryId,
+  stepIndex,
+  step,
+  { runId = "", turnId = "", source = "observer" } = {}
+) {
+  const nativeStep = step?.metadata?.sourceTrajectoryStepInfo;
+  trajectoryId = String(nativeStep?.trajectoryId || trajectoryId || "");
+  const nativeIndex = Number(nativeStep?.stepIndex);
+  if (nativeStep?.stepIndex != null && Number.isSafeInteger(nativeIndex) && nativeIndex >= 0) {
+    stepIndex = nativeIndex;
+  }
+  const nativeRequest = step?.requestedInteraction;
+  const req =
+    nativeRequest && typeof nativeRequest === "object" && Object.keys(nativeRequest).length > 0
+      ? nativeRequest
+      : isWaitingTrajectoryStep(step) && !step?.completedInteractions?.length
+      ? step?.askQuestion
+        ? { askQuestion: step.askQuestion }
+        : step?.elicitation
+        ? { elicitation: step.elicitation }
+        : step?.runCommand
+        ? { runCommand: step.runCommand }
+        : null
+      : null;
+  if (!req || typeof req !== "object") return null;
+
+  const executionId = String(step?.metadata?.executionId || "");
+  const requestId =
+    "antigravity:" +
+    conversationId +
+    ":" +
+    encodeURIComponent(trajectoryId) +
+    ":" +
+    String(stepIndex) +
+    (executionId ? ":" + encodeURIComponent(executionId) : "");
+  const createdAtMs = parseStepTimeMs(step?.metadata?.createdAt || step?.metadata?.startedAt, Date.now());
+  const effectiveTurnId = turnId || runId;
+
+  if (req.askQuestion && typeof req.askQuestion === "object") {
+    const rawQs = Array.isArray(req.askQuestion.questions) ? req.askQuestion.questions : [];
+    const rawQuestions = rawQs.map((q, idx) => {
+      const multiSelect = Boolean(q?.isMultiSelect || q?.multiSelect);
+      const options = Array.isArray(q?.options)
+        ? q.options
+            .map((o, optionIndex) => {
+              const id = String(typeof o === "object" ? o?.id ?? o?.value ?? optionIndex : optionIndex);
+              const label = String(typeof o === "string" ? o : o?.text || o?.label || "").trim();
+              return {
+                id,
+                value: id,
+                label,
+                description: String(typeof o === "object" ? o?.description || "" : ""),
+              };
+            })
+            .filter((o) => o.label)
+        : [];
+      return {
+        id: "q" + (idx + 1),
+        header: rawQs.length > 1 ? "Question " + (idx + 1) : "Antigravity Question",
+        question: String(q?.question || ""),
+        options,
+        multiSelect,
+        isMultiSelect: multiSelect,
+        allowFreeform: true,
+        isOther: true,
+        isSecret: false,
+      };
+    });
+
+    const normalized = normalizeInteraction({
+      requestId,
+      rawRequestId: stepIndex,
+      harness: "antigravity",
+      sessionId: conversationId,
+      runId,
+      turnId: effectiveTurnId,
+      method: "requestedInteraction.askQuestion",
+      kind: "user_input",
+      title: "Antigravity Question",
+      message: rawQuestions.map((q) => q.question).filter(Boolean).join("\n"),
+      questions: rawQuestions,
+      schema: null,
+      actions: [
+        { id: "submit", label: "Submit", style: "primary" },
+        { id: "cancel", label: "Cancel", style: "secondary" },
+      ],
+      details: { trajectoryId, stepIndex },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+
+    normalized.questions = normalized.questions.map((q, qIdx) => {
+      const srcQ = rawQuestions[qIdx];
+      return {
+        ...q,
+        isMultiSelect: Boolean(q.multiSelect || srcQ?.isMultiSelect),
+        options: q.options.map((opt, optIdx) => ({
+          ...opt,
+          id: String(srcQ?.options?.[optIdx]?.id ?? opt.value ?? optIdx),
+        })),
+      };
+    });
+
+    return {
+      interaction: normalized,
+      meta: {
+        variant: "askQuestion",
+        conversationId,
+        trajectoryId,
+        stepIndex,
+        spec: req.askQuestion,
+      },
+    };
+  }
+
+  if (req.elicitation && typeof req.elicitation === "object") {
+    const spec = req.elicitation;
+    let schema = null;
+    if (spec.requestedSchemaJson || spec.requestedSchema) {
+      try {
+        schema =
+          spec.requestedSchema && typeof spec.requestedSchema === "object"
+            ? spec.requestedSchema
+            : JSON.parse(String(spec.requestedSchemaJson));
+      } catch {}
+    }
+    if (!schema || typeof schema !== "object" || !schema.properties) {
+      schema = {
+        type: "object",
+        properties: { answer: { type: "string", title: "Your response" } },
+        required: ["answer"],
+      };
+    }
+    return {
+      interaction: normalizeInteraction({
+        requestId,
+        rawRequestId: stepIndex,
+        harness: "antigravity",
+        sessionId: conversationId,
+        runId,
+        turnId: effectiveTurnId,
+        method: "requestedInteraction.elicitation",
+        kind: "form_elicitation",
+        title: spec.serverName ? `Antigravity Form · ${spec.serverName}` : "Antigravity Form",
+        message: String(spec.message || "Provide the requested information to continue."),
+        questions: [],
+        schema,
+        actions: [
+          { id: "accept", label: "Submit", style: "primary" },
+          { id: "decline", label: "Decline", style: "danger" },
+          { id: "cancel", label: "Cancel", style: "secondary" },
+        ],
+        details: {
+          trajectoryId,
+          stepIndex,
+          serverName: spec.serverName || "",
+          mode: spec.mode || "form",
+          url: spec.url || "",
+        },
+        isBlocking: true,
+        source,
+        createdAtMs,
+      }),
+      meta: {
+        variant: "elicitation",
+        conversationId,
+        trajectoryId,
+        stepIndex,
+        spec,
+      },
+    };
+  }
+
+  if (req.permission && typeof req.permission === "object") {
+    const spec = req.permission;
+    const resObj = spec.resource || {};
+    const actionName = String(resObj.action || "action");
+    const target = String(resObj.target || "");
+    const desc = String(spec.actionDescription || "").trim();
+    const labelSummary = toPlainPreview(desc || actionName, 64) || "Permission";
+    return {
+      interaction: normalizeInteraction({
+        requestId,
+        rawRequestId: stepIndex,
+        harness: "antigravity",
+        sessionId: conversationId,
+        runId,
+        turnId: effectiveTurnId,
+        method: "requestedInteraction.permission",
+        kind: "approval",
+        title: `Antigravity Permission · ${labelSummary}`,
+        message: desc || `${actionName}${target ? `: ${target}` : ""}`,
+        questions: [],
+        schema: null,
+        actions: [
+          { id: "accept", label: "Allow Once", style: "primary" },
+          { id: "acceptForSession", label: "Allow for Conversation", style: "secondary" },
+          { id: "acceptGlobal", label: "Allow Globally", style: "secondary" },
+          { id: "decline", label: "Decline", style: "danger" },
+        ],
+        details: {
+          trajectoryId,
+          stepIndex,
+          action: actionName,
+          command: target,
+          shellName: spec.shellName || "",
+          suggestedPersistPattern: spec.suggestedPersistPattern || "",
+        },
+        isBlocking: true,
+        source,
+        createdAtMs,
+      }),
+      meta: {
+        variant: "permission",
+        conversationId,
+        trajectoryId,
+        stepIndex,
+        spec,
+      },
+    };
+  }
+
+  if (req.filePermission && typeof req.filePermission === "object") {
+    const spec = req.filePermission;
+    const absolutePathUri = String(spec.absolutePathUri || "").trim();
+    let displayPath = absolutePathUri;
+    if (displayPath.startsWith("file://")) {
+      try {
+        displayPath = decodeURIComponent(displayPath.slice(7));
+      } catch {
+        displayPath = displayPath.slice(7);
+      }
+    }
+    const blockReason = String(spec.blockReason || "").trim();
+    const isDirectory = Boolean(spec.isDirectory);
+    const pathLabel = toPlainPreview(displayPath || (isDirectory ? "directory access" : "file access"), 64);
+    return {
+      interaction: normalizeInteraction({
+        requestId,
+        rawRequestId: stepIndex,
+        harness: "antigravity",
+        sessionId: conversationId,
+        runId,
+        turnId: effectiveTurnId,
+        method: "requestedInteraction.filePermission",
+        kind: "approval",
+        title: `Antigravity File Permission · ${pathLabel}`,
+        message: displayPath
+          ? blockReason
+            ? `${displayPath} (${blockReason})`
+            : displayPath
+          : blockReason || "Requested access outside workspace.",
+        questions: [],
+        schema: null,
+        actions: [
+          { id: "accept", label: "Allow Once", style: "primary" },
+          { id: "acceptForSession", label: "Allow for Conversation", style: "secondary" },
+          { id: "acceptGlobal", label: "Allow Globally", style: "secondary" },
+          { id: "decline", label: "Decline", style: "danger" },
+        ],
+        details: {
+          trajectoryId,
+          stepIndex,
+          absolutePathUri,
+          path: displayPath,
+          isDirectory,
+          blockReason,
+        },
+        isBlocking: true,
+        source,
+        createdAtMs,
+      }),
+      meta: {
+        variant: "filePermission",
+        conversationId,
+        trajectoryId,
+        stepIndex,
+        spec,
+        absolutePathUri,
+      },
+    };
+  }
+
+  const matchedKey = CONFIRM_INTERACTION_VARIANTS.find((k) => req[k] && typeof req[k] === "object");
+  if (!matchedKey) return null;
+  const spec = req[matchedKey] || {};
+  const cmdLine =
+    spec.proposedCommandLine ||
+    spec.commandLine ||
+    step?.generic?.args?.CommandLine ||
+    step?.runCommand?.commandLine ||
+    spec.url ||
+    "";
+  const summary =
+    step?.generic?.args?.toolSummary ||
+    spec.description ||
+    spec.message ||
+    cmdLine ||
+    matchedKey;
+  return {
+    interaction: normalizeInteraction({
+      requestId,
+      rawRequestId: stepIndex,
+      harness: "antigravity",
+      sessionId: conversationId,
+      runId,
+      turnId: effectiveTurnId,
+      method: `requestedInteraction.${matchedKey}`,
+      kind: "approval",
+      title: `Antigravity Action · ${toPlainPreview(summary, 64) || matchedKey}`,
+      message: String(summary),
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "accept", label: "Allow", style: "primary" },
+        { id: "decline", label: "Decline", style: "danger" },
+      ],
+      details: {
+        trajectoryId,
+        stepIndex,
+        variant: matchedKey,
+        command: String(cmdLine || ""),
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    }),
+    meta: {
+      variant: matchedKey,
+      conversationId,
+      trajectoryId,
+      stepIndex,
+      spec,
+      proposedCommandLine: String(cmdLine || ""),
+    },
+  };
+}
+
+function extractAnswerListForQuestion(rawAnswers, questionId, idx) {
+  if (!rawAnswers) return [];
+  const entry =
+    typeof rawAnswers === "object" && !Array.isArray(rawAnswers)
+      ? rawAnswers[questionId] ?? rawAnswers["q" + (idx + 1)] ?? rawAnswers[String(idx)]
+      : idx === 0
+      ? rawAnswers
+      : null;
+  if (entry == null) return [];
+  if (Array.isArray(entry)) return entry.map((x) => String(x ?? "").trim()).filter(Boolean);
+  if (typeof entry === "object" && Array.isArray(entry.answers)) {
+    return entry.answers.map((x) => String(x ?? "").trim()).filter(Boolean);
+  }
+  const s = typeof entry === "string" || typeof entry === "number" ? String(entry).trim() : "";
+  return s ? [s] : [];
+}
+
+export function buildCascadeUserInteractionPayload(meta, interaction, body = {}) {
+  const cascadeInteraction = {
+    trajectoryId: meta?.trajectoryId || "",
+    stepIndex: meta?.stepIndex,
+  };
+
+  if (meta?.variant === "permission") {
+    const decision = String(body?.decision || body?.action || "accept").trim();
+    const action = meta.spec?.resource?.action || "";
+    const pat = meta.spec?.suggestedPersistPattern || meta.spec?.resource?.target || "";
+    const persistGrants = action && pat ? { allow: [`${action}(${pat})`] } : null;
+    if (decision === "decline" || decision === "cancel" || decision === "deny" || decision === "reject") {
+      cascadeInteraction.permission = {
+        allow: false,
+        scope: "PERMISSION_SCOPE_ONCE",
+      };
+    } else if (decision === "acceptGlobal" || decision === "allow_global") {
+      cascadeInteraction.permission = {
+        allow: true,
+        scope: "PERMISSION_SCOPE_GLOBAL",
+        ...(persistGrants ? { persistGrants } : {}),
+      };
+    } else if (decision === "acceptForSession" || decision === "allow_always") {
+      cascadeInteraction.permission = {
+        allow: true,
+        scope: "PERMISSION_SCOPE_CONVERSATION",
+        ...(persistGrants ? { persistGrants } : {}),
+      };
+    } else {
+      cascadeInteraction.permission = {
+        allow: true,
+        scope: "PERMISSION_SCOPE_ONCE",
+      };
+    }
+  } else if (meta?.variant === "filePermission") {
+    const decision = String(body?.decision || body?.action || "accept").trim();
+    const absolutePathUri = String(
+      body?.absolutePathUri || meta.absolutePathUri || meta.spec?.absolutePathUri || ""
+    ).trim();
+    const denied =
+      decision === "decline" || decision === "cancel" || decision === "deny" || decision === "reject";
+    const scope = denied
+      ? "PERMISSION_SCOPE_ONCE"
+      : decision === "acceptGlobal" || decision === "allow_global"
+      ? "PERMISSION_SCOPE_GLOBAL"
+      : decision === "acceptForSession" || decision === "allow_always"
+      ? "PERMISSION_SCOPE_CONVERSATION"
+      : "PERMISSION_SCOPE_ONCE";
+    cascadeInteraction.filePermission = {
+      allow: !denied,
+      scope,
+      ...(absolutePathUri ? { absolutePathUri } : {}),
+    };
+  } else if (meta?.variant === "askQuestion") {
+    const act = String(body?.action || "submit").toLowerCase();
+    if (act === "cancel" || act === "dismiss") {
+      cascadeInteraction.askQuestion = { cancelled: true, responses: [] };
+    } else {
+      const rawAnswers = body?.answers !== undefined ? body.answers : body?.answer;
+      const rawQs = Array.isArray(meta.spec?.questions) ? meta.spec.questions : [];
+      const responses = rawQs.map((q, idx) => {
+        const qId = interaction?.questions?.[idx]?.id || `q${idx + 1}`;
+        const ansList = [...new Set(extractAnswerListForQuestion(rawAnswers, qId, idx))];
+        const multiSelect = Boolean(q?.isMultiSelect || q?.multiSelect);
+        if (!multiSelect && ansList.length > 1) {
+          throw Object.assign(
+            new Error("Only one option or freeform response can be submitted for this question."),
+            { statusCode: 400 }
+          );
+        }
+        const opts = Array.isArray(q?.options) ? q.options : [];
+        const selectedOptionIds = [];
+        const writeIns = [];
+        for (const a of ansList) {
+          const byId = opts.findIndex((o, optionIndex) => String(typeof o === "object" ? o?.id ?? optionIndex : optionIndex) === a);
+          const matchedIdx =
+            byId >= 0
+              ? byId
+              : opts.findIndex((o) => String(typeof o === "string" ? o : o?.text || o?.label || "") === a);
+          if (matchedIdx >= 0) {
+            const matchedOpt = opts[matchedIdx];
+            selectedOptionIds.push(String(typeof matchedOpt === "object" ? matchedOpt?.id ?? matchedIdx : matchedIdx));
+          } else {
+            writeIns.push(a);
+          }
+        }
+        return {
+          question: String(q?.question || ""),
+          options: opts,
+          isMultiSelect: multiSelect,
+          selectedOptionIds: [...new Set(selectedOptionIds)],
+          writeInResponse: writeIns.join("\n"),
+          skipped: ansList.length === 0,
+        };
+      });
+      cascadeInteraction.askQuestion = { responses, cancelled: false };
+    }
+  } else if (meta?.variant === "elicitation") {
+    const act = String(body?.action || body?.decision || "accept").toLowerCase();
+    const mappedAction =
+      act === "decline" || act === "deny" || act === "reject"
+        ? "decline"
+        : act === "cancel" || act === "dismiss"
+        ? "cancel"
+        : "accept";
+    const rawContent =
+      body?.content !== undefined
+        ? body.content
+        : body?.values !== undefined
+        ? body.values
+        : body?.formValues !== undefined
+        ? body.formValues
+        : {};
+    if (mappedAction === "accept" && (rawContent === null || typeof rawContent !== "object" || Array.isArray(rawContent))) {
+      throw Object.assign(new Error("Antigravity elicitation content must be an object."), { statusCode: 400 });
+    }
+    cascadeInteraction.elicitation = {
+      action: mappedAction,
+      ...(mappedAction === "accept" ? { contentJson: JSON.stringify(rawContent) } : {}),
+    };
+  } else {
+    const decision = String(body?.decision || body?.action || "accept").trim();
+    const confirm =
+      decision !== "decline" &&
+      decision !== "cancel" &&
+      decision !== "deny" &&
+      decision !== "reject";
+    const variantKey = String(meta?.variant || "runCommand");
+    cascadeInteraction[variantKey] = {
+      confirm,
+      ...(variantKey === "runCommand" && meta?.proposedCommandLine
+        ? { proposedCommandLine: meta.proposedCommandLine, submittedCommandLine: meta.proposedCommandLine }
+        : {}),
+    };
+  }
+
+  return cascadeInteraction;
+}
+

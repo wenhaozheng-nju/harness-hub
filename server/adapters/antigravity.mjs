@@ -6,13 +6,21 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
+  GET_ALL_CASCADE_TRAJECTORIES,
+  HANDLE_CASCADE_USER_INTERACTION,
+  buildCascadeUserInteractionPayload,
   connectAntigravityDesktop,
   createAntigravityDesktopCatalog,
+  extractStepInteraction,
+  isWaitingTrajectoryStep,
   readAntigravityModelCatalog,
+  readCascadeTrajectorySteps,
 } from "../lib/antigravity-desktop.mjs";
 import { expandUserPath, samePath, stripWinVerbatimPrefix } from "../lib/platform.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
-import { assertPathUnderRoots, canUseFullAccess, safeSessionId } from "../lib/security.mjs";
+import { assertPathUnderRoots, canUseFullAccess, safeSessionId, scrubSecrets } from "../lib/security.mjs";
+
+export { buildCascadeUserInteractionPayload, extractStepInteraction };
 
 const CONVERSATION = "/product.v1.ConversationService/";
 const LANGUAGE_SERVER = "/exa.language_server_pb.LanguageServerService/";
@@ -26,6 +34,9 @@ const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_PROJECT_BYTES = 256 * 1024;
 const MAX_SWARM_BYTES = 256 * 1024;
 const POLL_INTERVAL_MS = 1500;
+const OBSERVER_POLL_MS = 5000;
+const IDLE_PROBE_TAIL_STEPS = 24;
+const MAX_IDLE_PROBES_PER_POLL = 4;
 const TURN_WATCH_MS = 15 * 60 * 1000;
 const SWARM_WATCH_MS = 45 * 60 * 1000;
 
@@ -101,6 +112,7 @@ function publicTitle(text, fallback) {
 export function createAntigravityAdapter({
   config = {},
   discovery,
+  interactions,
   home = expandUserPath(config.antigravityHome || "") || path.join(os.homedir(), ".gemini", "antigravity"),
   projectsDir = expandUserPath(config.antigravityProjectsDir || "") || path.join(path.dirname(home), "config", "projects"),
   connect = () => connectAntigravityDesktop(path.join(home, "daemon")),
@@ -113,7 +125,73 @@ export function createAntigravityAdapter({
   const sessions = new Map();
   const watchers = new Map();
   const busyIds = new Set();
+  const pendingInteractions = new Map();
+  const resolvedStepSuppressions = new Set();
+  const autoApprovedAttempts = new Map();
+  const cascadeInteractionOperations = new Map();
+  const observedIdleTrajectories = new Map();
+  const observedRunningCascades = new Set();
+  const trajectoryStepsUnsupportedIds = new Set();
   let snapshotRequest;
+  let observerTimer = null;
+  let observerInFlight = false;
+  let observerShouldPoll = null;
+  let observerDirectHandler = null;
+
+  const emitInteraction = (event, turnEmit = null) => {
+    try {
+      interactions?.emit?.(event);
+    } catch {}
+    if (typeof observerDirectHandler === "function") {
+      try {
+        observerDirectHandler(event);
+      } catch {}
+    }
+    if (typeof turnEmit === "function") {
+      try {
+        turnEmit(event);
+      } catch {}
+    }
+  };
+
+  function hasPendingInteractionForConversation(conversationId) {
+    if (!conversationId) return false;
+    for (const entry of pendingInteractions.values()) {
+      if (entry.interaction.sessionId === conversationId) return true;
+    }
+    return false;
+  }
+
+  function hasOutstandingCascadeInteraction(conversationId) {
+    if (!conversationId) return false;
+    const prefix = `antigravity:${conversationId}:`;
+    for (const reqId of pendingInteractions.keys()) {
+      if (reqId.startsWith(prefix)) return true;
+    }
+    for (const reqId of resolvedStepSuppressions) {
+      if (reqId.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  function rememberResolvedStepSuppression(requestId) {
+    resolvedStepSuppressions.add(requestId);
+    if (resolvedStepSuppressions.size > 300) {
+      resolvedStepSuppressions.delete(resolvedStepSuppressions.values().next().value);
+    }
+  }
+
+  function withCascadeInteractionOperation(conversationId, perform) {
+    const operation = (cascadeInteractionOperations.get(conversationId) || Promise.resolve())
+      .catch(() => {})
+      .then(perform);
+    cascadeInteractionOperations.set(conversationId, operation);
+    return operation.finally(() => {
+      if (cascadeInteractionOperations.get(conversationId) === operation) {
+        cascadeInteractionOperations.delete(conversationId);
+      }
+    });
+  }
 
   const allowFullAccess = () =>
     canUseFullAccess(config, {
@@ -216,9 +294,12 @@ export function createAntigravityAdapter({
 
   function buildSummary(id, native = {}, steps = []) {
     const prior = sessions.get(id);
-    const running = [...watchers.values()].some((watcher) => watcher.sessionId === id) || (native.status
-      ? !["CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE"].includes(native.status)
-      : Boolean(prior?.status === "running"));
+    const running =
+      [...watchers.values()].some((watcher) => watcher.sessionId === id) ||
+      hasPendingInteractionForConversation(id) ||
+      (native.status
+        ? !["CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE", "IDLE"].includes(native.status)
+        : Boolean(prior?.status === "running"));
     const raw = steps.at(-1)?.content || native.summary || prior?.preview;
     return {
       id,
@@ -239,12 +320,301 @@ export function createAntigravityAdapter({
   async function listNativeConversations() {
     if (!snapshotRequest) {
       snapshotRequest = getConnection()
-        .then((callRpc) => callRpc(LANGUAGE_SERVER + "GetAllCascadeTrajectories", {}))
+        .then((callRpc) => callRpc(GET_ALL_CASCADE_TRAJECTORIES, {}))
         .then((response) => response?.trajectorySummaries || {})
         .catch(() => ({}))
         .finally(() => { snapshotRequest = null; });
     }
     return snapshotRequest;
+  }
+
+  function listPendingInteractions({ sessionId = "" } = {}) {
+    const cleanFilter = sessionId ? String(sessionId).trim() : "";
+    const out = [];
+    for (const entry of pendingInteractions.values()) {
+      if (cleanFilter && entry.interaction.sessionId !== cleanFilter) continue;
+      out.push(entry.interaction);
+    }
+    out.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+    return out;
+  }
+
+  function isConversationTurbo(liveSummary, explicitTurbo = false) {
+    if (explicitTurbo) return true;
+    const preset = String(
+      liveSummary?.annotations?.permissionPreset || liveSummary?.permissionPreset || ""
+    );
+    return preset === AGY_PERMISSION_ENUMS.turbo;
+  }
+
+  async function readCascadeInteractions(
+    callRpc,
+    conversationId,
+    {
+      trajectoryId = "",
+      runId = "",
+      turnId = "",
+      source = "observer",
+      onEvent = null,
+      liveSummary = null,
+      stepOffset = 0,
+      turboMode = false,
+    } = {}
+  ) {
+    const preservePending = () => listPendingInteractions({ sessionId: conversationId });
+    let steps;
+    try {
+      steps = await readCascadeTrajectorySteps(callRpc, conversationId, stepOffset);
+    } catch (err) {
+      if (err?.statusCode === 404) {
+        trajectoryStepsUnsupportedIds.add(conversationId);
+      }
+      return preservePending();
+    }
+
+    if (stepOffset > 0) {
+      if (!steps.some(isWaitingTrajectoryStep)) return preservePending();
+      try {
+        steps = await readCascadeTrajectorySteps(callRpc, conversationId, 0);
+      } catch {
+        return preservePending();
+      }
+    }
+
+    const activeIds = new Set();
+    const waitingIds = new Set();
+    const currentList = [];
+    const effectiveTurbo = allowFullAccess() && isConversationTurbo(liveSummary, turboMode);
+
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i];
+      if (!isWaitingTrajectoryStep(step)) continue;
+      if (!trajectoryId && !step?.metadata?.sourceTrajectoryStepInfo?.trajectoryId) {
+        const summaries = await listNativeConversations();
+        trajectoryId = String(summaries?.[conversationId]?.trajectoryId || "");
+      }
+      const built = extractStepInteraction(conversationId, trajectoryId, i, step, {
+        runId,
+        turnId,
+        source,
+      });
+      if (!built) continue;
+      const reqId = built.interaction.requestId;
+      waitingIds.add(reqId);
+      if (resolvedStepSuppressions.has(reqId)) continue;
+
+      if (
+        effectiveTurbo &&
+        built.interaction.kind === "approval" &&
+        built.meta?.variant !== "askQuestion" &&
+        built.meta?.variant !== "elicitation"
+      ) {
+        const prevAttempt = autoApprovedAttempts.get(reqId) || { count: 0, lastAtMs: 0 };
+        if (prevAttempt.count < 2) {
+          const nextCount = prevAttempt.count + 1;
+          autoApprovedAttempts.set(reqId, { count: nextCount, lastAtMs: Date.now() });
+          try {
+            const autoPayload = buildCascadeUserInteractionPayload(built.meta, built.interaction, {
+              decision: "acceptForSession",
+            });
+            await callRpc(
+              HANDLE_CASCADE_USER_INTERACTION,
+              {
+                cascadeId: conversationId,
+                interaction: autoPayload,
+              },
+              5000
+            );
+            rememberResolvedStepSuppression(reqId);
+            continue;
+          } catch {
+            if (nextCount < 2) continue;
+          }
+        }
+      }
+
+      activeIds.add(reqId);
+      const prev = pendingInteractions.get(reqId);
+      const interaction = prev
+        ? {
+            ...built.interaction,
+            source: prev.interaction.source === "hub" || source === "hub" ? "hub" : "observer",
+            runId: runId || prev.interaction.runId || "",
+            turnId: turnId || runId || prev.interaction.turnId || "",
+            createdAtMs: prev.interaction.createdAtMs,
+            updatedAtMs: prev.interaction.updatedAtMs,
+          }
+        : built.interaction;
+      const comparablePrev = prev ? { ...prev.interaction, updatedAtMs: 0 } : null;
+      const comparableNext = { ...interaction, updatedAtMs: 0 };
+      const changed = !prev || JSON.stringify(comparablePrev) !== JSON.stringify(comparableNext);
+      if (changed && prev) interaction.updatedAtMs = Date.now();
+      currentList.push(interaction);
+      pendingInteractions.set(reqId, {
+        interaction,
+        meta: built.meta,
+        onEvent: onEvent || prev?.onEvent || null,
+        sending: prev?.sending || false,
+      });
+      if (changed) {
+        emitInteraction(
+          {
+            type: "interaction.requested",
+            harness: "antigravity",
+            sessionId: conversationId,
+            runId: interaction.runId,
+            turnId: interaction.turnId,
+            interaction,
+          },
+          onEvent
+        );
+      }
+    }
+
+    const attemptPrefix = `antigravity:${conversationId}:`;
+    for (const key of Array.from(resolvedStepSuppressions)) {
+      if (key.startsWith(attemptPrefix) && !waitingIds.has(key)) {
+        resolvedStepSuppressions.delete(key);
+      }
+    }
+    for (const key of Array.from(autoApprovedAttempts.keys())) {
+      if (key.startsWith(attemptPrefix) && !waitingIds.has(key)) {
+        autoApprovedAttempts.delete(key);
+      }
+    }
+    if (autoApprovedAttempts.size > 300) {
+      const cutoff = Date.now() - 10 * 60_000;
+      for (const [key, val] of Array.from(autoApprovedAttempts.entries())) {
+        if ((val?.lastAtMs || 0) < cutoff) autoApprovedAttempts.delete(key);
+      }
+    }
+
+    for (const [reqId, entry] of Array.from(pendingInteractions.entries())) {
+      if (entry.interaction.sessionId !== conversationId) continue;
+      if (activeIds.has(reqId)) continue;
+      pendingInteractions.delete(reqId);
+      emitInteraction(
+        {
+          type: "interaction.resolved",
+          harness: "antigravity",
+          sessionId: conversationId,
+          runId: entry.interaction.runId || runId,
+          requestId: reqId,
+          reason: "resolved",
+        },
+        onEvent || entry.onEvent
+      );
+    }
+
+    return currentList;
+  }
+
+  function syncCascadeInteractions(callRpc, conversationId, options = {}) {
+    if (!callRpc || !conversationId) return Promise.resolve([]);
+    return withCascadeInteractionOperation(conversationId, () =>
+      readCascadeInteractions(callRpc, conversationId, options)
+    );
+  }
+
+  async function pollAllActiveAgyInteractions() {
+    if (observerInFlight) return;
+    observerInFlight = true;
+    try {
+      const callRpc = await connect();
+      if (!callRpc) {
+        observedRunningCascades.clear();
+        return;
+      }
+      const allResp = await callRpc(GET_ALL_CASCADE_TRAJECTORIES, {}, 4000).catch(() => null);
+      const summaries =
+        allResp?.trajectorySummaries && typeof allResp.trajectorySummaries === "object"
+          ? allResp.trajectorySummaries
+          : {};
+
+      const active = [];
+      const idle = [];
+      const nextRunning = new Set();
+
+      for (const [rawCid, info] of Object.entries(summaries)) {
+        let cid;
+        try {
+          cid = safeSessionId(rawCid);
+        } catch {
+          continue;
+        }
+        const status = String(info?.status || "");
+        const isIdleStatus =
+          !status ||
+          status === "CASCADE_RUN_STATUS_IDLE" ||
+          status === "RUN_STATE_IDLE" ||
+          status === "IDLE";
+        if (!isIdleStatus) nextRunning.add(cid);
+        if (hasOutstandingCascadeInteraction(cid) || !isIdleStatus) {
+          active.push([cid, info]);
+        } else if (info && !info.killed) {
+          idle.push([cid, info]);
+        }
+      }
+      observedRunningCascades.clear();
+      for (const cid of nextRunning) observedRunningCascades.add(cid);
+
+      idle.sort(
+        (a, b) =>
+          (Date.parse(b[1]?.lastModifiedTime) || 0) - (Date.parse(a[1]?.lastModifiedTime) || 0)
+      );
+      const now = Date.now();
+      const idleProbes = idle
+        .filter(([cid, info]) => {
+          const fingerprint = JSON.stringify([
+            info?.trajectoryId,
+            info?.stepCount,
+            info?.lastModifiedTime,
+          ]);
+          const prior = observedIdleTrajectories.get(cid);
+          return prior?.fingerprint !== fingerprint || now - prior.at >= 90_000;
+        })
+        .slice(0, MAX_IDLE_PROBES_PER_POLL);
+
+      for (const [cid, info] of idleProbes) {
+        observedIdleTrajectories.set(cid, {
+          fingerprint: JSON.stringify([
+            info?.trajectoryId,
+            info?.stepCount,
+            info?.lastModifiedTime,
+          ]),
+          at: now,
+        });
+      }
+      for (const cid of Array.from(observedIdleTrajectories.keys())) {
+        if (!summaries[cid]) observedIdleTrajectories.delete(cid);
+      }
+
+      const targets = [
+        ...active.map(([cid, info]) => [cid, info, 0]),
+        ...idleProbes.map(([cid, info]) => [
+          cid,
+          info,
+          Math.max(0, (Number(info?.stepCount) || 0) - IDLE_PROBE_TAIL_STEPS),
+        ]),
+      ];
+
+      for (let i = 0; i < targets.length; i += 4) {
+        await Promise.allSettled(
+          targets.slice(i, i + 4).map(([cid, info, stepOffset]) =>
+            syncCascadeInteractions(callRpc, cid, {
+              trajectoryId: String(info?.trajectoryId || ""),
+              source: "observer",
+              liveSummary: info,
+              stepOffset,
+            })
+          )
+        );
+      }
+    } catch {
+      // Ignore transient desktop daemon unavailability.
+    } finally {
+      observerInFlight = false;
+    }
   }
 
   async function listSessions({ search = "", limit = 80 } = {}) {
@@ -369,7 +739,12 @@ export function createAntigravityAdapter({
         const [current, swarm, pending] = await Promise.all([
           readConversation(callRpc, id), readSwarm(id), hasPendingNativeWork(id),
         ]);
-        if (current.state?.runState !== "RUN_STATE_IDLE" || swarm?.size || pending) {
+        if (
+          current.state?.runState !== "RUN_STATE_IDLE" ||
+          swarm?.size ||
+          pending ||
+          hasPendingInteractionForConversation(id)
+        ) {
           throw unconfirmedTurn("This Antigravity conversation is active in the desktop app", 409, id);
         }
       }
@@ -430,9 +805,22 @@ export function createAntigravityAdapter({
             return { sessionId: id, turnId, detached: true };
           }
           const [current, rows, swarm] = await Promise.all([
-            readConversation(callRpc, id).catch(() => null), readTranscript(id), readSwarm(id),
+            readConversation(callRpc, id).catch(() => null),
+            readTranscript(id),
+            readSwarm(id),
+            trajectoryStepsUnsupportedIds.has(id)
+              ? Promise.resolve([])
+              : syncCascadeInteractions(callRpc, id, {
+                  runId,
+                  turnId,
+                  source: "hub",
+                  onEvent: emit,
+                  turboMode: requestedPermission === "turbo",
+                }),
           ]);
+          const waitingOnInteraction = hasPendingInteractionForConversation(id);
           if (swarm) deadline = swarmDeadline;
+          if (waitingOnInteraction) deadline = Math.max(deadline, Date.now() + watchMs);
           const steps = rows.filter((step) => step.step_index > baseline);
           const promptSteps = steps.filter(
             (step) =>
@@ -460,8 +848,9 @@ export function createAntigravityAdapter({
           const nextUser = after.find((step) =>
             step.type === "USER_INPUT" || (step.type === "USER_INPUT_REENTRY" && !swarm)
           );
-          const pending = current?.state?.runState === "RUN_STATE_IDLE" &&
-            (swarm?.size || await hasPendingNativeWork(id));
+          const pending =
+            current?.state?.runState === "RUN_STATE_IDLE" &&
+            (waitingOnInteraction || swarm?.size || (await hasPendingNativeWork(id)));
           const ownMessages = after
             .filter((step) => !nextUser || step.step_index < nextUser.step_index)
             .map(messageFromStep)
@@ -480,7 +869,7 @@ export function createAntigravityAdapter({
             const latestStep = after.findLast((step) => step.type === "PLANNER_RESPONSE" && step.content);
             if (lastWake && (!latestStep || latestStep.step_index < lastWake.step_index)) continue;
           }
-          if (nextUser || (current?.state?.runState === "RUN_STATE_IDLE" && !pending)) {
+          if (nextUser || (current?.state?.runState === "RUN_STATE_IDLE" && !pending && !waitingOnInteraction)) {
             if (latest?.status !== "completed") {
               if (nextUser) throw unconfirmedTurn("Native input continued before the Hub result could be confirmed", 409, id);
               continue;
@@ -494,12 +883,296 @@ export function createAntigravityAdapter({
         watchers.delete(runId);
         const cached = sessions.get(id);
         if (cached) {
-          sessions.set(id, { ...cached, status: "idle", updatedAtMs: Date.now() });
+          sessions.set(id, {
+            ...cached,
+            status: hasPendingInteractionForConversation(id) ? "running" : "idle",
+            updatedAtMs: Date.now(),
+          });
         }
       }
     } finally {
       if (id) busyIds.delete(id);
     }
+  }
+
+  async function respondToInteraction({ sessionId, requestId, interaction, body = {} } = {}) {
+    const key = String(requestId || interaction?.requestId || "").trim();
+    if (!key) {
+      return { ok: false, statusCode: 400, error: "requestId is required." };
+    }
+    const entrySnapshot = pendingInteractions.get(key);
+    const targetConversationId = String(
+      entrySnapshot?.interaction?.sessionId || sessionId || interaction?.sessionId || ""
+    ).trim();
+    if (!entrySnapshot || !targetConversationId) {
+      return {
+        ok: false,
+        statusCode: 404,
+        notFound: true,
+        error: "This interaction is no longer pending or was already resolved.",
+      };
+    }
+
+    return withCascadeInteractionOperation(targetConversationId, async () => {
+      const current = pendingInteractions.get(key);
+      if (!current) {
+        return {
+          ok: false,
+          statusCode: 404,
+          notFound: true,
+          error: "This interaction is no longer pending or was already resolved.",
+        };
+      }
+      if (sessionId && String(sessionId).trim() !== current.interaction.sessionId) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: "Interaction does not belong to the requested session.",
+        };
+      }
+      if (current.sending) {
+        return {
+          ok: false,
+          statusCode: 409,
+          error: "Interaction response is already in flight.",
+        };
+      }
+
+      let payload;
+      try {
+        payload = buildCascadeUserInteractionPayload(current.meta, current.interaction, body);
+      } catch (err) {
+        return {
+          ok: false,
+          statusCode: err?.statusCode || 400,
+          error: scrubSecrets(err?.message || String(err)),
+        };
+      }
+
+      current.sending = true;
+      try {
+        const callRpc = await connect();
+        if (!callRpc) {
+          return {
+            ok: false,
+            statusCode: 503,
+            error: "Antigravity desktop daemon is not reachable.",
+          };
+        }
+
+        let steps;
+        try {
+          steps = await readCascadeTrajectorySteps(callRpc, current.interaction.sessionId, 0);
+        } catch (err) {
+          return {
+            ok: false,
+            statusCode: 502,
+            error: `Failed to verify live Antigravity trajectory step: ${scrubSecrets(err?.message || String(err))}`,
+          };
+        }
+
+        const matchingEntries = [];
+        for (let idx = 0; idx < steps.length; idx++) {
+          const item = steps[idx];
+          const rawNativeIdx = item?.metadata?.sourceTrajectoryStepInfo?.stepIndex;
+          const effectiveIdx =
+            rawNativeIdx != null && Number.isSafeInteger(Number(rawNativeIdx)) && Number(rawNativeIdx) >= 0
+              ? Number(rawNativeIdx)
+              : idx;
+          if (effectiveIdx === current.meta.stepIndex) {
+            matchingEntries.push({ step: item, arrayIndex: idx });
+          }
+        }
+        const matched =
+          matchingEntries.find(
+            (entry) =>
+              String(entry.step?.metadata?.sourceTrajectoryStepInfo?.trajectoryId || "") ===
+              current.meta.trajectoryId
+          ) || matchingEntries[0] || null;
+        const step = matched?.step;
+        if (!isWaitingTrajectoryStep(step)) {
+          pendingInteractions.delete(key);
+          emitInteraction(
+            {
+              type: "interaction.resolved",
+              harness: "antigravity",
+              sessionId: current.interaction.sessionId,
+              runId: current.interaction.runId,
+              requestId: key,
+              reason: "resolved",
+            },
+            current.onEvent
+          );
+          return {
+            ok: false,
+            statusCode: 404,
+            notFound: true,
+            error: "This interaction was already resolved in Antigravity.",
+          };
+        }
+
+        let fallbackTrajectoryId = current.meta.trajectoryId;
+        if (!step?.metadata?.sourceTrajectoryStepInfo?.trajectoryId) {
+          const allResp = await callRpc(GET_ALL_CASCADE_TRAJECTORIES, {}, 4000).catch(() => null);
+          const liveTid = String(
+            allResp?.trajectorySummaries?.[current.interaction.sessionId]?.trajectoryId || ""
+          ).trim();
+          if (liveTid) fallbackTrajectoryId = liveTid;
+        }
+
+        const candidate = extractStepInteraction(
+          current.interaction.sessionId,
+          fallbackTrajectoryId,
+          matched.arrayIndex,
+          step,
+          {
+            runId: current.interaction.runId,
+            turnId: current.interaction.turnId,
+            source: current.interaction.source,
+          }
+        );
+        if (
+          !candidate ||
+          candidate.interaction.requestId !== key ||
+          candidate.meta.variant !== current.meta.variant
+        ) {
+          pendingInteractions.delete(key);
+          emitInteraction(
+            {
+              type: "interaction.resolved",
+              harness: "antigravity",
+              sessionId: current.interaction.sessionId,
+              runId: current.interaction.runId,
+              requestId: key,
+              reason: "superseded",
+            },
+            current.onEvent
+          );
+          return {
+            ok: false,
+            statusCode: 404,
+            notFound: true,
+            error: "Antigravity changed the active step prompt; refresh before responding.",
+          };
+        }
+
+        try {
+          payload = buildCascadeUserInteractionPayload(candidate.meta, candidate.interaction, body);
+        } catch (err) {
+          return {
+            ok: false,
+            statusCode: err?.statusCode || 400,
+            error: scrubSecrets(err?.message || String(err)),
+          };
+        }
+
+        await callRpc(
+          HANDLE_CASCADE_USER_INTERACTION,
+          {
+            cascadeId: current.interaction.sessionId,
+            interaction: payload,
+          },
+          10_000
+        );
+
+        rememberResolvedStepSuppression(key);
+        pendingInteractions.delete(key);
+        emitInteraction(
+          {
+            type: "interaction.resolved",
+            harness: "antigravity",
+            sessionId: current.interaction.sessionId,
+            runId: current.interaction.runId,
+            requestId: key,
+            reason: "responded",
+          },
+          current.onEvent
+        );
+        return { ok: true, response: payload };
+      } catch (err) {
+        return {
+          ok: false,
+          statusCode: err?.statusCode || 502,
+          error: scrubSecrets(err?.message || String(err)),
+        };
+      } finally {
+        const latest = pendingInteractions.get(key);
+        if (latest) latest.sending = false;
+      }
+    });
+  }
+
+  function startObserver(optionsOrHandler = {}) {
+    if (process.env.HARNESS_HUB_DISABLE_AGY_OBSERVER === "1") return;
+    if (typeof optionsOrHandler === "function") {
+      observerDirectHandler = optionsOrHandler;
+    } else if (optionsOrHandler && typeof optionsOrHandler === "object") {
+      if (typeof optionsOrHandler.shouldPoll === "function") {
+        observerShouldPoll = optionsOrHandler.shouldPoll;
+      }
+      if (typeof optionsOrHandler.onInteraction === "function") {
+        observerDirectHandler = optionsOrHandler.onInteraction;
+      }
+    }
+    if (observerTimer) return;
+    const poll = () => {
+      if (typeof observerShouldPoll === "function" && !observerShouldPoll()) return;
+      void pollAllActiveAgyInteractions();
+    };
+    const intervalMs = Math.max(100, Number(config.antigravityObserverPollMs) || OBSERVER_POLL_MS);
+    observerTimer = setInterval(poll, intervalMs);
+    observerTimer.unref?.();
+    poll();
+  }
+
+  function stopObserver() {
+    if (observerTimer) {
+      clearInterval(observerTimer);
+      observerTimer = null;
+    }
+    observerDirectHandler = null;
+    observerShouldPoll = null;
+  }
+
+  async function ensureObservingThread(sessionId) {
+    if (!sessionId) return [];
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return [];
+    }
+    try {
+      const callRpc = await connect();
+      if (!callRpc) return [];
+      const summaries = await listNativeConversations();
+      const info = summaries?.[cleanId];
+      return await syncCascadeInteractions(callRpc, cleanId, {
+        trajectoryId: String(info?.trajectoryId || ""),
+        source: "observer",
+        liveSummary: info || null,
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  function isSessionIdle(sessionId) {
+    if (!sessionId) return true;
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return true;
+    }
+    if (busyIds.has(cleanId)) return false;
+    if ([...watchers.values()].some((watcher) => watcher.sessionId === cleanId)) return false;
+    if (hasPendingInteractionForConversation(cleanId)) return false;
+    if (interactions?.hasPendingForSession?.("antigravity", cleanId)) return false;
+    if (observedRunningCascades.has(cleanId)) return false;
+    const cached = sessions.get(cleanId);
+    if (cached?.status === "running") return false;
+    return true;
   }
 
   function getDescriptor() {
@@ -525,6 +1198,12 @@ export function createAntigravityAdapter({
     listSessions,
     getSessionDetail,
     startTurn,
+    listPendingInteractions,
+    respondToInteraction,
+    startObserver,
+    stopObserver,
+    ensureObservingThread,
+    isSessionIdle,
     async interruptTurn({ runId, sessionId, reason } = {}) {
       let watcher = runId ? watchers.get(runId) : null;
       if (!watcher && sessionId) {

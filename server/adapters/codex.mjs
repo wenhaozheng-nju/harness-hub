@@ -20,8 +20,13 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
-import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
-import { createCodexAppServer, normalizeCodexCollaborationMode } from "../lib/codex-app-server.mjs";
+import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
+import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
+import {
+  createCodexAppServer,
+  normalizeCodexCollaborationMode,
+  sessionFromCodexThread,
+} from "../lib/codex-app-server.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
 const SAFE_MODES = Object.freeze(["read-only", "workspace-write"]);
@@ -34,6 +39,19 @@ const MAX_SCANNED_THREADS = 200;
 const MAX_ZST_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const MAX_ZST_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 const MAX_ZST_CACHE_ENTRIES = 4;
+const MAX_LOADED_STATUS_PROBES_PER_POLL = 8;
+const DEFAULT_OBSERVER_POLL_MS = 4_000;
+const OBSERVER_RECONNECT_BASE_MS = 2_000;
+const OBSERVER_RECONNECT_MAX_MS = 15_000;
+const CODEX_INTERACTION_METHODS = new Set([
+  "item/tool/requestUserInput",
+  "mcpServer/elicitation/request",
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
+  "execCommandApproval",
+  "applyPatchApproval",
+]);
 const decompressZstd = typeof zlib.zstdDecompress === "function" ? promisify(zlib.zstdDecompress) : null;
 
 function makeHttpError(message, statusCode) {
@@ -179,8 +197,521 @@ function extractTextFromContent(content) {
     .join("\n");
 }
 
-function parseCodexRollout(rawText, fileInfo) {
+function parseRequestUserInputArgs(rawArgs) {
+  if (rawArgs && typeof rawArgs === "object") return rawArgs;
+  try {
+    const parsed = JSON.parse(String(rawArgs || "{}"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseRequestUserInputOutput(rawOutput) {
+  if (rawOutput == null) return { answers: null, note: "" };
+  let textOut = "";
+  if (typeof rawOutput === "string") {
+    textOut = rawOutput;
+  } else if (Array.isArray(rawOutput)) {
+    textOut = rawOutput.map((b) => (typeof b === "string" ? b : b?.text || "")).filter(Boolean).join("\n");
+  } else if (typeof rawOutput === "object") {
+    if (rawOutput.answers && typeof rawOutput.answers === "object") {
+      return { answers: rawOutput.answers, note: "" };
+    }
+    textOut = JSON.stringify(rawOutput);
+  }
+  const trimmed = String(textOut || "").trim();
+  if (!trimmed) return { answers: null, note: "" };
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && parsed.answers && typeof parsed.answers === "object") {
+      return { answers: parsed.answers, note: "" };
+    }
+  } catch {}
+  return { answers: null, note: scrubSecrets(sanitizeToolText(trimmed)).slice(0, 400) };
+}
+
+export function formatRequestUserInputMessage(parsedArgs, rawOutput = null) {
+  const questions = Array.isArray(parsedArgs?.questions) ? parsedArgs.questions : [];
+  const { answers, note } = parseRequestUserInputOutput(rawOutput);
+  const lines = ["**Interactive Question**"];
+
+  if (questions.length === 0) {
+    lines.push("Requested user input.");
+  } else {
+    for (let idx = 0; idx < questions.length; idx++) {
+      const q = questions[idx] || {};
+      const qId = String(q.id || `q${idx + 1}`);
+      const header = q.header ? `[${String(q.header)}] ` : "";
+      const qText = String(q.question || "").trim();
+      lines.push(`${idx + 1}. ${header}${qText}`);
+      const opts = Array.isArray(q.options) ? q.options : [];
+      for (const opt of opts) {
+        const label = String(opt?.label || "").trim();
+        const desc = String(opt?.description || "").trim();
+        if (label) {
+          lines.push(`   - **${label}**${desc ? ` — ${desc}` : ""}`);
+        }
+      }
+      if (answers && answers[qId] !== undefined) {
+        const ansObj = answers[qId];
+        const list = Array.isArray(ansObj?.answers)
+          ? ansObj.answers
+          : Array.isArray(ansObj)
+          ? ansObj
+          : [ansObj];
+        const cleanAns = list.map((x) => scrubSecrets(String(x ?? "").trim())).filter(Boolean);
+        if (cleanAns.length > 0) {
+          lines.push(`   - Answer: ${cleanAns.join(" / ")}`);
+        }
+      }
+    }
+  }
+
+  if (note) {
+    lines.push(`\n> Status: ${note}`);
+  }
+  return lines.join("\n");
+}
+
+function makeCodexRequestId(threadId, rawId) {
+  return `codex:${threadId || "global"}:${String(rawId)}`;
+}
+
+function sanitizeRpcThreadId(raw) {
+  const str = String(raw || "").trim();
+  if (!str) return "";
+  try {
+    return safeSessionId(str);
+  } catch {
+    return str.replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 160);
+  }
+}
+
+export function buildCodexInteractionFromRpcRequest(
+  msg,
+  { fallbackThreadId = "", runId = "", turnId = "", source = "hub" } = {}
+) {
+  if (!msg || msg.id === undefined || msg.id === null || typeof msg.method !== "string") return null;
+  const method = String(msg.method);
+  if (!CODEX_INTERACTION_METHODS.has(method)) return null;
+  const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+  const threadId = sanitizeRpcThreadId(
+    params.threadId || params.conversationId || params.thread?.id || fallbackThreadId
+  );
+  const resolvedTurnId = String(params.turnId || turnId || "");
+  const requestId = makeCodexRequestId(threadId, msg.id);
+  const createdAtMs = Number(params.startedAtMs) || Date.now();
+
+  if (method === "item/tool/requestUserInput") {
+    const questions = (Array.isArray(params.questions) ? params.questions : []).map((q, idx) => ({
+      id: String(q?.id || `q${idx + 1}`),
+      header: String(q?.header || ""),
+      question: String(q?.question || ""),
+      options: Array.isArray(q?.options)
+        ? q.options.map((o) => ({
+            label: String(o?.label || ""),
+            description: String(o?.description || ""),
+            ...(typeof o?.value === "string" && o.value ? { value: o.value } : {}),
+          }))
+        : [],
+      allowFreeform: q?.allowFreeform !== false,
+      multiSelect: Boolean(q?.multiSelect || q?.isMultiSelect),
+      isOther: q?.isOther !== undefined ? Boolean(q.isOther) : true,
+      isSecret: Boolean(q?.isSecret),
+    }));
+    const firstHeader = questions.length === 1 && questions[0].header ? questions[0].header : "";
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "user_input",
+      title: firstHeader ? `User Input · ${firstHeader}` : "User Input Required",
+      message: questions.map((q) => q.question).filter(Boolean).join("\n"),
+      questions,
+      schema: null,
+      actions: [
+        { id: "submit", label: "Submit", style: "primary" },
+        { id: "dismiss", label: "Dismiss", style: "secondary" },
+      ],
+      details: {
+        itemId: String(params.itemId || ""),
+        autoResolutionMs: params.autoResolutionMs ?? null,
+      },
+      isBlocking: params.isBlocking !== false,
+      source,
+      createdAtMs,
+    });
+  }
+
+  if (method === "mcpServer/elicitation/request") {
+    const mode = String(params.mode || "form");
+    const serverName = String(params.serverName || "MCP");
+    const schema =
+      params.requestedSchema && typeof params.requestedSchema === "object" ? params.requestedSchema : null;
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "form_elicitation",
+      title: `MCP Elicitation · ${serverName}`,
+      message: String(params.message || ""),
+      questions: [],
+      schema,
+      actions: [
+        { id: "accept", label: "Submit", style: "primary" },
+        { id: "decline", label: "Decline", style: "danger" },
+        { id: "cancel", label: "Cancel", style: "secondary" },
+      ],
+      details: {
+        serverName,
+        mode,
+        url: params.url ? String(params.url) : "",
+        elicitationId: params.elicitationId ? String(params.elicitationId) : "",
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+  }
+
+  if (method === "item/commandExecution/requestApproval") {
+    const cmdStr = Array.isArray(params.command)
+      ? params.command.join(" ")
+      : params.command
+      ? String(params.command)
+      : "";
+    const msgParts = [];
+    if (params.reason) msgParts.push(String(params.reason));
+    if (cmdStr) msgParts.push(`$ ${cmdStr}`);
+    if (params.cwd) msgParts.push(`Directory: ${String(params.cwd)}`);
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "approval",
+      title: params.kind === "network" ? "Network Approval Required" : "Command Approval Required",
+      message: msgParts.join("\n") || "Codex requested approval to execute a command.",
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "accept", label: "Allow Once", style: "primary" },
+        { id: "acceptForSession", label: "Allow for Session", style: "secondary" },
+        { id: "decline", label: "Decline", style: "danger" },
+        { id: "cancel", label: "Cancel", style: "ghost" },
+      ],
+      details: {
+        approvalKind: String(params.kind || "command"),
+        itemId: String(params.itemId || ""),
+        approvalId: params.approvalId ? String(params.approvalId) : "",
+        command: cmdStr,
+        cwd: params.cwd ? String(params.cwd) : "",
+        reason: params.reason ? String(params.reason) : "",
+        proposedExecpolicyAmendment: params.proposedExecpolicyAmendment || null,
+        networkApprovalContext: params.networkApprovalContext || null,
+        proposedNetworkPolicyAmendments: params.proposedNetworkPolicyAmendments || null,
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+  }
+
+  if (method === "item/fileChange/requestApproval") {
+    const msgParts = [];
+    if (params.reason) msgParts.push(String(params.reason));
+    if (params.grantRoot) msgParts.push(`Grant root: ${String(params.grantRoot)}`);
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "approval",
+      title: "File Change Approval Required",
+      message: msgParts.join("\n") || "Codex requested approval to modify files.",
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "accept", label: "Allow Once", style: "primary" },
+        { id: "acceptForSession", label: "Allow for Session", style: "secondary" },
+        { id: "decline", label: "Decline", style: "danger" },
+        { id: "cancel", label: "Cancel", style: "ghost" },
+      ],
+      details: {
+        approvalKind: "file_change",
+        itemId: String(params.itemId || ""),
+        grantRoot: params.grantRoot ? String(params.grantRoot) : "",
+        reason: params.reason ? String(params.reason) : "",
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+  }
+
+  if (method === "item/permissions/requestApproval") {
+    const msgParts = [];
+    if (params.reason) msgParts.push(String(params.reason));
+    if (params.cwd) msgParts.push(`Directory: ${String(params.cwd)}`);
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "approval",
+      title: "Permissions Approval Required",
+      message: msgParts.join("\n") || "Codex requested additional permissions.",
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "accept", label: "Allow for Turn", style: "primary" },
+        { id: "acceptForSession", label: "Allow for Session", style: "secondary" },
+        { id: "decline", label: "Decline", style: "danger" },
+      ],
+      details: {
+        approvalKind: "permissions",
+        itemId: String(params.itemId || ""),
+        cwd: params.cwd ? String(params.cwd) : "",
+        reason: params.reason ? String(params.reason) : "",
+        permissions: params.permissions || {},
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+  }
+
+  if (method === "execCommandApproval") {
+    const cmdStr = Array.isArray(params.command) ? params.command.join(" ") : String(params.command || "");
+    const msgParts = [];
+    if (params.reason) msgParts.push(String(params.reason));
+    if (cmdStr) msgParts.push(`$ ${cmdStr}`);
+    if (params.cwd) msgParts.push(`Directory: ${String(params.cwd)}`);
+    return normalizeInteraction({
+      requestId,
+      rawRequestId: msg.id,
+      harness: "codex",
+      sessionId: threadId,
+      runId,
+      turnId: resolvedTurnId,
+      method,
+      kind: "approval",
+      title: "Command Approval Required",
+      message: msgParts.join("\n") || "Codex requested approval to execute a command.",
+      questions: [],
+      schema: null,
+      actions: [
+        { id: "accept", label: "Allow Once", style: "primary" },
+        { id: "acceptForSession", label: "Allow for Session", style: "secondary" },
+        { id: "decline", label: "Decline", style: "danger" },
+        { id: "cancel", label: "Cancel", style: "ghost" },
+      ],
+      details: {
+        approvalKind: "exec_legacy",
+        callId: String(params.callId || ""),
+        command: cmdStr,
+        cwd: String(params.cwd || ""),
+        reason: params.reason ? String(params.reason) : "",
+      },
+      isBlocking: true,
+      source,
+      createdAtMs,
+    });
+  }
+
+  const files = params.fileChanges && typeof params.fileChanges === "object" ? Object.keys(params.fileChanges) : [];
+  const msgParts = [];
+  if (params.reason) msgParts.push(String(params.reason));
+  if (files.length) msgParts.push(`Files: ${files.join(", ")}`);
+  if (params.grantRoot) msgParts.push(`Grant root: ${String(params.grantRoot)}`);
+  return normalizeInteraction({
+    requestId,
+    rawRequestId: msg.id,
+    harness: "codex",
+    sessionId: threadId,
+    runId,
+    turnId: resolvedTurnId,
+    method,
+    kind: "approval",
+    title: "Patch Approval Required",
+    message: msgParts.join("\n") || "Codex requested approval to apply file changes.",
+    questions: [],
+    schema: null,
+    actions: [
+      { id: "accept", label: "Allow Once", style: "primary" },
+      { id: "acceptForSession", label: "Allow for Session", style: "secondary" },
+      { id: "decline", label: "Decline", style: "danger" },
+      { id: "cancel", label: "Cancel", style: "ghost" },
+    ],
+    details: {
+      approvalKind: "patch_legacy",
+      callId: String(params.callId || ""),
+      files,
+      grantRoot: params.grantRoot ? String(params.grantRoot) : "",
+      reason: params.reason ? String(params.reason) : "",
+    },
+    isBlocking: true,
+    source,
+    createdAtMs,
+  });
+}
+
+function coerceElicitationContent(rawContent, schema) {
+  if (rawContent === null || rawContent === undefined) return {};
+  if (typeof rawContent !== "object" || Array.isArray(rawContent)) {
+    throw makeHttpError("Form elicitation content must be an object", 400);
+  }
+  const out = { ...rawContent };
+  const props = schema?.properties;
+  if (props && typeof props === "object") {
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (!(key in out) || out[key] === undefined) continue;
+      const val = out[key];
+      const rawType = Array.isArray(propSchema?.type)
+        ? propSchema.type.find((t) => t !== "null")
+        : propSchema?.type;
+      if (rawType === "boolean" && typeof val === "string") {
+        const lower = val.trim().toLowerCase();
+        if (lower === "true") out[key] = true;
+        else if (lower === "false") out[key] = false;
+      } else if ((rawType === "integer" || rawType === "number") && typeof val === "string" && val.trim() !== "") {
+        const num = Number(val);
+        if (Number.isFinite(num) && (rawType !== "integer" || Number.isInteger(num))) {
+          out[key] = num;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeApprovalDecision(raw) {
+  const s = String(raw ?? "").trim();
+  if (s === "accept" || s === "approve" || s === "allow" || s === "approved") return "accept";
+  if (s === "acceptForSession" || s === "approved_for_session") return "acceptForSession";
+  if (s === "cancel" || s === "abort") return "cancel";
+  return "decline";
+}
+
+export function buildCodexRpcResponseFromUserBody(entry, body = {}) {
+  const method = entry?.method || entry?.interaction?.method || "";
+  const b = body && typeof body === "object" ? body : {};
+
+  if (method === "item/tool/requestUserInput") {
+    const act = String(b.action || "submit").trim().toLowerCase();
+    if (act === "dismiss" || act === "cancel") {
+      return { answers: {} };
+    }
+    const rawAnswers = b.answers !== undefined ? b.answers : b.answer !== undefined ? b.answer : {};
+    return {
+      answers: normalizeUserInputAnswers(rawAnswers, entry?.interaction?.questions || []),
+    };
+  }
+
+  if (method === "mcpServer/elicitation/request") {
+    const rawAction = String(b.action || b.decision || "decline").trim().toLowerCase();
+    const action =
+      rawAction === "accept" || rawAction === "submit" || rawAction === "approve"
+        ? "accept"
+        : rawAction === "cancel"
+        ? "cancel"
+        : "decline";
+    const rawContent =
+      b.content !== undefined
+        ? b.content
+        : b.values !== undefined
+        ? b.values
+        : b.formValues !== undefined
+        ? b.formValues
+        : {};
+    const out = {
+      action,
+      content: action === "accept" ? coerceElicitationContent(rawContent, entry?.interaction?.schema) : null,
+    };
+    if (b._meta !== undefined) out._meta = b._meta;
+    return out;
+  }
+
+  if (method === "item/commandExecution/requestApproval") {
+    const rawDecision = b.decision !== undefined ? b.decision : b.action;
+    if (rawDecision && typeof rawDecision === "object") {
+      return { decision: rawDecision };
+    }
+    const amendment = b.execpolicyAmendment ?? b.execpolicy_amendment;
+    if (amendment !== undefined && amendment !== null) {
+      return {
+        decision: {
+          acceptWithExecpolicyAmendment: {
+            execpolicy_amendment: amendment,
+          },
+        },
+      };
+    }
+    return { decision: normalizeApprovalDecision(rawDecision) };
+  }
+
+  if (method === "item/fileChange/requestApproval") {
+    const rawDecision = b.decision !== undefined ? b.decision : b.action;
+    if (rawDecision && typeof rawDecision === "object") {
+      return { decision: rawDecision };
+    }
+    return { decision: normalizeApprovalDecision(rawDecision) };
+  }
+
+  if (method === "item/permissions/requestApproval") {
+    if (b.permissions && typeof b.permissions === "object") {
+      const out = {
+        permissions: b.permissions,
+        scope: b.scope === "session" ? "session" : "turn",
+      };
+      if (typeof b.strictAutoReview === "boolean") out.strictAutoReview = b.strictAutoReview;
+      return out;
+    }
+    const decision = normalizeApprovalDecision(b.decision !== undefined ? b.decision : b.action);
+    if (decision === "accept" || decision === "acceptForSession") {
+      return {
+        permissions: entry?.params?.permissions || entry?.interaction?.details?.permissions || {},
+        scope: decision === "acceptForSession" || b.scope === "session" ? "session" : "turn",
+      };
+    }
+    return { permissions: {}, scope: "turn" };
+  }
+
+  const rawDecision = b.decision !== undefined ? b.decision : b.action;
+  if (rawDecision && typeof rawDecision === "object") {
+    return { decision: rawDecision };
+  }
+  const normalized = normalizeApprovalDecision(rawDecision);
+  const legacyMap = {
+    accept: "approved",
+    acceptForSession: "approved_for_session",
+    decline: "denied",
+    cancel: "abort",
+  };
+  return { decision: legacyMap[normalized] || "denied" };
+}
+
+export function parseCodexRollout(rawText, fileInfo) {
   const messages = [];
+  const questionItemsByCallId = new Map();
   let sessionId = path.basename(fileInfo.path).replace(/\.jsonl(?:\.zst)?$/i, "").replace(/^rollout-/, "");
   let cwd = "";
   let model = "gpt-5-codex";
@@ -241,15 +772,45 @@ function parseCodexRollout(rawText, fileInfo) {
           });
         }
       } else if (p.type === "function_call" || p.type === "custom_tool_call") {
-        messages.push({
-          id: p.call_id || `tool_${messages.length + 1}`,
-          role: "tool",
-          title: String(p.name || "tool"),
-          text: scrubSecrets(typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.input || {}, null, 2)),
-          status: "completed",
-          createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
-          collapsible: true
-        });
+        const bareName = String(p.name || "").replace(/^functions\./, "");
+        if (bareName === "request_user_input" || bareName === "request_user_input_async") {
+          const rawArgs =
+            typeof p.arguments === "string"
+              ? p.arguments
+              : typeof p.input === "string"
+              ? p.input
+              : JSON.stringify(p.input || p.arguments || {});
+          const parsedArgs = parseRequestUserInputArgs(rawArgs);
+          const qItem = {
+            id: p.call_id || `tool_${messages.length + 1}`,
+            role: "assistant",
+            title: "Interactive Question",
+            text: formatRequestUserInputMessage(parsedArgs, null),
+            status: p.status === "failed" ? "error" : "completed",
+            createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
+            collapsible: false,
+          };
+          messages.push(qItem);
+          if (p.call_id) {
+            questionItemsByCallId.set(p.call_id, { item: qItem, parsedArgs });
+          }
+        } else {
+          messages.push({
+            id: p.call_id || `tool_${messages.length + 1}`,
+            role: "tool",
+            title: String(p.name || "tool"),
+            text: scrubSecrets(typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.input || {}, null, 2)),
+            status: "completed",
+            createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
+            collapsible: true
+          });
+        }
+      } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
+        const callId = p.call_id || "";
+        if (callId && questionItemsByCallId.has(callId)) {
+          const recQ = questionItemsByCallId.get(callId);
+          recQ.item.text = formatRequestUserInputMessage(recQ.parsedArgs, p.output);
+        }
       }
     }
   }
@@ -356,7 +917,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   };
 }
 
-export function createCodexAdapter({ config = {}, discovery } = {}) {
+export function createCodexAdapter({ config = {}, discovery, interactions, connectAppServerClient } = {}) {
   const home = os.homedir();
   const codexHome = config.codexHome || process.env.CODEX_HOME || path.join(home, ".codex");
   const codexSessionsDir = path.join(codexHome, "sessions");
@@ -366,6 +927,21 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
   const activeProcs = new Map();
   const compressedCache = new Map();
   const rolloutWatches = new Map();
+  const pendingRpcInteractions = new Map();
+  const observerState = {
+    enabled: false,
+    shouldPoll: null,
+    client: null,
+    connecting: false,
+    polling: false,
+    subscribedThreads: new Set(),
+    activeFlagThreads: new Map(),
+    observedThreads: new Map(),
+    loadedScanOffset: 0,
+    pollTimer: null,
+    reconnectTimer: null,
+    reconnectDelayMs: OBSERVER_RECONNECT_BASE_MS,
+  };
   const canUseFullAccess = checkFullAccessGate(config, {
     adapterOptIn:
       config.codexAllowFullAccess !== undefined
@@ -375,17 +951,223 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
         : undefined,
   });
   let modelCatalog = { until: 0, promise: null };
+
+  const emitInteraction = (event, turnEmit = null) => {
+    try {
+      interactions?.emit?.(event);
+    } catch {}
+    if (typeof turnEmit === "function") {
+      try {
+        turnEmit(event);
+      } catch {}
+    }
+  };
+
+  const countPendingForThread = (threadId) => {
+    if (!threadId) return 0;
+    let count = 0;
+    for (const entry of pendingRpcInteractions.values()) {
+      if (entry.threadId === threadId) count += 1;
+    }
+    return count;
+  };
+
+  const pickPrimaryTurnEmit = (entry) => {
+    for (const sock of entry.sockets.values()) {
+      if (sock.source === "hub" && typeof sock.onEvent === "function") return sock.onEvent;
+    }
+    for (const sock of entry.sockets.values()) {
+      if (typeof sock.onEvent === "function") return sock.onEvent;
+    }
+    return null;
+  };
+
+  const pickOpenResponder = (entry) => {
+    for (const sock of entry.sockets.values()) {
+      if (sock.source === "hub" && sock.client?.isOpen?.()) return sock;
+    }
+    for (const sock of entry.sockets.values()) {
+      if (sock.client?.isOpen?.()) return sock;
+    }
+    return null;
+  };
+
+  const handleRpcServerRequest = (
+    message,
+    sendResponse,
+    { client, fallbackThreadId = "", runId = "", turnId = "", source = "hub", onEvent = null } = {}
+  ) => {
+    const interaction = buildCodexInteractionFromRpcRequest(message, {
+      fallbackThreadId,
+      runId,
+      turnId,
+      source,
+    });
+    if (!interaction) return false;
+    if (interaction.sessionId && appServer && !appServer.isWorkspaceAllowed(interaction.cwd)) {
+      if (interaction.cwd) return false;
+    }
+    const existing = pendingRpcInteractions.get(interaction.requestId);
+    if (existing) {
+      existing.sockets.set(client, { client, sendResponse, source, runId, onEvent });
+      let upgraded = false;
+      if (source === "hub" && existing.interaction.source !== "hub") {
+        existing.interaction = {
+          ...existing.interaction,
+          source: "hub",
+          runId: runId || existing.runId,
+          turnId: turnId || existing.turnId,
+        };
+        existing.runId = runId || existing.runId;
+        existing.turnId = turnId || existing.turnId;
+        upgraded = true;
+      }
+      if (upgraded) {
+        emitInteraction(
+          {
+            type: "interaction.requested",
+            harness: "codex",
+            sessionId: existing.threadId,
+            runId: existing.runId,
+            turnId: existing.turnId,
+            interaction: existing.interaction,
+          },
+          onEvent
+        );
+      }
+      return true;
+    }
+
+    const entry = {
+      requestId: interaction.requestId,
+      rawId: message.id,
+      method: message.method,
+      threadId: interaction.sessionId,
+      turnId: interaction.turnId,
+      runId: interaction.runId,
+      params: message.params && typeof message.params === "object" ? message.params : {},
+      interaction,
+      sending: false,
+      sockets: new Map([[client, { client, sendResponse, source, runId, onEvent }]]),
+    };
+    pendingRpcInteractions.set(entry.requestId, entry);
+    emitInteraction(
+      {
+        type: "interaction.requested",
+        harness: "codex",
+        sessionId: entry.threadId,
+        runId: entry.runId,
+        turnId: entry.turnId,
+        interaction: entry.interaction,
+      },
+      onEvent
+    );
+    return true;
+  };
+
+  const resolvePendingByServerNotification = (params = {}, fallbackOnEvent = null) => {
+    const rawReqId = params?.requestId;
+    if (rawReqId === undefined || rawReqId === null) return;
+    const threadId = sanitizeRpcThreadId(params.threadId || "");
+    const exactKey = threadId ? makeCodexRequestId(threadId, rawReqId) : "";
+    for (const [reqId, entry] of Array.from(pendingRpcInteractions.entries())) {
+      const matches =
+        (exactKey && reqId === exactKey) ||
+        (String(entry.rawId) === String(rawReqId) && (!threadId || entry.threadId === threadId));
+      if (!matches) continue;
+      const turnEmit = pickPrimaryTurnEmit(entry) || fallbackOnEvent;
+      pendingRpcInteractions.delete(reqId);
+      emitInteraction(
+        {
+          type: "interaction.resolved",
+          harness: "codex",
+          sessionId: entry.threadId,
+          runId: entry.runId,
+          requestId: entry.requestId,
+          reason: "server_resolved",
+        },
+        turnEmit
+      );
+    }
+  };
+
+  const resolvePendingForThread = (threadId, { turnId = "", reason = "turn_completed", fallbackOnEvent = null } = {}) => {
+    if (!threadId) return;
+    for (const [reqId, entry] of Array.from(pendingRpcInteractions.entries())) {
+      if (entry.threadId !== threadId) continue;
+      if (turnId && entry.turnId && entry.turnId !== turnId) continue;
+      const turnEmit = pickPrimaryTurnEmit(entry) || fallbackOnEvent;
+      pendingRpcInteractions.delete(reqId);
+      emitInteraction(
+        {
+          type: "interaction.resolved",
+          harness: "codex",
+          sessionId: entry.threadId,
+          runId: entry.runId,
+          requestId: entry.requestId,
+          reason,
+        },
+        turnEmit
+      );
+    }
+  };
+
+  const detachClientFromPendingInteractions = (client, { reason = "socket_closed", onEvent = null } = {}) => {
+    if (!client) return;
+    for (const [reqId, entry] of Array.from(pendingRpcInteractions.entries())) {
+      if (!entry.sockets.has(client)) continue;
+      const turnEmit = entry.sockets.get(client)?.onEvent || onEvent || null;
+      entry.sockets.delete(client);
+      if (entry.sockets.size === 0) {
+        pendingRpcInteractions.delete(reqId);
+        emitInteraction(
+          {
+            type: "interaction.resolved",
+            harness: "codex",
+            sessionId: entry.threadId,
+            runId: entry.runId,
+            requestId: entry.requestId,
+            reason,
+          },
+          turnEmit
+        );
+      }
+    }
+  };
+
+  const resolveNativeId = async (id) => {
+    const cleanId = safeSessionId(id);
+    if (!cleanId.startsWith("codex_")) return cleanId;
+    const { map } = await scanLocalRollouts(cleanId);
+    const nativeId = map.get(cleanId)?.data?.cliSessionId;
+    if (!nativeId) throw makeHttpError("Codex session does not have a native thread binding", 409);
+    return safeSessionId(nativeId);
+  };
+
   const appServer = config.codexAppServerUrl && !config.demo ? createCodexAppServer({
     config,
-    resolveNativeId: async (id) => {
-      const cleanId = safeSessionId(id);
-      if (!cleanId.startsWith("codex_")) return cleanId;
-      const { map } = await scanLocalRollouts(cleanId);
-      const nativeId = map.get(cleanId)?.data?.cliSessionId;
-      if (!nativeId) throw makeHttpError("Codex session does not have a native thread binding", 409);
-      return safeSessionId(nativeId);
-    },
+    resolveNativeId,
     readArchived: async (id) => (await readArchivedThreadIds([id])).has(id),
+    ...(connectAppServerClient ? { connectClient: connectAppServerClient } : {}),
+    onServerRequest: handleRpcServerRequest,
+    onServerNotification: (method, params, ctx = {}) => {
+      if (method === "serverRequest/resolved") {
+        resolvePendingByServerNotification(params, ctx.onEvent);
+      } else if (method === "turn/completed" && ctx.threadId) {
+        resolvePendingForThread(ctx.threadId, {
+          turnId: ctx.turnId || params?.turn?.id || "",
+          reason: "turn_completed",
+          fallbackOnEvent: ctx.onEvent,
+        });
+      }
+    },
+    onClientClosed: (client, ctx = {}) => {
+      detachClientFromPendingInteractions(client, {
+        reason: ctx.reason || "socket_closed",
+        onEvent: ctx.onEvent,
+      });
+    },
+    getObservedSessions: () => [...observerState.observedThreads.values()],
   }) : null;
 
   const resolveSafeMode = (mode) => {
@@ -1282,6 +2064,481 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     return { ok: false };
   };
 
+  const getObserverPollMs = () => {
+    const raw = Number(
+      config.codexObserverPollMs ?? process.env.HARNESS_HUB_CODEX_OBSERVER_POLL_MS ?? DEFAULT_OBSERVER_POLL_MS
+    );
+    return Number.isFinite(raw) && raw >= 50 ? Math.floor(raw) : DEFAULT_OBSERVER_POLL_MS;
+  };
+
+  const subscribeObserverThread = async (client, threadId) => {
+    if (!threadId || !client?.isOpen?.() || observerState.client !== client) return false;
+    if (observerState.subscribedThreads.has(threadId)) return true;
+    observerState.subscribedThreads.add(threadId);
+    try {
+      await client.call("thread/resume", { threadId, excludeTurns: true });
+      return observerState.client === client;
+    } catch (err) {
+      if (
+        observerState.client === client &&
+        (err?.rpcCode === -32602 || /unknown|unexpected|excludeTurns|invalid params/i.test(String(err?.message || "")))
+      ) {
+        try {
+          await client.call("thread/resume", { threadId });
+          return observerState.client === client;
+        } catch {}
+      }
+      if (observerState.client === client) {
+        observerState.subscribedThreads.delete(threadId);
+      }
+      return false;
+    }
+  };
+
+  const unsubscribeObserverThread = async (client, threadId) => {
+    if (!threadId || !observerState.subscribedThreads.has(threadId)) return;
+    if (countPendingForThread(threadId) > 0) return;
+    observerState.subscribedThreads.delete(threadId);
+    if (client?.isOpen?.() && observerState.client === client) {
+      await client.call("thread/unsubscribe", { threadId }).catch(() => null);
+    }
+  };
+
+  const isWaitingStatus = (st) => {
+    if (!st || typeof st !== "object") return false;
+    const flags = Array.isArray(st.activeFlags) ? st.activeFlags : [];
+    return (
+      flags.includes("waitingOnUserInput") ||
+      flags.includes("waitingOnApproval") ||
+      st.type === "waitingOnUserInput" ||
+      st.type === "waitingOnApproval"
+    );
+  };
+
+  const pollObserverThreads = async () => {
+    const client = observerState.client;
+    if (!observerState.enabled || !appServer || observerState.polling || !client?.isOpen?.()) return;
+    observerState.polling = true;
+    try {
+      const [recent, loaded] = await Promise.all([
+        client.call("thread/list", { limit: 30, archived: false }).catch(() => null),
+        client.call("thread/loaded/list", {}).catch(() => null),
+      ]);
+      if (observerState.client !== client) return;
+
+      const threads = Array.isArray(recent?.data) ? recent.data.filter((t) => t && typeof t === "object") : [];
+      const rawLoaded = Array.isArray(loaded?.data)
+        ? loaded.data
+        : Array.isArray(loaded?.threadIds)
+        ? loaded.threadIds
+        : null;
+
+      if (Array.isArray(rawLoaded)) {
+        const loadedIds = rawLoaded
+          .map((item) => (typeof item === "string" ? item : item?.id))
+          .filter((id) => typeof id === "string" && id.trim());
+        const recentIds = new Set(threads.map((t) => t?.id).filter(Boolean));
+        const missing = loadedIds.filter((id) => !recentIds.has(id));
+        if (missing.length > 0) {
+          const offset = observerState.loadedScanOffset % missing.length;
+          const count = Math.min(missing.length, MAX_LOADED_STATUS_PROBES_PER_POLL);
+          const probeIds = Array.from({ length: count }, (_, idx) => missing[(offset + idx) % missing.length]);
+          observerState.loadedScanOffset = (offset + count) % missing.length;
+          const snapshots = await Promise.all(
+            probeIds.map((tid) =>
+              client
+                .call("thread/read", { threadId: tid, includeTurns: false })
+                .then((res) => res?.thread || null)
+                .catch(() => null)
+            )
+          );
+          if (observerState.client !== client) return;
+          for (const snap of snapshots) {
+            if (snap && typeof snap === "object") threads.push(snap);
+          }
+        }
+        const loadedSet = new Set(loadedIds);
+        for (const tid of Array.from(observerState.activeFlagThreads.keys())) {
+          if (!loadedSet.has(tid) && !recentIds.has(tid) && countPendingForThread(tid) === 0) {
+            observerState.activeFlagThreads.delete(tid);
+            observerState.observedThreads.delete(tid);
+            if (observerState.subscribedThreads.has(tid)) {
+              await unsubscribeObserverThread(client, tid);
+            }
+          }
+        }
+      }
+
+      for (const thread of threads) {
+        if (observerState.client !== client) return;
+        let tid;
+        try {
+          tid = safeSessionId(thread?.id);
+        } catch {
+          continue;
+        }
+        if (!appServer.isWorkspaceAllowed(thread.cwd)) continue;
+        const st = thread.status || {};
+        const flags = Array.isArray(st.activeFlags) ? st.activeFlags : [];
+        const waiting = isWaitingStatus(st);
+        const active = st.type === "active" || Boolean(thread.activeTurnId) || waiting;
+
+        if (active) {
+          observerState.activeFlagThreads.set(tid, flags);
+          observerState.observedThreads.set(
+            tid,
+            sessionFromCodexThread(thread, observerState.observedThreads.get(tid))
+          );
+          if (waiting && !appServer.hasActiveTurn(tid) && !observerState.subscribedThreads.has(tid)) {
+            await subscribeObserverThread(client, tid);
+          }
+        } else {
+          if (countPendingForThread(tid) > 0) continue;
+          observerState.activeFlagThreads.delete(tid);
+          observerState.observedThreads.delete(tid);
+          if (observerState.subscribedThreads.has(tid)) {
+            await unsubscribeObserverThread(client, tid);
+          }
+        }
+      }
+    } catch {
+      // Best-effort observer poll; reconnect handles dropped sockets.
+    } finally {
+      observerState.polling = false;
+    }
+  };
+
+  const scheduleObserverReconnect = () => {
+    if (!observerState.enabled || observerState.reconnectTimer) return;
+    const delay = observerState.reconnectDelayMs;
+    observerState.reconnectDelayMs = Math.min(OBSERVER_RECONNECT_MAX_MS, Math.floor(delay * 1.6));
+    observerState.reconnectTimer = setTimeout(() => {
+      observerState.reconnectTimer = null;
+      if (observerState.enabled) void connectObserverLoop();
+    }, delay);
+    observerState.reconnectTimer.unref?.();
+  };
+
+  const handleObserverNotification = (client, method, params = {}) => {
+    if (observerState.client !== client) return;
+    if (method === "serverRequest/resolved") {
+      resolvePendingByServerNotification(params);
+      return;
+    }
+    if (method === "thread/status/changed") {
+      let tid;
+      try {
+        tid = safeSessionId(params.threadId);
+      } catch {
+        return;
+      }
+      const st = params.status || {};
+      const flags = Array.isArray(st.activeFlags) ? st.activeFlags : [];
+      const waiting = isWaitingStatus(st);
+      if (st.type === "active" || waiting) {
+        observerState.activeFlagThreads.set(tid, flags);
+        if (waiting && !appServer.hasActiveTurn(tid) && !observerState.subscribedThreads.has(tid)) {
+          void (async () => {
+            const snap = await client
+              .call("thread/read", { threadId: tid, includeTurns: false })
+              .then((res) => res?.thread || null)
+              .catch(() => null);
+            if (!snap || !appServer.isWorkspaceAllowed(snap.cwd)) return;
+            observerState.observedThreads.set(
+              tid,
+              sessionFromCodexThread(snap, observerState.observedThreads.get(tid))
+            );
+            await subscribeObserverThread(client, tid);
+          })();
+        }
+      } else {
+        observerState.activeFlagThreads.delete(tid);
+        observerState.observedThreads.delete(tid);
+        resolvePendingForThread(tid, { reason: `thread_status_${st.type || "idle"}` });
+        if (!appServer.hasActiveTurn(tid) && countPendingForThread(tid) === 0) {
+          void unsubscribeObserverThread(client, tid);
+        }
+      }
+      return;
+    }
+    if (method === "turn/completed") {
+      let tid;
+      try {
+        tid = safeSessionId(params.threadId);
+      } catch {
+        return;
+      }
+      resolvePendingForThread(tid, {
+        turnId: params.turn?.id || params.turnId || "",
+        reason: "turn_completed",
+      });
+      if (!appServer.hasActiveTurn(tid) && countPendingForThread(tid) === 0) {
+        observerState.activeFlagThreads.delete(tid);
+        observerState.observedThreads.delete(tid);
+        void unsubscribeObserverThread(client, tid);
+      }
+    }
+  };
+
+  const connectObserverLoop = async () => {
+    if (!observerState.enabled || !appServer || observerState.connecting || observerState.client?.isOpen?.()) {
+      return;
+    }
+    observerState.connecting = true;
+    let activeClient = null;
+    try {
+      const client = await appServer.connectObserver({
+        onNotification: (method, params) => handleObserverNotification(activeClient, method, params),
+        onServerRequest: (message, sendResponse) => {
+          if (!activeClient || observerState.client !== activeClient) return;
+          handleRpcServerRequest(message, sendResponse, {
+            client: activeClient,
+            source: "observer",
+            runId: "",
+          });
+        },
+      });
+      activeClient = client;
+      if (!observerState.enabled) {
+        client.close();
+        observerState.connecting = false;
+        return;
+      }
+      observerState.client = client;
+      observerState.connecting = false;
+      observerState.reconnectDelayMs = OBSERVER_RECONNECT_BASE_MS;
+      observerState.subscribedThreads.clear();
+
+      void pollObserverThreads();
+      if (observerState.pollTimer) clearInterval(observerState.pollTimer);
+      observerState.pollTimer = setInterval(() => {
+        if (
+          typeof observerState.shouldPoll === "function" &&
+          observerState.shouldPoll() === false &&
+          pendingRpcInteractions.size === 0
+        ) {
+          return;
+        }
+        void pollObserverThreads();
+      }, getObserverPollMs());
+      observerState.pollTimer.unref?.();
+
+      void client.unexpectedClose
+        .catch(() => {})
+        .finally(() => {
+          if (observerState.client !== client) return;
+          observerState.client = null;
+          observerState.subscribedThreads.clear();
+          if (observerState.pollTimer) {
+            clearInterval(observerState.pollTimer);
+            observerState.pollTimer = null;
+          }
+          detachClientFromPendingInteractions(client, { reason: "observer_disconnected" });
+          if (observerState.enabled) scheduleObserverReconnect();
+        });
+    } catch {
+      observerState.connecting = false;
+      if (activeClient) {
+        try {
+          activeClient.close();
+        } catch {}
+      }
+      if (observerState.enabled) scheduleObserverReconnect();
+    }
+  };
+
+  const startObserver = ({ shouldPoll } = {}) => {
+    if (
+      process.env.HARNESS_HUB_DISABLE_CODEX_OBSERVER === "1" ||
+      !appServer ||
+      config.demo ||
+      config.mode === "node"
+    ) {
+      return false;
+    }
+    if (shouldPoll !== undefined) {
+      observerState.shouldPoll = typeof shouldPoll === "function" ? shouldPoll : null;
+    }
+    if (observerState.enabled) {
+      if (!observerState.client && !observerState.connecting && !observerState.reconnectTimer) {
+        void connectObserverLoop();
+      }
+      return true;
+    }
+    observerState.enabled = true;
+    observerState.reconnectDelayMs = OBSERVER_RECONNECT_BASE_MS;
+    void connectObserverLoop();
+    return true;
+  };
+
+  const stopObserver = () => {
+    observerState.enabled = false;
+    observerState.shouldPoll = null;
+    if (observerState.pollTimer) {
+      clearInterval(observerState.pollTimer);
+      observerState.pollTimer = null;
+    }
+    if (observerState.reconnectTimer) {
+      clearTimeout(observerState.reconnectTimer);
+      observerState.reconnectTimer = null;
+    }
+    const client = observerState.client;
+    observerState.client = null;
+    observerState.connecting = false;
+    observerState.subscribedThreads.clear();
+    observerState.activeFlagThreads.clear();
+    observerState.observedThreads.clear();
+    if (client) {
+      detachClientFromPendingInteractions(client, { reason: "observer_stopped" });
+      try {
+        client.close();
+      } catch {}
+    }
+  };
+
+  const listPendingInteractions = ({ sessionId = "" } = {}) => {
+    const cleanFilter = sessionId ? sanitizeRpcThreadId(sessionId) : "";
+    const out = [];
+    for (const entry of pendingRpcInteractions.values()) {
+      if (cleanFilter && entry.threadId !== cleanFilter) continue;
+      out.push(entry.interaction);
+    }
+    out.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+    return out;
+  };
+
+  const respondToInteraction = async ({ sessionId = "", requestId = "", body = {} } = {}) => {
+    const key = String(requestId || "").trim();
+    const entry = pendingRpcInteractions.get(key);
+    if (!entry) {
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 404,
+        error: "Codex interaction request not found or already resolved.",
+      };
+    }
+    if (sessionId && entry.threadId) {
+      let targetThreadId = "";
+      try {
+        targetThreadId = safeSessionId(sessionId);
+      } catch {
+        return { ok: false, statusCode: 400, error: "Invalid session identifier." };
+      }
+      if (targetThreadId !== entry.threadId && targetThreadId.startsWith("codex_")) {
+        targetThreadId = await resolveNativeId(targetThreadId).catch(() => targetThreadId);
+      }
+      if (targetThreadId !== entry.threadId) {
+        return {
+          ok: false,
+          statusCode: 409,
+          error: "Codex interaction request does not match target session.",
+        };
+      }
+    }
+    if (entry.sending) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: "A response for this Codex interaction is already in progress.",
+      };
+    }
+
+    let responsePayload;
+    try {
+      responsePayload = buildCodexRpcResponseFromUserBody(entry, body);
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: err?.statusCode || 400,
+        error: scrubSecrets(err?.message || "Invalid interaction response payload."),
+      };
+    }
+
+    const responder = pickOpenResponder(entry);
+    if (!responder) {
+      const turnEmit = pickPrimaryTurnEmit(entry);
+      pendingRpcInteractions.delete(key);
+      emitInteraction(
+        {
+          type: "interaction.resolved",
+          harness: "codex",
+          sessionId: entry.threadId,
+          runId: entry.runId,
+          requestId: entry.requestId,
+          reason: "socket_closed",
+        },
+        turnEmit
+      );
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 410,
+        error: "Codex connection closed before the interaction response could be sent.",
+      };
+    }
+
+    entry.sending = true;
+    const sent = responder.sendResponse(entry.rawId, responsePayload);
+    entry.sending = false;
+    if (!sent) {
+      const turnEmit = pickPrimaryTurnEmit(entry);
+      pendingRpcInteractions.delete(key);
+      emitInteraction(
+        {
+          type: "interaction.resolved",
+          harness: "codex",
+          sessionId: entry.threadId,
+          runId: entry.runId,
+          requestId: entry.requestId,
+          reason: "socket_closed",
+        },
+        turnEmit
+      );
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 410,
+        error: "Codex connection closed before the interaction response could be sent.",
+      };
+    }
+
+    const turnEmit = pickPrimaryTurnEmit(entry);
+    pendingRpcInteractions.delete(key);
+    emitInteraction(
+      {
+        type: "interaction.resolved",
+        harness: "codex",
+        sessionId: entry.threadId,
+        runId: entry.runId,
+        requestId: entry.requestId,
+        reason: "responded",
+      },
+      turnEmit
+    );
+    return {
+      ok: true,
+      requestId: entry.requestId,
+      sessionId: entry.threadId,
+      response: responsePayload,
+    };
+  };
+
+  const isSessionIdle = (sessionId) => {
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return true;
+    }
+    if (findActiveCliSession(cleanId)) return false;
+    if (appServer?.hasActiveTurn(cleanId)) return false;
+    if (countPendingForThread(cleanId) > 0) return false;
+    if (interactions?.hasPendingForSession?.("codex", cleanId)) return false;
+    if (observerState.activeFlagThreads.has(cleanId)) return false;
+    return true;
+  };
+
   const deleteSession = async (sessionId) => {
     const cleanId = safeSessionId(sessionId);
     const cleanFile = safeSessionFilename(cleanId);
@@ -1313,6 +2570,11 @@ export function createCodexAdapter({ config = {}, discovery } = {}) {
     getSessionDetail,
     watchSession,
     ...(appServer ? { steerTurn: appServer.steerTurn, renameSession: appServer.renameSession } : {}),
+    listPendingInteractions,
+    respondToInteraction,
+    startObserver,
+    stopObserver,
+    isSessionIdle,
     startTurn,
     interruptTurn,
     deleteSession

@@ -35,7 +35,7 @@ function requestEndpoint(socketName, request) {
     });
     socket.on("data", (chunk) => {
       response += chunk;
-      if (response.length > 8192) {
+      if (response.length > 128 * 1024) {
         socket.destroy();
         return;
       }
@@ -88,6 +88,17 @@ export async function dispatchDesktopSteer({ sessionId, turnId, prompt, copilotH
     else if (reply) return reply;
   }
   return changed || unavailable;
+}
+
+export async function dispatchDesktopInteraction({ sessionId, operation, requestId, result, copilotHome = defaultCopilotHome() }) {
+  for (const socketName of sessionEndpoints(sessionId, copilotHome)) {
+    const reply = await requestEndpoint(socketName, {
+      sessionId: sessionId.toLowerCase(), operation, requestId, result,
+    });
+    if (reply?.code === "COPILOT_DESKTOP_STEER_INVALID" || reply?.code === "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED") continue;
+    if (reply) return reply;
+  }
+  return unavailable;
 }
 
 async function main() {

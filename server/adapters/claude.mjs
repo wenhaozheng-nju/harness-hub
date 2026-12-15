@@ -20,6 +20,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCliFlagProbe, createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
 
@@ -32,6 +33,238 @@ const NATIVE_SESSION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
 function claudeError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
+}
+
+function summarizeClaudeToolInput(tool, input) {
+  if (!input || typeof input !== "object") return tool ? `Tool: ${tool}` : "";
+  if (input.command) return String(input.command).slice(0, 600);
+  if (input.file_path || input.path) return String(input.file_path || input.path).slice(0, 300);
+  if (input.url) return String(input.url).slice(0, 300);
+  try {
+    return JSON.stringify(input).slice(0, 400);
+  } catch {
+    return "";
+  }
+}
+
+export function createClaudeInteractionChannel({ runId = "", getSessionId = () => "", emit = () => {}, send = async () => {} } = {}) {
+  const pending = new Map();
+
+  const emitResolved = (interaction, reason) =>
+    emit({
+      type: "interaction.resolved",
+      harness: "claude",
+      sessionId: interaction.sessionId,
+      runId,
+      requestId: interaction.requestId,
+      reason,
+    });
+
+  function acceptFrame(frame) {
+    if (!frame || typeof frame !== "object") return false;
+    if (frame.type === "control_cancel_request") {
+      const requestId = `claude:${runId}:${String(frame.request_id || "")}`;
+      const existing = pending.get(requestId);
+      if (existing) {
+        pending.delete(requestId);
+        emitResolved(existing.interaction, "cancelled_by_native");
+      }
+      return true;
+    }
+    if (frame.type !== "control_request") return false;
+    const rawId = String(frame.request_id || "").trim();
+    const req = frame.request;
+    if (!rawId || req?.subtype !== "can_use_tool") return false;
+    const tool = String(req.tool_name || "").trim();
+    const input = req.input && typeof req.input === "object" && !Array.isArray(req.input) ? req.input : {};
+    const sessionId = String(getSessionId() || "");
+    const requestId = `claude:${runId}:${rawId}`;
+    if (pending.has(requestId)) return true;
+
+    if (tool === "AskUserQuestion") {
+      const questions = (Array.isArray(input.questions) ? input.questions : [])
+        .map((q, idx) => ({
+          id: `q${idx + 1}`,
+          header: String(q?.header || `Question ${idx + 1}`),
+          question: String(q?.question || "").trim(),
+          options: (Array.isArray(q?.options) ? q.options : [])
+            .map((o) => ({
+              label: String(o?.label || "").trim(),
+              description: String(o?.description || ""),
+            }))
+            .filter((o) => o.label),
+          multiSelect: q?.multiSelect === true,
+          allowFreeform: true,
+          isOther: true,
+        }))
+        .filter((q) => q.question);
+      if (!questions.length) {
+        send({
+          type: "control_response",
+          response: {
+            subtype: "success",
+            request_id: rawId,
+            response: { behavior: "deny", message: "AskUserQuestion contained no answerable questions" },
+          },
+        }).catch(() => {});
+        return true;
+      }
+      const interaction = {
+        requestId,
+        rawRequestId: rawId,
+        harness: "claude",
+        sessionId,
+        runId,
+        kind: "user_input",
+        title: questions[0].header || "Claude awaits your input",
+        prompt: String(req.decision_reason || ""),
+        questions,
+        actions: [{ id: "dismiss", label: "Cancel", style: "secondary" }],
+        details: { tool: "AskUserQuestion", toolName: "AskUserQuestion" },
+        createdAt: Date.now(),
+      };
+      pending.set(requestId, { interaction, input, sending: false });
+      emit({ type: "interaction.requested", harness: "claude", sessionId, runId, interaction });
+      return true;
+    }
+
+    const isExitPlan = tool === "ExitPlanMode";
+    const fileTarget = input.file_path || input.path ? [String(input.file_path || input.path)] : undefined;
+    const interaction = {
+      requestId,
+      rawRequestId: rawId,
+      harness: "claude",
+      sessionId,
+      runId,
+      kind: isExitPlan ? "exit_plan_mode" : "approval",
+      title: isExitPlan
+        ? "Claude completed a plan and awaits confirmation"
+        : `Claude requests tool approval: ${tool || "tool"}`,
+      reason: String(req.decision_reason || (isExitPlan ? "" : summarizeClaudeToolInput(tool, input))),
+      ...(isExitPlan
+        ? { plan: String(input.plan || ""), planMarkdown: String(input.plan || "") }
+        : {
+            ...(input.command ? { command: String(input.command) } : {}),
+            ...(fileTarget ? { files: fileTarget } : {}),
+          }),
+      actions: isExitPlan
+        ? [
+            { id: "accept", label: "Approve Plan", style: "primary" },
+            { id: "decline", label: "Request Changes", style: "danger" },
+          ]
+        : [
+            { id: "accept", label: "Approve", style: "primary" },
+            { id: "decline", label: "Deny", style: "danger" },
+          ],
+      details: {
+        tool,
+        toolName: tool,
+        ...(input.command ? { command: String(input.command) } : {}),
+        ...(fileTarget ? { files: fileTarget } : {}),
+      },
+      createdAt: Date.now(),
+    };
+    pending.set(requestId, { interaction, input, sending: false });
+    emit({ type: "interaction.requested", harness: "claude", sessionId, runId, interaction });
+    return true;
+  }
+
+  async function respond({ requestId, sessionId, body } = {}) {
+    const current = pending.get(requestId);
+    if (!current) {
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 404,
+        error: "This Claude interaction has already completed or expired.",
+      };
+    }
+    const { interaction, input } = current;
+    if (sessionId && interaction.sessionId && sessionId !== interaction.sessionId) {
+      return { ok: false, notFound: true, statusCode: 404, error: "Claude interaction session mismatch." };
+    }
+    if (current.sending) {
+      return { ok: false, statusCode: 409, error: "Claude interaction response is already being sent." };
+    }
+    const rawDecision = String(body?.decision || body?.action || "").trim().toLowerCase();
+    const dismissed = ["dismiss", "cancel", "decline", "deny", "reject"].includes(rawDecision);
+    const feedback = String(body?.feedback || body?.note || "").trim();
+    let response;
+    if (interaction.kind === "user_input") {
+      if (dismissed) {
+        response = { behavior: "deny", message: feedback || "User cancelled the question prompt" };
+      } else {
+        const normalized = normalizeUserInputAnswers(body?.answers, interaction.questions);
+        const answers = {};
+        for (const q of interaction.questions) {
+          const picked = (normalized[q.id]?.answers || []).map((v) => String(v).trim()).filter(Boolean);
+          if (!picked.length) {
+            return {
+              ok: false,
+              statusCode: 400,
+              error: `Please answer: ${q.header || q.question}`,
+            };
+          }
+          if (!q.multiSelect && picked.length > 1) {
+            return {
+              ok: false,
+              statusCode: 400,
+              error: `Single-select question accepts only one answer: ${q.header || q.question}`,
+            };
+          }
+          answers[q.question] = q.multiSelect ? picked : picked[0];
+        }
+        response = { behavior: "allow", updatedInput: { ...input, answers } };
+      }
+    } else if (!dismissed && ["accept", "approve", "allow", "confirm", "acceptforsession", ""].includes(rawDecision)) {
+      if (!rawDecision) {
+        return { ok: false, statusCode: 400, error: "Missing approval decision" };
+      }
+      response = { behavior: "allow", updatedInput: input };
+    } else if (dismissed) {
+      response = {
+        behavior: "deny",
+        message:
+          feedback ||
+          (interaction.kind === "exit_plan_mode"
+            ? "User requested plan revisions"
+            : "User declined tool execution"),
+      };
+    } else {
+      return { ok: false, statusCode: 400, error: `Unsupported Claude interaction decision: ${rawDecision}` };
+    }
+
+    current.sending = true;
+    try {
+      await send({
+        type: "control_response",
+        response: { subtype: "success", request_id: interaction.rawRequestId, response },
+      });
+    } catch {
+      current.sending = false;
+      return { ok: false, statusCode: 502, error: "Claude input stream closed before the response was delivered." };
+    }
+    if (pending.get(requestId) === current) {
+      pending.delete(requestId);
+      emitResolved(interaction, dismissed ? "dismissed" : "answered");
+    }
+    return { ok: true, requestId, harness: "claude", sessionId: interaction.sessionId };
+  }
+
+  function clear(reason = "run_ended") {
+    for (const { interaction } of pending.values()) emitResolved(interaction, reason);
+    pending.clear();
+  }
+
+  function has(requestId) {
+    return pending.has(requestId);
+  }
+
+  function list() {
+    return Array.from(pending.values(), (entry) => entry.interaction);
+  }
+
+  return { acceptFrame, respond, clear, has, list };
 }
 
 const PUBLIC_CLAUDE_MODELS = Object.freeze([
@@ -263,7 +496,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   };
 }
 
-export function createClaudeAdapter({ config = {}, discovery } = {}) {
+export function createClaudeAdapter({ config = {}, discovery, interactions } = {}) {
   const home = os.homedir();
   const claudeHome = config.claudeHome || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const claudeProjectsDir =
@@ -274,6 +507,10 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
   const activeProcs = new Map();
   const activeSessions = new Map();
   const probeInputFormatFlag = createCliFlagProbe([], "--input-format");
+  const probePermissionModeFlag = createCliFlagProbe([], "--permission-mode");
+  const probePermissionPromptsFlag = createCliFlagProbe([], "--permission-prompts");
+  const probePermissionToolFlag = createCliFlagProbe([], "--permission-prompt-tool");
+  const probePartialMessagesFlag = createCliFlagProbe([], "--include-partial-messages");
   const probeHelpText = createCliHelpProbe([]);
   const attachEnabled = config.claudeNativeAttach ??
     /^(1|true|yes|on)$/i.test(process.env.HARNESS_HUB_CLAUDE_NATIVE_ATTACH || "");
@@ -632,8 +869,8 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       throw claudeError("A Hub turn is already running in this Claude session", 409);
     }
     if (activeProcs.has(activeKey)) throw claudeError("A Claude run already has this ID", 409);
-    const entry = { sessionId: sid, turnId,
-      child: null, interrupted: false, monitor: new AbortController() };
+    const entry = { sessionId: sid, turnId, runId: activeKey,
+      child: null, channel: null, interrupted: false, monitor: new AbortController() };
     const lockedIds = new Set([sid, nativeLockId]);
     for (const id of lockedIds) activeSessions.set(id, entry);
     activeProcs.set(activeKey, entry);
@@ -646,6 +883,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       activeSessions.set(id, entry);
     };
     const release = () => {
+      entry.channel?.clear("run_ended");
       for (const id of lockedIds) {
         if (activeSessions.get(id) === entry) activeSessions.delete(id);
       }
@@ -786,7 +1024,22 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       }
     }
 
+    const preferInteractiveStdio =
+      config.claudeInteractiveStdio !== false && process.env.HARNESS_HUB_CLAUDE_STDIO !== "0";
+    const useInteractiveStdio =
+      preferInteractiveStdio &&
+      (config.claudeInteractiveStdio === true ||
+        ((await probeInputFormatFlag(binPath)) &&
+          ((await probePermissionModeFlag(binPath)) ||
+            (await probePermissionPromptsFlag(binPath)) ||
+            (await probePermissionToolFlag(binPath)))));
+    const includePartials = useInteractiveStdio && (await probePartialMessagesFlag(binPath));
+
     const args = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", cliPermissionMode];
+    if (useInteractiveStdio) {
+      args.push("--input-format", "stream-json", "--permission-prompt-tool", "stdio");
+      if (includePartials) args.push("--include-partial-messages");
+    }
     if (effort) args.push("--effort", effort);
     if (requestedModel || !record.cliSessionId) {
       if (resolvedModel) args.push("--model", resolvedModel);
@@ -798,7 +1051,24 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       if (title) args.push("--name", String(title).trim().slice(0, 64));
     }
     let inputLine = "";
-    if (inputImages.length) {
+    let interactiveUserFrame = null;
+    if (useInteractiveStdio) {
+      const content = inputImages.length
+        ? [
+            ...(cleanPrompt ? [{ type: "text", text: cleanPrompt }] : []),
+            ...inputImages.map(({ mimeType, data }) => ({
+              type: "image",
+              source: { type: "base64", media_type: mimeType, data },
+            })),
+          ]
+        : cleanPrompt;
+      interactiveUserFrame = {
+        type: "user",
+        message: { role: "user", content },
+        parent_tool_use_id: null,
+        session_id: sessionId ? record.cliSessionId : "",
+      };
+    } else if (inputImages.length) {
       args.push("--input-format", "stream-json");
       const content = cleanPrompt ? [{ type: "text", text: cleanPrompt }] : [];
       for (const { mimeType, data } of inputImages) {
@@ -824,10 +1094,27 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       let stderrBuf = "";
       let settled = false;
       let inputError = false;
+      let promptSent = !useInteractiveStdio;
+      let initTimer = null;
+      let postResultCloseTimer = null;
+      let currentStreamMsgId = "";
+      const streamedMsgIds = new Set();
+
+      const clearTimers = () => {
+        if (initTimer) {
+          clearTimeout(initTimer);
+          initTimer = null;
+        }
+        if (postResultCloseTimer) {
+          clearTimeout(postResultCloseTimer);
+          postResultCloseTimer = null;
+        }
+      };
 
       const handleSpawnError = async (err) => {
         if (settled) return;
         settled = true;
+        clearTimers();
         try {
           await finish("error", scrubSecrets(stderrBuf.trim() || err?.message || "Failed to spawn claude CLI"));
         } catch (error) {
@@ -842,7 +1129,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
           env: buildChildEnv({ relayDepth, relayChain }),
-          stdio: [inputLine ? "pipe" : "ignore", "pipe", "pipe"],
+          stdio: [useInteractiveStdio || inputLine ? "pipe" : "ignore", "pipe", "pipe"],
           windowsHide: true
         });
       } catch (err) {
@@ -853,6 +1140,61 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       child.stdout.setEncoding("utf8");
       child.stderr.setEncoding("utf8");
 
+      const sendControlFrame = (frame) =>
+        new Promise((res, rej) => {
+          if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+            rej(new Error("Claude input stream has closed"));
+            return;
+          }
+          child.stdin.write(JSON.stringify(frame) + "\n", (err) => (err ? rej(err) : res()));
+        });
+
+      const emitInteractionEvent = (evt) => {
+        try {
+          interactions?.emit?.(evt);
+        } catch {}
+        try {
+          emit(evt);
+        } catch {}
+      };
+
+      const initId = useInteractiveStdio ? `hub-init-${crypto.randomUUID()}` : "";
+      if (useInteractiveStdio) {
+        child.stdin.on("error", () => {});
+        entry.channel = createClaudeInteractionChannel({
+          runId: activeKey,
+          getSessionId: () => sid,
+          emit: emitInteractionEvent,
+          send: sendControlFrame,
+        });
+        initTimer = setTimeout(() => {
+          if (promptSent || settled) return;
+          stderrBuf += "\nClaude interactive stdio initialization timed out";
+          terminateChildProcessTree(child);
+        }, 30_000);
+        initTimer.unref?.();
+        sendControlFrame({
+          type: "control_request",
+          request_id: initId,
+          request: { subtype: "initialize" },
+        }).catch(() => {
+          if (!settled) terminateChildProcessTree(child);
+        });
+      }
+
+      const sendPromptOnce = () => {
+        if (promptSent || !interactiveUserFrame) return;
+        promptSent = true;
+        if (initTimer) {
+          clearTimeout(initTimer);
+          initTimer = null;
+        }
+        sendControlFrame(interactiveUserFrame).catch(() => {
+          inputError = true;
+          if (!settled) terminateChildProcessTree(child);
+        });
+      };
+
       const handleLine = (line) => {
         if (!line.trim()) return;
         let obj;
@@ -861,6 +1203,18 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
         } catch {
           assistantMsg.text += line + "\n";
           emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: line + "\n", text: assistantMsg.text });
+          return;
+        }
+        if (useInteractiveStdio && obj.type === "control_response" && obj.response?.request_id === initId) {
+          if (obj.response.subtype === "success") {
+            sendPromptOnce();
+          } else {
+            stderrBuf += "\n" + String(obj.response.error || "Claude interactive initialization failed").slice(0, 300);
+            terminateChildProcessTree(child);
+          }
+          return;
+        }
+        if (useInteractiveStdio && !settled && !entry.interrupted && entry.channel?.acceptFrame(obj)) {
           return;
         }
         if (obj.session_id && typeof obj.session_id === "string") {
@@ -876,7 +1230,22 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
             // A malformed CLI identifier cannot be used to bind a conversation.
           }
         }
+        if (obj.type === "stream_event" && obj.event) {
+          const ev = obj.event;
+          if (ev.type === "message_start" && ev.message?.id) {
+            currentStreamMsgId = String(ev.message.id);
+          } else if (ev.type === "content_block_delta" && ev.delta?.type === "text_delta" && ev.delta.text) {
+            if (currentStreamMsgId) streamedMsgIds.add(currentStreamMsgId);
+            const delta = String(ev.delta.text);
+            assistantMsg.text += delta;
+            emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
+          }
+          return;
+        }
         if (obj.type === "assistant" && obj.message) {
+          const msgId = obj.message.id ? String(obj.message.id) : "";
+          if (msgId && streamedMsgIds.has(msgId)) return;
+          if (msgId) streamedMsgIds.add(msgId);
           const text = extractMessageText(obj.message.content);
           if (text && text !== assistantMsg.text) {
             const sep = assistantMsg.text ? "\n\n" : "";
@@ -890,9 +1259,26 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
               emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta, text: assistantMsg.text });
             }
           }
-        } else if (obj.type === "result" && typeof obj.result === "string" && !assistantMsg.text) {
-          assistantMsg.text = obj.result;
-          emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: obj.result, text: assistantMsg.text });
+        } else if (obj.type === "result") {
+          if (typeof obj.result === "string" && !assistantMsg.text) {
+            assistantMsg.text = obj.result;
+            emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: obj.result, text: assistantMsg.text });
+          }
+          if (useInteractiveStdio) {
+            entry.channel?.clear("completed");
+            try {
+              if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+            } catch {}
+            if (!postResultCloseTimer) {
+              postResultCloseTimer = setTimeout(() => {
+                postResultCloseTimer = null;
+                if (child.exitCode === null && !child.killed) {
+                  terminateChildProcessTree(child);
+                }
+              }, 3000);
+              postResultCloseTimer.unref?.();
+            }
+          }
         }
       };
 
@@ -917,6 +1303,7 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
       child.once("close", async (code) => {
         if (settled) return;
         settled = true;
+        clearTimers();
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         try {
           if (entry.interrupted) resolve(await finish("interrupted"));
@@ -955,8 +1342,55 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     }
     if (!entry.child) return { ok: false };
     entry.interrupted = true;
+    entry.channel?.clear("interrupted");
     terminateChildProcessTree(entry.child);
     return { ok: true };
+  };
+
+  const listPendingInteractions = () => {
+    const out = [];
+    for (const entry of activeProcs.values()) {
+      if (entry.channel) out.push(...entry.channel.list());
+    }
+    return out;
+  };
+
+  const respondToInteraction = async ({ runId = "", sessionId = "", requestId = "", interaction = null, body = {} } = {}) => {
+    const targetRunId = String(runId || interaction?.runId || "").trim();
+    let entry = targetRunId ? activeProcs.get(targetRunId) : null;
+    if (!entry && !runId && requestId) {
+      for (const candidate of activeProcs.values()) {
+        if (candidate.channel?.has(requestId)) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+    if (!entry || entry.interrupted || !entry.channel) {
+      return {
+        ok: false,
+        notFound: true,
+        statusCode: 404,
+        error: "The Claude turn owning this interaction has already ended.",
+      };
+    }
+    return entry.channel.respond({
+      requestId,
+      sessionId: sessionId || interaction?.sessionId || entry.sessionId,
+      body,
+    });
+  };
+
+  const isSessionIdle = async (sessionId) => {
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return true;
+    }
+    if (hasActiveProcForSession(cleanId)) return false;
+    if (await hasNativeOwner(cleanId).catch(() => false)) return false;
+    return true;
   };
 
   const deleteSession = async (sessionId) => {
@@ -981,6 +1415,9 @@ export function createClaudeAdapter({ config = {}, discovery } = {}) {
     getSessionDetail,
     startTurn,
     interruptTurn,
+    respondToInteraction,
+    listPendingInteractions,
+    isSessionIdle,
     deleteSession
   };
 }

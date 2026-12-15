@@ -1,0 +1,270 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+
+const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+
+function appCode(start, end) {
+  const first = source.indexOf(start);
+  const last = source.indexOf(end, first + start.length);
+  assert.ok(first >= 0 && last > first, `Expected slice between ${start} and ${end}`);
+  return source.slice(first, last);
+}
+
+function setup() {
+  const handlers = {};
+  const requests = [];
+  const toasts = [];
+  const classes = new Set(["hidden"]);
+  const dock = {
+    hidden: true,
+    innerHTML: "",
+    classList: {
+      add: (value) => classes.add(value),
+      remove: (value) => classes.delete(value),
+      toggle: (value, force) => (force ? classes.add(value) : classes.delete(value))
+    },
+    addEventListener: (name, handler) => {
+      handlers[name] = handler;
+    },
+    querySelector: () => null
+  };
+  let pendingReadback = { interactions: [] };
+  const session = { harness: "codex", id: "fixture/session", status: "running" };
+  const state = {
+    view: "workspace",
+    sessions: [session],
+    activeSession: session,
+    pendingInteractions: [],
+    interactionDrafts: new Map(),
+    interactionSubmitting: new Set(),
+    interactionRevision: 0,
+    interactionSnapshotSeq: 0,
+    lastEventSeq: 10
+  };
+  let nextResponse = { ok: true };
+  let esInstance = null;
+  const context = {
+    state,
+    navigator: { onLine: true },
+    document: { visibilityState: "visible" },
+    EventSource: class {
+      constructor(url) {
+        this.url = url;
+        esInstance = this;
+      }
+      close() {}
+    },
+    eventSource: null,
+    sseReconnectTimer: null,
+    sseBackoffMs: 1000,
+    bootstrapRefreshTimer: null,
+    sseClientId: "sse_test",
+    lastInteractionDockSig: "",
+    pendingInteractionRefresh: null,
+    clearTimeout() {},
+    setTimeout() {},
+    $: (id) => (id === "interactionDock" ? dock : null),
+    escapeHtml: (value) => String(value ?? "").replace(/[&"<>]/g, "_"),
+    sanitizeUrl: (url) => (/^https?:\/\//i.test(String(url || "")) ? String(url) : ""),
+    renderMarkdown: (md) => String(md || ""),
+    harnessDisplayName: (h) => String(h || ""),
+    t: (key, vars = {}) => (vars.field ? `${key}:${vars.field}` : key),
+    showToast: (msg, tone = "info") => toasts.push({ msg, tone }),
+    apiFetch: async (url, opts) => {
+      requests.push({ url, ...(opts?.body ? { body: JSON.parse(opts.body) } : {}) });
+      if (url === "/api/interactions") return pendingReadback;
+      return nextResponse;
+    },
+    bindRichMediaHandlers() {},
+    renderSseStatus() {},
+    renderInteractionsBanner() {},
+    syncAttentionUi() {},
+    renderRail() {},
+    reportFocus() {},
+    scheduleBootstrapRefresh() {},
+    scheduleFocusedRefresh() {},
+    assistantView: { syncLiveSessions() {}, activate: async () => {} }
+  };
+  const app = runInNewContext(
+    [
+      appCode("function convertLegacyFieldsToSchema(", "\nfunction openGlobalInteractionsModal("),
+      appCode("function handleSsePayload(", "\n/* Auth Flow */"),
+      "bindInteractionDockEvents(); connectSse(); ({ getOrInitInteractionDraft, renderInteractionDock, reconcileSessionInteractions });"
+    ].join("\n"),
+    context
+  );
+  const emit = (type, fields) => esInstance.onmessage({ data: JSON.stringify({ type, ...fields }) });
+  const click = (selector, dataset) =>
+    handlers.click({
+      target: {
+        closest: (candidate) => (candidate === selector ? { dataset, closest: () => null } : null)
+      }
+    });
+  return {
+    app,
+    state,
+    requests,
+    toasts,
+    dock,
+    classes,
+    emit,
+    click,
+    handlers,
+    setPendingReadback(data) {
+      pendingReadback = data;
+    },
+    failResponse() {
+      nextResponse = { ok: false, error: "Fixture transport refused the reply" };
+    }
+  };
+}
+
+const question = {
+  requestId: "codex:fixture/session:abc",
+  harness: "codex",
+  sessionId: "fixture/session",
+  kind: "user_input",
+  questions: [{ id: "target", question: "Choose an option", options: [{ label: "Option A", value: "route/a" }] }]
+};
+
+const results = [];
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log(`  [ok] ${name}`);
+  } catch (err) {
+    results.push({ name, ok: false, err });
+    console.error(`  [FAIL] ${name}`);
+    console.error(`         ${err?.stack || err}`);
+  }
+}
+
+await test("reconnect snapshot supersedes older interactive events and HTTP cannot overwrite a live request", async () => {
+  const { app, state, emit, dock, classes } = setup();
+  await emit("hello", { seq: 10, pendingInteractionsSeq: 20, pendingInteractions: [] });
+  await emit("interaction.requested", { seq: 15, interaction: question });
+  assert.equal(state.pendingInteractions.length, 0, "pre-snapshot replay must not reopen an answered question");
+
+  const staleRevision = state.interactionRevision;
+  await emit("interaction.requested", { seq: 21, interaction: question });
+  assert.equal(state.pendingInteractions.length, 1);
+  assert.equal(dock.hidden, false);
+  assert.equal(classes.has("hidden"), false);
+  assert.match(dock.innerHTML, /Choose an option/);
+  app.reconcileSessionInteractions("codex", question.sessionId, { pendingInteractions: [] }, staleRevision);
+  assert.equal(state.pendingInteractions.length, 1, "an older empty detail must not hide a new live question");
+
+  const resolvedRevision = state.interactionRevision;
+  await emit("interaction.resolved", {
+    seq: 22,
+    requestId: question.requestId,
+    harness: question.harness,
+    sessionId: question.sessionId
+  });
+  app.reconcileSessionInteractions("codex", question.sessionId, { pendingInteractions: [question] }, resolvedRevision);
+  assert.equal(state.pendingInteractions.length, 0, "an old detail must not resurrect an answered question");
+  assert.equal(dock.hidden, true);
+  assert.equal(state.sessions[0].status, "running");
+});
+
+await test("updated question contents render with the same request ID and deliver the selected native value", async () => {
+  const { app, state, emit, requests, dock, click, handlers } = setup();
+  await emit("interaction.requested", { seq: 21, interaction: question });
+  const update = {
+    ...question,
+    title: "Refined question",
+    questions: [{ ...question.questions[0], allowFreeform: true, isOther: false }]
+  };
+  const draft = app.getOrInitInteractionDraft(state.pendingInteractions[0]);
+  draft.answers.target.customText = "Preserve draft";
+  await emit("interaction.requested", { seq: 22, interaction: update });
+  assert.match(dock.innerHTML, /Refined question/);
+  assert.match(dock.innerHTML, /Preserve draft/);
+  await click("[data-iq-select-opt]", { reqId: question.requestId, qid: "target", optValue: "route/a" });
+  await handlers.keydown({ key: "Enter", isComposing: true, target: { dataset: { reqId: question.requestId } } });
+  assert.equal(requests.length, 0, "IME confirmation is not a submit");
+  await click("[data-iq-action]", { reqId: question.requestId, iqAction: "submit_user_input" });
+  assert.deepEqual(requests, [
+    {
+      url: "/api/sessions/codex/fixture%2Fsession/interactions/codex%3Afixture%2Fsession%3Aabc/respond",
+      body: { action: "submit", answers: { target: { answers: ["route/a"] } } }
+    }
+  ]);
+  assert.equal(state.pendingInteractions.length, 0);
+});
+
+await test("a session summary advertising an unanswered request backfills a missed question", async () => {
+  const { state, emit, requests, dock, setPendingReadback } = setup();
+  setPendingReadback({ interactions: [question], pendingInteractionsSeq: 33 });
+  await emit("sessions.sync", {
+    seq: 33,
+    sessions: [{ ...state.activeSession, status: "waiting_input", pendingInteractionCount: 1 }]
+  });
+  assert.deepEqual(requests, [{ url: "/api/interactions" }]);
+  assert.match(dock.innerHTML, /Choose an option/);
+  assert.equal(state.pendingInteractions.length, 1);
+});
+
+await test("multi-select and optional question values submit together and respect native cancellation support", async () => {
+  const { emit, click, requests, dock } = setup();
+  await emit("interaction.requested", {
+    seq: 21,
+    interaction: {
+      ...question,
+      details: { canDismiss: false },
+      questions: [
+        {
+          ...question.questions[0],
+          multiSelect: true,
+          options: [
+            { label: "Option A", value: "route/a" },
+            { label: "Option B", value: "route/b" }
+          ]
+        },
+        { id: "optional", question: "Optional reply", allowEmpty: true }
+      ]
+    }
+  });
+  assert.doesNotMatch(dock.innerHTML, /data-iq-action="dismiss"/);
+  for (const optValue of ["route/a", "route/b"]) {
+    await click("[data-iq-select-opt]", { reqId: question.requestId, qid: "target", optValue });
+  }
+  await click("[data-iq-action]", { reqId: question.requestId, iqAction: "submit_user_input" });
+  assert.deepEqual(requests[0].body.answers, {
+    target: { answers: ["route/a", "route/b"] },
+    optional: { answers: [] }
+  });
+});
+
+await test("elicitation sends typed choice values and retains the card on a refused reply", async () => {
+  const { state, emit, requests, dock, click, toasts, failResponse } = setup();
+  const form = {
+    ...question,
+    kind: "form_elicitation",
+    schema: {
+      properties: {
+        limit: { oneOf: [{ const: 1, title: "One" }, { const: 2, title: "Two" }] },
+        verbose: { enum: [false, true], type: "boolean" }
+      }
+    }
+  };
+  await emit("interaction.requested", { seq: 21, interaction: form });
+  assert.match(dock.innerHTML, /Two/);
+  await click("[data-iq-enum]", { reqId: question.requestId, field: "limit", optIndex: "1" });
+  failResponse();
+  await click("[data-iq-action]", { reqId: question.requestId, iqAction: "form_accept" });
+  assert.deepEqual(requests[0].body, { action: "accept", content: { limit: 2, verbose: false } });
+  assert.equal(state.pendingInteractions.length, 1);
+  assert.equal(state.interactionSubmitting.has(question.requestId), false);
+  assert.match(toasts.at(-1)?.msg || "", /Fixture transport refused the reply/);
+});
+
+const failed = results.filter((r) => !r.ok);
+if (failed.length) {
+  console.error(`\n${failed.length} test(s) failed in test-interactions-frontend.mjs`);
+  process.exit(1);
+}
+console.log(`\nAll ${results.length} test(s) passed in test-interactions-frontend.mjs`);

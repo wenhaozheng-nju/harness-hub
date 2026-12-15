@@ -576,6 +576,8 @@ export function createDemoAdapter({ config = {}, enabled = config.demo !== false
     return { ok: sessions.delete(cleanId) };
   };
 
+  const respondToInteraction = async () => ({ ok: true });
+
   return {
     id: "demo",
     getDescriptor,
@@ -584,6 +586,7 @@ export function createDemoAdapter({ config = {}, enabled = config.demo !== false
     getSessionDetail,
     startTurn,
     interruptTurn,
+    respondToInteraction,
     deleteSession
   };
 }

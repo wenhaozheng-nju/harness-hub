@@ -1245,8 +1245,218 @@ button {
 .interaction-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.iq-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.iq-message {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.iq-questions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.iq-question {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.iq-question + .iq-question {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.iq-q-top {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.iq-q-num {
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.iq-q-header {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  color: var(--text-soft);
+}
+
+.iq-q-text {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+  flex: 1;
+  min-width: 180px;
+}
+
+.iq-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.iq-option {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.iq-option:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.iq-option.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.iq-option:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.iq-radio {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 2px solid var(--text-muted);
+  background: transparent;
+}
+
+.iq-option.is-multi .iq-radio {
+  border-radius: 4px;
+}
+
+.iq-option.is-selected .iq-radio {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--bg-elev) inset;
+}
+
+.iq-opt-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.iq-opt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.iq-opt-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-soft);
+}
+
+.iq-freeform-wrap {
+  display: flex;
+  width: 100%;
+}
+
+.iq-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.iq-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.iq-field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.iq-field-desc {
+  font-size: 12px;
+  color: var(--text-soft);
+  line-height: 1.4;
+}
+
+.iq-bool-group,
+.iq-enum-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.iq-pill-btn {
+  min-height: 34px;
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.iq-pill-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.iq-pill-btn.is-selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
 }
 
 /* Sticky Chat Composer Dock */

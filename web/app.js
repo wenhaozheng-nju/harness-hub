@@ -90,6 +90,10 @@ const state = {
   groups: [],
   quickCommands: [],
   pendingInteractions: [],
+  interactionRevision: 0,
+  interactionSnapshotSeq: 0,
+  interactionDrafts: new Map(),
+  interactionSubmitting: new Set(),
   workspaces: [],
   links: [],
 
@@ -131,6 +135,8 @@ let focusedRefreshAgain = false;
 let reconcileFocusedRun = false;
 let lastFocusKey = "";
 let focusRequest = Promise.resolve();
+let lastInteractionDockSig = "";
+let pendingInteractionRefresh = null;
 
 function readStorage(key, fallback = "") {
   try {
@@ -191,6 +197,11 @@ function clearSensitiveLocalState() {
   state.activeNativeTurnDetail = null;
   state.lastEventSeq = 0;
   state.pendingInteractions = [];
+  state.interactionRevision += 1;
+  state.interactionSnapshotSeq = 0;
+  state.interactionDrafts.clear();
+  state.interactionSubmitting.clear();
+  lastInteractionDockSig = "";
   state.links = [];
 }
 
@@ -1264,7 +1275,7 @@ function buildExternalHandoffContext(appName) {
 }
 
 /* Bootstrap & Rendering */
-function applyBootstrap(data, { preserveChatDom = false } = {}) {
+function applyBootstrap(data, { preserveChatDom = false, interactionRevision = state.interactionRevision } = {}) {
   if (!data || typeof data !== "object") return;
   state.host = data.host || state.host;
   state.discovery = data.discovery || state.discovery;
@@ -1279,7 +1290,9 @@ function applyBootstrap(data, { preserveChatDom = false } = {}) {
   state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
   state.groups = Array.isArray(data.groups) ? data.groups : [];
   state.quickCommands = Array.isArray(data.quickCommands) ? data.quickCommands : [];
-  state.pendingInteractions = Array.isArray(data.pendingInteractions) ? data.pendingInteractions : [];
+  if (interactionRevision === state.interactionRevision && Array.isArray(data.pendingInteractions)) {
+    applyInteractionSnapshot(data.pendingInteractions, data.pendingInteractionsSeq);
+  }
   state.workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
 
   const available = state.adapters.filter((a) => a.available);
@@ -1316,9 +1329,10 @@ function scheduleBootstrapRefresh(delayMs = 250) {
   bootstrapRefreshTimer = setTimeout(async () => {
     if (bootstrapRefreshInFlight || !state.auth.authenticated) return;
     bootstrapRefreshInFlight = true;
+    const interactionRevision = state.interactionRevision;
     try {
       const boot = await apiFetch("/api/bootstrap");
-      applyBootstrap(boot, { preserveChatDom: true });
+      applyBootstrap(boot, { preserveChatDom: true, interactionRevision });
     } catch {
       // Ignore transient refresh errors; next event or manual rescan will retry.
     } finally {
@@ -1613,7 +1627,7 @@ function renderChatLineage() {
 
 function renderSingleMessage(msg) {
   const role = msg.role || "assistant";
-  const isCollapsible = Boolean(msg.collapsible || role === "reasoning" || role === "tool");
+  const isCollapsible = msg.collapsible !== undefined ? Boolean(msg.collapsible) : (role === "reasoning" || role === "tool");
   const timeStr = formatRelativeTime(msg.createdAtMs, getLang());
   const renderCtx = {
     cwd: state.activeSession?.cwd || "",
@@ -1772,188 +1786,1089 @@ function renderChatComposerState() {
 }
 
 /* Pending Interaction Approval Dock — All 4 Normalized Kinds (approval, user_input, form_elicitation, exit_plan_mode) */
-function renderInteractionDock() {
+function convertLegacyFieldsToSchema(fields) {
+  if (!Array.isArray(fields) || !fields.length) return null;
+  const properties = {};
+  const required = [];
+  for (const f of fields) {
+    if (!f || !f.name) continue;
+    properties[f.name] = {
+      type: f.type || "string",
+      title: f.title || f.name,
+      description: f.description || "",
+      ...(f.default !== undefined ? { default: f.default } : {}),
+      ...(Array.isArray(f.enum) ? { enum: f.enum } : {}),
+      ...(Array.isArray(f.oneOf) ? { oneOf: f.oneOf } : {}),
+      ...(f.secret ? { format: "password" } : {})
+    };
+    if (f.required) required.push(f.name);
+  }
+  return { type: "object", properties, required };
+}
+
+function normalizeInteraction(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const requestId = String(raw.requestId || raw.id || "").trim();
+  const harness = String(raw.harness || "").trim();
+  const sessionId = String(raw.sessionId || raw.threadId || "").trim();
+  if (!requestId || !harness || !sessionId) return null;
+  const rawSchema = raw.schema && typeof raw.schema === "object"
+    ? raw.schema
+    : convertLegacyFieldsToSchema(Array.isArray(raw.formSchema?.fields) ? raw.formSchema.fields : raw.fields);
+  const baseDetails = raw.details && typeof raw.details === "object" ? { ...raw.details } : {};
+  if (raw.command && !baseDetails.command) baseDetails.command = raw.command;
+  if (raw.cwd && !baseDetails.cwd) baseDetails.cwd = raw.cwd;
+  if (raw.diff && !baseDetails.patch) baseDetails.patch = raw.diff;
+  if (raw.authUrl && !baseDetails.url) baseDetails.url = raw.authUrl;
+  return {
+    requestId,
+    rawRequestId: raw.rawRequestId,
+    harness,
+    sessionId,
+    runId: raw.runId ? String(raw.runId) : "",
+    turnId: raw.turnId ? String(raw.turnId) : "",
+    method: raw.method ? String(raw.method) : "",
+    kind: String(raw.kind || "approval"),
+    title: String(raw.title || ""),
+    message: String(raw.message ?? raw.planMarkdown ?? raw.plan ?? raw.prompt ?? ""),
+    questions: Array.isArray(raw.questions) ? raw.questions : [],
+    schema: rawSchema,
+    actions: Array.isArray(raw.actions) ? raw.actions : [],
+    details: baseDetails,
+    isBlocking: raw.isBlocking !== false,
+    source: raw.source ? String(raw.source) : "hub",
+    createdAtMs: Number(raw.createdAtMs || Date.now())
+  };
+}
+
+function getPendingInteractionsForSession(harness, sessionId) {
+  if (!harness || !sessionId) return [];
+  const sid = String(sessionId);
+  return (state.pendingInteractions || []).filter(
+    (item) => item.harness === harness && String(item.sessionId) === sid
+  );
+}
+
+function pruneStaleInteractionDrafts() {
+  if (!state.interactionDrafts || !state.interactionSubmitting) return;
+  const activeIds = new Set((state.pendingInteractions || []).map((it) => it.requestId));
+  for (const key of Array.from(state.interactionDrafts.keys())) {
+    if (!activeIds.has(key)) state.interactionDrafts.delete(key);
+  }
+  for (const key of Array.from(state.interactionSubmitting.values())) {
+    if (!activeIds.has(key)) state.interactionSubmitting.delete(key);
+  }
+}
+
+function summarizeInteractionPrompt(interaction) {
+  if (!interaction) return t("interaction.title");
+  if (interaction.kind === "user_input") {
+    const qs = getNormalizedQuestions(interaction);
+    const first = qs[0];
+    if (first?.question) return String(first.question).slice(0, 72);
+  }
+  if (interaction.message) return String(interaction.message).slice(0, 72);
+  if (interaction.title) return String(interaction.title).slice(0, 72);
+  return t("interaction.title");
+}
+
+function syncSessionWaitingMetadata(harness, sessionId) {
+  if (!harness || !sessionId) return;
+  const list = getPendingInteractionsForSession(harness, sessionId);
+  const count = list.length;
+  const isActive = state.activeSession?.harness === harness && String(state.activeSession?.id) === String(sessionId);
+  const applyTo = (sess) => {
+    if (!sess) return;
+    sess.waitingInput = count > 0;
+    sess.pendingInteractionCount = count;
+    if (count > 0) {
+      if (sess.status !== "waiting_input") sess._preWaitingStatus = sess.status;
+      sess.status = "waiting_input";
+      sess.progressText = summarizeInteractionPrompt(list[0]);
+    } else if (sess.status === "waiting_input") {
+      const hasActiveRun = Boolean(
+        (isActive && (state.activeRunId || state.activeTurnId)) ||
+        sess.activeRunId ||
+        sess.activeTurnId ||
+        sess._preWaitingStatus === "running"
+      );
+      sess.status = hasActiveRun ? "running" : "idle";
+      sess.progressText = "";
+      delete sess._preWaitingStatus;
+    }
+  };
+  for (const s of state.sessions || []) {
+    if (s.harness === harness && String(s.id) === String(sessionId)) applyTo(s);
+  }
+  if (isActive && state.activeSession) {
+    applyTo(state.activeSession);
+  }
+}
+
+function replaceAllPendingInteractions(list) {
+  state.interactionRevision = (state.interactionRevision || 0) + 1;
+  const affected = new Map((state.pendingInteractions || []).map((item) => [item.harness + ":" + item.sessionId, item]));
+  const map = new Map();
+  for (const item of Array.isArray(list) ? list : []) {
+    const norm = normalizeInteraction(item);
+    if (norm) {
+      map.set(norm.requestId, norm);
+      affected.set(norm.harness + ":" + norm.sessionId, norm);
+    }
+  }
+  state.pendingInteractions = Array.from(map.values()).sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+  pruneStaleInteractionDrafts();
+  for (const item of affected.values()) syncSessionWaitingMetadata(item.harness, item.sessionId);
+}
+
+function applyInteractionSnapshot(list, seq, { reset = false } = {}) {
+  if (!Array.isArray(list)) return;
+  const watermark = Number(seq) || 0;
+  if (!reset && watermark && watermark < (state.interactionSnapshotSeq || 0)) return;
+  if (reset || watermark) state.interactionSnapshotSeq = watermark;
+  replaceAllPendingInteractions(list);
+}
+
+function isCoveredInteractionEvent(seq) {
+  const cursor = Number(seq) || 0;
+  return cursor > 0 && cursor <= (state.interactionSnapshotSeq || 0);
+}
+
+function refreshPendingInteractions() {
+  if (pendingInteractionRefresh) return pendingInteractionRefresh;
+  const revision = state.interactionRevision || 0;
+  const task = apiFetch("/api/interactions").then((data) => {
+    if (revision !== (state.interactionRevision || 0)) return;
+    applyInteractionSnapshot(data.interactions, data.pendingInteractionsSeq);
+    renderInteractionsBanner();
+    syncAttentionUi();
+    renderRail();
+    renderInteractionDock();
+    assistantView.syncLiveSessions();
+  }).catch(() => {}).finally(() => {
+    if (pendingInteractionRefresh === task) pendingInteractionRefresh = null;
+  });
+  pendingInteractionRefresh = task;
+  return task;
+}
+
+function replaceSessionPendingInteractions(harness, sessionId, list) {
+  if (!harness || !sessionId) return;
+  const sid = String(sessionId);
+  const kept = (state.pendingInteractions || []).filter(
+    (it) => !(it.harness === harness && String(it.sessionId) === sid)
+  );
+  const seen = new Set(kept.map((it) => it.requestId));
+  for (const item of Array.isArray(list) ? list : []) {
+    const norm = normalizeInteraction(item);
+    if (norm && norm.harness === harness && String(norm.sessionId) === sid && !seen.has(norm.requestId)) {
+      seen.add(norm.requestId);
+      kept.push(norm);
+    }
+  }
+  state.pendingInteractions = kept.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+  state.interactionRevision = (state.interactionRevision || 0) + 1;
+  pruneStaleInteractionDrafts();
+  syncSessionWaitingMetadata(harness, sid);
+}
+
+function reconcileSessionInteractions(harness, sessionId, detail, revision) {
+  if (!detail || !Array.isArray(detail.pendingInteractions)) return;
+  const detailSeq = Number(detail.pendingInteractionsSeq) || 0;
+  if (revision === (state.interactionRevision || 0) && (!detailSeq || detailSeq >= (state.interactionSnapshotSeq || 0))) {
+    replaceSessionPendingInteractions(harness, sessionId, detail.pendingInteractions);
+  } else if (detail.pendingInteractions.length || getPendingInteractionsForSession(harness, sessionId).length) {
+    syncSessionWaitingMetadata(harness, sessionId);
+  }
+}
+
+function upsertPendingInteraction(raw) {
+  const norm = normalizeInteraction(raw);
+  if (!norm) return false;
+  state.interactionRevision = (state.interactionRevision || 0) + 1;
+  const idx = (state.pendingInteractions || []).findIndex((it) => it.requestId === norm.requestId);
+  if (idx >= 0) {
+    const previous = state.pendingInteractions[idx];
+    state.pendingInteractions[idx] = norm;
+    if (previous.harness !== norm.harness || previous.sessionId !== norm.sessionId) {
+      syncSessionWaitingMetadata(previous.harness, previous.sessionId);
+    }
+    syncSessionWaitingMetadata(norm.harness, norm.sessionId);
+    return false;
+  }
+  state.pendingInteractions.push(norm);
+  state.pendingInteractions.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+  syncSessionWaitingMetadata(norm.harness, norm.sessionId);
+  return true;
+}
+
+function removePendingInteraction(requestId, fallbackHarness = "", fallbackSessionId = "") {
+  const reqId = String(requestId || "").trim();
+  if (!reqId) return;
+  state.interactionRevision = (state.interactionRevision || 0) + 1;
+  const existing = (state.pendingInteractions || []).find((it) => it.requestId === reqId);
+  state.pendingInteractions = (state.pendingInteractions || []).filter((it) => it.requestId !== reqId);
+  state.interactionDrafts?.delete(reqId);
+  state.interactionSubmitting?.delete(reqId);
+  const h = existing?.harness || fallbackHarness;
+  const sid = existing?.sessionId || fallbackSessionId;
+  if (h && sid) syncSessionWaitingMetadata(h, sid);
+}
+
+function getElicitationChoices(property) {
+  if (Array.isArray(property?.enum)) {
+    return property.enum.map((value, index) => ({
+      value,
+      label: String(property.enumNames?.[index] ?? value)
+    }));
+  }
+  const variants = Array.isArray(property?.oneOf)
+    ? property.oneOf
+    : Array.isArray(property?.anyOf)
+      ? property.anyOf
+      : null;
+  if (variants) {
+    return variants
+      .filter((entry) => entry && Object.hasOwn(entry, "const"))
+      .map((entry) => ({ value: entry.const, label: String(entry.title ?? entry.const) }));
+  }
+  return [];
+}
+
+function getNormalizedQuestions(interaction) {
+  const rawQs = Array.isArray(interaction?.questions) ? interaction.questions : [];
+  if (rawQs.length > 0) {
+    return rawQs.map((q, idx) => ({
+      id: String(q.id || "q" + (idx + 1)),
+      header: String(q.header || ""),
+      question: String(q.question || q.prompt || q.message || ""),
+      options: Array.isArray(q.options)
+        ? q.options
+            .map((opt) =>
+              typeof opt === "string"
+                ? { label: opt, value: opt, description: "", recommended: false }
+                : {
+                    label: String(opt?.label ?? opt?.title ?? opt?.value ?? ""),
+                    value: String(opt?.value ?? opt?.label ?? opt?.title ?? ""),
+                    description: String(opt?.description || ""),
+                    recommended: Boolean(opt?.recommended)
+                  }
+            )
+            .filter((o) => o.label)
+        : [],
+      allowFreeform: q.allowFreeform === undefined ? q.isOther !== false : q.allowFreeform !== false,
+      isSecret: Boolean(q.isSecret),
+      multiSelect: q.multiSelect === true,
+      allowEmpty: q.allowEmpty === true || q.required === false
+    }));
+  }
+  return [
+    {
+      id: "answer",
+      header: interaction?.title || "",
+      question: interaction?.message || t("interaction.answerPlaceholder"),
+      options: [],
+      allowFreeform: true,
+      isSecret: false,
+      multiSelect: false,
+      allowEmpty: false
+    }
+  ];
+}
+
+function selectedInteractionOptions(question, answer) {
+  const selected = question.multiSelect ? answer?.selectedOptions || [] : [answer?.selectedOption];
+  return selected.filter((value) => question.options.some((option) => option.value === value));
+}
+
+function getOrInitInteractionDraft(interaction) {
+  const reqId = interaction.requestId;
+  const previous = state.interactionDrafts.get(reqId);
+  if (previous?.kind === interaction.kind) {
+    if (interaction.kind === "user_input") {
+      for (const q of getNormalizedQuestions(interaction)) {
+        if (!previous.answers[q.id]) {
+          previous.answers[q.id] = {
+            selectedOption: null,
+            selectedOptions: [],
+            customText: "",
+            mode: q.options.length > 0 ? "option" : "custom"
+          };
+        }
+      }
+    }
+    return previous;
+  }
+  let draft;
+  if (interaction.kind === "user_input") {
+    const answers = Object.create(null);
+    for (const q of getNormalizedQuestions(interaction)) {
+      answers[q.id] = {
+        selectedOption: null,
+        selectedOptions: [],
+        customText: "",
+        mode: q.options.length > 0 ? "option" : "custom"
+      };
+    }
+    draft = { kind: "user_input", answers };
+  } else if (interaction.kind === "form_elicitation") {
+    const fields = Object.create(null);
+    const props = interaction.schema?.properties || {};
+    for (const [k, prop] of Object.entries(props)) {
+      if (!prop || typeof prop !== "object") continue;
+      const choices = getElicitationChoices(prop);
+      if (prop.default !== undefined) {
+        fields[k] = prop.default;
+      } else if (choices.length) {
+        fields[k] = choices[0].value;
+      } else if (prop.type === "boolean") {
+        fields[k] = false;
+      } else {
+        fields[k] = "";
+      }
+    }
+    draft = { kind: "form_elicitation", fields };
+  } else {
+    draft = { kind: interaction.kind, feedback: "", note: "" };
+  }
+  state.interactionDrafts.set(reqId, draft);
+  return draft;
+}
+
+function formatApprovalDetails(details) {
+  if (!details || typeof details !== "object") return "";
+  const lines = [];
+  if (details.toolName) lines.push("tool: " + String(details.toolName));
+  if (details.mcpServer || details.serverName) lines.push("mcp: " + String(details.mcpServer || details.serverName));
+  if (details.command) {
+    const cmd = Array.isArray(details.command) ? details.command.join(" ") : String(details.command);
+    lines.push("$ " + cmd);
+  }
+  if (details.cwd) lines.push("cwd: " + String(details.cwd));
+  if (details.grantRoot) lines.push("grantRoot: " + String(details.grantRoot));
+  if (details.reason) lines.push("reason: " + String(details.reason));
+  if (Array.isArray(details.files) && details.files.length) {
+    lines.push("files:\n" + details.files.slice(0, 12).map((f) => "  - " + String(f)).join("\n"));
+  }
+  if (details.patch && typeof details.patch === "string") {
+    lines.push(details.patch.slice(0, 1200));
+  }
+  if (details.permissions && typeof details.permissions === "object") {
+    try {
+      lines.push("permissions:\n" + JSON.stringify(details.permissions, null, 2).slice(0, 800));
+    } catch {}
+  }
+  if (!lines.length) {
+    const keys = Object.keys(details).filter((k) => k !== "url" && k !== "canDismiss");
+    if (keys.length) {
+      try {
+        return JSON.stringify(details, null, 2).slice(0, 900);
+      } catch {}
+    }
+  }
+  return lines.join("\n").trim();
+}
+
+function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
+  const draft = getOrInitInteractionDraft(interaction);
+  const reqId = interaction.requestId;
+  const hLabel = harnessDisplayName(interaction.harness);
+  const cardTitle = interaction.title || t("interaction.title");
+  const queueBadge = totalCount > 1
+    ? '<span class="pill pill-accent">' + escapeHtml(t("interaction.queueCounter", { current: 1, total: totalCount })) + "</span>"
+    : "";
+  const disabledAttr = isSubmitting ? " disabled" : "";
+
+  let bodyHtml = "";
+  let footerHtml = "";
+
+  if (interaction.kind === "user_input") {
+    const questions = getNormalizedQuestions(interaction);
+    const qBlocks = questions
+      .map((q, qIdx) => {
+        const qState = draft.answers[q.id] || { selectedOption: null, selectedOptions: [], customText: "", mode: "option" };
+        const selected = selectedInteractionOptions(q, qState);
+        const numPrefix = questions.length > 1 ? '<span class="iq-q-num">' + (qIdx + 1) + "/" + questions.length + "</span>" : "";
+        const headerPill = q.header ? '<span class="iq-q-header">' + escapeHtml(q.header) + "</span>" : "";
+        const optionsHtml = q.options.length
+          ? '<div class="iq-options">' +
+            q.options
+              .map((opt) => {
+                const isSelected = qState.mode === "option" && selected.includes(opt.value);
+                const isRec = opt.recommended || /\(recommended\)|（推荐）/i.test(opt.label);
+                const cleanLabel = opt.label.replace(/\s*\(recommended\)\s*/i, "").replace(/\s*（推荐）\s*/, "").trim() || opt.label;
+                return (
+                  '<button type="button" class="iq-option' +
+                  (isSelected ? " is-selected" : "") +
+                  (q.multiSelect ? " is-multi" : "") +
+                  '" data-iq-select-opt="1" data-req-id="' +
+                  escapeHtml(reqId) +
+                  '" data-qid="' +
+                  escapeHtml(q.id) +
+                  '" data-opt-value="' +
+                  escapeHtml(opt.value) +
+                  '" aria-pressed="' + String(isSelected) + '"' +
+                  disabledAttr +
+                  ">" +
+                  '<span class="iq-radio" aria-hidden="true"></span>' +
+                  '<span class="iq-opt-copy">' +
+                  '<span class="iq-opt-label">' +
+                  escapeHtml(cleanLabel) +
+                  (isRec ? ' <span class="pill pill-accent">' + escapeHtml(t("interaction.recommended")) + "</span>" : "") +
+                  "</span>" +
+                  (opt.description ? '<span class="iq-opt-desc">' + escapeHtml(opt.description) + "</span>" : "") +
+                  "</span>" +
+                  "</button>"
+                );
+              })
+              .join("") +
+            "</div>"
+          : "";
+        const showFreeform = q.options.length === 0 || q.allowFreeform;
+        const inputType = q.isSecret ? "password" : "text";
+        const placeholder = q.options.length ? t("interaction.otherPlaceholder") : t("interaction.answerPlaceholder");
+        const freeformHtml = showFreeform
+          ? '<div class="iq-freeform-wrap">' +
+            '<input type="' +
+            inputType +
+            '" class="field-input iq-input' +
+            (qState.mode === "custom" && qState.customText ? " is-active" : "") +
+            '" data-iq-custom="1" data-req-id="' +
+            escapeHtml(reqId) +
+            '" data-qid="' +
+            escapeHtml(q.id) +
+            '" value="' +
+            escapeHtml(qState.customText || "") +
+            '" placeholder="' +
+            escapeHtml(placeholder) +
+            '" autocomplete="off"' +
+            disabledAttr +
+            " />" +
+            "</div>"
+          : "";
+        return (
+          '<div class="iq-question" data-iq-qwrap="' +
+          escapeHtml(q.id) +
+          '">' +
+          '<div class="iq-q-top">' +
+          numPrefix +
+          headerPill +
+          '<div class="iq-q-text">' +
+          escapeHtml(q.question) +
+          "</div>" +
+          "</div>" +
+          optionsHtml +
+          freeformHtml +
+          "</div>"
+        );
+      })
+      .join("");
+    const introMsg =
+      interaction.message &&
+      !questions.some((q) => q.question === interaction.message) &&
+      interaction.message.trim() !== questions.map((q) => q.question).filter(Boolean).join("\n").trim()
+        ? '<div class="iq-message">' + escapeHtml(interaction.message) + "</div>"
+        : "";
+    bodyHtml = introMsg + '<div class="iq-questions-list">' + qBlocks + "</div>";
+    footerHtml =
+      (interaction.details?.canDismiss === false
+        ? ""
+        : '<button type="button" class="btn btn-secondary btn-sm" data-iq-action="dismiss" data-req-id="' +
+          escapeHtml(reqId) +
+          '"' +
+          disabledAttr +
+          ">" +
+          escapeHtml(t("interaction.deny")) +
+          "</button>") +
+      '<button type="button" class="btn btn-primary btn-sm" data-iq-action="submit_user_input" data-req-id="' +
+      escapeHtml(reqId) +
+      '"' +
+      disabledAttr +
+      ">" +
+      escapeHtml(t("interaction.submit")) +
+      "</button>";
+  } else if (interaction.kind === "form_elicitation") {
+    const schema = interaction.schema || {};
+    const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+    const reqFields = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const msgHtml = interaction.message ? '<div class="iq-message">' + escapeHtml(interaction.message) + "</div>" : "";
+    const extUrl = sanitizeUrl(typeof interaction.details?.url === "string" ? interaction.details.url.trim() : "");
+    const urlHtml = extUrl
+      ? '<div class="interaction-auth-row"><a class="btn btn-secondary btn-sm" href="' +
+        escapeHtml(extUrl) +
+        '" target="_blank" rel="noopener noreferrer">' +
+        escapeHtml(t("interaction.openAuth")) +
+        " ↗</a></div>"
+      : "";
+    const fieldsHtml = Object.entries(props)
+      .map(([key, prop]) => {
+        if (!prop || typeof prop !== "object") return "";
+        const label = prop.title || key;
+        const isReq = reqFields.has(key);
+        const curVal = draft.fields[key];
+        const descHtml = prop.description ? '<div class="iq-field-desc">' + escapeHtml(prop.description) + "</div>" : "";
+        const choices = getElicitationChoices(prop);
+        let ctrlHtml = "";
+        if (choices.length) {
+          ctrlHtml =
+            '<div class="iq-enum-group">' +
+            choices
+              .map(({ value, label: choiceLabel }, idx) => {
+                const sel = Object.is(curVal, value);
+                return (
+                  '<button type="button" class="iq-pill-btn' +
+                  (sel ? " is-selected" : "") +
+                  '" data-iq-enum="1" data-req-id="' +
+                  escapeHtml(reqId) +
+                  '" data-field="' +
+                  escapeHtml(key) +
+                  '" data-opt-index="' +
+                  idx +
+                  '" aria-pressed="' + String(sel) + '"' +
+                  disabledAttr +
+                  ">" +
+                  escapeHtml(choiceLabel) +
+                  "</button>"
+                );
+              })
+              .join("") +
+            "</div>";
+        } else if (prop.type === "boolean") {
+          const bVal = Boolean(curVal);
+          ctrlHtml =
+            '<div class="iq-bool-group">' +
+            '<button type="button" class="iq-pill-btn' +
+            (bVal ? " is-selected" : "") +
+            '" data-iq-bool="1" data-req-id="' +
+            escapeHtml(reqId) +
+            '" data-field="' +
+            escapeHtml(key) +
+            '" data-val="true"' +
+            disabledAttr +
+            ">" + escapeHtml(t("interaction.approve")) + "</button>" +
+            '<button type="button" class="iq-pill-btn' +
+            (!bVal ? " is-selected" : "") +
+            '" data-iq-bool="1" data-req-id="' +
+            escapeHtml(reqId) +
+            '" data-field="' +
+            escapeHtml(key) +
+            '" data-val="false"' +
+            disabledAttr +
+            ">" + escapeHtml(t("interaction.deny")) + "</button>" +
+            "</div>";
+        } else if (prop.type === "integer" || prop.type === "number") {
+          ctrlHtml =
+            '<input type="number" class="field-input iq-input" step="' +
+            (prop.type === "integer" ? "1" : "any") +
+            '" data-iq-field="1" data-field-type="' +
+            escapeHtml(prop.type) +
+            '" data-req-id="' +
+            escapeHtml(reqId) +
+            '" data-field="' +
+            escapeHtml(key) +
+            '" value="' +
+            escapeHtml(curVal ?? "") +
+            '" placeholder="' +
+            escapeHtml(prop.description || "") +
+            '"' +
+            disabledAttr +
+            " />";
+        } else {
+          const isSecret = /password|secret|token|key/i.test(key) || prop.format === "password";
+          ctrlHtml =
+            '<input type="' +
+            (isSecret ? "password" : "text") +
+            '" class="field-input iq-input" data-iq-field="1" data-field-type="string" data-req-id="' +
+            escapeHtml(reqId) +
+            '" data-field="' +
+            escapeHtml(key) +
+            '" value="' +
+            escapeHtml(curVal ?? "") +
+            '" placeholder="' +
+            escapeHtml(prop.description || t("interaction.answerPlaceholder")) +
+            '" autocomplete="off"' +
+            disabledAttr +
+            " />";
+        }
+        return (
+          '<div class="iq-form-field">' +
+          '<label class="iq-field-label">' +
+          escapeHtml(label) +
+          (isReq ? '<span class="is-danger-text">*</span>' : "") +
+          "</label>" +
+          descHtml +
+          ctrlHtml +
+          "</div>"
+        );
+      })
+      .join("");
+    bodyHtml = msgHtml + urlHtml + (fieldsHtml ? '<div class="iq-form-grid">' + fieldsHtml + "</div>" : "");
+    footerHtml =
+      '<button type="button" class="btn btn-secondary btn-sm" data-iq-action="form_cancel" data-req-id="' +
+      escapeHtml(reqId) +
+      '"' +
+      disabledAttr +
+      ">Cancel</button>" +
+      '<button type="button" class="btn btn-danger btn-sm" data-iq-action="form_decline" data-req-id="' +
+      escapeHtml(reqId) +
+      '"' +
+      disabledAttr +
+      ">" +
+      escapeHtml(t("interaction.deny")) +
+      "</button>" +
+      '<button type="button" class="btn btn-primary btn-sm" data-iq-action="form_accept" data-req-id="' +
+      escapeHtml(reqId) +
+      '"' +
+      disabledAttr +
+      ">" +
+      escapeHtml(t("interaction.submit")) +
+      "</button>";
+  } else if (interaction.kind === "exit_plan_mode") {
+    const msgHtml = interaction.message
+      ? '<div class="interaction-plan-box"><div class="section-eyebrow">' +
+        escapeHtml(t("interaction.planHeading")) +
+        '</div><div class="interaction-plan-md">' +
+        renderMarkdown(interaction.message) +
+        "</div></div>"
+      : "";
+    const actions =
+      Array.isArray(interaction.actions) && interaction.actions.length
+        ? interaction.actions
+        : [
+            { id: "interactive", label: t("interaction.approve"), style: "primary" },
+            { id: "autopilot", label: "Autopilot", style: "secondary" },
+            { id: "exit_only", label: t("interaction.deny"), style: "danger" }
+          ];
+    bodyHtml =
+      msgHtml +
+      '<div class="iq-freeform-wrap">' +
+      '<input type="text" class="field-input iq-input" data-iq-feedback="1" data-req-id="' +
+      escapeHtml(reqId) +
+      '" value="' +
+      escapeHtml(draft.feedback || "") +
+      '" placeholder="' +
+      escapeHtml(t("interaction.feedbackPlaceholder")) +
+      '" autocomplete="off"' +
+      disabledAttr +
+      " />" +
+      "</div>";
+    footerHtml = actions
+      .map((act) => {
+        const cls = act.style === "danger" ? "btn-danger" : act.style === "primary" ? "btn-primary" : "btn-secondary";
+        return (
+          '<button type="button" class="btn ' +
+          cls +
+          ' btn-sm" data-iq-action="exit_plan" data-action-id="' +
+          escapeHtml(act.id) +
+          '" data-req-id="' +
+          escapeHtml(reqId) +
+          '"' +
+          disabledAttr +
+          ">" +
+          escapeHtml(act.label || act.id) +
+          "</button>"
+        );
+      })
+      .join("");
+  } else {
+    const msgHtml = interaction.message ? '<p class="interaction-notice">' + escapeHtml(interaction.message) + "</p>" : '<p class="interaction-notice">' + escapeHtml(t("interaction.reviewNotice")) + "</p>";
+    const detText = formatApprovalDetails(interaction.details);
+    const detHtml = detText ? '<pre class="interaction-payload">' + escapeHtml(detText) + "</pre>" : "";
+    const actions =
+      Array.isArray(interaction.actions) && interaction.actions.length
+        ? interaction.actions
+        : [
+            { id: "decline", label: t("interaction.deny"), style: "danger" },
+            { id: "accept", label: t("interaction.approve"), style: "primary" }
+          ];
+    bodyHtml =
+      msgHtml +
+      detHtml +
+      '<input type="text" class="field-input iq-input" data-iq-note="1" data-req-id="' +
+      escapeHtml(reqId) +
+      '" value="' +
+      escapeHtml(draft.note || "") +
+      '" placeholder="' +
+      escapeHtml(t("interaction.notePlaceholder")) +
+      '" autocomplete="off"' +
+      disabledAttr +
+      " />";
+    footerHtml = actions
+      .map((act) => {
+        const cls = act.style === "danger" ? "btn-danger" : act.style === "primary" ? "btn-primary" : "btn-secondary";
+        return (
+          '<button type="button" class="btn ' +
+          cls +
+          ' btn-sm" data-iq-action="approval_decision" data-decision="' +
+          escapeHtml(act.id) +
+          '" data-scope="' +
+          escapeHtml(act.scope || "") +
+          '" data-req-id="' +
+          escapeHtml(reqId) +
+          '"' +
+          disabledAttr +
+          ">" +
+          escapeHtml(act.label || act.id) +
+          "</button>"
+        );
+      })
+      .join("");
+  }
+
+  return (
+    '<div class="interaction-card iq-card" data-req-id="' +
+    escapeHtml(reqId) +
+    '" data-kind="' +
+    escapeHtml(interaction.kind) +
+    '">' +
+    '<div class="interaction-head">' +
+    '<strong>' +
+    escapeHtml(cardTitle) +
+    "</strong>" +
+    '<div class="interaction-head-pills">' +
+    queueBadge +
+    '<span class="pill">' +
+    escapeHtml(hLabel + " · " + interaction.kind) +
+    "</span>" +
+    "</div>" +
+    "</div>" +
+    '<div class="iq-card-body">' +
+    bodyHtml +
+    "</div>" +
+    '<div class="interaction-actions">' +
+    footerHtml +
+    "</div>" +
+    "</div>"
+  );
+}
+
+function renderInteractionDock({ force = false } = {}) {
   const dock = $("interactionDock");
   if (!dock) return;
   const s = state.activeSession;
-  const list = s
-    ? state.pendingInteractions.filter((item) => item.harness === s.harness && item.sessionId === s.id)
-    : [];
-
-  if (!list.length) {
-    dock.hidden = true;
-    dock.innerHTML = "";
+  if (!s) {
+    if (lastInteractionDockSig !== "") {
+      lastInteractionDockSig = "";
+      dock.hidden = true;
+      dock.classList?.add?.("hidden");
+      dock.innerHTML = "";
+    }
     return;
   }
-
+  const list = getPendingInteractionsForSession(s.harness, s.id);
+  if (!list.length) {
+    if (lastInteractionDockSig !== "") {
+      lastInteractionDockSig = "";
+      dock.hidden = true;
+      dock.classList?.add?.("hidden");
+      dock.innerHTML = "";
+    }
+    return;
+  }
+  const first = normalizeInteraction(list[0]) || list[0];
+  const isSub = Boolean(state.interactionSubmitting?.has(first.requestId));
+  const sig =
+    s.harness +
+    ":" +
+    s.id +
+    "|" +
+    first.requestId +
+    "|" +
+    list.length +
+    "|" +
+    (isSub ? "1" : "0") +
+    "|" +
+    JSON.stringify([first.kind, first.source, first.title, first.message, first.questions, first.schema, first.actions, first.details]);
+  if (!force && sig === lastInteractionDockSig) {
+    dock.hidden = false;
+    dock.classList?.remove?.("hidden");
+    return;
+  }
+  lastInteractionDockSig = sig;
+  dock.innerHTML = buildInteractionCardHtml(first, list.length, isSub);
   dock.hidden = false;
-  const total = list.length;
-  dock.innerHTML = list
-    .map((item, idx) => {
-      const kind = item.kind || "approval";
-      const details = item.details && typeof item.details === "object" ? item.details : {};
-      const payloadLines = [];
-      if (item.prompt) payloadLines.push(item.prompt);
-      const cmdStr = item.command || details.command || "";
-      const cwdStr = item.cwd || details.cwd || "";
-      const mcpStr = details.mcpServer || "";
-      const toolStr = details.toolName || "";
-      const reasonStr = details.reason || "";
-      const grantRootStr = details.grantRoot || "";
-      const filesArr = Array.isArray(details.files) ? details.files : [];
-      const patchStr = item.diff || details.patch || details.diff || "";
-
-      if (toolStr) payloadLines.push("tool: " + toolStr);
-      if (mcpStr) payloadLines.push("mcp: " + mcpStr);
-      if (cmdStr) payloadLines.push("$ " + cmdStr);
-      if (cwdStr) payloadLines.push("cwd: " + cwdStr);
-      if (grantRootStr) payloadLines.push("grantRoot: " + grantRootStr);
-      if (reasonStr) payloadLines.push("reason: " + reasonStr);
-      if (filesArr.length) payloadLines.push("files:\n  - " + filesArr.join("\n  - "));
-      if (patchStr) payloadLines.push("\n" + patchStr);
-      const fullPayload = payloadLines.join("\n");
-
-      let bodyExtraHtml = "";
-
-      if (kind === "exit_plan_mode") {
-        const planMd = item.planMarkdown || item.plan || item.prompt || "";
-        bodyExtraHtml +=
-          '<div class="interaction-plan-box">' +
-            '<div class="section-eyebrow">' + escapeHtml(t("interaction.planHeading")) + "</div>" +
-            '<div class="interaction-plan-md">' + renderMarkdown(planMd) + "</div>" +
-          "</div>" +
-          '<textarea class="field-textarea" rows="2" name="feedback" placeholder="' + escapeHtml(t("interaction.feedbackPlaceholder")) + '"></textarea>';
-      } else if (kind === "form_elicitation") {
-        const schemaFields = Array.isArray(item.formSchema?.fields)
-          ? item.formSchema.fields
-          : (Array.isArray(item.fields) ? item.fields : []);
-        const safeAuthUrl = sanitizeUrl(item.authUrl || "");
-        if (safeAuthUrl) {
-          bodyExtraHtml +=
-            '<div class="interaction-auth-row">' +
-              '<a class="btn btn-secondary btn-sm" href="' + escapeHtml(safeAuthUrl) + '" target="_blank" rel="noopener noreferrer">' +
-                escapeHtml(t("interaction.openAuth")) + " ↗</a>" +
-            "</div>";
-        }
-        bodyExtraHtml += schemaFields
-          .map((f) => {
-            const fname = "f_" + f.name;
-            const reqMark = f.required ? ' <span class="is-danger-text">*</span>' : "";
-            const desc = f.description ? '<span class="meta-muted">' + escapeHtml(f.description) + "</span>" : "";
-            if (f.type === "boolean") {
-              return (
-                '<label class="ch-checkbox-row">' +
-                  '<input type="checkbox" name="' + escapeHtml(fname) + '"' + (f.default ? " checked" : "") + ">" +
-                  '<span>' + escapeHtml(f.title || f.name) + reqMark + "</span>" +
-                  desc +
-                "</label>"
-              );
-            }
-            if (Array.isArray(f.enum) && f.enum.length) {
-              return (
-                '<label class="form-field">' +
-                  '<span>' + escapeHtml(f.title || f.name) + reqMark + "</span>" +
-                  desc +
-                  '<select class="field-select" name="' + escapeHtml(fname) + '"' + (f.required ? " required" : "") + ">" +
-                    f.enum.map((v) => '<option value="' + escapeHtml(v) + '"' + (v === f.default ? " selected" : "") + ">" + escapeHtml(v) + "</option>").join("") +
-                  "</select>" +
-                "</label>"
-              );
-            }
-            const inputType = f.secret ? "password" : (f.type === "number" || f.type === "integer" ? "number" : "text");
-            return (
-              '<label class="form-field">' +
-                '<span>' + escapeHtml(f.title || f.name) + reqMark + "</span>" +
-                desc +
-                '<input class="field-input" type="' + inputType + '" name="' + escapeHtml(fname) + '" value="' + escapeHtml(f.default ?? "") + '"' +
-                  (f.required ? " required" : "") +
-                  (f.placeholder ? ' placeholder="' + escapeHtml(f.placeholder) + '"' : "") + ">" +
-              "</label>"
-            );
-          })
-          .join("");
-      } else {
-        const questions = Array.isArray(item.questions) ? item.questions : [];
-        if (questions.length) {
-          bodyExtraHtml += questions
-            .map((q) => {
-              const opts = Array.isArray(q.options) ? q.options : [];
-              if (opts.length) {
-                const radioCards = opts
-                  .map((o, oIdx) => (
-                    '<label class="interaction-radio-card">' +
-                      '<input type="radio" name="q_' + escapeHtml(q.id) + '" value="' + escapeHtml(o.label) + '"' + (o.recommended || oIdx === 0 ? " checked" : "") + ">" +
-                      '<span class="interaction-radio-body">' +
-                        '<span class="interaction-radio-title">' + escapeHtml(o.label) +
-                          (o.recommended ? ' <span class="pill pill-accent">' + escapeHtml(t("interaction.recommended")) + "</span>" : "") +
-                        "</span>" +
-                        (o.description ? '<span class="meta-muted">' + escapeHtml(o.description) + "</span>" : "") +
-                      "</span>" +
-                    "</label>"
-                  ))
-                  .join("");
-                const freeform = q.allowFreeform
-                  ? '<input class="field-input" type="' + (q.isSecret ? "password" : "text") + '" name="qother_' + escapeHtml(q.id) + '" placeholder="' + escapeHtml(t("interaction.otherPlaceholder")) + '">'
-                  : "";
-                return (
-                  '<div class="interaction-question-block">' +
-                    '<div class="interaction-question-title">' + escapeHtml(q.header ? q.header + " — " + q.question : q.question) + "</div>" +
-                    '<div class="interaction-radio-list">' + radioCards + "</div>" +
-                    freeform +
-                  "</div>"
-                );
-              }
-              return (
-                '<label class="form-field">' +
-                  '<span>' + escapeHtml(q.header ? q.header + " — " + q.question : q.question) + "</span>" +
-                  '<input class="field-input" type="' + (q.isSecret ? "password" : "text") + '" name="q_' + escapeHtml(q.id) + '" placeholder="' + escapeHtml(t("interaction.answerPlaceholder")) + '">' +
-                "</label>"
-              );
-            })
-            .join("");
-        }
-      }
-
-      const actions = Array.isArray(item.actions) && item.actions.length ? item.actions : null;
-      let actionsHtml = "";
-      if (kind === "user_input" || kind === "form_elicitation") {
-        actionsHtml =
-          '<button type="submit" class="btn btn-primary btn-sm" data-decision="approve">' + escapeHtml(t("interaction.submit")) + "</button>" +
-          '<button type="button" class="btn btn-danger btn-sm" data-interaction-decision="deny">' + escapeHtml(t("interaction.deny")) + "</button>";
-      } else if (actions) {
-        actionsHtml = actions
-          .map((act) => {
-            const cls = act.style === "primary" ? "btn-primary" : (act.style === "danger" ? "btn-danger" : "btn-secondary");
-            return '<button type="button" class="btn ' + cls + ' btn-sm" data-interaction-decision="' + escapeHtml(act.id) + '">' + escapeHtml(act.label || act.id) + "</button>";
-          })
-          .join("");
-      } else {
-        actionsHtml =
-          '<button type="button" class="btn btn-primary btn-sm" data-interaction-decision="approve">' + escapeHtml(t("interaction.approve")) + "</button>" +
-          '<button type="button" class="btn btn-danger btn-sm" data-interaction-decision="deny">' + escapeHtml(t("interaction.deny")) + "</button>";
-      }
-
-      return (
-        '<form class="interaction-card" data-interaction-form="' + escapeHtml(item.requestId) + '" data-interaction-kind="' + escapeHtml(kind) + '" data-interaction-harness="' + escapeHtml(item.harness || "") + '" data-interaction-session="' + escapeHtml(item.sessionId || "") + '">' +
-          '<div class="interaction-head">' +
-            '<strong>' + escapeHtml(item.title || t("interaction.title")) + "</strong>" +
-            '<div class="interaction-head-pills">' +
-              (total > 1 ? '<span class="pill pill-accent">' + escapeHtml(t("interaction.queueCounter", { current: idx + 1, total })) + "</span>" : "") +
-              '<span class="pill">' + escapeHtml(kind) + "</span>" +
-            "</div>" +
-          "</div>" +
-          '<p class="interaction-notice">' + escapeHtml(t("interaction.reviewNotice")) + "</p>" +
-          (fullPayload ? '<pre class="interaction-payload">' + escapeHtml(fullPayload) + "</pre>" : "") +
-          bodyExtraHtml +
-          (kind !== "exit_plan_mode"
-            ? '<input class="field-input" type="text" name="note" placeholder="' + escapeHtml(t("interaction.notePlaceholder")) + '">'
-            : "") +
-          '<div class="interaction-actions">' + actionsHtml + "</div>" +
-        "</form>"
-      );
-    })
-    .join("");
+  dock.classList?.remove?.("hidden");
   bindRichMediaHandlers(dock);
+}
+
+async function submitInteractionResponse(interaction, body) {
+  const reqId = interaction.requestId;
+  if (state.interactionSubmitting.has(reqId)) return;
+  state.interactionSubmitting.add(reqId);
+  renderInteractionDock({ force: true });
+  try {
+    const url =
+      "/api/sessions/" +
+      encodeURIComponent(interaction.harness) +
+      "/" +
+      encodeURIComponent(interaction.sessionId) +
+      "/interactions/" +
+      encodeURIComponent(reqId) +
+      "/respond";
+    const result = await apiFetch(url, {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+    if (result?.ok === false) throw new Error(result.error || "Interaction response rejected");
+    removePendingInteraction(reqId, interaction.harness, interaction.sessionId);
+    renderInteractionsBanner();
+    syncAttentionUi();
+    renderRail();
+    renderInteractionDock({ force: true });
+    assistantView.syncLiveSessions();
+    showToast(t("interaction.sent"));
+  } catch (err) {
+    state.interactionSubmitting.delete(reqId);
+    showToast(err?.message || String(err), "error");
+    renderInteractionDock({ force: true });
+  }
+}
+
+function bindInteractionDockEvents() {
+  const dock = $("interactionDock");
+  if (!dock) return;
+
+  const findInteraction = (reqId) => {
+    const found = (state.pendingInteractions || []).find((it) => it.requestId === reqId);
+    return found ? normalizeInteraction(found) || found : null;
+  };
+
+  const trySubmitUserInput = async (interaction) => {
+    const draft = getOrInitInteractionDraft(interaction);
+    const questions = getNormalizedQuestions(interaction);
+    const answersPayload = Object.create(null);
+    for (const q of questions) {
+      const qState = draft.answers[q.id] || {};
+      const customVal = q.allowFreeform || !q.options.length ? String(qState.customText || "").trim() : "";
+      const selected = selectedInteractionOptions(q, qState);
+      const chosen = qState.mode === "custom" && customVal ? [customVal] : selected;
+      if (!chosen.length && !q.allowEmpty) {
+        showToast(t("interaction.requiredField", { field: q.header || q.question || q.id }), "error");
+        const safeId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(q.id) : q.id;
+        const qWrap = dock.querySelector?.('[data-iq-qwrap="' + safeId + '"]');
+        qWrap?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+        qWrap?.querySelector?.("input")?.focus?.();
+        return;
+      }
+      answersPayload[q.id] = { answers: chosen };
+    }
+    await submitInteractionResponse(interaction, { action: "submit", answers: answersPayload });
+  };
+
+  dock.addEventListener("click", async (e) => {
+    const optBtn = e.target.closest("[data-iq-select-opt]");
+    if (optBtn) {
+      const reqId = optBtn.dataset.reqId;
+      const qid = optBtn.dataset.qid;
+      const optionValue = optBtn.dataset.optValue;
+      const interaction = findInteraction(reqId);
+      if (!interaction || state.interactionSubmitting.has(reqId)) return;
+      const question = getNormalizedQuestions(interaction).find((q) => q.id === qid);
+      if (!question?.options.some((opt) => opt.value === optionValue)) return;
+      const draft = getOrInitInteractionDraft(interaction);
+      const previous = draft.answers[qid];
+      const priorSelections = selectedInteractionOptions(question, previous);
+      let selectedOptions = [optionValue];
+      if (question.multiSelect || question.allowEmpty) {
+        if (priorSelections.includes(optionValue)) {
+          selectedOptions = priorSelections.filter((value) => value !== optionValue);
+        } else if (question.multiSelect) {
+          selectedOptions = [...priorSelections, optionValue];
+        }
+      }
+      draft.answers[qid] = {
+        ...previous,
+        selectedOption: question.multiSelect ? null : selectedOptions[0] ?? null,
+        selectedOptions,
+        mode: "option"
+      };
+      const qWrap = optBtn.closest("[data-iq-qwrap]");
+      if (qWrap) {
+        for (const b of qWrap.querySelectorAll("[data-iq-select-opt]")) {
+          const selected = selectedOptions.includes(b.dataset.optValue);
+          b.classList.toggle("is-selected", selected);
+          b.setAttribute("aria-pressed", String(selected));
+        }
+        const customInput = qWrap.querySelector("[data-iq-custom]");
+        if (customInput) customInput.classList.remove("is-active");
+      }
+      return;
+    }
+
+    const boolBtn = e.target.closest("[data-iq-bool]");
+    if (boolBtn) {
+      const reqId = boolBtn.dataset.reqId;
+      const field = boolBtn.dataset.field;
+      const val = boolBtn.dataset.val === "true";
+      const interaction = findInteraction(reqId);
+      if (!interaction || state.interactionSubmitting.has(reqId)) return;
+      const draft = getOrInitInteractionDraft(interaction);
+      draft.fields[field] = val;
+      const grp = boolBtn.closest(".iq-bool-group");
+      if (grp) {
+        for (const b of grp.querySelectorAll("[data-iq-bool]")) {
+          b.classList.toggle("is-selected", b === boolBtn);
+        }
+      }
+      return;
+    }
+
+    const enumBtn = e.target.closest("[data-iq-enum]");
+    if (enumBtn) {
+      const reqId = enumBtn.dataset.reqId;
+      const field = enumBtn.dataset.field;
+      const interaction = findInteraction(reqId);
+      if (!interaction || state.interactionSubmitting.has(reqId)) return;
+      const choices = getElicitationChoices(interaction.schema?.properties?.[field]);
+      const optionIndex = Number(enumBtn.dataset.optIndex);
+      if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= choices.length) return;
+      const draft = getOrInitInteractionDraft(interaction);
+      draft.fields[field] = choices[optionIndex].value;
+      const grp = enumBtn.closest(".iq-enum-group");
+      if (grp) {
+        for (const b of grp.querySelectorAll("[data-iq-enum]")) {
+          const selected = b === enumBtn;
+          b.classList.toggle("is-selected", selected);
+          b.setAttribute("aria-pressed", String(selected));
+        }
+      }
+      return;
+    }
+
+    const actBtn = e.target.closest("[data-iq-action]");
+    if (!actBtn) return;
+    const reqId = actBtn.dataset.reqId;
+    const action = actBtn.dataset.iqAction;
+    const interaction = findInteraction(reqId);
+    if (!interaction || state.interactionSubmitting.has(reqId)) return;
+
+    if (action === "submit_user_input") {
+      await trySubmitUserInput(interaction);
+    } else if (action === "dismiss") {
+      if (interaction.details?.canDismiss === false) return;
+      await submitInteractionResponse(interaction, { action: "dismiss", answers: {} });
+    } else if (action === "form_accept") {
+      const draft = getOrInitInteractionDraft(interaction);
+      const schema = interaction.schema || {};
+      const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+      const reqFields = new Set(Array.isArray(schema.required) ? schema.required : []);
+      const content = Object.create(null);
+      for (const [k, prop] of Object.entries(props)) {
+        if (!prop || typeof prop !== "object") continue;
+        const raw = draft.fields[k];
+        const choices = getElicitationChoices(prop);
+        if (choices.length) {
+          if (!choices.some(({ value }) => Object.is(value, raw))) {
+            showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+            return;
+          }
+          content[k] = raw;
+        } else if (prop.type === "boolean") {
+          content[k] = Boolean(raw);
+        } else if (prop.type === "integer" || prop.type === "number") {
+          const trimmed = String(raw ?? "").trim();
+          if (!trimmed) {
+            if (reqFields.has(k)) {
+              showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+              return;
+            }
+          } else {
+            const num = Number(trimmed);
+            if (!Number.isFinite(num)) {
+              showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+              return;
+            }
+            content[k] = prop.type === "integer" ? Math.trunc(num) : num;
+          }
+        } else {
+          const str = String(raw ?? "");
+          if (!str.trim() && reqFields.has(k)) {
+            showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+            return;
+          }
+          if (str.trim() || reqFields.has(k) || prop.default !== undefined) {
+            content[k] = str;
+          }
+        }
+      }
+      await submitInteractionResponse(interaction, { action: "accept", content });
+    } else if (action === "form_decline") {
+      await submitInteractionResponse(interaction, { action: "decline" });
+    } else if (action === "form_cancel") {
+      await submitInteractionResponse(interaction, { action: "cancel" });
+    } else if (action === "approval_decision") {
+      const draft = getOrInitInteractionDraft(interaction);
+      const decision = actBtn.dataset.decision || "decline";
+      const scope = actBtn.dataset.scope || undefined;
+      const note = String(draft.note || "").trim();
+      const payload = { decision };
+      if (scope) payload.scope = scope;
+      if (note) payload.note = note;
+      if (interaction.details?.permissions) payload.permissions = interaction.details.permissions;
+      await submitInteractionResponse(interaction, payload);
+    } else if (action === "exit_plan") {
+      const draft = getOrInitInteractionDraft(interaction);
+      const actId = actBtn.dataset.actionId || "interactive";
+      const fb = String(draft.feedback || "").trim();
+      await submitInteractionResponse(interaction, { action: actId, ...(fb ? { feedback: fb } : {}) });
+    }
+  });
+
+  dock.addEventListener("input", (e) => {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const reqId = target.dataset.reqId;
+    const interaction = findInteraction(reqId);
+    if (!interaction) return;
+    const draft = getOrInitInteractionDraft(interaction);
+
+    if (target.dataset.iqCustom) {
+      const qid = target.dataset.qid;
+      const val = target.value;
+      const hasText = val.trim().length > 0;
+      const question = getNormalizedQuestions(interaction).find((q) => q.id === qid);
+      if (!question) return;
+      const selected = selectedInteractionOptions(question, draft.answers[qid]);
+      draft.answers[qid] = {
+        ...(draft.answers[qid] || {}),
+        customText: val,
+        mode: hasText || !selected.length ? "custom" : "option"
+      };
+      target.classList.toggle("is-active", hasText);
+      const qWrap = target.closest("[data-iq-qwrap]");
+      if (qWrap) {
+        for (const b of qWrap.querySelectorAll("[data-iq-select-opt]")) {
+          const shouldSel = !hasText && selected.includes(b.dataset.optValue);
+          b.classList.toggle("is-selected", shouldSel);
+          b.setAttribute("aria-pressed", String(shouldSel));
+        }
+      }
+    } else if (target.dataset.iqField) {
+      draft.fields[target.dataset.field] = target.value;
+    } else if (target.dataset.iqFeedback) {
+      draft.feedback = target.value;
+    } else if (target.dataset.iqNote) {
+      draft.note = target.value;
+    }
+  });
+
+  dock.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat) return;
+    const target = e.target;
+    if (!target?.dataset?.reqId) return;
+    const interaction = findInteraction(target.dataset.reqId);
+    if (!interaction) return;
+    if (interaction.kind === "user_input") {
+      const qs = getNormalizedQuestions(interaction);
+      if (qs.length === 1 || e.metaKey || e.ctrlKey) {
+        e.preventDefault?.();
+        await trySubmitUserInput(interaction);
+      }
+    } else if (interaction.kind === "form_elicitation" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault?.();
+      dock.querySelector?.('[data-iq-action="form_accept"]')?.click?.();
+    }
+  });
 }
 
 function openGlobalInteractionsModal() {
@@ -2014,12 +2929,14 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   renderWorkspaceStage();
 
   const revision = transcriptRevision;
+  const interactionRevision = state.interactionRevision || 0;
   try {
     const [detail, linksRes] = await Promise.all([
       apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId)),
       apiFetch("/api/cross-harness/links").catch(() => ({ links: [] }))
     ]);
     if (selection !== sessionSelection || !isActiveSession(harness, sessionId)) return;
+    reconcileSessionInteractions(harness, sessionId, detail, interactionRevision);
     if (revision === transcriptRevision) {
       applyFocusedDetail(detail);
     } else {
@@ -2037,6 +2954,8 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
       autoGrowTextarea(input);
     }
 
+    renderInteractionsBanner();
+    syncAttentionUi();
     renderRail();
     renderWorkspaceStage();
     scrollChatToBottom(true);
@@ -2150,6 +3069,7 @@ async function refreshFocusedSession({ reconcileRun = false } = {}) {
   const turnId = state.activeTurnId;
   const selection = sessionSelection;
   const revision = transcriptRevision;
+  const interactionRevision = state.interactionRevision || 0;
   const { harness, id } = active;
   focusedRefreshInFlight = true;
   try {
@@ -2160,6 +3080,12 @@ async function refreshFocusedSession({ reconcileRun = false } = {}) {
     const wasRunning = state.activeSession.status === "running";
     applyFocusedDetail(detail, { mergeLive: Boolean(runId && detail.session.status === "running") });
     upsertSessionSummary(detail.session);
+    if (Array.isArray(detail.pendingInteractions) && typeof reconcileSessionInteractions === "function") {
+      reconcileSessionInteractions(harness, id, detail, interactionRevision);
+      renderInteractionsBanner();
+      syncAttentionUi();
+      renderInteractionDock();
+    }
     renderChatHeader();
     renderChatMessages();
     renderChatComposerState();
@@ -2884,7 +3810,15 @@ function handleSsePayload(evt) {
     state.lastEventSeq = Math.max(state.lastEventSeq, seq);
   }
 
-  if (type === "hello") {
+  if (type === "hello" || type === "connected") {
+    if (Array.isArray(evt.pendingInteractions) && typeof applyInteractionSnapshot === "function") {
+      applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq, { reset: evt.replayReset === true });
+      renderInteractionsBanner();
+      syncAttentionUi();
+      renderRail();
+      renderInteractionDock();
+      assistantView.syncLiveSessions();
+    }
     if (evt.replayReset) {
       state.lastEventSeq = Number(evt.seq) || 0;
       scheduleBootstrapRefresh(0);
@@ -2894,7 +3828,7 @@ function handleSsePayload(evt) {
       // Unsequenced native updates are not replayed. Refresh without clearing chat.
       scheduleFocusedRefresh({ reconcileRun: true });
     }
-    if (evt.clientId) {
+    if (evt.clientId && typeof sseClientId !== "undefined") {
       sseClientId = String(evt.clientId);
       reportFocus();
     }
@@ -3072,19 +4006,10 @@ function handleSsePayload(evt) {
     return;
   }
 
-  if (type === "interaction.created" && evt.interaction) {
-    const item = evt.interaction;
-    state.pendingInteractions = [
-      ...state.pendingInteractions.filter((i) => i.requestId !== item.requestId),
-      item
-    ];
-    upsertSessionSummary({
-      id: item.sessionId,
-      harness: item.harness,
-      status: "waiting_input",
-      ...(evt.runId ? { activeRunId: evt.runId } : {}),
-      progressText: item.title || item.summary || ""
-    });
+  if ((type === "interaction.requested" || type === "interaction.created") && (evt.interaction || evt.requestId)) {
+    if (typeof isCoveredInteractionEvent === "function" && isCoveredInteractionEvent(evt.seq)) return;
+    const item = evt.interaction || evt;
+    upsertPendingInteraction(item);
     renderInteractionsBanner();
     syncAttentionUi();
     renderRail();
@@ -3094,20 +4019,32 @@ function handleSsePayload(evt) {
   }
 
   if (type === "interaction.resolved") {
+    if (typeof isCoveredInteractionEvent === "function" && isCoveredInteractionEvent(evt.seq)) return;
     const reqId = evt.requestId || evt.interaction?.requestId;
-    const prevItem = reqId ? state.pendingInteractions.find((i) => i.requestId === reqId) : null;
-    if (reqId) {
-      state.pendingInteractions = state.pendingInteractions.filter((i) => i.requestId !== reqId);
-    }
-    const targetHarness = evt.harness || evt.interaction?.harness || prevItem?.harness || "";
-    const targetSessionId = evt.sessionId || evt.interaction?.sessionId || prevItem?.sessionId || "";
-    if (targetHarness && targetSessionId) {
-      const stillPending = state.pendingInteractions.some(
-        (i) => i.harness === targetHarness && i.sessionId === targetSessionId
-      );
-      const sess = state.sessions.find((s) => s.harness === targetHarness && s.id === targetSessionId);
-      if (!stillPending && sess?.status === "waiting_input") {
-        upsertSessionSummary({ id: targetSessionId, harness: targetHarness, status: "running", progressText: "" });
+    removePendingInteraction(reqId, evt.harness || evt.interaction?.harness || "", evt.sessionId || evt.interaction?.sessionId || "");
+    renderInteractionsBanner();
+    syncAttentionUi();
+    renderRail();
+    renderInteractionDock();
+    assistantView.syncLiveSessions();
+    return;
+  }
+
+  if (type === "sessions.sync" && Array.isArray(evt.sessions)) {
+    state.sessions = evt.sessions;
+    if (Array.isArray(evt.pendingInteractions)) {
+      applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq ?? evt.seq);
+    } else if (
+      evt.sessions.some(
+        (s) =>
+          Number(s?.pendingInteractionCount || 0) > 0 &&
+          getPendingInteractionsForSession(s.harness, s.id).length < Number(s.pendingInteractionCount || 0)
+      )
+    ) {
+      void refreshPendingInteractions();
+    } else {
+      for (const item of state.pendingInteractions || []) {
+        syncSessionWaitingMetadata(item.harness, item.sessionId);
       }
     }
     renderInteractionsBanner();
@@ -3610,20 +4547,7 @@ function bindEvents() {
   });
 
   // Pending interaction dock response
-  $("interactionDock")?.addEventListener("click", async (e) => {
-    const btn = e.target.closest("[data-interaction-decision]");
-    if (!btn) return;
-    const form = btn.closest("[data-interaction-form]");
-    if (!form) return;
-    await submitInteractionForm(form, btn.getAttribute("data-interaction-decision"));
-  });
-
-  $("interactionDock")?.addEventListener("submit", async (e) => {
-    const form = e.target.closest("[data-interaction-form]");
-    if (!form) return;
-    e.preventDefault();
-    await submitInteractionForm(form, "approve");
-  });
+  bindInteractionDockEvents();
 
   // Chat composer
   $("chatSlashBtn")?.addEventListener("click", () => chatAssist.insertTriggerChar("/"));
@@ -3849,69 +4773,6 @@ function bindEvents() {
     if (lpAssist.isOpen()) lpAssist.render();
     if (chatAssist.isOpen()) chatAssist.render();
   });
-}
-
-async function submitInteractionForm(form, decision) {
-  const reqId = form.getAttribute("data-interaction-form");
-  if (!reqId) return;
-  const kind = form.getAttribute("data-interaction-kind") || "approval";
-  const intHarness = form.getAttribute("data-interaction-harness") || state.activeSession?.harness || "";
-  const intSession = form.getAttribute("data-interaction-session") || state.activeSession?.id || "";
-  const answers = {};
-  const formValues = {};
-  for (const el of form.elements) {
-    if (!el.name) continue;
-    if (el.name.startsWith("q_")) {
-      if (el.type === "radio" && !el.checked) continue;
-      answers[el.name.slice(2)] = el.value;
-    } else if (el.name.startsWith("qother_")) {
-      const customVal = String(el.value || "").trim();
-      if (customVal) answers[el.name.slice(7)] = customVal;
-    } else if (el.name.startsWith("f_")) {
-      const key = el.name.slice(2);
-      if (el.type === "checkbox") {
-        formValues[key] = Boolean(el.checked);
-      } else {
-        const val = el.type === "number" && el.value !== "" ? Number(el.value) : el.value;
-        if (el.required && (val === "" || val === null || Number.isNaN(val))) {
-          showToast(t("interaction.requiredField", { field: key }), "error");
-          el.focus();
-          return;
-        }
-        formValues[key] = val;
-      }
-    }
-  }
-  const feedback = String(form.elements.feedback?.value || "").trim();
-  const note = String(form.elements.note?.value || feedback || "").trim();
-  const payload = {
-    decision,
-    action: decision,
-    answers: Object.keys(answers).length ? answers : undefined,
-    content: kind === "form_elicitation" ? formValues : undefined,
-    feedback: feedback || undefined,
-    note: note || undefined
-  };
-  const scopedUrl = intHarness && intSession
-    ? "/api/sessions/" + encodeURIComponent(intHarness) + "/" + encodeURIComponent(intSession) + "/interactions/" + encodeURIComponent(reqId) + "/respond"
-    : "/api/interactions/" + encodeURIComponent(reqId) + "/respond";
-  try {
-    try {
-      await apiFetch(scopedUrl, { method: "POST", body: JSON.stringify(payload) });
-    } catch {
-      await apiFetch("/api/interactions/" + encodeURIComponent(reqId) + "/respond", {
-        method: "POST",
-        body: JSON.stringify(payload)
-      });
-    }
-    state.pendingInteractions = state.pendingInteractions.filter((i) => i.requestId !== reqId);
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderInteractionDock();
-    showToast(t("interaction.sent"));
-  } catch (err) {
-    showToast(err?.message || String(err), "error");
-  }
 }
 
 /* Init */

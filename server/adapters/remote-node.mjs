@@ -19,15 +19,81 @@ export function parseRemoteHarnessId(harnessId) {
   return null;
 }
 
-export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTimeoutMs } = {}) {
+export function createRemoteNodeAdapter({ node, remoteHarness, discovery, interactions, turnTimeoutMs } = {}) {
   const MAX_BUFFERED_EVENTS = 500;
   const effectiveTimeoutMs = Math.max(100, Number(turnTimeoutMs ?? node?.turnTimeoutMs) || 120_000);
   const nodeId = node.nodeId;
+  const cleanNodeId = String(nodeId || "").trim().toLowerCase().replace(/[^a-z0-9._-]/g, "_");
+  const cleanRemoteHarness = String(remoteHarness || "").trim().toLowerCase();
   const localId = formatRemoteHarnessId(nodeId, remoteHarness);
+  const requestIdPrefix = `remote:${cleanNodeId}:`;
   const activeRuns = new Map();
+  const pendingInteractions = new Map();
+  let observerTimer = null;
+  let pollInFlight = null;
+
+  const namespaceRequestId = (rawReqId) => {
+    const raw = String(rawReqId || "").trim();
+    if (!raw) return "";
+    const combined = raw.startsWith(requestIdPrefix) ? raw : `${requestIdPrefix}${raw}`;
+    return combined.replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 179);
+  };
+
+  const extractRawRemoteRequestId = (requestId, interactionObj = null) => {
+    const fromDetails = String(interactionObj?.details?.remoteRequestId || "").trim();
+    if (fromDetails) return fromDetails;
+    const fromRawField = String(interactionObj?.rawRequestId || "").trim();
+    if (fromRawField && !fromRawField.startsWith(requestIdPrefix)) return fromRawField;
+    const candidate = String(requestId || interactionObj?.requestId || interactionObj?.id || "").trim();
+    if (!candidate) return "";
+    return candidate.startsWith(requestIdPrefix)
+      ? candidate.slice(requestIdPrefix.length)
+      : candidate;
+  };
+
+  const findLocalRunKey = (remoteRunId, sessionId) => {
+    for (const [localKey, state] of activeRuns.entries()) {
+      if (remoteRunId && state.remoteRunId === remoteRunId) return localKey;
+      if (!remoteRunId && sessionId && state.sessionId === sessionId) return localKey;
+    }
+    return "";
+  };
+
+  const rewriteRemoteInteraction = (raw, { localRunId = "", peerName = "" } = {}) => {
+    if (!raw || typeof raw !== "object") return null;
+    const rawRequestId = extractRawRemoteRequestId(raw.requestId || raw.id, raw);
+    if (!rawRequestId) return null;
+    const localReqId = namespaceRequestId(rawRequestId);
+    const resolvedLocalRunId = localRunId || findLocalRunKey(raw.runId, raw.sessionId) || "";
+    const prevDetails =
+      raw.details && typeof raw.details === "object" && !Array.isArray(raw.details)
+        ? raw.details
+        : {};
+    return {
+      ...raw,
+      requestId: localReqId,
+      rawRequestId,
+      harness: localId,
+      runId: resolvedLocalRunId,
+      nodeId,
+      ...(peerName || node?.name ? { nodeName: peerName || node.name } : {}),
+      details: {
+        ...prevDetails,
+        remoteRequestId: rawRequestId,
+        nodeId,
+        remoteHarness: cleanRemoteHarness || remoteHarness,
+      },
+    };
+  };
+
+  const emitStoreInteraction = (evt) => {
+    try {
+      interactions?.emit?.(evt);
+    } catch {}
+  };
 
   const resolvePeer = () => {
-    const secret = discovery?.getLanNodeSecret?.(nodeId);
+    const secret = discovery ? discovery.getLanNodeSecret?.(nodeId) : node;
     if (!secret || !secret.baseUrl) {
       const err = new Error(`LAN node is no longer connected: ${nodeId}`);
       err.statusCode = 503;
@@ -141,12 +207,12 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, model, mode, sandbox, claudeMode, agyPermission, collaborationMode, networkAccess, reasoningEffort, thinking, agentId, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages, model, mode, sandbox, copilotMode, claudeMode, agyPermission, collaborationMode, networkAccess, reasoningEffort, thinking, title, agentId, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const peer = resolvePeer();
     const controller = new AbortController();
     const activeKey = runId || `remote_run_${Date.now().toString(36)}`;
-    const runState = { controller, remoteRunId: null, sessionId: sessionId || null };
+    const runState = { controller, remoteRunId: null, sessionId: sessionId || null, resetTimeout: null };
     activeRuns.set(activeKey, runState);
 
     let sseReader = null;
@@ -166,10 +232,55 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
     let resolvedSessionId = sessionId || null;
     let latestReply = "";
     let finished = false;
+    let timeoutTimer = null;
+
+    const armTurnTimeout = (sendTurnId = null) => {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (finished) return;
+      timeoutTimer = setTimeout(() => {
+        if (finished) return;
+        const timeoutMsg = "Remote LAN node turn timed out without a terminal event";
+        emit({
+          type: "turn.error",
+          runId: activeKey,
+          harness: localId,
+          sessionId: resolvedSessionId,
+          turnId: sendTurnId,
+          error: timeoutMsg,
+          nodeId,
+          nodeName: peer.name,
+          timestampMs: Date.now()
+        });
+        const err = new Error(timeoutMsg);
+        err.statusCode = 504;
+        finishTurn(null, err);
+      }, effectiveTimeoutMs);
+      timeoutTimer.unref?.();
+    };
 
     const finishTurn = (result, error = null) => {
       if (finished) return;
       finished = true;
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      for (const [reqId, item] of Array.from(pendingInteractions.entries())) {
+        if (item.runId !== activeKey) continue;
+        pendingInteractions.delete(reqId);
+        const resolvedEvt = {
+          type: "interaction.resolved",
+          harness: localId,
+          sessionId: item.sessionId || resolvedSessionId || "",
+          runId: activeKey,
+          requestId: reqId,
+          reason: error ? "run_failed" : "run_ended",
+          nodeId,
+          nodeName: peer.name,
+        };
+        emitStoreInteraction(resolvedEvt);
+        emit(resolvedEvt);
+      }
       controller.abort();
       if (error) rejectTurn(error);
       else resolveTurn(result);
@@ -178,12 +289,73 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
     const dispatchRemoteEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
       if (evt.type === "hello") return;
+      const isInteractionRequest =
+        evt.type === "interaction.requested" ||
+        evt.type === "interaction.created" ||
+        evt.type === "interaction.updated";
+      const isInteractionResolve = evt.type === "interaction.resolved";
+      const evtHarness = evt.harness || evt.interaction?.harness || "";
+      if (evtHarness && evtHarness !== remoteHarness) return;
       const hasEvtRunId = typeof evt.runId === "string" && evt.runId.length > 0;
       const matchesRun = Boolean(resolvedRemoteRunId && hasEvtRunId && evt.runId === resolvedRemoteRunId);
+      const evtSessionId = evt.sessionId || evt.interaction?.sessionId || "";
       const matchesSession = Boolean(
-        !hasEvtRunId && resolvedSessionId && evt.sessionId === resolvedSessionId && evt.harness === remoteHarness
+        resolvedSessionId &&
+          evtSessionId === resolvedSessionId &&
+          (!hasEvtRunId || isInteractionRequest || isInteractionResolve) &&
+          (!evtHarness || evtHarness === remoteHarness)
       );
       if (!matchesRun && !matchesSession) return;
+
+      if (isInteractionRequest) {
+        const rewritten = rewriteRemoteInteraction(evt.interaction || evt, {
+          localRunId: activeKey,
+          peerName: peer.name,
+        });
+        if (!rewritten) return;
+        if (!rewritten.sessionId && resolvedSessionId) {
+          rewritten.sessionId = resolvedSessionId;
+        }
+        pendingInteractions.set(rewritten.requestId, rewritten);
+        const outEvt = {
+          type: "interaction.requested",
+          harness: localId,
+          sessionId: rewritten.sessionId || resolvedSessionId || "",
+          runId: activeKey,
+          interaction: rewritten,
+          nodeId,
+          nodeName: peer.name,
+        };
+        runState.resetTimeout?.();
+        emitStoreInteraction(outEvt);
+        emit(outEvt);
+        return;
+      }
+
+      if (isInteractionResolve) {
+        const rawReqId = extractRawRemoteRequestId(
+          evt.requestId || evt.interaction?.requestId,
+          evt.interaction || evt
+        );
+        if (!rawReqId) return;
+        const localReqId = namespaceRequestId(rawReqId);
+        const prev = pendingInteractions.get(localReqId);
+        pendingInteractions.delete(localReqId);
+        const outEvt = {
+          type: "interaction.resolved",
+          harness: localId,
+          sessionId: evtSessionId || prev?.sessionId || resolvedSessionId || "",
+          runId: activeKey,
+          requestId: localReqId,
+          reason: evt.reason || "resolved",
+          nodeId,
+          nodeName: peer.name,
+        };
+        runState.resetTimeout?.();
+        emitStoreInteraction(outEvt);
+        emit(outEvt);
+        return;
+      }
 
       const retagged = {
         ...evt,
@@ -275,13 +447,16 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
             prompt,
             model,
             mode,
+            ...(Array.isArray(inputImages) && inputImages.length ? { inputImages } : {}),
             ...(sandbox ? { sandbox } : {}),
+            ...(copilotMode ? { copilotMode } : {}),
             ...(claudeMode ? { claudeMode } : {}),
             ...(agyPermission ? { agyPermission } : {}),
             ...(collaborationMode ? { collaborationMode } : {}),
             ...(networkAccess === true ? { networkAccess: true } : {}),
             ...(reasoningEffort ? { reasoningEffort } : {}),
             ...(thinking ? { thinking } : {}),
+            ...(title ? { title } : {}),
             ...(agentId ? { agentId } : {})
           }),
           signal: AbortSignal.timeout(15_000)
@@ -298,6 +473,7 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
       resolvedSessionId = sendData.sessionId || sessionId || null;
       runState.remoteRunId = resolvedRemoteRunId;
       runState.sessionId = resolvedSessionId;
+      runState.resetTimeout = () => armTurnTimeout(sendData.turnId || null);
 
       if (typeof sendData.reply === "string") {
         finishTurn({
@@ -321,32 +497,14 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
       }
 
       // Safety timeout so broken remote streams never hang forever or silently resolve as success
-      const timeoutTimer = setTimeout(() => {
-        if (finished) return;
-        const timeoutMsg = "Remote LAN node turn timed out without a terminal event";
-        emit({
-          type: "turn.error",
-          runId: activeKey,
-          harness: localId,
-          sessionId: resolvedSessionId,
-          turnId: sendData.turnId || null,
-          error: timeoutMsg,
-          nodeId,
-          nodeName: peer.name,
-          timestampMs: Date.now()
-        });
-        const err = new Error(timeoutMsg);
-        err.statusCode = 504;
-        finishTurn(null, err);
-      }, effectiveTimeoutMs);
-      timeoutTimer.unref?.();
+      armTurnTimeout(sendData.turnId || null);
 
       try {
         const result = await turnDone;
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         return result;
       } finally {
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) clearTimeout(timeoutTimer);
         if (ssePromise) await ssePromise.catch(() => {});
       }
     } finally {
@@ -386,18 +544,224 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, turnTi
     }
   };
 
+  const pollPendingInteractions = async () => {
+    if (pollInFlight) return pollInFlight;
+    pollInFlight = (async () => {
+      try {
+        const current = discovery?.getConnectedNodes?.()?.find((p) => p.nodeId === nodeId) || node;
+        if (current && current.online === false) return;
+        const peer = resolvePeer();
+        const qs = new URLSearchParams({ harness: remoteHarness });
+        const res = await fetch(`${peer.baseUrl}/api/node/interactions?${qs.toString()}`, {
+          headers: buildHeaders(peer),
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!Array.isArray(data?.interactions)) return;
+
+        const nextMap = new Map();
+        for (const item of data.interactions) {
+          if (item?.harness && item.harness !== remoteHarness) continue;
+          const rewritten = rewriteRemoteInteraction(item, { peerName: peer.name });
+          if (rewritten) nextMap.set(rewritten.requestId, rewritten);
+        }
+
+        for (const [reqId, nextItem] of nextMap.entries()) {
+          const prev = pendingInteractions.get(reqId);
+          pendingInteractions.set(reqId, nextItem);
+          if (!prev || JSON.stringify(prev) !== JSON.stringify(nextItem)) {
+            emitStoreInteraction({
+              type: "interaction.requested",
+              harness: localId,
+              sessionId: nextItem.sessionId || "",
+              runId: nextItem.runId || "",
+              interaction: nextItem,
+            });
+          }
+        }
+
+        for (const [reqId, prevItem] of Array.from(pendingInteractions.entries())) {
+          if (!nextMap.has(reqId)) {
+            pendingInteractions.delete(reqId);
+            emitStoreInteraction({
+              type: "interaction.resolved",
+              harness: localId,
+              sessionId: prevItem.sessionId || "",
+              runId: prevItem.runId || "",
+              requestId: reqId,
+              reason: "resolved",
+            });
+          }
+        }
+      } catch {
+        // Ignore transient LAN poll errors
+      } finally {
+        pollInFlight = null;
+      }
+    })();
+    return pollInFlight;
+  };
+
+  const listPendingInteractions = () => Array.from(pendingInteractions.values());
+
+  const respondToInteraction = async ({ sessionId = "", runId = "", requestId = "", interaction = null, body = {} } = {}) => {
+    const tracked = requestId ? pendingInteractions.get(requestId) : null;
+    const rawRequestId = extractRawRemoteRequestId(requestId, interaction || tracked);
+    if (!rawRequestId) {
+      return { ok: false, statusCode: 400, error: "Missing remote interaction requestId" };
+    }
+    const localReqId = requestId || namespaceRequestId(rawRequestId);
+    const targetSessionId = sessionId || interaction?.sessionId || tracked?.sessionId || "";
+
+    let peer;
+    try {
+      peer = resolvePeer();
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: err?.statusCode || 503,
+        error: scrubSecrets(err?.message || "LAN node is offline"),
+      };
+    }
+
+    const payload = {
+      ...(body && typeof body === "object" ? body : {}),
+      ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+    };
+
+    try {
+      const res = await fetch(
+        `${peer.baseUrl}/api/node/interactions/${encodeURIComponent(rawRequestId)}/respond`,
+        {
+          method: "POST",
+          headers: buildHeaders(peer, { "Content-Type": "application/json" }),
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.ok === false) {
+        const isNotFound = res.status === 404 || Boolean(data?.notFound);
+        if (isNotFound) {
+          const prev = pendingInteractions.get(localReqId);
+          pendingInteractions.delete(localReqId);
+          emitStoreInteraction({
+            type: "interaction.resolved",
+            harness: localId,
+            sessionId: targetSessionId || prev?.sessionId || "",
+            runId: runId || prev?.runId || "",
+            requestId: localReqId,
+            reason: "expired",
+          });
+        }
+        return {
+          ok: false,
+          statusCode: isNotFound ? 404 : res.status >= 400 ? res.status : 400,
+          ...(isNotFound ? { notFound: true } : {}),
+          error: scrubSecrets(data?.error || `Remote node interaction reply failed (HTTP ${res.status})`),
+        };
+      }
+
+      const prev = pendingInteractions.get(localReqId);
+      pendingInteractions.delete(localReqId);
+      const ownerRunKey = runId || prev?.runId || findLocalRunKey("", targetSessionId);
+      if (ownerRunKey) {
+        activeRuns.get(ownerRunKey)?.resetTimeout?.();
+      }
+      const rawDecision = String(body?.action || body?.decision || "").toLowerCase();
+      const reason = ["cancel", "decline", "dismiss", "deny", "reject"].includes(rawDecision)
+        ? "dismissed"
+        : "answered";
+      emitStoreInteraction({
+        type: "interaction.resolved",
+        harness: localId,
+        sessionId: targetSessionId || prev?.sessionId || "",
+        runId: ownerRunKey || "",
+        requestId: localReqId,
+        reason,
+      });
+      return {
+        ok: true,
+        requestId: localReqId,
+        harness: localId,
+        sessionId: targetSessionId || prev?.sessionId || "",
+        ...(data?.response !== undefined ? { response: data.response } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        statusCode: 502,
+        error: scrubSecrets(err?.message || "Failed to reach remote LAN node interaction endpoint"),
+      };
+    }
+  };
+
+  const isSessionIdle = async (sessionId) => {
+    let cleanId;
+    try {
+      cleanId = safeSessionId(sessionId);
+    } catch {
+      return true;
+    }
+    for (const state of activeRuns.values()) {
+      if (state.sessionId === cleanId) return false;
+    }
+    for (const item of pendingInteractions.values()) {
+      if (item.sessionId === cleanId) return false;
+    }
+    return true;
+  };
+
+  const startObserver = ({ shouldPoll } = {}) => {
+    if (observerTimer) return;
+    const pollMs = Math.max(500, Number(node?.observerPollMs) || 3000);
+    const tick = () => {
+      if (typeof shouldPoll === "function" && shouldPoll() === false) return;
+      void pollPendingInteractions();
+    };
+    tick();
+    observerTimer = setInterval(tick, pollMs);
+    observerTimer.unref?.();
+  };
+
+  const stopObserver = () => {
+    if (observerTimer) {
+      clearInterval(observerTimer);
+      observerTimer = null;
+    }
+    for (const [reqId, item] of Array.from(pendingInteractions.entries())) {
+      pendingInteractions.delete(reqId);
+      emitStoreInteraction({
+        type: "interaction.resolved",
+        harness: localId,
+        sessionId: item.sessionId || "",
+        runId: item.runId || "",
+        requestId: reqId,
+        reason: "observer_stopped",
+      });
+    }
+  };
+
   const deleteSession = async () => ({ ok: false });
 
   return {
     id: localId,
     nodeId,
     remoteHarness,
+    supportsImageInput: true,
     getDescriptor,
     listModels,
     listSessions,
     getSessionDetail,
     startTurn,
     interruptTurn,
+    respondToInteraction,
+    listPendingInteractions,
+    pollPendingInteractions,
+    isSessionIdle,
+    startObserver,
+    stopObserver,
     deleteSession
   };
 }
