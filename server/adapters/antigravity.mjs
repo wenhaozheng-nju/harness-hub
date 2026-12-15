@@ -633,7 +633,7 @@ export function createAntigravityAdapter({
       .slice(0, Math.min(300, Math.max(1, Number(limit) || 80)));
   }
 
-  async function getSessionDetail(id, { limit = 160 } = {}) {
+  async function getSessionDetail(id, { limit = 2000 } = {}) {
     id = safeSessionId(id);
     const [native, steps, swarm, pending] = await Promise.all([
       getConnection().then((callRpc) => readConversation(callRpc, id)).catch(() => null),
@@ -650,9 +650,15 @@ export function createAntigravityAdapter({
       createdTime: native?.metadata?.createTime,
     }, steps);
     const active = [...watchers.values()].find((watcher) => watcher.sessionId === id);
+    const allMessages = steps.map(messageFromStep).filter(Boolean);
+    const maxLimit = Math.min(5000, Math.max(1, Number(limit) || 2000));
     return {
-      session: summary,
-      messages: steps.map(messageFromStep).filter(Boolean).slice(-Math.min(500, Math.max(1, Number(limit) || 160))),
+      session: {
+        ...summary,
+        stepCount: allMessages.length,
+        totalMessageCount: allMessages.length,
+      },
+      messages: allMessages.slice(-maxLimit),
       artifacts: [],
       canReply: Boolean(native),
       activeTurnId: active?.turnId || null,

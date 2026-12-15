@@ -1741,10 +1741,24 @@ function renderChatMessages() {
   const running = state.activeSession?.status === "running" || Boolean(state.activeRunId);
   const emptyReply = !running && state.activeSession?.status === "idle" && !state.activeTurnId &&
     hasEmptyCompletedReply(state.activeMessages, state.activeTerminalTurn);
+  const openStepIds = new Set();
+  for (const row of el.querySelectorAll(".msg-row.is-step[data-msg-id]")) {
+    if (row.querySelector("details.step-details")?.open) {
+      openStepIds.add(row.getAttribute("data-msg-id"));
+    }
+  }
   el.innerHTML =
     state.activeMessages.map(renderSingleMessage).join("") +
     (running ? '<div class="streaming-indicator"><span class="status-dot is-running"></span><span>' + escapeHtml(t("chat.streaming")) + "</span></div>" : "") +
     (emptyReply ? '<div class="panel-empty">' + escapeHtml(t("chat.emptyCompletedReply")) + "</div>" : "");
+  if (openStepIds.size > 0) {
+    for (const row of el.querySelectorAll(".msg-row.is-step[data-msg-id]")) {
+      if (openStepIds.has(row.getAttribute("data-msg-id"))) {
+        const details = row.querySelector("details.step-details");
+        if (details) details.open = true;
+      }
+    }
+  }
   bindRichMediaHandlers(el);
   hydrateMermaidBlocks(el).catch(() => {});
   renderLiveProgressStrip($("liveProgressStrip"), state.activeMessages, running);
@@ -2933,7 +2947,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   const interactionRevision = state.interactionRevision || 0;
   try {
     const [detail, linksRes] = await Promise.all([
-      apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId)),
+      apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId) + "?limit=2000"),
       apiFetch("/api/cross-harness/links").catch(() => ({ links: [] }))
     ]);
     if (selection !== sessionSelection || !isActiveSession(harness, sessionId)) return;
@@ -3075,7 +3089,7 @@ async function refreshFocusedSession({ reconcileRun = false } = {}) {
   const { harness, id } = active;
   focusedRefreshInFlight = true;
   try {
-    const detail = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id));
+    const detail = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000");
     if (!detail?.session || selection !== sessionSelection || revision !== transcriptRevision || !isActiveSession(harness, id)) return;
     if (runId && runId !== detail.activeRunId && runId !== detail.terminalRunId &&
         !(turnId && (turnId === detail.activeTurnId || turnId === detail.terminalTurnId))) return;
@@ -4105,7 +4119,7 @@ function handleSsePayload(evt) {
       if (evt.session?.title || evt.meta?.title) state.activeSession.title = evt.session?.title || evt.meta.title;
       renderChatHeader();
     }
-    if (isCurrentSession && evt.session?.status === "idle" && !state.activeRunId) {
+    if (isCurrentSession && !state.activeRunId && evt.session) {
       scheduleFocusedRefresh();
     }
     renderRail();

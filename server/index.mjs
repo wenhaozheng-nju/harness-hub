@@ -597,8 +597,24 @@ export async function createHubServer(opts = {}) {
 
   function broadcastEvent(rawEvent) {
     if (!rawEvent || typeof rawEvent !== "object") return;
-    const seq = ++eventSeq;
     const rawType = String(rawEvent.type || "");
+    if (rawType === "session.native.updated") {
+      const sourceHarness = String(rawEvent.harness || "");
+      const unseqPayload = {
+        type: "session.native.updated",
+        harness: sourceHarness,
+        sessionId: String(rawEvent.sessionId || ""),
+        timestampMs: Number(rawEvent.timestampMs) || Date.now(),
+      };
+      const unseqFrame = "event: message\ndata: " + JSON.stringify(unseqPayload) + "\n\n";
+      const unseqBytes = Buffer.byteLength(unseqFrame);
+      for (const [cid, client] of sseClients) {
+        if (client.nodeScope && sourceHarness.startsWith("remote:")) continue;
+        writeSseFrame(cid, unseqFrame, unseqBytes);
+      }
+      return;
+    }
+    const seq = ++eventSeq;
     const payload = {
       ...rawEvent,
       ...(rawType === "sessions.sync" && rawEvent.pendingInteractions === undefined
@@ -1891,7 +1907,7 @@ export async function createHubServer(opts = {}) {
             return;
           }
           const sid = safeSessionId(safeDecodeSegment(nodeSessMatch[2]));
-          const limit = Number(url.searchParams.get("limit")) || 200;
+          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 2000));
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
           const resolvedSid = detail.session?.id || sid;
           sendJson(res, 200, {
@@ -2304,7 +2320,7 @@ export async function createHubServer(opts = {}) {
         const sid = safeSessionId(safeDecodeSegment(sessMatch[2]));
 
         if (method === "GET") {
-          const limit = Number(url.searchParams.get("limit")) || 200;
+          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 2000));
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
           repairPromptDerivedTitle(harness, sid, detail);
           const resolvedSid = detail.session?.id || sid;
