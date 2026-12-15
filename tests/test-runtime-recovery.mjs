@@ -5,11 +5,14 @@ import path from "node:path";
 import { test } from "node:test";
 import { createHubServer } from "../server/index.mjs";
 
-async function openEvents(hub, afterSeq, predicate, afterHello = () => {}) {
+async function openEvents(hub, afterSeq, predicate, afterHello = () => {}, headers) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await fetch(hub.url + "/api/events?afterSeq=" + afterSeq, { signal: controller.signal });
+    const response = await fetch(hub.url + "/api/events?afterSeq=" + afterSeq, {
+      headers,
+      signal: controller.signal,
+    });
     assert.equal(response.status, 200);
     const decoder = new TextDecoder();
     const events = [];
@@ -74,6 +77,19 @@ test("SSE replay coalesces snapshots and signals gaps and oversized replay batch
   assert.equal(gapReset.replayReset, true);
 });
 
+test("an EventSource retry resumes from its latest delivered id despite a stale URL", async (t) => {
+  const hub = await fixture(t).hub;
+  const [firstHello] = await openEvents(hub, 0, (event) => event.type === "hello");
+  hub.broadcastEvent({ type: "fixture.received" });
+  const [latestHello] = await openEvents(hub, 0, (event) => event.type === "hello");
+  hub.broadcastEvent({ type: "fixture.missed" });
+  const replay = await openEvents(hub, firstHello.seq, (event) => event.type === "fixture.missed",
+    undefined, { "Last-Event-ID": String(latestHello.seq) });
+  assert.deepEqual(replay.map((event) => event.type), ["hello", "fixture.missed"]);
+  assert.equal(replay[0].seq, latestHello.seq, "The welcome frame must not skip undelivered events");
+  assert.ok(replay[1].seq > latestHello.seq);
+});
+
 test("send exposes the adapter's canonical session and turn IDs while the turn is still active", async (t) => {
   let release;
   const active = new Promise((resolve) => { release = resolve; });
@@ -107,9 +123,51 @@ test("send exposes the adapter's canonical session and turn IDs while the turn i
     const detail = await (await fetch(hub.url + "/api/sessions/demo/native-id")).json();
     assert.equal(detail.session.nativeSessionId, session.id);
     assert.equal(detail.activeTurnId, started.turnId);
+    assert.equal(detail.activeRunId, started.runId);
   } finally {
     release();
   }
+});
+
+test("turn completion keeps a delivered assistant message when the adapter closes with empty text", async (t) => {
+  const sessionId = "sample";
+  const turnId = "sample-turn";
+  let nativeMessages = [];
+  const { hub: pendingHub } = fixture(t, { adapters: {
+    async startTurn(_harness, { onEvent }) {
+      onEvent({ type: "turn.started", sessionId, turnId });
+      onEvent({
+        type: "message.completed", sessionId, turnId,
+        message: { id: "sample-answer", role: "assistant", status: "completed", text: "Final answer." },
+      });
+      onEvent({ type: "turn.completed", sessionId, turnId, reply: "" });
+      return { sessionId, turnId, reply: "" };
+    },
+    async getSessionDetail() {
+      return { session: { id: sessionId, harness: "demo", status: "idle" }, messages: nativeMessages };
+    },
+  } });
+  const hub = await pendingHub;
+  let send;
+  const events = await openEvents(hub, 0, (event) => event.type === "turn.completed", () => {
+    send = fetch(hub.url + "/api/sessions/demo/send", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: hub.url },
+      body: JSON.stringify({ prompt: "Run the fixture" }),
+    });
+  });
+  const response = await send;
+  assert.equal(response.status, 200);
+  const started = await response.json();
+  assert.equal(events.at(-1).reply, "Final answer.");
+  const detailUrl = hub.url + "/api/sessions/demo/" + sessionId;
+  const completed = await fetch(detailUrl).then((response) => response.json());
+  assert.equal(completed.terminalRunId, started.runId);
+  assert.equal(completed.terminalTurnId, turnId);
+  assert.equal(completed.terminalTurnStatus, "completed");
+  nativeMessages = [{ id: "next-prompt", role: "user", createdAtMs: completed.terminalTurnEndedAtMs + 1 }];
+  const later = await fetch(detailUrl).then((response) => response.json());
+  assert.equal(later.terminalRunId, undefined, "A later native prompt supersedes the old Hub receipt");
 });
 
 test("restart replays only outcome evidence tied to the saved assistant message", async (t) => {

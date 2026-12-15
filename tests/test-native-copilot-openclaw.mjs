@@ -282,6 +282,41 @@ test("Copilot Desktop reports an external turn until the native database clears 
   }
 });
 
+test("Copilot exposes bounded native evidence internally and confirms abort only with shutdown", async (t) => {
+  const { root } = await fixture(t);
+  const nativeId = "sample-native";
+  const hubId = "sample-hub";
+  const stateDir = path.join(root, "session-state");
+  const nativeDir = path.join(stateDir, nativeId);
+  const hubDir = path.join(root, "sessions", "copilot");
+  await fs.mkdir(nativeDir, { recursive: true });
+  await fs.mkdir(hubDir, { recursive: true });
+  const events = path.join(nativeDir, "events.jsonl");
+  const startedAtMs = Date.now() - 3000;
+  const event = (type, data, offset) =>
+    JSON.stringify({ type, data, timestamp: new Date(startedAtMs + offset).toISOString() }) + "\n";
+  await fs.writeFile(events, event("user.message", { interactionId: "first", content: "Synthetic prompt" }, 0) +
+    event("assistant.message", { content: "Native answer." }, 500) +
+    event("abort", { reason: "interrupted" }, 1000));
+  await fs.writeFile(path.join(hubDir, hubId + ".json"), JSON.stringify({
+    cliSessionId: nativeId,
+    session: { id: hubId, harness: "copilot", title: "Fixture", cwd: root, status: "idle", updatedAtMs: Date.now() + 2000 },
+    messages: [{ id: "hub-assistant", role: "assistant", text: "Hub progress text", status: "completed" }],
+  }));
+  const registry = createAdapterRegistry({ config: { stateDir: root, copilotStateDir: stateDir }, discovery: {} });
+  const getDetail = () => registry.getSessionDetail("copilot", hubId, { limit: 1, includeNativeMessages: true });
+  assert.equal((await getDetail()).nativeInterruptedAtMs, undefined);
+  await fs.appendFile(events, event("session.shutdown", {}, 1500));
+  const stopped = await getDetail();
+  assert.equal(stopped.nativeInterruptedAtMs, startedAtMs + 1000);
+  assert.deepEqual(stopped.nativeMessages.map((m) => m.text), ["Native answer."]);
+  const regular = await registry.getSessionDetail("copilot", hubId);
+  assert.equal(regular.nativeMessages, undefined);
+  assert.equal(regular.nativeInterruptedAtMs, undefined);
+  await fs.appendFile(events, event("user.message", { interactionId: "second", content: "Next prompt" }, 2000));
+  assert.equal((await getDetail()).nativeInterruptedAtMs, undefined);
+});
+
 test("Copilot prebinds the official native UUID while the CLI owns its transcript", async (t) => {
   const { root, cli, writeCli, readLaunch, release } = await fixture(t);
   const state = path.join(root, "copilot-state");

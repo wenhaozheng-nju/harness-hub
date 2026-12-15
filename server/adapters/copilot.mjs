@@ -116,6 +116,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
   let updatedAtMs = Math.floor(stat.mtimeMs || Date.now());
   let createdAtMs = Math.floor(stat.birthtimeMs || updatedAtMs);
   let desktopTurn = null;
+  let interruptedAtMs = 0;
+  let nativeInterruptedAtMs = 0;
 
   for (const line of rawText.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -139,9 +141,14 @@ function parseCopilotEvents(rawText, sessionId, stat) {
         : evt.type === "assistant.turn_start" ? data.interactionId : "";
       if (promptId) {
         desktopTurn = { id: "desktop:" + promptId, endedAtMs: 0, interrupted: false };
+        interruptedAtMs = 0;
+        nativeInterruptedAtMs = 0;
       } else if (desktopTurn && (evt.type === "assistant.turn_end" || evt.type === "abort")) {
         desktopTurn.endedAtMs = Number.isFinite(ts) ? ts : updatedAtMs;
         desktopTurn.interrupted ||= evt.type === "abort";
+        if (evt.type === "abort" && Number.isFinite(ts)) interruptedAtMs = ts;
+      } else if (evt.type === "session.shutdown" && Number.isFinite(ts) && interruptedAtMs && ts >= interruptedAtMs) {
+        nativeInterruptedAtMs = interruptedAtMs;
       }
     }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
@@ -159,6 +166,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
         id: evt.id || `u_${messages.length + 1}`,
         role: "user",
         text,
+        ...(data.delivery === "steering" ? { steering: true } : {}),
         status: "completed",
         createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs
       });
@@ -192,7 +200,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       updatedAtMs
     },
     messages,
-    desktopTurn
+    desktopTurn,
+    nativeInterruptedAtMs,
   };
 }
 
@@ -468,9 +477,10 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
         });
         existing.desktop = desktop;
         existing.desktopTurn = data.desktopTurn;
+        existing.nativeData = data;
         aliasToCanonical.set(sid, canonicalId);
       } else if (!map.has(sid)) {
-        map.set(sid, { kind: "native", filePath: eventsPath, data, desktop, desktopTurn: data.desktopTurn });
+        map.set(sid, { kind: "native", filePath: eventsPath, data, desktop, desktopTurn: data.desktopTurn, nativeData: data });
       }
     };
 
@@ -546,7 +556,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
     return list.slice(0, Math.max(1, Number(limit) || 80));
   };
 
-  const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
+  const getSessionDetail = async (sessionId, { limit = 200, includeNativeMessages = false } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
     const { map, aliasToCanonical } = await scanLocalSessions({ targetId: cleanId });
@@ -558,7 +568,7 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       throw err;
     }
     const active = activeForSession(cleanId);
-    const { desktop, desktopTurn } = found;
+    const { desktop, desktopTurn, nativeData } = found;
     const externalRunning = !active && Boolean(desktop?.is_running);
     const activeDesktopTurnId = externalRunning ? getRunningDesktopTurnId(desktop, desktopTurn) : null;
     const nativeSessionId = found.data.cliSessionId || found.data.session.nativeSessionId || cleanId;
@@ -571,6 +581,12 @@ export function createCopilotAdapter({ config = {}, discovery } = {}) {
       artifacts: [],
       canReply: true,
       activeTurnId: active?.turnId || activeDesktopTurnId,
+      ...(includeNativeMessages && nativeData?.messages?.length
+        ? { nativeMessages: nativeData.messages.slice(-maxLimit) }
+        : {}),
+      ...(includeNativeMessages && !active && !externalRunning && nativeData?.nativeInterruptedAtMs
+        ? { nativeInterruptedAtMs: nativeData.nativeInterruptedAtMs }
+        : {}),
       ...(externalRunning ? { externalTurn: true, canSteer: Boolean(activeDesktopTurnId && desktopSteeringAvailable(nativeSessionId)) } : {}),
       ...(!active && desktop && !externalRunning && desktopTurn && endedAtMs ? {
         terminalTurnId: desktopTurn.id,

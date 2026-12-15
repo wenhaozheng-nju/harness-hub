@@ -32,7 +32,7 @@ export function buildMasterRequest(spec, messages, outputLimit) {
       if (reply?.status === "failed" || reply?.status === "incomplete") {
         throw new Error("Responses provider returned " + reply.status);
       }
-      if (typeof reply?.output_text === "string") return reply.output_text.trim();
+      if (typeof reply?.output_text === "string" && reply.output_text.trim()) return reply.output_text.trim();
       return (Array.isArray(reply?.output) ? reply.output : [])
         .filter((item) => item?.type === "message" && item.role === "assistant")
         .flatMap((item) => Array.isArray(item.content) ? item.content : [])

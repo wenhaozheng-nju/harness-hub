@@ -31,7 +31,7 @@ test("configured master uses the Responses protocol and does not expose endpoint
         model: "fixture-model", stream: false, store: false, max_output_tokens: 2000,
         input: [{ role: "user", content: "Synthetic fixture" }], instructions: "Route the request.",
       });
-      return Response.json({ model: "fixture-response", output: [
+      return Response.json({ model: "fixture-response", output_text: "  ", output: [
         { type: "reasoning", summary: [] },
         { type: "message", role: "assistant", content: [{ type: "output_text", text: "Fixture result" }] },
       ] });

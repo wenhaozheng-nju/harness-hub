@@ -5,10 +5,80 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { stripRawProtocolNoise } from "../web/rich-render.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const WEB_DIR = path.join(REPO_ROOT, "web");
+
+function transcriptHarness() {
+  const source = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const session = { id: "session", harness: "copilot", status: "running" };
+  const state = {
+    view: "workspace",
+    activeSession: { ...session },
+    sessions: [{ ...session }],
+    activeMessages: [{ id: "user", role: "user", text: "Inspect the report", createdAtMs: 100, turnId: "turn" }],
+    activeRunId: "run",
+    activeTurnId: "turn",
+    activeTerminalTurn: null,
+    lastEventSeq: 10,
+  };
+  const timers = [];
+  const requests = [];
+  const completions = [];
+  const context = {
+    state,
+    document: { visibilityState: "visible" },
+    transcriptRevision: 0,
+    sessionSelection: 1,
+    focusedRefreshTimer: null,
+    focusedRefreshInFlight: false,
+    focusedRefreshAgain: false,
+    reconcileFocusedRun: false,
+    apiFetch: () => {
+      const request = Promise.withResolvers();
+      requests.push(request);
+      return request.promise;
+    },
+    setTimeout: (fn) => timers.push(fn),
+    renderChatHeader() {},
+    renderChatMessages() {},
+    renderChatComposerState() {},
+    renderRail() {},
+    syncAttentionUi() {},
+    scheduleBootstrapRefresh() {},
+    stripRawProtocolNoise,
+    assistantView: { syncLiveSessions() {} },
+    attentionCtrl: { onStatusTransition() {} },
+    followupQueue: {
+      onTurnComplete: (event) => completions.push(event.runId),
+      reconcileNativeTurn() {},
+    },
+    upsertSessionSummary: (patch) => Object.assign(state.sessions[0], patch),
+    sessionKeyOf: (harness, id) => harness + ":" + id,
+    isActiveSession: (harness, id) => state.activeSession.harness === harness && state.activeSession.id === id,
+  };
+  const api = runInNewContext([
+    section("function hasEmptyCompletedReply(", "\nfunction renderChatMessages("),
+    section("function mergeActiveTranscript(", "\nasync function steerActiveTurn("),
+    section("function applyTerminalReply(", "\nfunction stopSse("),
+    "({ handleSsePayload, refreshFocusedSession, hasEmptyCompletedReply });",
+  ].join("\n"), context);
+  return {
+    ...api, state, timers, requests, completions,
+    event: (event) => api.handleSsePayload({ harness: session.harness, sessionId: session.id, ...event }),
+    finished: (messages) => ({
+      session: { ...session, status: "idle" },
+      terminalRunId: "run",
+      terminalTurnId: "turn",
+      terminalTurnStatus: "completed",
+      terminalTurnEndedAtMs: 200,
+      messages,
+    }),
+  };
+}
 
 const results = [];
 async function test(name, fn) {
@@ -31,6 +101,68 @@ await test("all web/*.js files pass node --check syntax validation", () => {
     const res = spawnSync(process.execPath, ["--check", path.join(WEB_DIR, file)], { encoding: "utf8" });
     assert.equal(res.status, 0, `Syntax error in web/${file}: ${res.stderr}`);
   }
+});
+
+await test("focused refresh keeps a newer terminal reply and fills missed stream messages", async () => {
+  const hub = transcriptHarness();
+  const user = hub.state.activeMessages[0];
+  const stale = hub.refreshFocusedSession({ reconcileRun: true });
+  hub.event({ type: "session.updated", seq: 11, session: { id: "session", harness: "copilot", status: "idle" } });
+  assert.equal(hub.state.activeRunId, "run");
+  hub.event({ type: "message.delta", seq: 12, runId: "run", messageId: "answer", text: "Partial" });
+  hub.event({
+    type: "turn.completed", seq: 13, runId: "run", turnId: "turn",
+    assistantMessageId: "answer", reply: "The complete report", timestampMs: 200,
+  });
+  assert.equal(hub.state.activeMessages.at(-1).text, "The complete report");
+  assert.equal(hub.state.activeMessages.at(-1).status, "completed");
+  assert.equal(hub.state.activeRunId, null);
+  hub.requests[0].resolve({
+    session: { id: "session", harness: "copilot", status: "running" },
+    activeRunId: "run",
+    activeTurnId: "turn",
+    messages: [user],
+  });
+  await stale;
+  assert.equal(hub.state.activeMessages.at(-1).text, "The complete report");
+  assert.equal(hub.state.activeSession.status, "idle");
+
+  const persisted = hub.refreshFocusedSession();
+  hub.requests[1].resolve(hub.finished([user]));
+  await persisted;
+  assert.equal(hub.state.activeMessages.at(-1).text, "The complete report", "Keep SSE reply until final persistence");
+  assert.equal(hub.hasEmptyCompletedReply(hub.state.activeMessages, hub.state.activeTerminalTurn), false);
+  assert.deepEqual(hub.completions, ["run"]);
+});
+
+await test("a resumed stream reconciles the same run and confirms a genuinely empty reply", async () => {
+  const hub = transcriptHarness();
+  const user = hub.state.activeMessages[0];
+  hub.event({ type: "hello", seq: 10 });
+  hub.event({ type: "turn.completed", seq: 11, runId: "previous-run", turnId: "previous-turn", reply: "Old report" });
+  assert.equal(hub.state.activeRunId, "run");
+  assert.equal(hub.state.activeMessages.length, 1);
+  assert.equal(hub.timers.length, 1);
+  hub.timers.shift()();
+  const tool = { id: "step", role: "tool", text: "Checked report", createdAtMs: 150 };
+  hub.requests[0].resolve(hub.finished([user, tool]));
+  await new Promise(setImmediate);
+  const terminal = hub.state.activeTerminalTurn;
+  assert.equal(hub.state.activeRunId, null);
+  assert.equal(hub.state.activeSession.status, "idle");
+  assert.equal(hub.hasEmptyCompletedReply([user, tool], terminal), true);
+  assert.equal(hub.hasEmptyCompletedReply([user, tool], { ...terminal, transcriptConfirmed: false }), false);
+  assert.equal(hub.hasEmptyCompletedReply([user, tool], { ...terminal, status: "interrupted" }), false);
+  assert.equal(hub.hasEmptyCompletedReply([user, tool, { role: "assistant", images: [{ url: "/image.png" }] }], terminal), false);
+  assert.equal(hub.hasEmptyCompletedReply([user, tool, { ...user, turnId: "next-turn", createdAtMs: 201 }], terminal), false);
+  assert.deepEqual(hub.completions, ["run"]);
+  hub.event({ type: "turn.completed", seq: 11, runId: "run", turnId: "turn", reply: "A replayed report" });
+  assert.equal(hub.state.activeMessages.length, 2);
+  hub.event({ type: "turn.started", seq: 12, runId: "run", turnId: "turn" });
+  assert.equal(hub.state.activeRunId, null, "Older start must not reopen an HTTP-confirmed completion");
+  hub.event({ type: "turn.completed", seq: 13, runId: "run", turnId: "turn", reply: "Final reply arrived" });
+  assert.equal(hub.state.activeMessages.at(-1).text, "Final reply arrived");
+  assert.deepEqual(hub.completions, ["run"], "Late reply must not drain the queue twice");
 });
 
 await test("index.html, manifest.json, and favicon.svg meet PWA, asset-link, and zero-CDN contracts", () => {

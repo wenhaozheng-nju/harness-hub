@@ -651,8 +651,14 @@ export async function createHubServer(opts = {}) {
   }
 
   function openSseStream(req, res, url, { nodeScope = false } = {}) {
-    const afterSeqParam = url.searchParams.get("afterSeq") || req.headers["last-event-id"] || "0";
-    const afterSeq = Math.max(0, Number.parseInt(String(afterSeqParam), 10) || 0);
+    const parseCursor = (value) => {
+      const text = String(value ?? "").trim();
+      if (!/^\d+$/.test(text)) return null;
+      const cursor = Number(text);
+      return Number.isSafeInteger(cursor) ? cursor : null;
+    };
+    // An automatic EventSource retry keeps the original query but supplies a newer delivered id.
+    const afterSeq = parseCursor(req.headers["last-event-id"]) ?? parseCursor(url.searchParams.get("afterSeq")) ?? 0;
     const clientId = "sse_" + crypto.randomBytes(6).toString("hex");
 
     applySecurityHeaders(res);
@@ -710,6 +716,27 @@ export async function createHubServer(opts = {}) {
   function decorateSingleSession(session) {
     if (!session) return session;
     return interactions.decorateSession(sanitizeSessionPreview(sessionMeta.decorateSession(session)));
+  }
+
+  function getSessionRunState(harness, sessionId, detail) {
+    const run = [...activeRuns.values()].findLast((record) =>
+      record.harness === harness && (record.sessionId === sessionId || record.sessionId === detail.session?.id));
+    if (!run) return {};
+    if (run.status === "running") {
+      if (detail.activeTurnId && detail.activeTurnId !== run.turnId) return {};
+      return { activeRunId: run.runId, ...(run.turnId ? { activeTurnId: run.turnId } : {}) };
+    }
+    if (!run.completedAtMs || detail.activeTurnId || detail.session?.status === "running" ||
+      Number(detail.terminalTurnEndedAtMs || 0) > run.completedAtMs ||
+      detail.messages?.some((message) => message.role === "user" && Number(message.createdAtMs || 0) > run.completedAtMs)) {
+      return {};
+    }
+    return {
+      terminalRunId: run.runId,
+      ...(run.turnId ? { terminalTurnId: run.turnId } : {}),
+      terminalTurnStatus: run.status,
+      terminalTurnEndedAtMs: run.completedAtMs,
+    };
   }
 
   function isRemoteHarness(harnessId) {
@@ -874,6 +901,8 @@ export async function createHubServer(opts = {}) {
     const onEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
       const evtType = String(evt.type || "");
+      const terminalStatus = TERMINAL_TURN_STATES.get(evtType);
+      if (terminalStatus && runRecord.terminalEmitted) return;
       if (evt.sessionId && (!runRecord.sessionId || evtType === "turn.started")) {
         runRecord.sessionId = String(evt.sessionId);
       }
@@ -888,9 +917,7 @@ export async function createHubServer(opts = {}) {
         runRecord.reply = evt.message.text;
       }
 
-      const terminalStatus = TERMINAL_TURN_STATES.get(evtType);
       if (terminalStatus) {
-        if (runRecord.terminalEmitted) return;
         runRecord.terminalEmitted = true;
         runRecord.status = terminalStatus;
         runRecord.completedAtMs = Date.now();
@@ -924,6 +951,7 @@ export async function createHubServer(opts = {}) {
 
       broadcastEvent({
         ...evt,
+        ...(terminalStatus === "completed" ? { reply: runRecord.reply } : {}),
         runId,
         harness: cleanHarness,
         sessionId: evt.sessionId || runRecord.sessionId,
@@ -976,7 +1004,7 @@ export async function createHubServer(opts = {}) {
         }
         const finalSessionId = String(result?.sessionId || runRecord.sessionId || cleanSessionId || "");
         const finalTurnId = String(result?.turnId || runRecord.turnId || "");
-        const finalReply = typeof result?.reply === "string" ? result.reply : runRecord.reply;
+        const finalReply = typeof result?.reply === "string" && result.reply.trim() ? result.reply : runRecord.reply;
         runRecord.sessionId = finalSessionId;
         runRecord.turnId = finalTurnId;
         if (finalSessionId) recordInputImages();
@@ -1057,9 +1085,11 @@ export async function createHubServer(opts = {}) {
     return result;
   }
 
+  const { promise: startupReady, resolve: markStartupReady } = Promise.withResolvers();
   const unifiedAssistant = createUnifiedAssistantManager({
     stateFile: config.assistantFile,
     recoverableRunIds: new Set(recoveryRuns.keys()),
+    startupReady,
     assistantConfig: config.assistant || {},
     getRuntimeContext: async () => {
       const telemetryHomes = getTelemetryHomes();
@@ -1153,7 +1183,7 @@ export async function createHubServer(opts = {}) {
           }
         }
         const reply = status === "completed" && message?.status === "completed"
-          ? String(message.text || "")
+          ? sanitizeMessageText(message.text || "", { role: "assistant" })
           : "";
         if (status === "error" && !error) error = "The worker recorded an error before the Hub restarted.";
         const result = { status, sessionId, reply, error, recovered: true };
@@ -1804,6 +1834,7 @@ export async function createHubServer(opts = {}) {
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
           sendJson(res, 200, {
             ...detail,
+            ...getSessionRunState(harness, sid, detail),
             session: decorateSingleSession(detail.session),
             messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, Math.max(1, limit))),
           });
@@ -2039,7 +2070,9 @@ export async function createHubServer(opts = {}) {
           return;
         }
         if (action === "reverify") {
-          const out = await unifiedAssistant.reverifyTurn(tid, turnId);
+          const out = await unifiedAssistant.reverifyTurn(tid, turnId, {
+            allowAutoEscalate: body?.allowAutoEscalate !== false,
+          });
           sendJson(res, 200, { ok: true, ...out });
           return;
         }
@@ -2683,6 +2716,7 @@ export async function createHubServer(opts = {}) {
     });
   }
 
+  markStartupReady();
   if (recoveryRuns.size) void reconcileRunReceipts();
 
   const lanUrls = config.getLanUrls(actualPort);

@@ -23,7 +23,8 @@ import {
   renderMessageImagesHtml,
   renderUserMessageContent,
   sanitizeUrl,
-  shortenHomePath
+  shortenHomePath,
+  stripRawProtocolNoise
 } from "./rich-render.js";
 import {
   renderHarnessFilterPills,
@@ -103,6 +104,7 @@ const state = {
   activeCanReply: true,
   activeRunId: null,
   activeTurnId: null,
+  activeTerminalTurn: null,
   activeNativeTurnDetail: null,
 
   sseStatus: "connecting",
@@ -119,9 +121,11 @@ let launchImages = null;
 let chatImages = null;
 let chatSubmitInFlight = false;
 let sessionSelection = 0;
+let transcriptRevision = 0;
 let focusedRefreshTimer;
 let focusedRefreshInFlight = false;
 let focusedRefreshAgain = false;
+let reconcileFocusedRun = false;
 let lastFocusKey = "";
 let focusRequest = Promise.resolve();
 
@@ -176,6 +180,11 @@ function clearSensitiveLocalState() {
   state.harnessConfigs = null;
   state.activeSession = null;
   state.activeMessages = [];
+  state.activeRunId = null;
+  state.activeTurnId = null;
+  state.activeTerminalTurn = null;
+  state.activeNativeTurnDetail = null;
+  state.lastEventSeq = 0;
   state.pendingInteractions = [];
   state.links = [];
 }
@@ -1615,6 +1624,19 @@ function scrollChatToBottom(force = false) {
   updateScrollBottomButton();
 }
 
+function hasEmptyCompletedReply(messages, terminalTurn) {
+  if (!terminalTurn?.transcriptConfirmed || terminalTurn.status !== "completed") return false;
+  const lastUserIndex = messages.findLastIndex((message) => message.role === "user");
+  if (lastUserIndex < 0) return false;
+  const user = messages[lastUserIndex];
+  if (user.turnId && terminalTurn.id && user.turnId !== terminalTurn.id) return false;
+  if (terminalTurn.endedAtMs && Number(user.createdAtMs || 0) > terminalTurn.endedAtMs) return false;
+  return !messages.slice(lastUserIndex + 1).some((message) =>
+    (message.role === "assistant" && (stripRawProtocolNoise(message.text) || message.images?.length)) ||
+    (message.role === "system" && message.status === "error")
+  );
+}
+
 function renderChatMessages() {
   const el = $("chatMessages");
   if (!el) return;
@@ -1627,9 +1649,12 @@ function renderChatMessages() {
     return;
   }
   const running = state.activeSession?.status === "running" || Boolean(state.activeRunId);
+  const emptyReply = !running && state.activeSession?.status === "idle" && !state.activeTurnId &&
+    hasEmptyCompletedReply(state.activeMessages, state.activeTerminalTurn);
   el.innerHTML =
     state.activeMessages.map(renderSingleMessage).join("") +
-    (running ? '<div class="streaming-indicator"><span class="status-dot is-running"></span><span>' + escapeHtml(t("chat.streaming")) + "</span></div>" : "");
+    (running ? '<div class="streaming-indicator"><span class="status-dot is-running"></span><span>' + escapeHtml(t("chat.streaming")) + "</span></div>" : "") +
+    (emptyReply ? '<div class="panel-empty">' + escapeHtml(t("chat.emptyCompletedReply")) + "</div>" : "");
   bindRichMediaHandlers(el);
   hydrateMermaidBlocks(el).catch(() => {});
   renderLiveProgressStrip($("liveProgressStrip"), state.activeMessages, running);
@@ -1898,6 +1923,7 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   state.activeMessages = [];
   state.activeRunId = null;
   state.activeTurnId = null;
+  state.activeTerminalTurn = null;
   state.activeNativeTurnDetail = null;
   state.activeCanReply = false;
   state.unseenScrollCount = 0;
@@ -1909,17 +1935,21 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
   syncAttentionUi();
   renderWorkspaceStage();
 
+  const revision = transcriptRevision;
   try {
     const [detail, linksRes] = await Promise.all([
       apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId)),
       apiFetch("/api/cross-harness/links").catch(() => ({ links: [] }))
     ]);
     if (selection !== sessionSelection || !isActiveSession(harness, sessionId)) return;
-    state.activeSession = detail?.session || state.activeSession;
-    state.activeMessages = Array.isArray(detail?.messages) ? detail.messages : [];
-    state.activeCanReply = detail?.canReply !== false;
-    state.activeTurnId = detail?.activeTurnId || null;
-    if (harness === "copilot") state.activeNativeTurnDetail = detail;
+    if (revision === transcriptRevision) {
+      applyFocusedDetail(detail);
+    } else {
+      // Load the earlier history while keeping messages already delivered by the stream.
+      state.activeMessages = mergeActiveTranscript(detail?.messages, state.activeMessages);
+      state.activeCanReply = detail?.canReply !== false;
+      scheduleFocusedRefresh();
+    }
     if (Array.isArray(linksRes?.links)) state.links = linksRes.links;
 
     const draft = loadDrafts()[harness + ":" + sessionId] || "";
@@ -1932,7 +1962,9 @@ async function selectSession(harness, sessionId, { syncHash = true } = {}) {
     renderRail();
     renderWorkspaceStage();
     scrollChatToBottom(true);
-    if (harness === "copilot" && detail) void followupQueue.reconcileNativeTurn(sessionKeyOf(harness, sessionId), detail);
+    if (harness === "copilot" && detail === state.activeNativeTurnDetail) {
+      void followupQueue.reconcileNativeTurn(sessionKeyOf(harness, sessionId), detail);
+    }
   } catch (err) {
     if (selection === sessionSelection && isActiveSession(harness, sessionId)) {
       showToast(err?.message || String(err), "error");
@@ -1971,7 +2003,54 @@ function reportFocus() {
   });
 }
 
-function scheduleFocusedRefresh() {
+function mergeActiveTranscript(messages, liveMessages) {
+  const merged = new Map((messages || []).map((message) => [message.id, message]));
+  for (const message of liveMessages) {
+    const saved = merged.get(message.id);
+    if (!saved || message.status === "completed" ||
+        (saved.status !== "completed" && String(message.text || "").length >= String(saved.text || "").length)) {
+      merged.set(message.id, message);
+    }
+  }
+  return [...merged.values()];
+}
+
+function applyFocusedDetail(detail, { mergeLive = false } = {}) {
+  if (!detail?.session) return;
+  const messages = Array.isArray(detail.messages) ? detail.messages : [];
+  let terminalTurn = null;
+  if (detail.terminalTurnId || detail.terminalRunId) {
+    terminalTurn = {
+      id: detail.terminalTurnId,
+      runId: detail.terminalRunId,
+      status: detail.terminalTurnStatus,
+      endedAtMs: detail.terminalTurnEndedAtMs,
+      transcriptConfirmed: true,
+    };
+  }
+  const previous = state.activeTerminalTurn;
+  const sameTerminalTurn = Boolean(terminalTurn && (
+    (previous?.id && terminalTurn.id === previous.id) ||
+    (previous?.runId && terminalTurn.runId === previous.runId)
+  ));
+  if (sameTerminalTurn &&
+      hasEmptyCompletedReply(messages, terminalTurn) &&
+      !hasEmptyCompletedReply(state.activeMessages, terminalTurn)) {
+    // The terminal SSE event may carry the reply before the adapter persists it.
+    mergeLive = true;
+  }
+  state.activeSession = detail.session;
+  state.activeMessages = mergeLive ? mergeActiveTranscript(messages, state.activeMessages) : messages;
+  state.activeCanReply = detail.canReply !== false;
+  state.activeRunId = detail.activeRunId || (mergeLive && detail.session.status === "running" ? state.activeRunId : null);
+  state.activeTurnId = detail.activeTurnId || null;
+  state.activeTerminalTurn = terminalTurn;
+  if (detail.session.harness === "copilot") state.activeNativeTurnDetail = detail;
+  transcriptRevision += 1;
+}
+
+function scheduleFocusedRefresh({ reconcileRun = false } = {}) {
+  reconcileFocusedRun ||= reconcileRun;
   if (focusedRefreshInFlight) {
     focusedRefreshAgain = true;
     return;
@@ -1979,25 +2058,29 @@ function scheduleFocusedRefresh() {
   if (focusedRefreshTimer) return;
   focusedRefreshTimer = setTimeout(() => {
     focusedRefreshTimer = null;
-    void refreshFocusedSession();
+    const reconcileRun = reconcileFocusedRun;
+    reconcileFocusedRun = false;
+    void refreshFocusedSession({ reconcileRun });
   }, 450);
 }
 
-async function refreshFocusedSession() {
+async function refreshFocusedSession({ reconcileRun = false } = {}) {
   const active = state.activeSession;
-  if (!active || state.view !== "workspace" || document.visibilityState === "hidden" || state.activeRunId) return;
+  if (!active || state.view !== "workspace" || document.visibilityState === "hidden") return;
+  const runId = state.activeRunId;
+  if (runId && !reconcileRun) return;
+  const turnId = state.activeTurnId;
   const selection = sessionSelection;
+  const revision = transcriptRevision;
   const { harness, id } = active;
   focusedRefreshInFlight = true;
   try {
     const detail = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id));
-    if (!detail?.session || selection !== sessionSelection || !isActiveSession(harness, id) || state.activeRunId) return;
+    if (!detail?.session || selection !== sessionSelection || revision !== transcriptRevision || !isActiveSession(harness, id)) return;
+    if (runId && runId !== detail.activeRunId && runId !== detail.terminalRunId &&
+        !(turnId && (turnId === detail.activeTurnId || turnId === detail.terminalTurnId))) return;
     const wasRunning = state.activeSession.status === "running";
-    state.activeSession = detail.session;
-    state.activeMessages = Array.isArray(detail.messages) ? detail.messages : [];
-    state.activeCanReply = detail.canReply !== false;
-    state.activeTurnId = detail.activeTurnId || null;
-    if (harness === "copilot") state.activeNativeTurnDetail = detail;
+    applyFocusedDetail(detail, { mergeLive: Boolean(runId && detail.session.status === "running") });
     upsertSessionSummary(detail.session);
     renderChatHeader();
     renderChatMessages();
@@ -2005,7 +2088,13 @@ async function refreshFocusedSession() {
     renderRail();
     assistantView.syncLiveSessions();
     const focusedKey = sessionKeyOf(harness, id);
-    if (harness === "copilot") {
+    if (wasRunning && runId && !state.activeRunId && detail.terminalRunId === runId) {
+      if (detail.terminalTurnStatus === "completed") {
+        void followupQueue.onTurnComplete({ sessionKey: focusedKey, runId });
+      } else if (detail.terminalTurnStatus === "interrupted" || detail.terminalTurnStatus === "error") {
+        followupQueue.pauseOnError(t(detail.terminalTurnStatus === "error" ? "status.error" : "orca.queue.pausedInterrupted"), focusedKey);
+      }
+    } else if (harness === "copilot") {
       void followupQueue.reconcileNativeTurn(focusedKey, detail);
     } else if (wasRunning && detail.session.status === "idle") {
       void followupQueue.onTurnComplete({ sessionKey: focusedKey });
@@ -2047,6 +2136,7 @@ async function steerActiveTurn(session, expectedTurnId, prompt, images) {
   const alreadyShown = uploaded.length && state.activeMessages.some((message) =>
     message.images?.some((image) => uploaded.some((input) => input.url === image.url)));
   if (uploaded.length && !alreadyShown) {
+    transcriptRevision += 1;
     state.activeMessages.push({
       id: "steered-image-" + Date.now(),
       role: "user", text: prompt, turnId: expectedTurnId, images: uploaded,
@@ -2110,8 +2200,6 @@ async function sendMessage({
       renderRail();
       return queuedRun ?? true;
     }
-    state.activeRunId = res?.runId || null;
-
     if (!activeMatches) {
       const summaryText = cleanPrompt || t("composer.imageMessage");
       const summary = {
@@ -2127,9 +2215,14 @@ async function sendMessage({
       };
       upsertSessionSummary(summary);
       await selectSession(harness, nextSessionId);
+    }
+    if (isActiveSession(harness, nextSessionId) &&
+        (!res?.runId || state.activeTerminalTurn?.runId !== res.runId) &&
+        (!state.activeRunId || !res?.runId || state.activeRunId === res.runId)) {
+      transcriptRevision += 1;
       state.activeRunId = res?.runId || state.activeRunId;
-      renderChatComposerState();
-    } else {
+      state.activeTurnId = res?.turnId || state.activeTurnId;
+      state.activeTerminalTurn = null;
       state.activeSession.status = "running";
       upsertSessionSummary({ ...state.activeSession, status: "running", updatedAtMs: Date.now() });
       renderRail();
@@ -2142,6 +2235,7 @@ async function sendMessage({
         message.role === "user" && message.images?.some((image) => sentUrls.includes(image.url))
       );
       if (!exists) {
+        transcriptRevision += 1;
         state.activeMessages.push({
           id: "image-message-" + (res.runId || Date.now()),
           role: "user",
@@ -2304,6 +2398,7 @@ function cleanupDeletedSessionLocalState(harness, sessionId) {
     state.activeMessages = [];
     state.activeRunId = null;
     state.activeTurnId = null;
+    state.activeTerminalTurn = null;
     state.activeNativeTurnDetail = null;
     state.activeCanReply = false;
     if (state.view === "workspace") {
@@ -2672,23 +2767,50 @@ function openCommandPalette() {
 }
 
 /* SSE Live Streaming with afterSeq Replay */
+function applyTerminalReply(evt) {
+  const reply = stripRawProtocolNoise(evt.reply);
+  const lastUserIndex = state.activeMessages.findLastIndex((message) => message.role === "user");
+  const messages = state.activeMessages.slice(lastUserIndex + 1).filter((message) => message.role === "assistant");
+  const identified = evt.assistantMessageId && messages.find((message) => message.id === evt.assistantMessageId);
+  const existing = identified || messages.findLast((message) => (
+    (evt.runId && message.runId === evt.runId) ||
+    (evt.turnId && message.turnId === evt.turnId)
+  ));
+  if (existing) {
+    if (reply) existing.text = reply;
+    if (existing.status === "running" || reply) existing.status = evt.type === "turn.error" ? "error" : "completed";
+  } else if (reply && !messages.some((message) => stripRawProtocolNoise(message.text) === reply)) {
+    state.activeMessages.push({
+      id: evt.assistantMessageId || "terminal_" + (evt.runId || evt.turnId || evt.seq || Date.now()),
+      role: "assistant",
+      text: reply,
+      status: "completed",
+      runId: evt.runId,
+      turnId: evt.turnId,
+      createdAtMs: evt.timestampMs || Date.now(),
+    });
+  }
+}
+
 function handleSsePayload(evt) {
   if (!evt || typeof evt !== "object") return;
-  if (Number.isFinite(Number(evt.seq)) && Number(evt.seq) > state.lastEventSeq) {
-    state.lastEventSeq = Number(evt.seq);
-  }
-
   const type = evt.type || "";
+  const reconnect = state.lastEventSeq > 0;
+  const seq = Number(evt.seq);
+  if (seq > 0 && Number.isSafeInteger(seq)) {
+    if (type !== "hello" && seq <= state.lastEventSeq) return;
+    state.lastEventSeq = Math.max(state.lastEventSeq, seq);
+  }
 
   if (type === "hello") {
     if (evt.replayReset) {
       state.lastEventSeq = Number(evt.seq) || 0;
       scheduleBootstrapRefresh(0);
-      if (state.activeSession && state.view === "workspace") {
-        const { harness, id } = state.activeSession;
-        void selectSession(harness, id, { syncHash: false }).catch(() => {});
-      }
       if (state.view === "assistant") void assistantView.activate({ force: true }).catch(() => {});
+    }
+    if ((reconnect || evt.replayReset) && state.activeSession && state.view === "workspace") {
+      // Unsequenced native updates are not replayed. Refresh without clearing chat.
+      scheduleFocusedRefresh({ reconcileRun: true });
     }
     if (evt.clientId) {
       sseClientId = String(evt.clientId);
@@ -2713,6 +2835,7 @@ function handleSsePayload(evt) {
   }
 
   if (type === "turn.started") {
+    if (isCurrentSession && evt.runId && state.activeTerminalTurn?.runId === evt.runId) return;
     upsertSessionSummary({
       id: evt.sessionId,
       harness: evt.harness,
@@ -2725,9 +2848,11 @@ function handleSsePayload(evt) {
     });
     syncAttentionUi();
     if (isCurrentSession) {
+      transcriptRevision += 1;
       state.activeSession.status = "running";
       state.activeRunId = evt.runId || state.activeRunId;
       state.activeTurnId = evt.turnId || state.activeTurnId;
+      state.activeTerminalTurn = null;
       state.activeNativeTurnDetail = null;
       renderChatHeader();
       renderChatComposerState();
@@ -2737,13 +2862,16 @@ function handleSsePayload(evt) {
     return;
   }
 
+  const isCurrentRun = isCurrentSession && (!evt.runId || !state.activeRunId || evt.runId === state.activeRunId);
   if (type === "message.created" && evt.message) {
-    if (isCurrentSession) {
+    if (isCurrentRun) {
+      transcriptRevision += 1;
       const idx = state.activeMessages.findIndex((m) => m.id === evt.message.id);
+      const message = { ...evt.message, ...(evt.runId ? { runId: evt.runId } : {}) };
       if (idx >= 0) {
-        state.activeMessages[idx] = { ...state.activeMessages[idx], ...evt.message };
+        state.activeMessages[idx] = { ...state.activeMessages[idx], ...message };
       } else {
-        state.activeMessages.push(evt.message);
+        state.activeMessages.push(message);
       }
       renderChatMessages();
     }
@@ -2751,7 +2879,8 @@ function handleSsePayload(evt) {
   }
 
   if (type === "message.delta") {
-    if (isCurrentSession) {
+    if (isCurrentRun) {
+      transcriptRevision += 1;
       const msgId = evt.messageId || evt.message?.id || "";
       let target = msgId ? state.activeMessages.find((m) => m.id === msgId) : null;
       if (!target) {
@@ -2760,6 +2889,7 @@ function handleSsePayload(evt) {
           role: evt.role || "assistant",
           text: "",
           status: "running",
+          runId: evt.runId,
           createdAtMs: Date.now()
         };
         state.activeMessages.push(target);
@@ -2769,23 +2899,26 @@ function handleSsePayload(evt) {
       } else if (typeof evt.delta === "string") {
         target.text = String(target.text || "") + evt.delta;
       }
+      if (evt.runId) target.runId = evt.runId;
       renderChatMessages();
     }
     return;
   }
 
   if (type === "message.completed" && (evt.message || evt.messageId)) {
-    if (isCurrentSession) {
+    if (isCurrentRun) {
+      transcriptRevision += 1;
       const msgId = evt.message?.id || evt.messageId;
       const idx = state.activeMessages.findIndex((m) => m.id === msgId);
+      const message = { ...evt.message, ...(evt.runId ? { runId: evt.runId } : {}) };
       if (idx >= 0) {
         state.activeMessages[idx] = {
           ...state.activeMessages[idx],
-          ...(evt.message || {}),
+          ...message,
           status: evt.message?.status || "completed"
         };
       } else if (evt.message) {
-        state.activeMessages.push(evt.message);
+        state.activeMessages.push(message);
       }
       renderChatMessages();
     }
@@ -2796,6 +2929,16 @@ function handleSsePayload(evt) {
     const nextStatus = type === "turn.error" || evt.status === "error" ? "error" : "idle";
     const eventSessionKey = evt.harness && evt.sessionId ? sessionKeyOf(evt.harness, evt.sessionId) : "";
     const prevSession = state.sessions.find((s) => s.harness === evt.harness && s.id === evt.sessionId);
+    const activeRunId = isCurrentSession ? state.activeRunId : prevSession?.activeRunId;
+    if (evt.runId && activeRunId && evt.runId !== activeRunId) return;
+    if (isCurrentSession && evt.runId && state.activeTerminalTurn?.runId === evt.runId) {
+      if (evt.reply) {
+        transcriptRevision += 1;
+        applyTerminalReply(evt);
+        renderChatMessages();
+      }
+      return;
+    }
     upsertSessionSummary({
       id: evt.sessionId,
       harness: evt.harness,
@@ -2813,12 +2956,22 @@ function handleSsePayload(evt) {
     );
     syncAttentionUi();
     if (isCurrentSession) {
+      transcriptRevision += 1;
+      applyTerminalReply(evt);
       state.activeSession.status = nextStatus;
       state.activeRunId = null;
       state.activeTurnId = null;
+      state.activeTerminalTurn = {
+        id: evt.turnId,
+        runId: evt.runId,
+        status: type.slice("turn.".length),
+        endedAtMs: evt.timestampMs,
+        transcriptConfirmed: false,
+      };
       renderChatHeader();
       renderChatMessages();
       renderChatComposerState();
+      if (type === "turn.completed") scheduleFocusedRefresh();
     }
     if (eventSessionKey) {
       if (type === "turn.error") {
@@ -2909,6 +3062,9 @@ function handleSsePayload(evt) {
       if (evt.session?.title || evt.meta?.title) state.activeSession.title = evt.session?.title || evt.meta.title;
       renderChatHeader();
     }
+    if (isCurrentSession && evt.session?.status === "idle" && !state.activeRunId) {
+      scheduleFocusedRefresh();
+    }
     renderRail();
     assistantView.syncLiveSessions();
     return;
@@ -2949,23 +3105,21 @@ function connectSse() {
   eventSource = es;
 
   es.onopen = () => {
+    if (eventSource !== es) return;
     sseBackoffMs = 1000;
     state.sseStatus = "live";
     renderSseStatus();
   };
 
   es.onmessage = (e) => {
-    if (e.lastEventId) {
-      const seq = Number(e.lastEventId);
-      if (Number.isFinite(seq) && seq > state.lastEventSeq) state.lastEventSeq = seq;
-    }
-    if (!e.data) return;
+    if (eventSource !== es || !e.data) return;
     try {
       handleSsePayload(JSON.parse(e.data));
     } catch {}
   };
 
   es.onerror = () => {
+    if (eventSource !== es) return;
     state.sseStatus = navigator.onLine === false ? "offline" : "connecting";
     renderSseStatus();
     try { es.close(); } catch {}

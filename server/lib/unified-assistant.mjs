@@ -20,6 +20,9 @@ function isHubWorkspace(cwd) {
 const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
 const MAX_AUTO_ESCALATIONS = 1;
+const MAX_REPLY_PREVIEW_CHARS = 1800;
+const MAX_VERIFICATION_REPLY_CHARS = 12_000;
+const TERMINAL_DISPATCH_STATUSES = new Set(["completed", "error", "interrupted"]);
 
 function workerPromptWithLinks(text, userPrompt, lang) {
   return preservePromptUrls(text, userPrompt, L(lang, "Original URLs from this request", "本次请求中的原始链接"));
@@ -1413,11 +1416,51 @@ function buildRoutingMessages({
   ];
 }
 
-function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang }) {
+function excerptReply(text, maxChars, lang) {
+  if (text.length <= maxChars) return text;
+  const marker = L(lang, "\n\n[Middle of reply omitted]\n\n", "\n\n［中间内容已省略］\n\n");
+  const headChars = Math.floor((maxChars - marker.length) / 3);
+  const tailChars = maxChars - marker.length - headChars;
+  return text.slice(0, headChars) + marker + text.slice(-tailChars);
+}
+
+function updateReplyPreview(dispatch, reply, lang) {
+  dispatch.replyPreview = excerptReply(reply, MAX_REPLY_PREVIEW_CHARS, lang);
+  dispatch.replyPreviewTruncated = reply.length > MAX_REPLY_PREVIEW_CHARS;
+}
+
+function getDispatchTranscript(detail, dispatch) {
+  const messages = Array.isArray(detail?.nativeMessages)
+    ? detail.nativeMessages
+    : Array.isArray(detail?.messages) ? detail.messages : [];
+  const startedAtMs = Number(dispatch.startedAtMs || 0);
+  const finishedAtMs = Number(dispatch.finishedAtMs || 0);
+  if (!startedAtMs || !finishedAtMs) return [];
+
+  const nextPrompt = messages.findIndex((m) =>
+    m?.role === "user" && !m.steering && Number(m.createdAtMs || 0) > finishedAtMs);
+  const throughDispatch = nextPrompt === -1 ? messages : messages.slice(0, nextPrompt);
+  const lastPrompt = throughDispatch.findLastIndex((m) => m?.role === "user" && !m.steering);
+  return throughDispatch.slice(lastPrompt + 1).filter((m) => {
+    const ts = Number(m?.createdAtMs || 0);
+    return ts >= startedAtMs && ts <= finishedAtMs + 2000;
+  });
+}
+
+function readDispatchEvidence(messages) {
+  const reply = messages.findLast((m) => m.role === "assistant" &&
+    m.status !== "running" && m.status !== "error" && String(m.text || "").trim());
+  const toolSummary = messages.filter((m) => m.role === "tool").slice(-6)
+    .map((m) => toPlainPreview(m.title || m.text || "tool", 60)).join("; ");
+  return { reply: String(reply?.text || "").trim(), toolSummary };
+}
+
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly }) {
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
     "Evaluate strictly whether the worker session actually solved the user's request:",
+    "If an excerpt omits part of the reply, treat that part as unavailable evidence. The Hub omission marker does not indicate that the worker stopped early.",
     "- passed: Core goal is substantively solved with no unresolved errors or material gaps.",
     "- partial: Only partial progress or advice without concrete completion/verification.",
     "- failed: Runtime error, blocked permissions/tools, empty/off-topic output, or core goal unsolved.",
@@ -1456,8 +1499,8 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
       (dispatch.errorText ? " | Error: " + dispatch.errorText : ""),
     toolSummary ? "Tool calls: " + toolSummary : "",
     "",
-    "[Worker Final Reply (truncated to 4000 chars)]",
-    String(workerReply || "(No text output)").slice(0, 4000),
+    previewOnly ? "[Worker Reply (only a historical preview is available)]" : "[Worker Final Reply]",
+    excerptReply(workerReply || "(No text output)", MAX_VERIFICATION_REPLY_CHARS, lang),
   ].join("\n");
 
   return [
@@ -1654,6 +1697,7 @@ export async function defaultCallMasterLlm({
 export function createUnifiedAssistantManager({
   stateFile,
   recoverableRunIds,
+  startupReady,
   assistantConfig = {},
   getRuntimeContext,
   listSessions,
@@ -1679,6 +1723,8 @@ export function createUnifiedAssistantManager({
   const verifyingDispatches = new WeakMap();
   const pendingImageDeletes = new Map();
   const lastProgressBroadcastMs = new Map();
+  const pendingVerifications = [];
+  const pendingCopilotStops = [];
   let cachedProviders = null;
   let cachedProvidersAt = 0;
 
@@ -1728,8 +1774,19 @@ export function createUnifiedAssistantManager({
             dirty = true;
           }
           const last = t.dispatches?.at(-1);
-          if (recoverableRunIds && last && !last.acceptance &&
-            ["worker_running", "verifying"].includes(t.status) && !recoverableRunIds.has(last.runId)) {
+          const missingReceipt = recoverableRunIds && last && !last.acceptance &&
+            ["worker_running", "verifying"].includes(t.status) && !recoverableRunIds.has(last.runId);
+          for (const dispatch of t.dispatches || []) {
+            if (dispatch.harness === "copilot" && dispatch.sessionId &&
+              (dispatch.status === "running" || dispatch.status === "waiting_input") &&
+              !recoverableRunIds?.has(dispatch.runId)) {
+              pendingCopilotStops.push({ thread: th, turn: t, dispatch, missingReceipt: dispatch === last && missingReceipt });
+            }
+          }
+          if (t.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last?.status)) {
+            pendingVerifications.push({ thread: th, turn: t, dispatch: last });
+          } else if (missingReceipt && !(last.harness === "copilot" && last.sessionId &&
+            (last.status === "running" || last.status === "waiting_input"))) {
             applyRecoveredOutcome(t, last, { status: "error" });
             dirty = true;
           }
@@ -1817,12 +1874,54 @@ export function createUnifiedAssistantManager({
       // The next delete request or restart can retry.
     }
   }
+  for (const { thread, turn, dispatch } of pendingVerifications) {
+    Promise.resolve(startupReady).then(() => {
+      if (getThread(thread.id) !== thread || turn.status !== "verifying" || turn.dispatches?.at(-1) !== dispatch) return;
+      const options = { allowAutoEscalate: false };
+      return dispatch.requiresNativeReview
+        ? finalizeAndVerifyDispatch(thread, turn, dispatch, dispatch.replyPreview || "", "", options)
+        : reverifyTurn(thread.id, turn.id, options);
+    }).catch(() => {});
+  }
+  for (const item of pendingCopilotStops) {
+    Promise.resolve(startupReady).then(() => recoverCopilotStop(item)).catch(() => {});
+  }
+
+  async function recoverCopilotStop({ thread, turn, dispatch, missingReceipt }) {
+    const detail = await Promise.resolve()
+      .then(() => getSessionDetail?.("copilot", dispatch.sessionId, { limit: 10, includeNativeMessages: true }))
+      .catch(() => null);
+    if (getThread(thread.id) !== thread || !thread.turns?.includes(turn) ||
+      (dispatch.status !== "running" && dispatch.status !== "waiting_input")) return;
+    const interruptedAtMs = Number(detail?.nativeInterruptedAtMs || 0);
+    const startedAtMs = Number(dispatch.startedAtMs || 0);
+    const last = turn.dispatches?.at(-1) === dispatch;
+    if (detail?.session?.status === "idle" && !detail.activeTurnId && startedAtMs &&
+      interruptedAtMs >= startedAtMs &&
+      !store.threads.some((entry) => entry.turns?.some((otherTurn) => otherTurn.dispatches?.some((other) =>
+        other.harness === "copilot" && other.sessionId === dispatch.sessionId &&
+        Number(other.startedAtMs || 0) > startedAtMs && Number(other.startedAtMs || 0) <= interruptedAtMs)))) {
+      dispatch.status = "interrupted";
+      dispatch.finishedAtMs = interruptedAtMs;
+      dispatch.progressText = L(turn.lang, "Native session stopped", "原会话已停止");
+      if (last && (turn.status === "worker_running" || turn.status === "verifying")) {
+        turn.status = dispatch.acceptance?.verdict === "passed" ? "completed" : "needs_escalation";
+      }
+    } else if (missingReceipt && last && (turn.status === "worker_running" || turn.status === "verifying")) {
+      applyRecoveredOutcome(turn, dispatch, { status: "error" });
+    } else {
+      return;
+    }
+    saveStore();
+    emit("assistant.turn.updated", { threadId: thread.id, turn });
+    emit("assistant.thread.updated", { thread: summarizeThread(thread) });
+  }
 
   function applyRecoveredOutcome(turn, dispatch, result) {
     const lang = turn.lang || "en";
     dispatch.status = result.status;
     dispatch.finishedAtMs = nowMs();
-    dispatch.replyPreview = String(result.reply || "").slice(0, 1800);
+    updateReplyPreview(dispatch, String(result.reply || ""), lang);
     dispatch.errorText = result.status === "error"
       ? L(lang, "Hub restarted before the worker outcome could be verified. Inspect the worker session.",
         "Hub 重启前未能确认任务结果，请查看执行会话。")
@@ -1839,6 +1938,7 @@ export function createUnifiedAssistantManager({
         const last = turn.dispatches?.at(-1);
         if (last?.runId !== runId || last.acceptance ||
           !["worker_running", "verifying"].includes(turn.status)) continue;
+        if (turn.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last.status)) return;
         if (last.sessionId !== result.sessionId) return;
         applyRecoveredOutcome(turn, last, result);
         th.updatedAtMs = turn.updatedAtMs;
@@ -2201,21 +2301,16 @@ export function createUnifiedAssistantManager({
       model: routing.model || "",
       reasoningEffort: routing.reasoningEffort || "",
       runId,
-      status:
-        runRecord?.status === "error"
-          ? "error"
-          : runRecord?.status === "completed"
-          ? "completed"
-          : "running",
-      startedAtMs: nowMs(),
+      status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "running",
+      startedAtMs: Number(runRecord?.startedAtMs || nowMs()),
       progressText: isContinue
         ? L(lang, "Message sent to existing session...", "已向已有会话发送消息，等待执行…")
         : L(lang, "New session created and running...", "已新建子会话并开始执行…"),
-      replyPreview: String(runRecord?.reply || "").slice(0, 1800),
       errorText: runRecord?.error || "",
       requiresNativeReview: runRecord?.requiresNativeReview === true,
       acceptance: null,
     };
+    updateReplyPreview(dispatch, String(runRecord?.reply || ""), lang);
 
     turn.dispatches.push(dispatch);
     turn.status = dispatch.status === "running" ? "worker_running" : "verifying";
@@ -2241,12 +2336,12 @@ export function createUnifiedAssistantManager({
           (res) => {
             if (res?.detached) return;
             onTrackedRunFinished(runId, {
-              status: runRecord?.status === "interrupted" ? "interrupted" : "completed",
+              status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "completed",
               sessionId: res?.sessionId || runRecord?.sessionId || dispatch.sessionId,
-              reply:
-                typeof res?.reply === "string"
-                  ? res.reply
-                  : runRecord?.reply || dispatch.replyPreview,
+              finishedAtMs: runRecord?.completedAtMs,
+              error: runRecord?.error,
+              requiresNativeReview: runRecord?.requiresNativeReview,
+              reply: typeof res?.reply === "string" && res.reply.trim() ? res.reply : runRecord?.reply ?? res?.reply,
             }).catch(() => {});
           },
           (err) => {
@@ -2255,13 +2350,18 @@ export function createUnifiedAssistantManager({
               sessionId: runRecord?.sessionId || dispatch.sessionId,
               error: err?.message || String(err),
               requiresNativeReview: err?.requiresNativeReview === true,
-              reply: runRecord?.reply || dispatch.replyPreview,
+              finishedAtMs: runRecord?.completedAtMs,
+              reply: runRecord?.reply,
             }).catch(() => {});
           }
         );
       }
     } else {
-      await finalizeAndVerifyDispatch(th, turn, dispatch, dispatch.replyPreview);
+      await withDispatchVerification(dispatch, () => completeDispatch(th, turn, dispatch, {
+        status: dispatch.status,
+        finishedAtMs: runRecord?.completedAtMs,
+        reply: runRecord?.reply,
+      }));
     }
 
     return dispatch;
@@ -2280,38 +2380,26 @@ export function createUnifiedAssistantManager({
     const dispatch = (turn.dispatches || []).find((d) => d.attempt === ref.attempt);
     if (!dispatch || dispatch.acceptance) return;
 
+    await withDispatchVerification(dispatch, () => completeDispatch(th, turn, dispatch, result));
+  }
+
+  async function completeDispatch(th, turn, dispatch, result) {
     const lang = turn.lang || "en";
     if (result?.sessionId) dispatch.sessionId = String(result.sessionId);
-    dispatch.status =
-      result?.status === "error"
-        ? "error"
-        : result?.status === "interrupted"
-        ? "interrupted"
-        : "completed";
-    dispatch.finishedAtMs = nowMs();
+    dispatch.status = TERMINAL_DISPATCH_STATUSES.has(result?.status) ? result.status : "completed";
+    dispatch.finishedAtMs = Number(result?.finishedAtMs || nowMs());
     if (result?.error) dispatch.errorText = String(result.error);
     if (result?.requiresNativeReview) dispatch.requiresNativeReview = true;
 
-    let finalReply = String(result?.reply || dispatch.replyPreview || "").trim();
-    let toolSummary = "";
-    if (!dispatch.requiresNativeReview && dispatch.sessionId && typeof getSessionDetail === "function") {
-      const detail = await getSessionDetail(dispatch.harness, dispatch.sessionId, {
-        limit: 24,
-      }).catch(() => null);
-      if (detail?.session?.title) dispatch.sessionTitle = detail.session.title;
-      const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
-      if (!finalReply) {
-        const lastAsst = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
-        if (lastAsst?.text) finalReply = String(lastAsst.text);
-      }
-      toolSummary = msgs
-        .filter((m) => m.role === "tool")
-        .slice(-6)
-        .map((m) => toPlainPreview(m.title || m.text || "tool", 60))
-        .join("; ");
-    }
-
-    dispatch.replyPreview = finalReply.slice(0, 1800);
+    const detail = await loadDispatchDetail(dispatch);
+    if (detail?.session?.title) dispatch.sessionTitle = detail.session.title;
+    const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, dispatch));
+    const streamedReply = typeof result?.reply === "string";
+    let finalReply = String(streamedReply ? result.reply : dispatch.replyPreview || "").trim();
+    const canUseNative = nativeReply && (dispatch.status === "completed" || !finalReply);
+    if (canUseNative) finalReply = nativeReply;
+    const previewOnly = !canUseNative && !streamedReply && dispatch.replyPreviewTruncated === true;
+    if (!previewOnly) updateReplyPreview(dispatch, finalReply, lang);
     dispatch.progressText =
       dispatch.status === "error"
         ? L(lang, "Error: ", "执行出错：") + (dispatch.errorText || "unknown")
@@ -2329,14 +2417,36 @@ export function createUnifiedAssistantManager({
       effort: dispatch.reasoningEffort,
     });
 
-    await finalizeAndVerifyDispatch(th, turn, dispatch, finalReply, toolSummary);
+    await verifyDispatch(th, turn, dispatch, finalReply, toolSummary, { previewOnly });
   }
 
-  async function finalizeAndVerifyDispatch(th, turn, dispatch, workerReply, toolSummary = "") {
+  async function loadDispatchDetail(dispatch) {
+    if (dispatch.requiresNativeReview || !dispatch.sessionId || typeof getSessionDetail !== "function") return null;
+    return getSessionDetail(dispatch.harness, dispatch.sessionId, { limit: 160, includeNativeMessages: true })
+      .catch(() => null);
+  }
+
+  async function withDispatchVerification(dispatch, verify) {
     if (verifyingDispatches.has(dispatch)) {
       return verifyingDispatches.get(dispatch);
     }
-    const runVerify = (async () => {
+    const promise = Promise.resolve().then(verify);
+    verifyingDispatches.set(dispatch, promise);
+    try {
+      return await promise;
+    } finally {
+      if (verifyingDispatches.get(dispatch) === promise) verifyingDispatches.delete(dispatch);
+    }
+  }
+
+  function finalizeAndVerifyDispatch(th, turn, dispatch, reply, toolSummary = "", options) {
+    return withDispatchVerification(dispatch, () => verifyDispatch(th, turn, dispatch, reply, toolSummary, options));
+  }
+
+  async function verifyDispatch(th, turn, dispatch, workerReply, toolSummary, {
+    allowAutoEscalate = true,
+    previewOnly = false,
+  } = {}) {
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(turn.userPrompt);
     turn.status = "verifying";
@@ -2454,6 +2564,7 @@ export function createUnifiedAssistantManager({
               workerReply,
               toolSummary,
               lang,
+              previewOnly,
             }),
             timeoutMs: 60_000,
           });
@@ -2553,6 +2664,8 @@ export function createUnifiedAssistantManager({
     }
 
     const canAutoEscalate =
+      allowAutoEscalate &&
+      !previewOnly &&
       !dispatch.requiresNativeReview &&
       store.preferences.autoEscalate &&
       dispatch.acceptance?.verdict === "failed" &&
@@ -2635,15 +2748,6 @@ export function createUnifiedAssistantManager({
       turn,
     });
     emit("assistant.thread.updated", { thread: summarizeThread(th) });
-    })();
-    verifyingDispatches.set(dispatch, runVerify);
-    try {
-      return await runVerify;
-    } finally {
-      if (verifyingDispatches.get(dispatch) === runVerify) {
-        verifyingDispatches.delete(dispatch);
-      }
-    }
   }
 
   function handleWorkerBroadcastEvent(evt) {
@@ -2667,7 +2771,7 @@ export function createUnifiedAssistantManager({
     }
     const type = String(evt.type || "");
     if (type === "message.delta" && typeof evt.text === "string") {
-      dispatch.replyPreview = evt.text.slice(0, 1800);
+      updateReplyPreview(dispatch, evt.text, lang);
       dispatch.progressText = toPlainPreview(evt.text, 110);
       changed = true;
     } else if (type === "message.created" || type === "message.completed") {
@@ -2675,7 +2779,7 @@ export function createUnifiedAssistantManager({
         dispatch.progressText = toPlainPreview(evt.message.title || evt.message.text || "tool", 90);
         changed = true;
       } else if (evt.message?.role === "assistant" && evt.message.text) {
-        dispatch.replyPreview = String(evt.message.text).slice(0, 1800);
+        updateReplyPreview(dispatch, String(evt.message.text), lang);
         dispatch.progressText = toPlainPreview(evt.message.text, 110);
         changed = true;
       }
@@ -2695,6 +2799,7 @@ export function createUnifiedAssistantManager({
       onTrackedRunFinished(evt.runId, {
         status: "interrupted",
         sessionId: dispatch.sessionId,
+        finishedAtMs: evt.timestampMs,
       }).catch(() => {});
       return;
     }
@@ -3185,7 +3290,7 @@ export function createUnifiedAssistantManager({
     return { thread: th, turn, dispatch };
   }
 
-  async function reverifyTurn(threadId, turnId) {
+  async function reverifyTurn(threadId, turnId, { allowAutoEscalate = true } = {}) {
     const th = getThread(threadId);
     if (!th) {
       const err = new Error("Assistant thread not found");
@@ -3204,27 +3309,23 @@ export function createUnifiedAssistantManager({
       err.statusCode = 409;
       throw err;
     }
-    let reply = lastDispatch.replyPreview || "";
-    let toolSummary = "";
-    if (lastDispatch.sessionId && typeof getSessionDetail === "function") {
-      const detail = await getSessionDetail(lastDispatch.harness, lastDispatch.sessionId, {
-        limit: 30,
-      }).catch(() => null);
-      const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
-      const lastAsst = [...msgs].reverse().find((m) => m.role === "assistant" && m.text);
-      if (lastAsst?.text) reply = String(lastAsst.text);
-      toolSummary = msgs
-        .filter((m) => m.role === "tool")
-        .slice(-6)
-        .map((m) => toPlainPreview(m.title || m.text || "tool", 60))
-        .join("; ");
-      if (detail?.session?.status === "idle" && lastDispatch.status === "running") {
-        lastDispatch.status = "completed";
-        lastDispatch.finishedAtMs = nowMs();
-      }
+    if (!TERMINAL_DISPATCH_STATUSES.has(lastDispatch.status)) {
+      const err = new Error(L(turn.lang, "Wait for the worker turn to finish before verifying its result.",
+        "子会话结束后即可重新验收。"));
+      err.statusCode = 409;
+      throw err;
     }
-    lastDispatch.replyPreview = reply.slice(0, 1800);
-    await finalizeAndVerifyDispatch(th, turn, lastDispatch, reply, toolSummary);
+    await withDispatchVerification(lastDispatch, async () => {
+      const detail = await loadDispatchDetail(lastDispatch);
+      const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, lastDispatch));
+      const preview = lastDispatch.replyPreview || "";
+      const reply = nativeReply || preview;
+      const previewOnly = !nativeReply &&
+        (lastDispatch.replyPreviewTruncated ?? (preview.length === MAX_REPLY_PREVIEW_CHARS));
+      if (previewOnly) lastDispatch.replyPreviewTruncated = true;
+      else updateReplyPreview(lastDispatch, reply, turn.lang);
+      await verifyDispatch(th, turn, lastDispatch, reply, toolSummary, { allowAutoEscalate, previewOnly });
+    });
     return { thread: th, turn };
   }
 

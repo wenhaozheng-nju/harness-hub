@@ -723,6 +723,143 @@ await test("assistant preference revision agrees across saves, SSE, state and re
   }
 });
 
+await test("acceptance reads the native final answer for the dispatched turn and preserves the ending", async () => {
+  const startedAtMs = Date.now() - 4000;
+  const finishedAtMs = startedAtMs + 1500;
+  const nativeReply = "NATIVE REPORT START\n" + "x".repeat(15_000) + "\nNATIVE REPORT END";
+  const records = [
+    { role: "user", text: "Previous question", createdAtMs: startedAtMs - 2500 },
+    { role: "assistant", text: "PREVIOUS ANSWER", createdAtMs: startedAtMs - 10 },
+    { role: "user", text: "Verify the output", createdAtMs: startedAtMs + 10 },
+    { role: "assistant", text: "Native progress", createdAtMs: startedAtMs + 120 },
+    { role: "assistant", text: nativeReply, status: "completed", createdAtMs: startedAtMs + 1400 },
+    { role: "user", text: "Unrelated next task", createdAtMs: finishedAtMs + 100 },
+    { role: "assistant", text: "LATER ANSWER", createdAtMs: finishedAtMs + 450 },
+  ];
+  const model = { id: "stub", provider: "openai-compat", baseUrl: "http://127.0.0.1:19999", model: "stub" };
+  const acceptanceInputs = [];
+  let returningEmpty = false;
+  const manager = createUnifiedAssistantManager({
+    getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels() }),
+    listSessions: async () => [],
+    discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+    getSessionDetail: async (_harness, _id, options) => {
+      assert.equal(options.includeNativeMessages, true);
+      return {
+        session: { status: "idle" },
+        messages: [{
+          role: "assistant", text: "SYNTHETIC STREAM COPY", createdAtMs: finishedAtMs,
+        }],
+        nativeMessages: returningEmpty ? records.slice(0, 3) : records,
+      };
+    },
+    launchSessionTurn: async () => ({
+      started: { runId: "fixture-run", harness: "codex", sessionId: "fixture-session" },
+      runRecord: { status: "completed", startedAtMs, completedAtMs: finishedAtMs,
+        reply: returningEmpty ? "" : "Early streamed progress " + ".".repeat(6000) },
+    }),
+    callMasterLlm: async ({ messages }) => {
+      if (messages[0].content.includes("Outcome Acceptance Reviewer")) {
+        acceptanceInputs.push(messages[1].content);
+        return { text: '{"verdict":"passed","summary":"Reviewed evidence"}', modelUsed: "stub" };
+      }
+      return { text: '{"action":"create_session","harness":"codex","model":"gpt-5-codex","promptToWorker":"Verify the output"}', modelUsed: "stub" };
+    },
+  });
+  const { thread, turn, done } = manager.submitUserMessage("", { prompt: "Verify the output", lang: "en" });
+  await done;
+  const [dispatch] = turn.dispatches;
+  await manager.reverifyTurn(thread.id, turn.id);
+  assert.equal(acceptanceInputs.length, 2);
+  for (const input of acceptanceInputs) {
+    assert.match(input, /NATIVE REPORT START/);
+    assert.match(input, /NATIVE REPORT END/);
+    assert.match(input, /Middle of reply omitted/);
+    assert.doesNotMatch(input, /Early streamed progress|SYNTHETIC STREAM COPY|PREVIOUS ANSWER|LATER ANSWER/);
+  }
+  assert.equal(dispatch.replyPreview.length, 1800);
+  assert.equal(dispatch.replyPreviewTruncated, true);
+  assert.match(dispatch.replyPreview, /NATIVE REPORT END$/);
+
+  returningEmpty = true;
+  const empty = manager.submitUserMessage("", { prompt: "Verify the empty output", lang: "en" });
+  await empty.done;
+  assert.equal(empty.turn.dispatches[0].replyPreview, "");
+  assert.match(acceptanceInputs[2], /\(No text output\)/);
+});
+
+await test("startup rechecks pending acceptance and reconciles an authoritative native stop without launching work", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateFile = path.join(tmp, "assistant.json");
+    const startedAtMs = Date.now() - 10_000;
+    const verifyDispatch = {
+      attempt: 1, runId: "pending-receipt", status: "completed", harness: "codex", sessionId: "completed-native",
+      startedAtMs, finishedAtMs: startedAtMs + 4000, replyPreview: "Cached preview",
+    };
+    fs.writeFileSync(stateFile, JSON.stringify({
+      preferences: { autoEscalate: true },
+      threads: [{ id: "restore", turns: [
+        { id: "verify", status: "verifying", userPrompt: "Verify prior work", dispatches: [verifyDispatch] },
+        { id: "stopped", status: "completed", userPrompt: "Earlier work", dispatches: [
+          { attempt: 1, status: "running", harness: "copilot", sessionId: "stopped-native", startedAtMs },
+          { attempt: 2, status: "running", harness: "copilot", sessionId: "no-stop-evidence", startedAtMs },
+          { attempt: 3, status: "completed", harness: "codex", sessionId: "a-newer-dispatch", acceptance: { verdict: "passed" } },
+        ] },
+      ] }],
+    }));
+    const { promise: acceptance, resolve: accept } = Promise.withResolvers();
+    const { promise: stopped, resolve: stop } = Promise.withResolvers();
+    const { promise: startupReady, resolve: ready } = Promise.withResolvers();
+    const model = { id: "stub", provider: "openai-compat", baseUrl: "http://127.0.0.1:19999", model: "stub" };
+    let launches = 0;
+    const manager = createUnifiedAssistantManager({
+      stateFile,
+      recoverableRunIds: new Set(["pending-receipt"]),
+      startupReady,
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels() }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      getSessionDetail: async (_harness, id, options) => ({
+        session: { status: "idle" },
+        ...(id === "stopped-native" && options.includeNativeMessages ? { nativeInterruptedAtMs: startedAtMs + 1000 } : {}),
+        ...(id === "completed-native" ? { messages: [
+          { role: "user", createdAtMs: startedAtMs + 10 },
+          { role: "assistant", text: "Recovered final answer", createdAtMs: startedAtMs + 3500 },
+        ] } : {}),
+      }),
+      launchSessionTurn: async () => { launches += 1; },
+      broadcastEvent(event) {
+        if (event.type === "assistant.acceptance.updated") accept(event);
+        if (event.type === "assistant.turn.updated" && event.turn.id === "stopped") stop();
+      },
+      callMasterLlm: async () => ({
+        text: '{"verdict":"failed","summary":"Missing independent validation","shouldEscalate":true}',
+        modelUsed: "stub",
+      }),
+    });
+    manager.settleRecoveredRun("pending-receipt", { status: "completed", sessionId: "completed-native" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(manager.getThread("restore").turns[1].dispatches[0].status, "running");
+    ready();
+    const timeout = AbortSignal.timeout(3000);
+    await Promise.race([Promise.all([acceptance, stopped]), new Promise((_, reject) => {
+      timeout.addEventListener("abort", () => reject(new Error("Startup recovery did not finish")), { once: true });
+    })]);
+    const [reviewed, historical] = manager.getThread("restore").turns;
+    assert.equal(reviewed.status, "needs_escalation");
+    assert.equal(reviewed.dispatches[0].replyPreview, "Recovered final answer");
+    assert.equal(reviewed.dispatches[0].acceptance.verdict, "failed");
+    assert.equal(launches, 0);
+    assert.equal(historical.status, "completed");
+    assert.equal(historical.dispatches[0].status, "interrupted");
+    assert.equal(historical.dispatches[0].finishedAtMs, startedAtMs + 1000);
+    assert.equal(historical.dispatches[1].status, "running");
+    assert.equal(historical.dispatches[2].acceptance.verdict, "passed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log("Unified Assistant suite: " + (results.length - failed.length) + "/" + results.length + " passed");
 if (failed.length > 0) process.exit(1);
