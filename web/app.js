@@ -1771,8 +1771,9 @@ function renderChatComposerState() {
   }
   const isRunning = Boolean(state.activeRunId) || s.status === "running";
   const canSteer = Boolean(activeSteeringTurn());
+  const canInterruptExternal = Boolean(state.activeCanInterrupt && s.status === "running");
   const changesTurnSettings = hasModelOrEffortOverride(readChatTurnControls(s));
-  if (stopBtn) stopBtn.hidden = !state.activeRunId;
+  if (stopBtn) stopBtn.hidden = !(state.activeRunId || canInterruptExternal);
   if (steerBtn) {
     steerBtn.hidden = s.harness !== "copilot" || !canSteer;
     steerBtn.disabled = chatSubmitInFlight || changesTurnSettings || followupQueue.isSending(sessionKeyOf(s));
@@ -3039,6 +3040,7 @@ function applyFocusedDetail(detail, { mergeLive = false } = {}) {
   state.activeSession = detail.session;
   state.activeMessages = mergeLive ? mergeActiveTranscript(messages, state.activeMessages) : messages;
   state.activeCanReply = detail.canReply !== false;
+  state.activeCanInterrupt = detail.canInterrupt === true;
   state.activeRunId = detail.activeRunId || (mergeLive && detail.session.status === "running" ? state.activeRunId : null);
   state.activeTurnId = detail.activeTurnId || null;
   state.activeTerminalTurn = terminalTurn;
@@ -3263,9 +3265,18 @@ async function sendMessage({
 }
 
 async function interruptActiveRun() {
-  if (!state.activeRunId) return;
+  const s = state.activeSession;
+  const isDesktopLiveRun = String(state.activeRunId || "").startsWith("desktop_live_");
+  if (!state.activeRunId && !(s && state.activeCanInterrupt)) return;
   try {
-    await apiFetch("/api/runs/" + encodeURIComponent(state.activeRunId) + "/interrupt", { method: "POST" });
+    if (state.activeRunId && !isDesktopLiveRun) {
+      await apiFetch("/api/runs/" + encodeURIComponent(state.activeRunId) + "/interrupt", { method: "POST" });
+    } else if (s?.harness && s?.id) {
+      await apiFetch(
+        "/api/sessions/" + encodeURIComponent(s.harness) + "/" + encodeURIComponent(s.id) + "/interrupt",
+        { method: "POST" }
+      );
+    }
     showToast(t("chat.interrupted"));
   } catch (err) {
     showToast(err?.message || String(err), "error");
@@ -3869,8 +3880,17 @@ function handleSsePayload(evt) {
       state.activeSession.status = "running";
       state.activeRunId = evt.runId || state.activeRunId;
       state.activeTurnId = evt.turnId || state.activeTurnId;
+      state.activeCanInterrupt = evt.canInterrupt === true || Boolean(state.activeRunId);
       state.activeTerminalTurn = null;
-      state.activeNativeTurnDetail = null;
+      state.activeNativeTurnDetail = evt.externalTurn
+        ? {
+            session: { id: evt.sessionId, harness: evt.harness },
+            externalTurn: true,
+            canSteer: evt.canSteer === true,
+            canInterrupt: evt.canInterrupt === true,
+            activeTurnId: evt.turnId || null,
+          }
+        : null;
       renderChatHeader();
       renderChatComposerState();
     }
@@ -3978,6 +3998,8 @@ function handleSsePayload(evt) {
       state.activeSession.status = nextStatus;
       state.activeRunId = null;
       state.activeTurnId = null;
+      state.activeCanInterrupt = false;
+      state.activeNativeTurnDetail = null;
       state.activeTerminalTurn = {
         id: evt.turnId,
         runId: evt.runId,

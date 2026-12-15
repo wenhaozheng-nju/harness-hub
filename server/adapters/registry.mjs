@@ -244,7 +244,13 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
       ...(opts.includeNativeMessages && Number.isFinite(detail.nativeInterruptedAtMs) ? {
         nativeInterruptedAtMs: detail.nativeInterruptedAtMs,
       } : {}),
-      ...(detail.externalTurn ? { externalTurn: true, canSteer: detail.canSteer === true } : {}),
+      ...(detail.externalTurn ? {
+        externalTurn: true,
+        canSteer: detail.canSteer === true,
+        ...(detail.canInterrupt ? { canInterrupt: true } : {}),
+      } : {}),
+      ...(detail.desktopRegistered !== undefined ? { desktopRegistered: detail.desktopRegistered === true } : {}),
+      ...(detail.desktopLiveBridge !== undefined ? { desktopLiveBridge: detail.desktopLiveBridge === true } : {}),
       ...(detail.terminalTurnId ? {
         terminalTurnId: detail.terminalTurnId,
         terminalTurnStatus: detail.terminalTurnStatus,

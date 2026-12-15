@@ -155,3 +155,276 @@ test("Desktop extension admits immediate sends only for the matching activity", 
   assert.equal(calls[0].prompt, "steer this message");
   assert.match(calls[0].clientTurnId, /^[a-f0-9-]+$/);
 });
+
+test("Desktop extension supports bidirectional startTurn, passive live stream, remote abort, permissions/exitPlanMode, rename, and delete", async (t) => {
+  const root = await fs.mkdtemp("/tmp/hhs-bi-");
+  t.after(() => fs.rm(root, { force: true, recursive: true }));
+  const liveSessionId = "64b13c4f-41dd-41af-b6cc-28d12acc9901";
+  const packageDir = path.join(root, "node_modules", "@microsoft", "copilot-sdk");
+  await fs.mkdir(packageDir, { recursive: true });
+  await fs.writeFile(
+    path.join(packageDir, "package.json"),
+    JSON.stringify({ type: "module", exports: { "./extension": "./index.js" } })
+  );
+  const actionsLog = path.join(root, "actions.jsonl");
+  await fs.writeFile(actionsLog, "");
+  await fs.writeFile(
+    path.join(packageDir, "index.js"),
+    `
+    import { appendFileSync } from "node:fs";
+    const log = (entry) => appendFileSync(process.env.TEST_ACTIONS_LOG, JSON.stringify(entry) + "\\n");
+    export async function joinSession() {
+      const listeners = new Set();
+      const permissions = [];
+      const exitPlans = [];
+      const emit = (evt) => { for (const fn of listeners) fn(evt); };
+      process.on("message", (msg) => {
+        if (msg?.cmd === "addPermission") permissions.push(msg.item);
+        else if (msg?.cmd === "addExitPlan") exitPlans.push(msg.item);
+        else if (msg?.cmd === "event") {
+          emit(msg.event);
+          process.send?.("event-ack");
+        }
+      });
+      return {
+        sessionId: ${JSON.stringify(liveSessionId)},
+        workspacePath: ${JSON.stringify(root)},
+        async switchModel(modelId, opts) { log({ op: "switchModel", modelId, opts }); },
+        async abort() {
+          log({ op: "abort" });
+          emit({ type: "abort", data: {} });
+          emit({ type: "session.idle", data: {} });
+        },
+        rpc: {
+          mode: { async set(args) { log({ op: "mode.set", args }); } },
+          permissions: {
+            async setApproveAll(args) { log({ op: "setApproveAll", args }); },
+            async pendingRequests() { return { items: permissions }; },
+            async handlePendingPermissionRequest({ requestId, result }) {
+              log({ op: "replyPermission", requestId, result });
+              const idx = permissions.findIndex((p) => p.requestId === requestId);
+              if (idx < 0) return { success: false };
+              permissions.splice(idx, 1);
+              return { success: true };
+            },
+          },
+          workspaces: {
+            async updateMetadata(args) { log({ op: "updateMetadata", args }); },
+          },
+          ui: {
+            async snapshot() {
+              return {
+                pendingElicitationRequests: [],
+                pendingUserInputRequests: [],
+                pendingExitPlanModeRequests: exitPlans,
+              };
+            },
+            async handlePendingExitPlanMode({ requestId, response }) {
+              log({ op: "replyExitPlanMode", requestId, response });
+              const idx = exitPlans.findIndex((p) => p.requestId === requestId);
+              if (idx < 0) return { success: false };
+              exitPlans.splice(idx, 1);
+              return { success: true };
+            },
+          },
+        },
+        on(handler) {
+          listeners.add(handler);
+          return () => listeners.delete(handler);
+        },
+        async send(args) {
+          log({ op: "send", args });
+          if (args.prompt === "auto-reply-turn") {
+            queueMicrotask(() => {
+              emit({ type: "assistant.turn_start", data: { interactionId: "hub-turn-1" } });
+              emit({ type: "assistant.message_delta", data: { deltaContent: "Hello " } });
+              emit({ type: "assistant.message_delta", data: { deltaContent: "from Desktop!" } });
+              emit({ type: "assistant.message", data: { content: "Hello from Desktop!" } });
+              emit({ type: "session.idle", data: {} });
+            });
+          }
+          return "msg-hub-1";
+        },
+      };
+    }
+    `
+  );
+
+  const wsDir = path.join(root, "session-state", liveSessionId);
+  await fs.mkdir(wsDir, { recursive: true });
+  await fs.writeFile(
+    path.join(wsDir, "workspace.yaml"),
+    `id: ${liveSessionId}\ncwd: ${root}\nsummary: Initial Summary\n`
+  );
+  await fs.writeFile(
+    path.join(wsDir, "events.jsonl"),
+    JSON.stringify({ type: "session.start", timestamp: new Date().toISOString(), data: { selectedModel: "gpt-5.4" } }) + "\n"
+  );
+
+  const db = new DatabaseSync(path.join(root, "data.db"));
+  t.after(() => db.close());
+  db.exec(`
+    CREATE TABLE projects (id TEXT PRIMARY KEY, main_repo_path TEXT NOT NULL);
+    CREATE TABLE worktrees (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, path TEXT NOT NULL);
+    CREATE TABLE workspaces (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      worktree_id TEXT,
+      session_id TEXT,
+      source_path TEXT
+    );
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY,
+      title TEXT,
+      title_source TEXT,
+      is_running INT,
+      was_interrupted INT,
+      archived_at TEXT,
+      created_at TEXT,
+      updated_at TEXT
+    );
+  `);
+  const nowIso = new Date().toISOString();
+  db.prepare("INSERT INTO projects VALUES ('proj-1', ?)").run(root);
+  db.prepare("INSERT INTO worktrees VALUES ('wt-1', 'proj-1', ?)").run(root);
+  db.prepare("INSERT INTO workspaces VALUES ('ws-1', 'proj-1', 'wt-1', ?, NULL)").run(liveSessionId);
+  db.prepare("INSERT INTO sessions VALUES (?, ?, 'auto', 0, 0, NULL, ?, ?)").run(
+    liveSessionId,
+    "Desktop Title",
+    nowIso,
+    nowIso
+  );
+
+  const extension = path.join(root, "extension.mjs");
+  await fs.copyFile(new URL("../bin/copilot-desktop-extension.mjs", import.meta.url), extension);
+  const env = { ...process.env, COPILOT_HOME: root, TEST_ACTIONS_LOG: actionsLog };
+  const runtime = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", `await import("./extension.mjs"); process.send("ready");`],
+    { cwd: root, env, stdio: ["ignore", "ignore", "inherit", "ipc"] }
+  );
+  t.after(() => runtime.kill());
+  const [ready] = await once(runtime, "message");
+  assert.equal(ready, "ready");
+
+  const interactionEvents = [];
+  const liveEvents = [];
+  const adapter = createCopilotAdapter({
+    config: {
+      copilotHome: root,
+      stateDir: path.join(root, "hub-state"),
+      allowedRoots: [root, "/tmp"],
+      copilotObserverPollMs: 500,
+    },
+    interactions: { emit: (evt) => interactionEvents.push(evt) },
+  });
+  t.after(() => adapter.stopObserver());
+
+  const list = await adapter.listSessions();
+  const listed = list.find((s) => s.id === liveSessionId);
+  assert.ok(listed, "Desktop-only session should be surfaced in listSessions");
+  assert.equal(listed.desktopRegistered, true);
+  assert.equal(listed.desktopLiveBridge, true);
+  assert.equal(listed.nativeResumeMode, "shared");
+
+  const turnEvents = [];
+  const turnRes = await adapter.startTurn({
+    runId: "run_test_1",
+    sessionId: liveSessionId,
+    prompt: "auto-reply-turn",
+    model: "claude-opus-4.6",
+    copilotMode: "plan",
+    reasoningEffort: "high",
+    sandbox: "full",
+    onEvent: (e) => turnEvents.push(e),
+  });
+  assert.equal(turnRes.reply, "Hello from Desktop!");
+  assert.ok(turnEvents.some((e) => e.type === "turn.started"));
+  assert.ok(turnEvents.some((e) => e.type === "message.delta" && e.delta === "Hello "));
+  assert.ok(turnEvents.some((e) => e.type === "turn.completed" && e.reply === "Hello from Desktop!"));
+
+  adapter.startObserver({ shouldPoll: () => true, onEvent: (e) => liveEvents.push(e) });
+  await new Promise((r) => setTimeout(r, 150));
+
+  const sendRuntimeEvent = async (event) => {
+    const ack = once(runtime, "message");
+    runtime.send({ cmd: "event", event });
+    await ack;
+  };
+  db.prepare("UPDATE sessions SET is_running = 1 WHERE id = ?").run(liveSessionId);
+  await sendRuntimeEvent({ type: "user.message", id: "u-desk-1", data: { content: "Desktop prompt", interactionId: "desk-int-1" } });
+  await sendRuntimeEvent({ type: "assistant.turn_start", data: { interactionId: "desk-int-1" } });
+  await sendRuntimeEvent({ type: "assistant.message_delta", data: { deltaContent: "Streaming live...", interactionId: "desk-int-1" } });
+
+  runtime.send({
+    cmd: "addPermission",
+    item: {
+      requestId: "perm-1",
+      request: { kind: "shell", intention: "Run tests", fullCommandText: "npm test", canApproveAlways: true },
+    },
+  });
+  runtime.send({
+    cmd: "addExitPlan",
+    item: {
+      requestId: "plan-1",
+      request: { summary: "Implementation plan ready", planContent: "1. Update adapter\n2. Run tests", actions: ["autopilot", "interactive", "exit_only"] },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  await adapter.refreshDesktopInteractions();
+  const pending = adapter.listPendingInteractions();
+  const permInt = pending.find((i) => i.rawRequestId === "perm-1");
+  const planInt = pending.find((i) => i.rawRequestId === "plan-1");
+  assert.ok(permInt, "Permission interaction surfaced");
+  assert.ok(planInt, "ExitPlanMode interaction surfaced");
+
+  assert.equal(
+    (await adapter.respondToInteraction({
+      sessionId: liveSessionId,
+      requestId: permInt.requestId,
+      body: { decision: "acceptForSession" },
+    })).ok,
+    true
+  );
+  assert.equal(
+    (await adapter.respondToInteraction({
+      sessionId: liveSessionId,
+      requestId: planInt.requestId,
+      body: { decision: "autopilot" },
+    })).ok,
+    true
+  );
+
+  const abortRes = await adapter.interruptTurn({ sessionId: liveSessionId });
+  assert.equal(abortRes.ok, true);
+  db.prepare("UPDATE sessions SET is_running = 0 WHERE id = ?").run(liveSessionId);
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.ok(liveEvents.some((e) => e.type === "turn.started" && e.externalTurn === true && e.canInterrupt === true));
+  assert.ok(liveEvents.some((e) => e.type === "message.created" && e.message?.role === "user" && e.message?.text === "Desktop prompt"));
+  assert.ok(liveEvents.some((e) => e.type === "message.delta" && e.delta === "Streaming live..."));
+  assert.ok(liveEvents.some((e) => e.type === "turn.interrupted"));
+
+  const renameRes = await adapter.renameSession(liveSessionId, "Unified Bidirectional Title");
+  assert.equal(renameRes.ok, true);
+  const dbRowAfterRename = db.prepare("SELECT title, title_source FROM sessions WHERE id = ?").get(liveSessionId);
+  assert.equal(dbRowAfterRename.title, "Unified Bidirectional Title");
+  assert.equal(dbRowAfterRename.title_source, "user");
+  const wsAfterRename = await fs.readFile(path.join(wsDir, "workspace.yaml"), "utf8");
+  assert.match(wsAfterRename, /Unified Bidirectional Title/);
+
+  const delRes = await adapter.deleteSession(liveSessionId);
+  assert.equal(delRes.ok, true);
+  const dbRowAfterDelete = db.prepare("SELECT archived_at FROM sessions WHERE id = ?").get(liveSessionId);
+  assert.ok(dbRowAfterDelete.archived_at, "data.db archived_at should be populated on delete");
+
+  const logged = (await fs.readFile(actionsLog, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
+  assert.ok(logged.some((l) => l.op === "switchModel" && l.modelId === "claude-opus-4.6"));
+  assert.ok(logged.some((l) => l.op === "mode.set" && l.args?.mode === "plan"));
+  assert.ok(logged.some((l) => l.op === "setApproveAll" && l.args?.approveAll === true));
+  assert.ok(logged.some((l) => l.op === "replyPermission" && l.result?.kind === "approve-for-session"));
+  assert.ok(logged.some((l) => l.op === "replyExitPlanMode" && l.response?.approved === true && l.response?.selectedAction === "autopilot"));
+  assert.ok(logged.some((l) => l.op === "abort"));
+  assert.ok(logged.some((l) => l.op === "updateMetadata" && l.args?.name === "Unified Bidirectional Title"));
+});
+

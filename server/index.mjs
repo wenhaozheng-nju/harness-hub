@@ -2276,6 +2276,28 @@ export async function createHubServer(opts = {}) {
         return;
       }
 
+      const sessIntMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/interrupt$/);
+      if (method === "POST" && sessIntMatch) {
+        const harness = safeHarnessId(safeDecodeSegment(sessIntMatch[1]));
+        const sid = safeSessionId(safeDecodeSegment(sessIntMatch[2]));
+        for (const [runId, run] of activeRuns.entries()) {
+          if (run.harness === harness && run.sessionId === sid && run.status === "running") {
+            await respondToInterrupt(res, runId);
+            return;
+          }
+        }
+        const result = await adapters.interruptTurn(harness, { sessionId: sid });
+        if (result?.ok === false) {
+          sendJson(res, 409, {
+            ok: false,
+            error: result.error || "The harness did not accept the stop request / 引擎未接受停止请求",
+          });
+          return;
+        }
+        sendJson(res, 200, { ok: true, sessionId: sid });
+        return;
+      }
+
       const sessMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
       if (sessMatch) {
         const harness = safeHarnessId(safeDecodeSegment(sessMatch[1]));
@@ -3172,6 +3194,7 @@ export async function createHubServer(opts = {}) {
     try {
       adapters.startObservers({
         shouldPoll: () => sseClients.size > 0 || countActiveRuns() > 0 || interactions.list().length > 0,
+        onEvent: broadcastEvent,
       });
     } catch {}
   }
