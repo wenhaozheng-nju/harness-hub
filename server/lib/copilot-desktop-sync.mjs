@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { normalizePathKey, stripWinVerbatimPrefix, writeFileAtomicSync } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { safeSessionId } from "./security.mjs";
@@ -196,6 +197,28 @@ function insertRowByColumns(db, tableName, cols, valuesMap) {
   return true;
 }
 
+function ensureProjectCheckoutRow(db, projectId, projectRoot) {
+  if (!projectId || !projectRoot) return false;
+  const checkoutCols = readTableColumns(db, "project_checkouts");
+  if (
+    !checkoutCols ||
+    !checkoutCols.has("project_id") ||
+    !checkoutCols.has("host_id") ||
+    !checkoutCols.has("root_resource_uri")
+  ) {
+    return false;
+  }
+  try {
+    const rootUri = pathToFileURL(path.resolve(projectRoot)).href;
+    db.prepare(
+      "INSERT OR IGNORE INTO project_checkouts (project_id, host_id, root_resource_uri) VALUES (?, 'local', ?)"
+    ).run(projectId, rootUri);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function syncSessionToDesktopDb({
   copilotHome,
   copilotStateDir = "",
@@ -223,8 +246,9 @@ export function syncSessionToDesktopDb({
   }
   const nowIso = updatedAtIso || new Date().toISOString();
   const effectiveCreatedIso = createdAtIso || nowIso;
+  const explicitTitle = toPlainPreview(String(title || "").trim(), 96).replace(/\s+/g, " ").trim();
   const cleanTitle = toPlainPreview(
-    String(title || "").trim() || String(prompt || "").trim() || `Copilot ${cleanSid.slice(0, 8)}`,
+    explicitTitle || String(prompt || "").trim() || `Copilot ${cleanSid.slice(0, 8)}`,
     96
   ).replace(/\s+/g, " ").trim();
 
@@ -279,13 +303,16 @@ export function syncSessionToDesktopDb({
       )
       .get(cleanSid);
 
-    const desiredSessionType = isGeneralChat ? "general_chat" : "cli_session";
+    // Native GitHub Copilot.app workspace sessions use session_type = 'project'.
+    // Using 'cli_session' hides workspaces whenever sessions.cli.daysToShow defaults to 0.
+    let effectiveSessionType = isGeneralChat ? "general_chat" : "project";
+    let effectiveTitle = cleanTitle;
 
     if (!existingSession) {
-      insertRowByColumns(db, "sessions", sessionCols, {
+      const baseValues = {
         id: cleanSid,
         title: cleanTitle,
-        session_type: desiredSessionType,
+        session_type: effectiveSessionType,
         model: model || "auto",
         reasoning_effort: reasoningEffort || null,
         is_running: typeof isRunning === "boolean" ? (isRunning ? 1 : 0) : 0,
@@ -294,9 +321,24 @@ export function syncSessionToDesktopDb({
         updated_at: nowIso,
         execution_location: "local",
         auto_approve: 1,
+        permission_mode: "on",
         title_source: titleSource === "user" ? "user" : "auto",
-      });
+      };
+      try {
+        insertRowByColumns(db, "sessions", sessionCols, baseValues);
+      } catch (insertErr) {
+        if (!isGeneralChat && /CHECK constraint/i.test(String(insertErr?.message || ""))) {
+          effectiveSessionType = "cli_session";
+          insertRowByColumns(db, "sessions", sessionCols, {
+            ...baseValues,
+            session_type: effectiveSessionType,
+          });
+        } else {
+          throw insertErr;
+        }
+      }
     } else {
+      effectiveTitle = String(existingSession.title || "").trim() || cleanTitle;
       const sets = [];
       const params = [];
       if (sessionCols.has("updated_at")) {
@@ -322,10 +364,11 @@ export function syncSessionToDesktopDb({
       if (
         cleanTitle &&
         sessionCols.has("title") &&
-        (titleSource === "user" || (!userLocked && (!existingSession.title || Boolean(title))))
+        (titleSource === "user" || (!userLocked && (!existingSession.title || Boolean(explicitTitle))))
       ) {
         sets.push("title = ?");
         params.push(cleanTitle);
+        effectiveTitle = cleanTitle;
         if (titleSource === "user" && sessionCols.has("title_source")) {
           sets.push("title_source = 'user'");
         }
@@ -334,10 +377,20 @@ export function syncSessionToDesktopDb({
         params.push(cleanSid);
         db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
       }
+      if (!isGeneralChat && sessionCols.has("session_type") && existingSession.session_type === "cli_session") {
+        try {
+          db.prepare("UPDATE sessions SET session_type = 'project' WHERE id = ?").run(cleanSid);
+        } catch {
+          effectiveSessionType = "cli_session";
+        }
+      }
     }
 
     let workspaceId = null;
     let projectId = null;
+    let projectPath = "";
+    let containerKind = "";
+    let isNewProject = false;
     if (!isGeneralChat && resolvedWorkDir) {
       const projectCols = readTableColumns(db, "projects");
       const workspaceCols = readTableColumns(db, "workspaces");
@@ -355,17 +408,20 @@ export function syncSessionToDesktopDb({
         let projRow = null;
         for (const p of candidatePaths) {
           projRow = db
-            .prepare("SELECT id, container_kind, default_branch FROM projects WHERE main_repo_path = ? LIMIT 1")
+            .prepare("SELECT id, container_kind, main_repo_path, default_branch FROM projects WHERE main_repo_path = ? LIMIT 1")
             .get(p);
           if (projRow) break;
         }
         if (!projRow) {
           const projectRoot = gitInfo.isGit && gitInfo.gitRoot ? gitInfo.gitRoot : resolvedWorkDir;
           projectId = crypto.randomUUID();
+          projectPath = projectRoot;
+          containerKind = gitInfo.isGit ? "repository" : "folder";
+          isNewProject = true;
           insertRowByColumns(db, "projects", projectCols, {
             id: projectId,
             name: path.basename(projectRoot) || projectRoot,
-            container_kind: gitInfo.isGit ? "repository" : "folder",
+            container_kind: containerKind,
             main_repo_path: projectRoot,
             default_branch: gitInfo.isGit ? (gitInfo.branch || "main") : "",
             show_in_sidebar: 1,
@@ -374,21 +430,30 @@ export function syncSessionToDesktopDb({
           });
         } else {
           projectId = projRow.id;
+          projectPath = String(projRow.main_repo_path || resolvedWorkDir);
+          containerKind = String(projRow.container_kind || (gitInfo.isGit ? "repository" : "folder"));
           if (projectCols.has("show_in_sidebar")) {
             db.prepare("UPDATE projects SET show_in_sidebar = 1 WHERE id = ? AND show_in_sidebar = 0").run(projectId);
           }
         }
+        ensureProjectCheckoutRow(db, projectId, projectPath);
 
         const existingWs = db
           .prepare(
-            `SELECT id${workspaceCols.has("name") ? ", name" : ""}${workspaceCols.has("archived_at") ? ", archived_at" : ""} FROM workspaces WHERE session_id = ? LIMIT 1`
+            `SELECT id${workspaceCols.has("name") ? ", name" : ""}${workspaceCols.has("name_source") ? ", name_source" : ""}${workspaceCols.has("archived_at") ? ", archived_at" : ""} FROM workspaces WHERE session_id = ? LIMIT 1`
           )
           .get(cleanSid);
 
         if (!existingWs) {
-          workspaceId = crypto.randomUUID();
+          workspaceId = cleanSid;
+          try {
+            const clash = db.prepare("SELECT 1 FROM workspaces WHERE id = ? LIMIT 1").get(workspaceId);
+            if (clash) workspaceId = crypto.randomUUID();
+          } catch {
+            workspaceId = crypto.randomUUID();
+          }
           const useGitBranch = Boolean(
-            gitInfo.isGit && (!projRow || projRow.container_kind === "repository")
+            gitInfo.isGit && containerKind === "repository"
           );
           insertRowByColumns(db, "workspaces", workspaceCols, {
             id: workspaceId,
@@ -396,7 +461,8 @@ export function syncSessionToDesktopDb({
             worktree_id: null,
             workspace_type: useGitBranch ? "branch" : "folder",
             branch: useGitBranch ? (gitInfo.branch || projRow?.default_branch || "main") : "",
-            name: cleanTitle,
+            name: effectiveTitle,
+            name_source: titleSource === "user" ? "user" : "auto",
             session_id: cleanSid,
             source_path: resolvedWorkDir,
             host_id: "local",
@@ -415,9 +481,17 @@ export function syncSessionToDesktopDb({
           if (isRunning === true && workspaceCols.has("archived_at") && existingWs.archived_at) {
             wsSets.push("archived_at = NULL");
           }
-          if (cleanTitle && workspaceCols.has("name") && (titleSource === "user" || !existingWs.name)) {
+          const wsUserLocked = existingWs.name_source === "user";
+          if (
+            effectiveTitle &&
+            workspaceCols.has("name") &&
+            (titleSource === "user" || (!wsUserLocked && (!existingWs.name || Boolean(explicitTitle))))
+          ) {
             wsSets.push("name = ?");
-            wsParams.push(cleanTitle);
+            wsParams.push(effectiveTitle);
+            if (titleSource === "user" && workspaceCols.has("name_source")) {
+              wsSets.push("name_source = 'user'");
+            }
           }
           if (wsSets.length > 0) {
             wsParams.push(workspaceId);
@@ -430,9 +504,14 @@ export function syncSessionToDesktopDb({
     return {
       synced: true,
       sessionId: cleanSid,
-      sessionType: desiredSessionType,
+      sessionType: effectiveSessionType,
       projectId,
+      projectPath,
+      containerKind,
+      isNewProject,
       workspaceId,
+      title: effectiveTitle,
+      titleSource: titleSource === "user" ? "user" : "auto",
     };
   } catch (err) {
     return { synced: false, reason: err?.message || String(err) };
@@ -447,11 +526,11 @@ export function backfillRecentSessionsToDesktopDb({
   maxAgeMs = 7 * 24 * 3600_000,
   limit = 40,
 } = {}) {
-  if (!copilotHome) return { syncedCount: 0 };
+  if (!copilotHome) return { syncedCount: 0, repairedCount: 0, refreshHints: [] };
   const sessionDbPath = path.join(copilotHome, "session-store.db");
   const desktopDbPath = path.join(copilotHome, "data.db");
   if (!fs.existsSync(sessionDbPath) || !fs.existsSync(desktopDbPath)) {
-    return { syncedCount: 0 };
+    return { syncedCount: 0, repairedCount: 0, refreshHints: [] };
   }
   const stateRoot = copilotStateDir || path.join(copilotHome, "session-state");
 
@@ -472,29 +551,74 @@ export function backfillRecentSessionsToDesktopDb({
       )
       .all(limit);
   } catch {
-    return { syncedCount: 0 };
+    return { syncedCount: 0, repairedCount: 0, refreshHints: [] };
   } finally {
     sdb?.close();
   }
 
   const existingDesktop = new Map();
   const existingWsBySession = new Set();
+  let repairedCount = 0;
+  const refreshHints = [];
   let ddb;
   try {
-    ddb = new DatabaseSync(desktopDbPath, { readOnly: true });
+    ddb = new DatabaseSync(desktopDbPath, { timeout: 2500 });
     const sessionCols = readTableColumns(ddb, "sessions");
-    if (!sessionCols || !sessionCols.has("session_type")) return { syncedCount: 0 };
+    if (!sessionCols || !sessionCols.has("session_type")) {
+      return { syncedCount: 0, repairedCount: 0, refreshHints };
+    }
+    const wsCols = readTableColumns(ddb, "workspaces");
+    const projectCols = readTableColumns(ddb, "projects");
+
+    // Upgrade previously synced workspace sessions that used session_type = 'cli_session'
+    // (hidden by GitHub Copilot.app when sessions.cli.daysToShow defaults to 0).
+    if (wsCols?.has("session_id")) {
+      try {
+        const upgraded = ddb
+          .prepare(
+            "UPDATE sessions SET session_type = 'project' WHERE session_type = 'cli_session' AND id IN (SELECT session_id FROM workspaces WHERE session_id IS NOT NULL)"
+          )
+          .run();
+        repairedCount += Number(upgraded?.changes || 0);
+      } catch {}
+    }
+
+    // Backfill missing project_checkouts rows for existing projects.
+    if (projectCols?.has("id") && projectCols?.has("main_repo_path")) {
+      const checkoutCols = readTableColumns(ddb, "project_checkouts");
+      if (checkoutCols?.has("project_id") && checkoutCols?.has("host_id") && checkoutCols?.has("root_resource_uri")) {
+        const missingProjects = ddb
+          .prepare(
+            `SELECT p.id, p.main_repo_path${projectCols.has("container_kind") ? ", p.container_kind" : ""}
+             FROM projects p
+             LEFT JOIN project_checkouts pc ON pc.project_id = p.id AND pc.host_id = 'local'
+             WHERE pc.project_id IS NULL`
+          )
+          .all();
+        for (const proj of missingProjects) {
+          const pPath = stripWinVerbatimPrefix(String(proj.main_repo_path || "").trim());
+          if (!pPath || !fs.existsSync(pPath)) continue;
+          if (ensureProjectCheckoutRow(ddb, String(proj.id), pPath)) {
+            repairedCount += 1;
+            refreshHints.push({
+              projectPath: pPath,
+              containerKind: String(proj.container_kind || "folder"),
+            });
+          }
+        }
+      }
+    }
+
     for (const r of ddb.prepare(`SELECT id${sessionCols.has("archived_at") ? ", archived_at" : ""} FROM sessions`).all()) {
       existingDesktop.set(String(r.id), r);
     }
-    const wsCols = readTableColumns(ddb, "workspaces");
     if (wsCols?.has("session_id")) {
       for (const r of ddb.prepare("SELECT session_id FROM workspaces WHERE session_id IS NOT NULL").all()) {
         existingWsBySession.add(String(r.session_id));
       }
     }
   } catch {
-    return { syncedCount: 0 };
+    return { syncedCount: 0, repairedCount, refreshHints };
   } finally {
     ddb?.close();
   }
@@ -546,9 +670,12 @@ export function backfillRecentSessionsToDesktopDb({
       updatedAtIso: row.updated_at || new Date().toISOString(),
       publishToDesktop: true,
     });
-    if (res.synced) syncedCount += 1;
+    if (res.synced) {
+      syncedCount += 1;
+      refreshHints.push(res);
+    }
   }
-  return { syncedCount };
+  return { syncedCount, repairedCount, refreshHints };
 }
 
 export function readCopilotAppWsEndpoint(copilotHome) {
@@ -1017,17 +1144,168 @@ export function createCopilotDesktopSyncBridge({
     wsClient = client;
   };
 
-  const requestDesktopSidebarRefresh = ({ immediate = false } = {}) => {
+  let pendingRefreshHints = [];
+
+  const readFallbackRefreshHintsFromDb = () => {
+    const hints = [];
+    if (!copilotHome) return hints;
+    const desktopDbPath = path.join(copilotHome, "data.db");
+    if (!fs.existsSync(desktopDbPath)) return hints;
+    let db;
+    try {
+      db = new DatabaseSync(desktopDbPath, { readOnly: true });
+      const projectCols = readTableColumns(db, "projects");
+      if (projectCols?.has("main_repo_path")) {
+        const orderClause = projectCols.has("last_opened_at") ? "ORDER BY last_opened_at DESC" : "";
+        const projects = db
+          .prepare(
+            `SELECT main_repo_path${projectCols.has("container_kind") ? ", container_kind" : ""} FROM projects ${orderClause} LIMIT 5`
+          )
+          .all();
+        for (const p of projects) {
+          const pPath = stripWinVerbatimPrefix(String(p.main_repo_path || "").trim());
+          if (pPath && fs.existsSync(pPath)) {
+            hints.push({
+              projectPath: pPath,
+              containerKind: String(p.container_kind || "folder"),
+            });
+            break;
+          }
+        }
+      }
+      const sessionCols = readTableColumns(db, "sessions");
+      if (sessionCols?.has("id") && sessionCols?.has("session_type")) {
+        const whereArchived = sessionCols.has("archived_at") ? "AND archived_at IS NULL" : "";
+        const orderBy = sessionCols.has("updated_at") ? "ORDER BY updated_at DESC" : "";
+        const gRow = db
+          .prepare(`SELECT id FROM sessions WHERE session_type = 'general_chat' ${whereArchived} ${orderBy} LIMIT 1`)
+          .get();
+        if (gRow?.id) {
+          hints.push({ sessionId: String(gRow.id), sessionType: "general_chat" });
+        }
+      }
+    } catch {} finally {
+      db?.close();
+    }
+    return hints;
+  };
+
+  const buildSidebarBroadcastPayloads = (hints) => {
+    const effectiveHints = hints.length > 0 ? hints : readFallbackRefreshHintsFromDb();
+    const payloads = [];
+    const seenKeys = new Set();
+    const pushUnique = (dedupeKey, payload) => {
+      if (seenKeys.has(dedupeKey)) return;
+      seenKeys.add(dedupeKey);
+      payloads.push(payload);
+    };
+
+    for (const h of effectiveHints) {
+      if (!h || typeof h !== "object") continue;
+      const action = String(h.action || "");
+      const sessionId = String(h.sessionId || "").trim();
+      const workspaceId = String(h.workspaceId || "").trim();
+      const sessionType = String(h.sessionType || "").trim();
+      const projectPath = stripWinVerbatimPrefix(String(h.projectPath || "").trim());
+      const containerKind = String(h.containerKind || "").trim();
+      const title = String(h.title || "").trim();
+      const userTitled = h.titleSource === "user";
+
+      if (action === "archive") {
+        if (workspaceId) {
+          pushUnique(`arch_ws:${workspaceId}`, {
+            type: "archive_workspace",
+            workspace_id: workspaceId,
+            request_id: `hub-arch-${crypto.randomUUID().slice(0, 8)}`,
+          });
+        } else if (sessionId) {
+          pushUnique(`arch_sess:${sessionId}`, {
+            type: "archive_session",
+            session_id: sessionId,
+          });
+        }
+        continue;
+      }
+
+      const isGeneral =
+        sessionType === "general_chat" || (!projectPath && !workspaceId && Boolean(sessionId));
+
+      if (isGeneral) {
+        if (sessionId && title && userTitled) {
+          pushUnique(`ren_sess:${sessionId}:${title}`, {
+            type: "rename_session",
+            session_id: sessionId,
+            title,
+          });
+        }
+        if (sessionId) {
+          // Triggers `general_chat_sessions_changed` broadcast to all open Tauri WebViews.
+          pushUnique(`rest_sess:${sessionId}`, {
+            type: "restore_session",
+            session_id: sessionId,
+          });
+        }
+        continue;
+      }
+
+      if (projectPath) {
+        const msgType =
+          containerKind === "folder" ? "create_repository_from_folder" : "create_repository_from_path";
+        // Broadcasts `repository_created` with `open_session: false`, adding new projects to sidebar
+        // and triggering `sendListWorkspaces()` inside every open Tauri WebView with its own request_id
+        // (unlike external `list_workspaces`, whose response open WebViews drop due to mismatched request_id).
+        pushUnique(`repo:${msgType}:${projectPath}:${h.isNewProject ? 1 : 0}`, {
+          type: msgType,
+          path: projectPath,
+          open_session: false,
+          ...(h.isNewProject ? {} : { request_id: `hub-sync-${crypto.randomUUID().slice(0, 8)}` }),
+        });
+      }
+
+      if (workspaceId && title && userTitled) {
+        pushUnique(`ren_ws:${workspaceId}:${title}`, {
+          type: "rename_workspace",
+          workspace_id: workspaceId,
+          name: title,
+        });
+      }
+    }
+
+    if (payloads.length === 0) {
+      payloads.push({ type: "list_repositories" });
+      payloads.push({ type: "list_workspaces" });
+      payloads.push({ type: "list_general_chat_sessions" });
+    }
+    return payloads;
+  };
+
+  const requestDesktopSidebarRefresh = (options = {}) => {
     if (!copilotHome) return;
+    const immediate = Boolean(options?.immediate);
+    if (Array.isArray(options?.hints)) {
+      for (const item of options.hints) {
+        if (item && typeof item === "object") pendingRefreshHints.push(item);
+      }
+    } else if (
+      options &&
+      typeof options === "object" &&
+      (options.sessionId || options.workspaceId || options.projectPath || options.action)
+    ) {
+      pendingRefreshHints.push(options);
+    }
+
     if (refreshTimer) clearTimeout(refreshTimer);
     const runRefresh = () => {
       refreshTimer = null;
+      const batchHints = pendingRefreshHints;
+      pendingRefreshHints = [];
+      const payloads = buildSidebarBroadcastPayloads(batchHints);
       if (started) ensureWsConnected();
       const sendRefresh = (client) => {
-        selfRefreshIgnoreUntilMs = Date.now() + 1200;
-        client.sendJson({ type: "list_projects" });
-        client.sendJson({ type: "list_workspaces" });
-        client.sendJson({ type: "list_general_chat_sessions" });
+        selfRefreshIgnoreUntilMs = Date.now() + 1500;
+        for (const p of payloads) {
+          client.sendJson(p);
+        }
       };
       if (wsClient?.isOpen()) {
         sendRefresh(wsClient);

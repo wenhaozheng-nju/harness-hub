@@ -274,6 +274,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
         : config.workspaces;
     if (
       safeCwd &&
+      !(adapter.id === "copilot" && safeCwd === "__general__") &&
       !adapter.getDescriptor().remote &&
       adapter.id !== "demo" &&
       Array.isArray(allowedCwdRoots) &&

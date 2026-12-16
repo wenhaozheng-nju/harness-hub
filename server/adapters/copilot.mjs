@@ -1158,7 +1158,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         ensureStateDir: Boolean(opts.ensureStateDir || stat?.isDirectory()),
       });
       if (syncRes.synced) {
-        desktopSyncBridge?.requestDesktopSidebarRefresh();
+        desktopSyncBridge?.requestDesktopSidebarRefresh(syncRes);
       } else if (stat?.isDirectory()) {
         const wsPath = path.join(dir, "workspace.yaml");
         let raw = await fs.readFile(wsPath, "utf8").catch(() => "");
@@ -2028,8 +2028,18 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (!sid) {
       sid = newNativeId || `copilot_${crypto.randomBytes(6).toString("hex")}`;
     }
-    const rawCwd = cwd ? String(cwd) : (record?.session?.cwd || config.workspaces?.[0] || process.cwd());
+    const rawCwd =
+      cwd === "__general__"
+        ? path.join(copilotDbRoot, "chats", new Date().toISOString().slice(0, 10), `hub-${sid.slice(0, 8)}`)
+        : cwd
+        ? String(cwd)
+        : record?.session?.cwd || config.workspaces?.[0] || process.cwd();
+    if (cwd === "__general__") {
+      await fs.mkdir(rawCwd, { recursive: true, mode: 0o700 }).catch(() => {});
+    }
     const resolvedCwd = canonicalizeExistingPath(rawCwd) || rawCwd;
+    const desktopTitleArg = nativeTitle || (!sessionId ? record?.session?.title || "" : "");
+    const desktopTitleSource = nativeTitle ? "user" : "";
     const resolvedModel = requestedModel || record?.session?.model || "claude-sonnet-4.5";
     if (!record) {
       record = {
@@ -2147,7 +2157,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           finished = true;
           if (record.cliSessionId) {
             await publishSessionToDesktop(record.cliSessionId, resolvedCwd, {
-              title: record.session.title,
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
+              prompt: cleanPrompt,
               model: record.session.model,
               reasoningEffort: record.session.reasoningEffort,
               isRunning: false,
@@ -2189,7 +2201,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         if (!announcedStart && (newNativeId || record.cliSessionId)) {
           persistRecord().catch(() => {});
           void publishSessionToDesktop(record.cliSessionId || newNativeId, resolvedCwd, {
-            title: nativeTitle || record.session.title,
+            title: desktopTitleArg,
+            titleSource: desktopTitleSource,
             prompt: cleanPrompt,
             model: record.session.model,
             reasoningEffort: record.session.reasoningEffort,
@@ -2225,7 +2238,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             active.nativeSessionId = record.cliSessionId;
             persistRecord().catch(() => {});
             void publishSessionToDesktop(record.cliSessionId, resolvedCwd, {
-              title: nativeTitle || record.session.title,
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
               prompt: cleanPrompt,
               model: record.session.model,
               reasoningEffort: record.session.reasoningEffort,
@@ -2336,7 +2350,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             record.session.updatedAtMs = Math.max(Date.now(), (Number(record.session.updatedAtMs) || 0) + 1);
             if (record.cliSessionId) {
               await publishSessionToDesktop(record.cliSessionId, resolvedCwd, {
-                title: record.session.title,
+                title: desktopTitleArg,
+                titleSource: desktopTitleSource,
+                prompt: cleanPrompt,
                 model: record.session.model,
                 reasoningEffort: record.session.reasoningEffort,
                 isRunning: false,
@@ -2372,7 +2388,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             record.session.status = "error";
             if (record.cliSessionId) {
               await publishSessionToDesktop(record.cliSessionId, resolvedCwd, {
-                title: record.session.title,
+                title: desktopTitleArg,
+                titleSource: desktopTitleSource,
+                prompt: cleanPrompt,
                 model: record.session.model,
                 reasoningEffort: record.session.reasoningEffort,
                 isRunning: false,
@@ -2391,7 +2409,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           record.session.preview = toPlainPreview(assistantMsg.text, 140);
           if (record.cliSessionId) {
             await publishSessionToDesktop(record.cliSessionId, resolvedCwd, {
-              title: record.session.title,
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
               prompt: cleanPrompt,
               model: record.session.model,
               reasoningEffort: record.session.reasoningEffort,
@@ -2516,7 +2535,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           failPendingRpc(err instanceof Error ? err : new Error(String(err)));
           if (acpSessionId) {
             await publishSessionToDesktop(acpSessionId, resolvedCwd, {
-              title: record.session.title,
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
+              prompt: cleanPrompt,
               model: record.session.model,
               reasoningEffort: record.session.reasoningEffort,
               isRunning: false,
@@ -2552,7 +2573,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           record.session.preview = toPlainPreview(assistantMsg.text, 140);
           if (acpSessionId) {
             await publishSessionToDesktop(acpSessionId, resolvedCwd, {
-              title: record.session.title,
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
               prompt: cleanPrompt,
               model: record.session.model,
               reasoningEffort: record.session.reasoningEffort,
@@ -2872,7 +2894,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             }
             if (acpSessionId) {
               await publishSessionToDesktop(acpSessionId, resolvedCwd, {
-                title: nativeTitle || record.session.title,
+                title: desktopTitleArg,
+                titleSource: desktopTitleSource,
                 prompt: cleanPrompt,
                 model: resolvedModel || record.session.model,
                 reasoningEffort: effort || record.session.reasoningEffort,
@@ -3536,12 +3559,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (!desktopBackfillDone && canSyncDesktopDb()) {
       desktopBackfillDone = true;
       try {
-        const { syncedCount } = backfillRecentSessionsToDesktopDb({
+        const bf = backfillRecentSessionsToDesktopDb({
           copilotHome: copilotDbRoot,
           copilotStateDir,
         });
-        if (syncedCount > 0) {
-          desktopSyncBridge.requestDesktopSidebarRefresh();
+        if (bf.syncedCount > 0 || bf.repairedCount > 0) {
+          desktopSyncBridge.requestDesktopSidebarRefresh({ hints: bf.refreshHints });
         }
       } catch {}
     }
@@ -3615,12 +3638,20 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       }
     } catch {}
 
+    let desktopSessionType = "";
+    let desktopWorkspaceId = "";
+    let desktopProjectPath = "";
+    let desktopContainerKind = "";
     try {
       if ((await fs.stat(desktopDbPath).catch(() => null))?.isFile()) {
         const { DatabaseSync } = await import("node:sqlite");
         const db = new DatabaseSync(desktopDbPath, { timeout: 500 });
         try {
           const cols = new Set(db.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name));
+          if (cols.has("session_type")) {
+            const sRow = db.prepare("SELECT session_type FROM sessions WHERE id = ? LIMIT 1").get(nativeSid);
+            desktopSessionType = String(sRow?.session_type || "");
+          }
           if (cols.has("title")) {
             const sql = cols.has("title_source")
               ? "UPDATE sessions SET title = ?, title_source = 'user' WHERE id = ?"
@@ -3633,13 +3664,28 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             .get();
           if (hasWorkspaces) {
             const wsCols = new Set(db.prepare("PRAGMA table_info(workspaces)").all().map((c) => c.name));
+            if (wsCols.has("session_id")) {
+              try {
+                const wsInfo = db
+                  .prepare(
+                    "SELECT w.id AS workspace_id, p.main_repo_path, p.container_kind FROM workspaces w LEFT JOIN projects p ON p.id = w.project_id WHERE w.session_id = ? LIMIT 1"
+                  )
+                  .get(nativeSid);
+                desktopWorkspaceId = String(wsInfo?.workspace_id || "");
+                desktopProjectPath = String(wsInfo?.main_repo_path || "");
+                desktopContainerKind = String(wsInfo?.container_kind || "");
+              } catch {}
+            }
             if (wsCols.has("name") && wsCols.has("session_id")) {
-              const wsSql = wsCols.has("updated_at")
-                ? "UPDATE workspaces SET name = ?, updated_at = ? WHERE session_id = ?"
-                : "UPDATE workspaces SET name = ? WHERE session_id = ?";
-              const wsInfo = wsCols.has("updated_at")
-                ? db.prepare(wsSql).run(cleanTitle, new Date().toISOString(), nativeSid)
-                : db.prepare(wsSql).run(cleanTitle, nativeSid);
+              const wsSets = ["name = ?"];
+              const wsParams = [cleanTitle];
+              if (wsCols.has("name_source")) wsSets.push("name_source = 'user'");
+              if (wsCols.has("updated_at")) {
+                wsSets.push("updated_at = ?");
+                wsParams.push(new Date().toISOString());
+              }
+              wsParams.push(nativeSid);
+              const wsInfo = db.prepare(`UPDATE workspaces SET ${wsSets.join(", ")} WHERE session_id = ?`).run(...wsParams);
               if (wsInfo.changes > 0) updatedAny = true;
             }
           }
@@ -3671,7 +3717,15 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     }
 
     if (updatedAny && !config.demo && config.mode !== "node") {
-      desktopSyncBridge?.requestDesktopSidebarRefresh();
+      desktopSyncBridge?.requestDesktopSidebarRefresh({
+        sessionId: nativeSid,
+        sessionType: desktopSessionType,
+        workspaceId: desktopWorkspaceId,
+        projectPath: desktopProjectPath,
+        containerKind: desktopContainerKind,
+        title: cleanTitle,
+        titleSource: "user",
+      });
     }
     return updatedAny ? { ok: true, title: cleanTitle } : { ok: false };
   };
@@ -3694,6 +3748,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       removed = true;
     } catch {}
 
+    let desktopSessionType = "";
+    let desktopWorkspaceId = "";
     try {
       if ((await fs.stat(desktopDbPath).catch(() => null))?.isFile()) {
         const { DatabaseSync } = await import("node:sqlite");
@@ -3701,8 +3757,15 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         try {
           const nowIso = new Date().toISOString();
           const cols = new Set(db.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name));
+          if (cols.has("session_type")) {
+            const sRow = db.prepare("SELECT session_type FROM sessions WHERE id = ? LIMIT 1").get(nativeSid);
+            desktopSessionType = String(sRow?.session_type || "");
+          }
           if (cols.has("archived_at")) {
-            const info = db.prepare("UPDATE sessions SET archived_at = ? WHERE id = ?").run(nowIso, nativeSid);
+            const archiveSql = cols.has("is_running")
+              ? "UPDATE sessions SET archived_at = ?, is_running = 0 WHERE id = ?"
+              : "UPDATE sessions SET archived_at = ? WHERE id = ?";
+            const info = db.prepare(archiveSql).run(nowIso, nativeSid);
             if (info.changes > 0) removed = true;
           }
           const hasWorkspaces = db
@@ -3710,6 +3773,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             .get();
           if (hasWorkspaces) {
             const wsCols = new Set(db.prepare("PRAGMA table_info(workspaces)").all().map((c) => c.name));
+            if (wsCols.has("session_id")) {
+              const wsRow = db.prepare("SELECT id FROM workspaces WHERE session_id = ? LIMIT 1").get(nativeSid);
+              desktopWorkspaceId = String(wsRow?.id || "");
+            }
             if (wsCols.has("archived_at") && wsCols.has("session_id")) {
               const wsInfo = db.prepare("UPDATE workspaces SET archived_at = ? WHERE session_id = ?").run(nowIso, nativeSid);
               if (wsInfo.changes > 0) removed = true;
@@ -3744,7 +3811,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     } catch {}
 
     if (removed && !config.demo && config.mode !== "node") {
-      desktopSyncBridge?.requestDesktopSidebarRefresh();
+      desktopSyncBridge?.requestDesktopSidebarRefresh({
+        action: "archive",
+        sessionId: nativeSid,
+        sessionType: desktopSessionType,
+        workspaceId: desktopWorkspaceId,
+      });
     }
     return removed ? { ok: true } : { ok: false };
   };

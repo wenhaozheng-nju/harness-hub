@@ -1190,12 +1190,12 @@ export async function createHubServer(opts = {}) {
 
     let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
     if (!remoteTarget) {
-      if (effectiveCwd) {
+      if (effectiveCwd && !(isCopilot && effectiveCwd === "__general__")) {
         effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
-      } else if (!cleanSessionId && fromAssistant) {
+      } else if (!effectiveCwd && !cleanSessionId && fromAssistant) {
         effectiveCwd = path.join(config.dataDir, "assistant-workspace");
         fs.mkdirSync(effectiveCwd, { recursive: true, mode: 0o700 });
-      } else if (!cleanSessionId && config.workspaces.length > 0) {
+      } else if (!effectiveCwd && !cleanSessionId && config.workspaces.length > 0) {
         effectiveCwd = config.workspaces[0];
       }
     }

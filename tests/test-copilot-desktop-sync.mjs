@@ -30,11 +30,16 @@ function initDesktopDbFixture(dbPath) {
         created_at TEXT NOT NULL,
         last_opened_at TEXT NOT NULL
       );
+      CREATE TABLE project_checkouts (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        host_id TEXT NOT NULL,
+        root_resource_uri TEXT NOT NULL,
+        PRIMARY KEY (project_id, host_id)
+      );
       CREATE TABLE sessions (
         id TEXT PRIMARY KEY NOT NULL,
         title TEXT,
-        session_type TEXT NOT NULL DEFAULT 'general_chat'
-          CHECK (session_type IN ('general_chat', 'cli_session')),
+        session_type TEXT NOT NULL DEFAULT 'workspace',
         model TEXT,
         reasoning_effort TEXT,
         is_running INTEGER NOT NULL DEFAULT 0,
@@ -148,7 +153,7 @@ test("syncSessionToDesktopDb and backfillRecentSessionsToDesktopDb register fold
     initDesktopDbFixture(dataDbPath);
     initSessionStoreFixture(sessionStorePath);
 
-    const folderDir = path.join(tmpHome, "non-git-folder");
+    const folderDir = path.join(tmpHome, "Folder space project");
     fs.mkdirSync(folderDir, { recursive: true });
     const gitRepoDir = path.join(tmpHome, "git-repo");
     fs.mkdirSync(path.join(gitRepoDir, ".git"), { recursive: true });
@@ -157,6 +162,7 @@ test("syncSessionToDesktopDb and backfillRecentSessionsToDesktopDb register fold
     fs.mkdirSync(chatDir, { recursive: true });
 
     const folderSessionId = "1d5b4358-ef76-45b6-b373-b4471379b8d5";
+    const legacyCliSessionId = "bbbbbbbb-1111-4222-8333-cccccccccccc";
     const gitSessionId = "2a6c5469-1111-4222-8333-c5582480c9e6";
     const chatSessionId = "589078b9-668e-4d2a-832c-da515e85cd7f";
     const probeSessionId = "77777777-8888-4999-aaaa-bbbbbbbbbbbb";
@@ -174,7 +180,23 @@ test("syncSessionToDesktopDb and backfillRecentSessionsToDesktopDb register fold
       publishToDesktop: true,
     });
     assert.equal(folderRes.synced, true);
-    assert.equal(folderRes.sessionType, "cli_session");
+    assert.equal(folderRes.sessionType, "project");
+    assert.equal(folderRes.containerKind, "folder");
+    assert.equal(folderRes.isNewProject, true);
+
+    // Follow-up turn without explicit title must preserve initial title
+    const followUpRes = syncSessionToDesktopDb({
+      copilotHome: tmpHome,
+      sessionId: folderSessionId,
+      workDir: folderDir,
+      title: "",
+      prompt: "Follow-up prompt on turn 2",
+      isRunning: false,
+      publishToDesktop: true,
+    });
+    assert.equal(followUpRes.synced, true);
+    assert.equal(followUpRes.title, "Folder workspace sync");
+    assert.equal(followUpRes.isNewProject, false);
 
     const gitRes = syncSessionToDesktopDb({
       copilotHome: tmpHome,
@@ -187,11 +209,19 @@ test("syncSessionToDesktopDb and backfillRecentSessionsToDesktopDb register fold
       publishToDesktop: true,
     });
     assert.equal(gitRes.synced, true);
+    assert.equal(gitRes.sessionType, "project");
 
     const db = new DatabaseSync(dataDbPath);
+    const nowSeed = new Date().toISOString();
     db.prepare(
       "INSERT INTO sessions (id, title, session_type, is_running, created_at, updated_at, archived_at) VALUES (?, ?, 'general_chat', 0, ?, ?, ?)"
-    ).run(archivedSessionId, "Old archived", new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
+    ).run(archivedSessionId, "Old archived", nowSeed, nowSeed, nowSeed);
+    db.prepare(
+      "INSERT INTO sessions (id, title, session_type, is_running, created_at, updated_at) VALUES (?, ?, 'cli_session', 0, ?, ?)"
+    ).run(legacyCliSessionId, "Legacy CLI workspace", nowSeed, nowSeed);
+    db.prepare(
+      "INSERT INTO workspaces (id, project_id, workspace_type, branch, name, created_at, updated_at, session_id, source_path, host_id) VALUES (?, ?, 'folder', '', ?, ?, ?, ?, ?, 'local')"
+    ).run(legacyCliSessionId, folderRes.projectId, "Legacy CLI workspace", nowSeed, nowSeed, legacyCliSessionId, fs.realpathSync(folderDir));
     db.close();
 
     for (const [sid, cwd, text] of [
@@ -219,22 +249,31 @@ test("syncSessionToDesktopDb and backfillRecentSessionsToDesktopDb register fold
     const storeBytesBefore = fs.readFileSync(sessionStorePath);
     const bf = backfillRecentSessionsToDesktopDb({ copilotHome: tmpHome });
     assert.equal(bf.syncedCount, 1);
+    assert.ok(bf.repairedCount >= 1);
     assert.deepEqual(fs.readFileSync(sessionStorePath), storeBytesBefore, "session-store.db must remain untouched");
 
     const checkDb = new DatabaseSync(dataDbPath, { readOnly: true });
     const folderProject = checkDb.prepare("SELECT * FROM projects WHERE main_repo_path = ?").get(fs.realpathSync(folderDir));
     assert.equal(folderProject.container_kind, "folder");
+    const folderCheckout = checkDb.prepare("SELECT * FROM project_checkouts WHERE project_id = ? AND host_id = 'local'").get(folderProject.id);
+    assert.ok(folderCheckout?.root_resource_uri?.startsWith("file:///"));
+    assert.ok(folderCheckout.root_resource_uri.includes("Folder%20space%20project"));
     const folderWs = checkDb.prepare("SELECT * FROM workspaces WHERE session_id = ?").get(folderSessionId);
     assert.equal(folderWs.workspace_type, "folder");
     assert.equal(folderWs.name, "Folder workspace sync");
+    const legacyRow = checkDb.prepare("SELECT session_type FROM sessions WHERE id = ?").get(legacyCliSessionId);
+    assert.equal(legacyRow.session_type, "project", "legacy cli_session workspace must be upgraded to project");
 
     const gitProject = checkDb.prepare("SELECT * FROM projects WHERE main_repo_path = ?").get(fs.realpathSync(gitRepoDir));
     assert.equal(gitProject.container_kind, "repository");
+    const gitCheckout = checkDb.prepare("SELECT * FROM project_checkouts WHERE project_id = ? AND host_id = 'local'").get(gitProject.id);
+    assert.ok(gitCheckout?.root_resource_uri?.startsWith("file:///"));
     const gitWs = checkDb.prepare("SELECT * FROM workspaces WHERE session_id = ?").get(gitSessionId);
     assert.equal(gitWs.workspace_type, "branch");
     assert.equal(gitWs.branch, "feat/live-sync");
-    const gitSession = checkDb.prepare("SELECT title_source FROM sessions WHERE id = ?").get(gitSessionId);
+    const gitSession = checkDb.prepare("SELECT title_source, session_type FROM sessions WHERE id = ?").get(gitSessionId);
     assert.equal(gitSession.title_source, "user");
+    assert.equal(gitSession.session_type, "project");
 
     const chatRow = checkDb.prepare("SELECT * FROM sessions WHERE id = ?").get(chatSessionId);
     assert.equal(chatRow.session_type, "general_chat");
@@ -434,7 +473,23 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     }
     assert.ok(receivedClientMsgs.some((m) => m.type === "abort_session" && m.session_id === longSessionId));
 
-    // Rename triggers sidebar refresh over WS and updates data.db
+    // Mock Copilot Desktop App acknowledges abort by broadcasting settled activity
+    for (const sock of sockets) {
+      sock.write(encodeServerWsTextFrame(JSON.stringify({
+        type: "session_activity",
+        session_id: longSessionId,
+        activity: { phase: "settled", activeSubagentCount: 0 },
+      })));
+    }
+    const settleDeadline = Date.now() + 2000;
+    while (
+      (await adapter.getSessionDetail(longSessionId, { limit: 5 })).externalTurn === true &&
+      Date.now() < settleDeadline
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Rename triggers live broadcast refresh over WS and updates data.db
     syncSessionToDesktopDb({
       copilotHome: tmpHome,
       sessionId: longSessionId,
@@ -445,7 +500,28 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     const renameRes = await adapter.renameSession(longSessionId, "Renamed across Desktop & Hub");
     assert.equal(renameRes.ok, true);
     await new Promise((r) => setTimeout(r, 220));
-    assert.ok(receivedClientMsgs.some((m) => m.type === "list_workspaces"));
+    assert.ok(
+      receivedClientMsgs.some(
+        (m) => m.type === "create_repository_from_folder" && m.open_session === false
+      ),
+      "workspace refresh must broadcast create_repository_from_folder with open_session: false"
+    );
+    assert.ok(
+      receivedClientMsgs.some(
+        (m) => m.type === "rename_workspace" && m.name === "Renamed across Desktop & Hub"
+      ),
+      "workspace rename must broadcast rename_workspace"
+    );
+
+    const deleteRes = await adapter.deleteSession(longSessionId);
+    assert.equal(deleteRes.ok, true);
+    await new Promise((r) => setTimeout(r, 220));
+    assert.ok(
+      receivedClientMsgs.some(
+        (m) => m.type === "archive_workspace" && m.workspace_id === longSessionId
+      ),
+      "workspace delete must broadcast archive_workspace"
+    );
 
     // Verify web/app.js requests limit=2000 and preserves open <details class="step-details">
     const appSrc = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
