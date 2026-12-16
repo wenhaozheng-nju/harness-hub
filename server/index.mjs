@@ -1335,6 +1335,7 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: runRecord.sessionId,
           turnId: runRecord.turnId || null,
+          ...(typeof evt.canSteer === "boolean" ? { canSteer: evt.canSteer } : {}),
           ...(runRecord.model ? { model: runRecord.model } : {}),
           ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
         });
@@ -2241,6 +2242,7 @@ export async function createHubServer(opts = {}) {
           sessionId: started.sessionId,
           turnId: started.turnId,
           harness: started.harness,
+          ...(typeof started.canSteer === "boolean" ? { canSteer: started.canSteer } : {}),
           ...(started.model ? { model: started.model } : {}),
           ...(started.reasoningEffort ? { reasoningEffort: started.reasoningEffort } : {}),
           ...(started.title ? { title: started.title } : {}),
@@ -3112,7 +3114,11 @@ export async function createHubServer(opts = {}) {
         ok: false,
         error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
         ...(err?.code === "COPILOT_DESKTOP_BUSY" ? { code: err.code, activeTurnId: err.activeTurnId } : {}),
-        ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") || err?.code === "COPILOT_DESKTOP_TURN_CHANGED" ? { code: err.code } : {}),
+        ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") ||
+          String(err?.code || "").startsWith("COPILOT_ACP_") ||
+          err?.code === "COPILOT_DESKTOP_TURN_CHANGED"
+          ? { code: err.code }
+          : {}),
       });
     }
   }

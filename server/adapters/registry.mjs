@@ -248,7 +248,10 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
         externalTurn: true,
         canSteer: detail.canSteer === true,
         ...(detail.canInterrupt ? { canInterrupt: true } : {}),
-      } : {}),
+      } : {
+        ...(detail.canSteer !== undefined ? { canSteer: detail.canSteer === true } : {}),
+        ...(detail.canInterrupt ? { canInterrupt: true } : {}),
+      }),
       ...(detail.desktopRegistered !== undefined ? { desktopRegistered: detail.desktopRegistered === true } : {}),
       ...(detail.desktopLiveBridge !== undefined ? { desktopLiveBridge: detail.desktopLiveBridge === true } : {}),
       ...(detail.terminalTurnId ? {

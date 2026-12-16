@@ -2993,7 +2993,7 @@ function activeSteeringTurn() {
   if (session?.status !== "running" || !state.activeCanReply) return null;
   if (session.harness === "copilot") {
     const detail = state.activeNativeTurnDetail;
-    return detail?.canSteer && detail.session?.id === session.id && detail.activeTurnId?.startsWith("desktop:")
+    return detail?.canSteer && detail.session?.id === session.id && detail.activeTurnId
       ? detail.activeTurnId : null;
   }
   if (!getAdapter(session.harness)?.supportsTurnSteering) return null;
@@ -3139,10 +3139,15 @@ async function steerActiveTurn(session, expectedTurnId, prompt, images) {
     if (session.harness === "copilot") {
       const messageKey = {
         COPILOT_DESKTOP_TURN_CHANGED: "chat.steerChanged",
+        COPILOT_ACP_TURN_CHANGED: "chat.steerChanged",
         COPILOT_DESKTOP_STEER_TEXT_ONLY: "chat.steerTextOnly",
+        COPILOT_ACP_STEER_TEXT_ONLY: "chat.steerTextOnly",
         COPILOT_DESKTOP_STEER_UNAVAILABLE: "chat.steerUnavailable",
+        COPILOT_ACP_STEER_UNAVAILABLE: "chat.acpSteerUnavailable",
         COPILOT_DESKTOP_STEER_UNCONFIRMED: "chat.steerUnconfirmed",
+        COPILOT_ACP_STEER_UNCONFIRMED: "chat.acpSteerUnconfirmed",
         COPILOT_DESKTOP_STEER_BUSY: "chat.steerBusy",
+        COPILOT_ACP_STEER_BUSY: "chat.steerBusy",
       }[error.code];
       if (messageKey) error.message = t(messageKey);
     }
@@ -3246,6 +3251,14 @@ async function sendMessage({
       state.activeRunId = res?.runId || state.activeRunId;
       state.activeTurnId = res?.turnId || state.activeTurnId;
       state.activeTerminalTurn = null;
+      if (harness === "copilot" && res?.canSteer === true && (res.turnId || state.activeTurnId)) {
+        state.activeNativeTurnDetail = {
+          session: { id: nextSessionId, harness: "copilot" },
+          canSteer: true,
+          canInterrupt: true,
+          activeTurnId: res.turnId || state.activeTurnId,
+        };
+      }
       if (res) applySessionModelReadback(state.activeSession, res);
       state.activeSession.status = "running";
       upsertSessionSummary({ ...state.activeSession, status: "running", updatedAtMs: Date.now() });
@@ -3896,12 +3909,12 @@ function handleSsePayload(evt) {
       state.activeTurnId = evt.turnId || state.activeTurnId;
       state.activeCanInterrupt = evt.canInterrupt === true || Boolean(state.activeRunId);
       state.activeTerminalTurn = null;
-      state.activeNativeTurnDetail = evt.externalTurn
+      state.activeNativeTurnDetail = evt.externalTurn || (evt.harness === "copilot" && evt.canSteer === true)
         ? {
             session: { id: evt.sessionId, harness: evt.harness },
-            externalTurn: true,
+            ...(evt.externalTurn ? { externalTurn: true } : {}),
             canSteer: evt.canSteer === true,
-            canInterrupt: evt.canInterrupt === true,
+            canInterrupt: evt.canInterrupt === true || Boolean(state.activeRunId),
             activeTurnId: evt.turnId || null,
           }
         : null;

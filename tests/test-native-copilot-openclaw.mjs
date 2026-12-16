@@ -554,3 +554,135 @@ writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
   }
   if (testError) throw testError;
 });
+
+test("Copilot ACP turns advertise steering and inject mid-turn text over /steer", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hh-copilot-acp-steer-"));
+  let hub;
+  t.after(async () => {
+    await hub?.stop();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const cli = path.join(root, "copilot");
+  const stateDir = path.join(root, "session-state");
+  const nativeId = "8b8c9d10-1111-4222-8333-444455556666";
+  await fs.writeFile(
+    cli,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const args = process.argv.slice(2);
+if (args.includes("--help") || args.includes("-h")) {
+  console.log("  --acp  Start Agent Client Protocol server");
+  process.exit(0);
+}
+const sid = ${JSON.stringify(nativeId)};
+const dir = path.join(${JSON.stringify(stateDir)}, sid);
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, "workspace.yaml"), "cwd: " + process.cwd() + "\\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+let emittedFirstChunk = false;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } }, _meta: { steering: { supported: true } } } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
+  } else if (msg.method === "session/set_mode" || msg.method === "session/set_config_option" || msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "First part." } } } });
+    emittedFirstChunk = true;
+  } else if (msg.method === "_session/steering") {
+    const steered = msg.params?.prompt?.[0]?.text || "";
+    send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "injected" } });
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Handled steer: " + steered } } } });
+      send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+    }, 30);
+  }
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const config = { stateDir: root, copilotStateDir: stateDir, copilotBin: cli };
+  const snapshot = { localHarnesses: [{ id: "copilot", available: true }], lanPeers: [] };
+  const discovery = { getSnapshot: () => snapshot, discoverAll: async () => snapshot };
+  hub = await createHubServer({
+    host: "127.0.0.1",
+    port: 0,
+    noMdns: true,
+    localOnly: true,
+    dataDir: path.join(root, "hub"),
+    workspaces: [root],
+    discovery,
+    memory: { getOverview: async () => ({}) },
+    adapters: createAdapterRegistry({ config, discovery }),
+  });
+
+  const sendRes = await fetch(hub.url + "/api/sessions/copilot/send", {
+    method: "POST",
+    headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ cwd: root, prompt: "Initial ACP prompt" }),
+  });
+  assert.equal(sendRes.status, 200);
+  const started = await sendRes.json();
+  assert.equal(started.canSteer, true);
+  assert.ok(started.turnId);
+
+  for (let i = 0; i < 40; i++) {
+    const detail = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId).then((r) => r.json());
+    if (detail.messages?.some((m) => m.role === "assistant" && m.text.includes("First part."))) {
+      assert.equal(detail.canSteer, true);
+      assert.equal(detail.activeTurnId, started.turnId);
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const staleRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
+    method: "POST",
+    headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ expectedTurnId: "wrong-turn", prompt: "Should reject" }),
+  });
+  assert.equal(staleRes.status, 409);
+  assert.equal((await staleRes.json()).code, "COPILOT_ACP_TURN_CHANGED");
+
+  const steerRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
+    method: "POST",
+    headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ expectedTurnId: started.turnId, prompt: "Mid-turn addition" }),
+  });
+  assert.equal(steerRes.status, 200);
+  assert.deepEqual(await steerRes.json(), {
+    ok: true,
+    sessionId: started.sessionId,
+    turnId: started.turnId,
+    steered: true,
+  });
+
+  let finalDetail = null;
+  for (let i = 0; i < 60; i++) {
+    const d = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId).then((r) => r.json());
+    if (d.session?.status === "idle") {
+      finalDetail = d;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(finalDetail, "ACP turn should finish after steering");
+  assert.deepEqual(
+    finalDetail.messages.map((m) => [m.role, m.text]),
+    [
+      ["user", "Initial ACP prompt"],
+      ["assistant", "First part."],
+      ["user", "Mid-turn addition"],
+      ["assistant", "Handled steer: Mid-turn addition"],
+    ]
+  );
+});
