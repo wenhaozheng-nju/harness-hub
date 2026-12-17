@@ -11,7 +11,7 @@ import { createLanRegistry, getLanUrls } from "./lan.mjs";
 import { discoverLocalHarnesses } from "./local.mjs";
 import { createMdnsService, pickPrimaryLanIpv4 } from "./mdns.mjs";
 
-const CACHE_TTL_MS = 5000;
+const CACHE_TTL_MS = 15_000;
 
 export function createDiscoveryService(config = {}) {
   const stateDir = config.stateDir || config.dataDir || path.join(os.homedir(), ".harness-hub");
@@ -24,8 +24,12 @@ export function createDiscoveryService(config = {}) {
   const instanceName = String(config.instanceName || config.name || os.hostname()).trim() || "harness-hub";
   const mdnsEnabled = config.mdns !== false && config.noMdns !== true;
 
-  const lan = createLanRegistry({ ...config, stateDir });
   const listeners = new Set();
+  const lan = createLanRegistry({
+    ...config,
+    stateDir,
+    onAsyncChange: () => emitChange(),
+  });
 
   let initialized = false;
   let customApps = [];
@@ -89,16 +93,8 @@ export function createDiscoveryService(config = {}) {
     customApps = await loadCustomApps(stateDir);
   };
 
-  const discoverAll = async ({ fresh = false } = {}) => {
-    await ensureInit();
-    const now = Date.now();
-    if (!fresh && lastScanMs > 0 && now - lastScanMs < CACHE_TTL_MS) {
-      return getSnapshot();
-    }
-    if (inFlightScan) {
-      return inFlightScan;
-    }
-
+  const runScan = ({ fresh = false } = {}) => {
+    if (inFlightScan) return inFlightScan;
     inFlightScan = (async () => {
       try {
         const [nextHarnesses, nextApps] = await Promise.all([
@@ -121,8 +117,19 @@ export function createDiscoveryService(config = {}) {
         inFlightScan = null;
       }
     })();
-
     return inFlightScan;
+  };
+
+  const discoverAll = async ({ fresh = false } = {}) => {
+    await ensureInit();
+    const now = Date.now();
+    if (!fresh && lastScanMs > 0) {
+      if (now - lastScanMs >= CACHE_TTL_MS && !inFlightScan) {
+        void runScan({ fresh: false }).catch(() => {});
+      }
+      return getSnapshot();
+    }
+    return runScan({ fresh });
   };
 
   const start = async () => {

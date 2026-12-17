@@ -8,6 +8,7 @@ import { createCodexAdapter } from "./codex.mjs";
 import { createCopilotAdapter } from "./copilot.mjs";
 import { createDemoAdapter } from "./demo.mjs";
 import { createGeminiAdapter } from "./gemini.mjs";
+import { createMuseAdapter } from "./muse.mjs";
 import { createOllamaAdapter } from "./ollama.mjs";
 import { createOpenClawAdapter } from "./openclaw.mjs";
 import {
@@ -52,6 +53,9 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   if (enableAntigravity) {
     localAdapters.set("antigravity", createAntigravityAdapter({ config: executionConfig, discovery, interactions }));
   }
+  if (!config.demo && config.mode !== "node") {
+    localAdapters.set("muse", createMuseAdapter({ config: executionConfig, discovery, interactions }));
+  }
   if (!config.demo) {
     localAdapters.set("demo", demoAdapter);
   }
@@ -66,6 +70,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
 
     for (const peer of peers) {
       if (!peer || !peer.nodeId) continue;
+      if (peer.mode === "hub") continue;
       const harnesses = Array.isArray(peer.harnesses) && peer.harnesses.length > 0
         ? peer.harnesses
         : [];
@@ -278,6 +283,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     if (
       safeCwd &&
       !(adapter.id === "copilot" && safeCwd === "__general__") &&
+      !(adapter.id === "muse" && safeCwd === "__none__") &&
       !adapter.getDescriptor().remote &&
       adapter.id !== "demo" &&
       Array.isArray(allowedCwdRoots) &&

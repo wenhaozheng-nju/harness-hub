@@ -357,10 +357,12 @@ export function loadConfig(overrides = {}) {
       { homeDir: home, env }
     ),
     antigravityQuota: parseBool(
-      overrides.antigravityQuota ?? env.HARNESS_HUB_ANTIGRAVITY_QUOTA ?? fileCfg.antigravityQuota
+      overrides.antigravityQuota ?? env.HARNESS_HUB_ANTIGRAVITY_QUOTA ?? fileCfg.antigravityQuota,
+      Boolean(overrides.defaultAntigravity) && !demo && mode !== "node"
     ),
     antigravityNative: parseBool(
-      overrides.antigravityNative ?? env.HARNESS_HUB_ANTIGRAVITY_NATIVE ?? fileCfg.antigravityNative
+      overrides.antigravityNative ?? env.HARNESS_HUB_ANTIGRAVITY_NATIVE ?? fileCfg.antigravityNative,
+      Boolean(overrides.defaultAntigravity) && !demo && mode !== "node"
     ),
     host,
     localOnly,

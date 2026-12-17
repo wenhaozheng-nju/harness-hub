@@ -1,144 +1,69 @@
-// "/", "@", and "$" Composer Autocomplete Controller.
-// Pure trigger, insertion, and highlight helpers are Node-importable;
-// UI controller preserves iOS/iPad soft-keyboard focus and handles IME composition safely.
-
-import { getLang, pickLocalized, t } from "./i18n.js";
-import { escapeHtml } from "./rich-render.js";
-
-const TWO_WORD_SLASH_PREFIXES = new Set(["effort", "think", "model", "mode", "sandbox"]);
-const BOUNDARY_RE = /[\s,，。、：；！？()（）【】「」\[\]"'<>]/;
-const SLASH_BOUNDARY_RE = /\s/;
+const MENTION_CATEGORIES = [
+  { id: "all", label: "全部" },
+  { id: "file", label: "文件" },
+  { id: "skill", label: "技能" },
+  { id: "workspace", label: "项目" },
+  { id: "agent", label: "Agent" },
+  { id: "kb", label: "记忆" },
+  { id: "session", label: "会话" },
+];
 
 const SLASH_CATEGORIES = [
-  { id: "all", key: "assist.cat.all", en: "All", zh: "全部" },
-  { id: "mode", key: "assist.cat.mode", en: "Mode", zh: "模式" },
-  { id: "template", key: "assist.cat.template", en: "Templates", zh: "模板" },
-  { id: "skill", key: "assist.cat.skill", en: "Skills", zh: "技能" },
-  { id: "action", key: "assist.cat.action", en: "Actions", zh: "操作" },
+  { id: "all", label: "全部" },
+  { id: "mode", label: "模式" },
+  { id: "skill", label: "技能" },
+  { id: "template", label: "模板" },
+  { id: "action", label: "操作" },
 ];
 
-const MENTION_CATEGORIES = [
-  { id: "all", key: "assist.cat.all", en: "All", zh: "全部" },
-  { id: "file", key: "assist.cat.file", en: "Files", zh: "文件" },
-  { id: "session", key: "assist.cat.session", en: "Sessions", zh: "会话" },
-  { id: "skill", key: "assist.cat.skill", en: "Skills", zh: "技能" },
-  { id: "memory", key: "assist.cat.memory", en: "Memory", zh: "记忆" },
-  { id: "workspace", key: "assist.cat.workspace", en: "Workspaces", zh: "项目" },
-  { id: "agent", key: "assist.cat.agent", en: "Agents", zh: "Agent" },
-];
+const TWO_WORD_SLASH_PREFIXES = new Set(["effort", "think"]);
+const AT_BOUNDARY_RE = /[\s,，。、：；！？()（）【】「」\[\]"'<>]/;
+const SLASH_BOUNDARY_RE = /\s/;
 
-function tr(key, fallbackEn, fallbackZh, lang = getLang()) {
-  const activeLang = lang === "zh" ? "zh" : "en";
-  const translated = t(key, null, activeLang);
-  if (translated && translated !== key) return translated;
-  return activeLang === "zh" ? fallbackZh : fallbackEn;
-}
-
-function collectBilingualText(...values) {
-  const parts = [];
-  for (const val of values) {
-    if (!val) continue;
-    if (typeof val === "string") {
-      parts.push(val);
-    } else if (typeof val === "object") {
-      if (typeof val.en === "string") parts.push(val.en);
-      if (typeof val.zh === "string") parts.push(val.zh);
-    }
-  }
-  return parts.join(" ").toLowerCase();
-}
-
-export function detectAssistTrigger(text, cursorPos) {
-  const value = String(text ?? "");
-  const pos = Number.isInteger(cursorPos)
-    ? Math.max(0, Math.min(cursorPos, value.length))
-    : value.length;
-  const lineStart = value.lastIndexOf("\n", pos - 1) + 1;
-  const before = value.slice(lineStart, pos);
+export function detectComposerTrigger(text, cursorPos) {
+  const str = String(text ?? "");
+  const pos = Math.max(0, Math.min(Number(cursorPos ?? str.length), str.length));
+  const lineStart = str.lastIndexOf("\n", pos - 1) + 1;
+  const before = str.slice(lineStart, pos);
   if (!before) return null;
 
-  const maxLookback = Math.min(before.length, 96);
+  // Scan backwards for the closest valid trigger (@, /, or $)
+  const maxLookback = Math.min(before.length, 88);
   for (let offset = 1; offset <= maxLookback; offset++) {
     const idxInBefore = before.length - offset;
     const ch = before[idxInBefore];
-    if (ch !== "/" && ch !== "@" && ch !== "$") continue;
+    if (ch !== "@" && ch !== "/" && ch !== "$") continue;
 
     const absStart = lineStart + idxInBefore;
-    const prevChar = absStart > 0 ? value[absStart - 1] : "";
+    const prevChar = absStart > 0 ? str[absStart - 1] : "";
     const query = before.slice(idxInBefore + 1);
 
     if (ch === "/") {
+      // Must be at start of text/line or preceded by whitespace
       if (prevChar && !SLASH_BOUNDARY_RE.test(prevChar)) continue;
+      // Avoid matching URLs or file paths
       if (query.includes("/") || query.includes(":")) continue;
       if (/\s/.test(query)) {
         const parts = query.split(/\s+/);
         if (parts.length > 2) continue;
         if (!TWO_WORD_SLASH_PREFIXES.has(parts[0].toLowerCase())) continue;
       }
-      return {
-        kind: "command",
-        trigger: "/",
-        query,
-        start: absStart,
-        end: pos,
-      };
+      return { trigger: "/", start: absStart, end: pos, query };
     }
 
     if (ch === "@") {
       if (/\s/.test(query)) return null;
-      if (prevChar && !BOUNDARY_RE.test(prevChar)) continue;
-      return {
-        kind: "mention",
-        trigger: "@",
-        query,
-        start: absStart,
-        end: pos,
-      };
+      if (prevChar && !AT_BOUNDARY_RE.test(prevChar)) continue;
+      return { trigger: "@", start: absStart, end: pos, query };
     }
 
     if (ch === "$") {
       if (/\s/.test(query)) return null;
-      if (prevChar && !BOUNDARY_RE.test(prevChar)) continue;
-      return {
-        kind: "skill",
-        trigger: "$",
-        query,
-        start: absStart,
-        end: pos,
-      };
+      if (prevChar && !AT_BOUNDARY_RE.test(prevChar)) continue;
+      return { trigger: "$", start: absStart, end: pos, query };
     }
   }
-
   return null;
-}
-
-export const detectComposerTrigger = detectAssistTrigger;
-
-export function applyAssistInsertion(text, trigger, insertText) {
-  const value = String(text || "");
-  const start = Math.max(0, Math.min(trigger.start, value.length));
-  const end = Math.max(start, Math.min(trigger.end, value.length));
-  const replacement = String(insertText || "");
-  const suffix = value.slice(end);
-  const needsSpace = replacement && !replacement.endsWith(" ") && (!suffix || !/^\s/.test(suffix));
-  const nextText = value.slice(0, start) + replacement + (needsSpace ? " " : "") + suffix;
-  const nextCursor = start + replacement.length + (needsSpace ? 1 : 0);
-  return { text: nextText, cursor: nextCursor };
-}
-
-export function highlightMatchHtml(rawText, query) {
-  const text = String(rawText ?? "");
-  const q = String(query || "").trim();
-  if (!q) return escapeHtml(text);
-  const idx = text.toLowerCase().indexOf(q.toLowerCase());
-  if (idx < 0) return escapeHtml(text);
-  return (
-    escapeHtml(text.slice(0, idx)) +
-    '<mark class="assist-mark" style="background:rgba(99,102,241,0.28);color:inherit;border-radius:3px;padding:0 2px;">' +
-    escapeHtml(text.slice(idx, idx + q.length)) +
-    "</mark>" +
-    escapeHtml(text.slice(idx + q.length))
-  );
 }
 
 function localScore(query, primary, secondary = "") {
@@ -159,71 +84,123 @@ function localScore(query, primary, secondary = "") {
   return qi === q.length ? 26 : 0;
 }
 
-function normalizeSlashCategory(item) {
-  const cat = String(item?.category || "").toLowerCase();
-  if (cat === "mode" || cat === "directive") return "mode";
-  if (cat === "template" || cat === "quick-command") return "template";
-  if (cat === "skill") return "skill";
-  return "action";
+function highlightEsc(text, query, esc) {
+  const raw = String(text ?? "");
+  const q = String(query || "").trim();
+  if (!q) return esc(raw);
+  const idx = raw.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return esc(raw);
+  return (
+    esc(raw.slice(0, idx)) +
+    "<mark>" +
+    esc(raw.slice(idx, idx + q.length)) +
+    "</mark>" +
+    esc(raw.slice(idx + q.length))
+  );
 }
 
-function normalizeMentionCategory(item) {
-  const cat = String(item?.category || item?.type || item?.kind || "").toLowerCase();
-  if (cat === "file" || cat === "dir") return "file";
-  if (cat === "session") return "session";
-  if (cat === "skill") return "skill";
-  if (cat === "memory" || cat === "kb") return "memory";
-  if (cat === "workspace") return "workspace";
-  if (cat === "agent") return "agent";
-  return "file";
+import { shortenHomePath } from "./rich-render.js";
+
+const SESSION_HARNESS_META = {
+  codex: { label: "Codex", short: "Codex" },
+  openclaw: { label: "OpenClaw", short: "Claw" },
+  copilot: { label: "Copilot", short: "Copilot" },
+  antigravity: { label: "反重力", short: "反重力" },
+  muse: { label: "Muse", short: "Muse" },
+  claude: { label: "Claude Code", short: "Claude" },
+  gemini: { label: "Gemini", short: "Gemini" },
+  ollama: { label: "Ollama", short: "Ollama" },
+  demo: { label: "Demo", short: "Demo" },
+};
+
+function isSessionMention(item) {
+  return Boolean(item && (item.kind === "session" || item.category === "session"));
 }
 
-function categoryIcon(item, triggerKind) {
-  if (triggerKind === "skill") return "⚡";
-  const kind = String(item?.kind || item?.type || item?.category || "").toLowerCase();
-  if (kind === "dir") return "📁";
-  if (kind === "file") return "📄";
-  if (kind === "session") return "⇄";
-  if (kind === "skill") return "⚡";
-  if (kind === "memory" || kind === "kb") return "🧠";
-  if (kind === "workspace") return "⌘";
-  if (kind === "agent") return "🤖";
-  if (kind === "mode" || kind === "directive") return "🎛";
-  if (kind === "template" || kind === "quick-command") return "✦";
-  if (kind === "action") return "⚙";
+function resolveSessionHarness(item) {
+  const direct = String(item?.harness || "").trim().toLowerCase();
+  if (direct) return direct;
+  const fromInsert = String(item?.insertText || "").match(/^@session:([a-z0-9_-]+):/i);
+  if (fromInsert) return fromInsert[1].toLowerCase();
+  const fromId = String(item?.id || "").match(/^(?:session|sess):([a-z0-9_-]+):/i);
+  if (fromId) return fromId[1].toLowerCase();
+  return "";
+}
+
+function categoryIcon(item) {
+  if (isSessionMention(item)) return "⇄";
+  const cat = item?.category || item?.kind || "";
+  if (cat === "file") return item.kind === "dir" ? "📁" : "📄";
+  if (cat === "skill") return "⚡";
+  if (cat === "workspace") return "⌘";
+  if (cat === "agent") return "🤖";
+  if (cat === "kb") return "🧠";
+  if (cat === "mode") return "🎛";
+  if (cat === "template") return "✦";
+  if (cat === "action") return "⚙";
   return "•";
 }
 
-export function createComposerAssistController({
-  textarea,
-  popoverEl,
-  getContext,
-  fetchCatalog,
-  fetchMentions,
-  onSelect,
-  onApplyOption,
-  onOpenPicker,
-  onUiAction,
-}) {
-  let activeTrigger = null;
+function shortHome(p) {
+  const s = String(p || "");
+  if (!s || s.startsWith("__")) return "";
+  return shortenHomePath(s);
+}
+
+export function createComposerAssist({ api, esc, getContext, onApplyOption, onOpenPicker, onUiAction }) {
+  let popoverEl = null;
+  let activeTextarea = null;
+  let activeRole = "launchpad"; // "launchpad" | "followup"
+  let activeTrigger = null; // { trigger, start, end, query }
   let activeCategory = "all";
-  let rawItems = [];
-  let items = [];
-  let activeIndex = 0;
-  let fetchSeq = 0;
+  let currentItems = [];
+  let selectedIdx = 0;
+  let remoteLoading = false;
   let debounceTimer = null;
   let abortCtrl = null;
-  let isComposing = false;
+  let remoteCwdLabel = "";
 
   const catalogCache = new Map();
+  const mentionCache = new Map();
 
-  function abortInFlight() {
-    if (abortCtrl) {
-      try {
-        abortCtrl.abort();
-      } catch {}
-      abortCtrl = null;
-    }
+  function ensurePopover() {
+    if (popoverEl && document.body.contains(popoverEl)) return popoverEl;
+    popoverEl = document.createElement("div");
+    popoverEl.id = "composerAssistPopover";
+    popoverEl.className = "composer-assist-popover hidden";
+    popoverEl.setAttribute("role", "listbox");
+    document.body.appendChild(popoverEl);
+
+    popoverEl.addEventListener("mousedown", (e) => {
+      // Keep textarea focused and mobile soft-keyboard open when tapping popup controls
+      e.preventDefault();
+    });
+    popoverEl.addEventListener("click", (e) => {
+      const catBtn = e.target.closest("[data-assist-cat]");
+      if (catBtn) {
+        activeCategory = catBtn.dataset.assistCat || "all";
+        selectedIdx = 0;
+        refreshSuggestions({ immediateRemote: true });
+        return;
+      }
+      const closeBtn = e.target.closest("[data-assist-close]");
+      if (closeBtn) {
+        close();
+        return;
+      }
+      const row = e.target.closest("[data-assist-idx]");
+      if (row) {
+        const idx = Number(row.dataset.assistIdx);
+        if (Number.isFinite(idx) && currentItems[idx]) {
+          acceptItem(currentItems[idx]);
+        }
+      }
+    });
+    return popoverEl;
+  }
+
+  function isOpen() {
+    return Boolean(popoverEl && !popoverEl.classList.contains("hidden") && activeTrigger);
   }
 
   function close() {
@@ -231,509 +208,614 @@ export function createComposerAssistController({
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    abortInFlight();
-    catalogCache.clear();
+    if (abortCtrl) {
+      try {
+        abortCtrl.abort();
+      } catch {}
+      abortCtrl = null;
+    }
     activeTrigger = null;
-    activeCategory = "all";
-    rawItems = [];
-    items = [];
-    activeIndex = 0;
+    currentItems = [];
+    selectedIdx = 0;
+    remoteLoading = false;
     if (popoverEl) {
-      popoverEl.hidden = true;
+      popoverEl.classList.add("hidden");
       popoverEl.innerHTML = "";
     }
   }
 
-  function invalidateCaches() {
-    catalogCache.clear();
-  }
-
   function positionPopover() {
-    if (!popoverEl || popoverEl.hidden || !textarea) return;
-    if (typeof window === "undefined") return;
-    const rect = textarea.getBoundingClientRect();
+    if (!popoverEl || !activeTextarea || popoverEl.classList.contains("hidden")) return;
+    const anchorEl =
+      activeRole === "followup"
+        ? activeTextarea.closest(".followup-bar") || activeTextarea
+        : activeTextarea;
+    const rect = anchorEl.getBoundingClientRect();
     const vv = window.visualViewport;
-    const vvHeight = vv ? vv.height : window.innerHeight;
+    const vw = vv ? vv.width : window.innerWidth;
+    const vh = vv ? vv.height : window.innerHeight;
     const vvTop = vv ? vv.offsetTop : 0;
-    const margin = window.innerWidth <= 680 ? 8 : 12;
+    const isMobile = window.innerWidth <= 680;
+    const margin = isMobile ? 8 : 12;
+
+    const width = isMobile
+      ? Math.max(260, vw - margin * 2)
+      : Math.min(560, Math.max(300, Math.min(rect.width + 16, vw - margin * 2)));
+    let left = isMobile ? margin : rect.left;
+    if (!isMobile && left + width > vw - margin) {
+      left = Math.max(margin, vw - width - margin);
+    }
+    left = Math.max(margin, left);
 
     const spaceAbove = rect.top - vvTop - margin;
-    const spaceBelow = vvTop + vvHeight - rect.bottom - margin;
-    const flipBelow = spaceAbove < 150 && spaceBelow > spaceAbove + 36;
-    const avail = flipBelow ? spaceBelow : spaceAbove;
-    const maxHeight = Math.max(120, Math.min(320, Math.floor(avail - 10), Math.floor(vvHeight * 0.48)));
+    const spaceBelow = vvTop + vh - rect.bottom - margin;
+    const preferAbove =
+      activeRole === "followup" ||
+      document.documentElement.classList.contains("kbd-open") ||
+      (spaceBelow < 210 && spaceAbove > spaceBelow);
 
-    popoverEl.style.maxHeight = Math.round(maxHeight) + "px";
-    if (flipBelow) {
-      popoverEl.style.bottom = "auto";
-      popoverEl.style.top = "calc(100% + 8px)";
-    } else {
+    const maxH = Math.max(132, Math.min(340, Math.floor((preferAbove ? spaceAbove : spaceBelow) - 8)));
+    popoverEl.style.width = Math.round(width) + "px";
+    popoverEl.style.left = Math.round(left) + "px";
+    popoverEl.style.maxHeight = Math.round(maxH) + "px";
+
+    if (preferAbove) {
       popoverEl.style.top = "auto";
-      popoverEl.style.bottom = "calc(100% + 8px)";
+      const refHeight = vv ? vv.height + vvTop : window.innerHeight;
+      popoverEl.style.bottom = Math.max(margin, Math.round(refHeight - rect.top + 6)) + "px";
+    } else {
+      popoverEl.style.bottom = "auto";
+      popoverEl.style.top = Math.round(rect.bottom + 6) + "px";
     }
   }
 
-  function applyCategoryFilter() {
-    if (!activeTrigger) {
-      items = [];
-      return;
-    }
-    const lang = getLang();
-    const q = activeTrigger.query.trim().toLowerCase();
+  function buildLocalMentionCandidates(ctx, q, category) {
+    const out = [];
+    const want = (c) => category === "all" || category === c;
+    const h = ctx.harness || "codex";
 
-    if (activeTrigger.kind === "skill") {
-      const scored = [];
-      for (const item of rawItems) {
-        if (normalizeSlashCategory(item) !== "skill" && normalizeMentionCategory(item) !== "skill") continue;
-        const primary = String(item.altTrigger || item.command || item.label || "").replace(/^\//, "$");
-        const hay = collectBilingualText(
-          primary,
-          item.name,
-          item.label,
-          item.labelI18n,
-          item.description,
-          item.descriptionI18n,
-          item.detail
-        );
-        const sc = localScore(q, primary, hay);
+    if (want("skill")) {
+      for (const sk of ctx.skills || []) {
+        if (!sk?.folder) continue;
+        const installedHere =
+          Array.isArray(sk.harnesses) &&
+          (sk.harnesses.includes(h) || (h === "codex" && sk.harnesses.includes("agents")));
+        const sc = localScore(q, sk.folder, (sk.name || "") + " " + (sk.description || ""));
         if (sc > 0) {
-          scored.push({
-            ...item,
-            _displayPrimary: primary.startsWith("$") ? primary : "$" + primary,
-            _score: sc + (item.installedHere ? 12 : 0),
+          out.push({
+            id: "skill:" + sk.folder,
+            category: "skill",
+            label: "$" + sk.folder,
+            sublabel: (sk.description || sk.name || "跨端技能").slice(0, 70),
+            insertText: "$" + sk.folder + " ",
+            badge: installedHere ? "技能 · 已装" : "技能",
+            _score: sc + (installedHere ? 5 : 0),
           });
         }
       }
-      scored.sort((a, b) => b._score - a._score || a._displayPrimary.localeCompare(b._displayPrimary));
-      items = scored.slice(0, 16);
-      activeIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
-      return;
     }
 
-    if (activeTrigger.kind === "command") {
-      const scored = [];
-      for (const item of rawItems) {
-        const normCat = normalizeSlashCategory(item);
-        if (activeCategory !== "all" && normCat !== activeCategory) continue;
-        const primary =
-          pickLocalized(item.labelI18n || item.label, lang) ||
-          item.command ||
-          item.cmd ||
-          "";
-        const hay = collectBilingualText(
-          item.command,
-          item.cmd,
-          item.altTrigger,
-          item.label,
-          item.labelI18n,
-          item.description,
-          item.descriptionI18n,
-          item.desc,
-          item.insertText,
-          item.insertTextI18n
-        );
-        const sc = Math.max(localScore(q, item.command || item.cmd || primary, hay), localScore(q, primary, hay));
-        if (!q || sc > 0) {
-          scored.push({
-            ...item,
-            _score: sc + (normCat === "mode" ? 8 : item.installedHere ? 4 : 0),
+    if (want("agent")) {
+      for (const ag of ctx.agents || []) {
+        if (!ag?.id) continue;
+        const sc = localScore(q, ag.id, (ag.name || "") + " " + (ag.workspace || ""));
+        if (sc > 0) {
+          out.push({
+            id: "agent:" + ag.id,
+            category: "agent",
+            label: "@" + ag.id,
+            sublabel: [ag.name || ag.id, shortHome(ag.workspace)].filter(Boolean).join(" · "),
+            insertText: "@" + ag.id + " ",
+            badge: "Agent",
+            _score: sc + (h === "openclaw" ? 8 : -2),
           });
         }
       }
-      scored.sort((a, b) => b._score - a._score || String(a.command || a.label || "").localeCompare(String(b.command || b.label || "")));
-      items = scored.slice(0, 16);
-      activeIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
-      return;
     }
 
-    // Mention items
-    const filtered = rawItems.filter((item) => {
-      if (activeCategory === "all") return true;
-      return normalizeMentionCategory(item) === activeCategory;
-    });
-    items = filtered.slice(0, 18);
-    activeIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
+    if (want("workspace")) {
+      const seen = new Set();
+      for (const ws of ctx.workspaces || []) {
+        if (!ws?.path || String(ws.path).startsWith("__") || seen.has(ws.path)) continue;
+        seen.add(ws.path);
+        const sc = localScore(q, ws.name || ws.path, shortHome(ws.path));
+        if (sc > 0) {
+          out.push({
+            id: "ws:" + ws.path,
+            category: "workspace",
+            label: ws.name || ws.path.split("/").pop(),
+            sublabel: shortHome(ws.path),
+            insertText: "@" + ws.path + " ",
+            badge: "项目",
+            _score: sc + 1,
+          });
+        }
+      }
+    }
+
+    if (want("kb")) {
+      const sc = localScore(q, "CURRENT.md", "统一记忆 红线 memory");
+      if (sc > 0) {
+        const memDir = String(ctx.memoryDir || "~/.harness-hub/memory").replace(/[\\/]+$/, "");
+        const currentMdPath = memDir + "/CURRENT.md";
+        out.push({
+          id: "kb:CURRENT.md",
+          category: "kb",
+          label: "CURRENT.md",
+          sublabel: "跨端统一记忆常驻红线 (" + shortHome(currentMdPath) + ")",
+          insertText: "@" + currentMdPath + " ",
+          badge: "记忆红线",
+          _score: sc + 4,
+        });
+      }
+    }
+
+    if (want("session")) {
+      const cleanQ = String(q || "").trim().toLowerCase();
+      const sessionPrefixMatch = cleanQ.match(/^session(?::(.*))?$/);
+      const effectiveQ = sessionPrefixMatch ? String(sessionPrefixMatch[1] || "").trim() : cleanQ;
+      for (const s of (ctx.sessions || []).slice(0, 30)) {
+        if (!s?.id || !s?.title) continue;
+        const hKey = String(s.harness || "").trim().toLowerCase();
+        const hMeta = SESSION_HARNESS_META[hKey] || { label: s.harness || "会话", short: s.harness || "会话" };
+        const token = "session:" + hKey + ":" + s.id;
+        const preview = String(s.preview || s.projectName || s.id.slice(0, 12))
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 56);
+        const secondarySearch = [hKey, hMeta.label, hMeta.short, s.projectName || "", preview, token].join(" ");
+        const sc = sessionPrefixMatch && !effectiveQ
+          ? 90
+          : Math.max(
+              localScore(effectiveQ, s.title, secondarySearch),
+              localScore(cleanQ, token, hMeta.label + " " + s.title)
+            );
+        if (sc > 0) {
+          out.push({
+            kind: "session",
+            category: "session",
+            id: token,
+            harness: hKey,
+            sessionId: s.id,
+            label: String(s.title).slice(0, 48),
+            sublabel: [hMeta.label, preview].filter(Boolean).join(" · "),
+            insertText: "@" + token + " ",
+            badge: hMeta.short,
+            _score: sc + (sessionPrefixMatch ? 18 : -3),
+          });
+        }
+      }
+    }
+
+    out.sort((a, b) => b._score - a._score || a.label.localeCompare(b.label));
+    return out.slice(0, 24);
   }
 
-  function render() {
-    if (!popoverEl || !activeTrigger) return;
-    const lang = getLang();
-    const headerLabel =
-      activeTrigger.kind === "command"
-        ? tr("assist.commands", "Commands", "斜杠命令", lang)
-        : activeTrigger.kind === "skill"
-        ? tr("assist.skills", "Skills ($)", "$ 技能快捷调用", lang)
-        : tr("assist.mentions", "Mentions", "引用补全", lang);
+  function buildFallbackSlashItems(ctx) {
+    const h = ctx.harness || "codex";
+    const items = [];
+    for (const sk of ctx.skills || []) {
+      if (!sk?.folder) continue;
+      const installedHere =
+        Array.isArray(sk.harnesses) &&
+        (sk.harnesses.includes(h) || (h === "codex" && sk.harnesses.includes("agents")));
+      items.push({
+        id: "skill:" + sk.folder,
+        cmd: "/" + sk.folder,
+        label: sk.name || sk.folder,
+        desc: sk.description || "调用技能 " + sk.folder,
+        category: "skill",
+        badge: installedHere ? "已装配" : "跨端技能",
+        installedHere,
+        action: { kind: "insert_text", text: "$" + sk.folder + " " },
+      });
+    }
+    return items;
+  }
 
-    const tabs =
-      activeTrigger.kind === "command"
-        ? SLASH_CATEGORIES
-        : activeTrigger.kind === "mention"
-        ? MENTION_CATEGORIES
-        : [];
+  async function ensureSlashCatalog(ctx) {
+    const key = [ctx.harness, ctx.isChat ? 1 : 0, ctx.isRunning ? 1 : 0].join(":");
+    const cached = catalogCache.get(key);
+    if (cached && Date.now() - cached.at < 30_000) {
+      return cached.commands;
+    }
+    try {
+      const qs = new URLSearchParams({
+        harness: ctx.harness || "codex",
+        isChat: ctx.isChat ? "1" : "0",
+        isRunning: ctx.isRunning ? "1" : "0",
+      });
+      const res = await api("/api/assist/catalog?" + qs.toString());
+      if (Array.isArray(res?.commands)) {
+        catalogCache.set(key, { at: Date.now(), commands: res.commands });
+        return res.commands;
+      }
+    } catch {}
+    return cached?.commands || buildFallbackSlashItems(ctx);
+  }
 
-    const tabsHtml = tabs.length
-      ? '<div class="assist-tabs" style="display:flex;align-items:center;gap:4px;padding:6px 8px;border-bottom:1px solid var(--border);overflow-x:auto;">' +
-          tabs
-            .map((tab) => {
-              const active = tab.id === activeCategory;
-              return (
-                '<button type="button" class="assist-tab' +
-                (active ? " is-active" : "") +
-                '" data-assist-cat="' +
-                escapeHtml(tab.id) +
-                '" style="border:1px solid ' +
-                (active ? "rgba(99,102,241,0.5)" : "transparent") +
-                ";background:" +
-                (active ? "var(--accent-soft)" : "transparent") +
-                ";color:" +
-                (active ? "var(--accent-text)" : "var(--text-muted)") +
-                ';border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600;white-space:nowrap;cursor:pointer;">' +
-                escapeHtml(tr(tab.key, tab.en, tab.zh, lang)) +
-                "</button>"
-              );
-            })
-            .join("") +
+  function filterSlashItems(allItems, q, category, triggerChar) {
+    const cleanQ = String(q || "").trim().toLowerCase();
+    const list = [];
+    for (const item of allItems) {
+      if (triggerChar === "$" && item.category !== "skill") continue;
+      if (triggerChar === "/" && category !== "all" && item.category !== category) continue;
+      const sc = Math.max(
+        localScore(cleanQ, item.cmd || "", item.label || ""),
+        localScore(cleanQ, item.label || "", item.desc || "")
+      );
+      if (sc > 0) {
+        list.push({
+          ...item,
+          displayPrimary: triggerChar === "$" ? "$" + String(item.cmd || "").replace(/^\//, "") : item.cmd,
+          displaySecondary: item.label && item.label !== item.cmd ? item.label + " · " + (item.desc || "") : item.desc || "",
+          _score: sc + (item.category === "mode" ? 6 : item.installedHere ? 3 : 0),
+        });
+      }
+    }
+    list.sort((a, b) => b._score - a._score || (a.cmd || "").localeCompare(b.cmd || ""));
+    return list.slice(0, 26);
+  }
+
+  function renderPopover(ctx) {
+    const el = ensurePopover();
+    if (!activeTrigger) {
+      el.classList.add("hidden");
+      return;
+    }
+    const trig = activeTrigger.trigger;
+    const q = activeTrigger.query;
+    const cats = trig === "@" ? MENTION_CATEGORIES : trig === "/" ? SLASH_CATEGORIES : [];
+    const headerTitle =
+      trig === "/" ? "/ 指令与技能" : trig === "$" ? "$ 技能快捷调用" : "@ 引用上下文";
+    const cwdShort = shortHome(remoteCwdLabel || ctx.cwd || "");
+    const harnessLabel = ctx.harnessLabel || ctx.harness || "Codex";
+
+    const tabsHtml = cats.length
+      ? '<div class="ca-tabs">' +
+        cats
+          .map(
+            (c) =>
+              '<button type="button" class="ca-tab' +
+              (c.id === activeCategory ? " is-active" : "") +
+              '" data-assist-cat="' +
+              esc(c.id) +
+              '">' +
+              esc(c.label) +
+              "</button>"
+          )
+          .join("") +
         "</div>"
       : "";
 
-    if (!items.length) {
-      popoverEl.innerHTML =
-        '<div class="assist-head">' + escapeHtml(headerLabel) + "</div>" +
-        tabsHtml +
-        '<div class="assist-empty">' + escapeHtml(tr("assist.empty", "No suggestions", "无匹配建议", lang)) + "</div>";
-      popoverEl.hidden = false;
-      positionPopover();
-      return;
-    }
-
-    const q = activeTrigger.query;
-    const rows = items
-      .map((item, idx) => {
-        const label =
-          item._displayPrimary ||
-          pickLocalized(item.labelI18n || item.label, lang) ||
-          item.name ||
-          item.command ||
-          pickLocalized(item.insertTextI18n || item.insertText, lang) ||
-          "";
-        const desc =
-          pickLocalized(item.descriptionI18n || item.description, lang) ||
-          item.sublabel ||
-          item.detail ||
-          item.path ||
-          "";
-        const badge =
-          pickLocalized(item.badgeI18n || item.badge, lang) ||
-          item.kind ||
-          item.type ||
-          item.category ||
-          "";
-        const isSession = normalizeMentionCategory(item) === "session";
-        const highlightQ = isSession
-          ? String(q || "").replace(/^session:(?:remote:[^:]+:[^:]+:|[^:]+:)?/i, "")
-          : q;
-        const icon = categoryIcon(item, activeTrigger.kind);
-
-        return (
-          '<button type="button" class="assist-item' +
-            (idx === activeIndex ? " is-active" : "") +
+    let listHtml = "";
+    if (!currentItems.length) {
+      listHtml =
+        '<div class="ca-empty">' +
+        (remoteLoading ? "正在检索当前工作区文件与记忆…" : "未找到匹配项，可继续输入关键字或切换分类") +
+        "</div>";
+    } else {
+      if (selectedIdx >= currentItems.length) selectedIdx = 0;
+      if (selectedIdx < 0) selectedIdx = 0;
+      listHtml = currentItems
+        .map((item, idx) => {
+          const primary = item.displayPrimary || item.label || item.cmd || "";
+          const secondary = item.displaySecondary || item.sublabel || item.desc || "";
+          const sessionItem = isSessionMention(item);
+          const sessionHarness = sessionItem ? resolveSessionHarness(item) : "";
+          const hMeta = sessionHarness ? SESSION_HARNESS_META[sessionHarness] : null;
+          const badge = item.badge || (sessionItem ? hMeta?.short || sessionHarness || "会话" : "");
+          const itemCat = item.category || (sessionItem ? "session" : "");
+          const highlightQ = sessionItem
+            ? String(q || "").replace(/^session:(?:[a-z0-9_-]+:)?/i, "")
+            : q;
+          const badgeHtml = badge
+            ? sessionItem
+              ? '<span class="ca-item-badge ca-session-badge"' +
+                (sessionHarness ? ' data-harness="' + esc(sessionHarness) + '"' : "") +
+                ">" +
+                esc(badge) +
+                "</span>"
+              : '<span class="ca-item-badge ' + esc(itemCat) + '">' + esc(badge) + "</span>"
+            : "";
+          return (
+            '<button type="button" class="ca-item' +
+            (sessionItem ? " is-session" : "") +
+            (idx === selectedIdx ? " is-active" : "") +
             '" data-assist-idx="' +
             idx +
             '" role="option" aria-selected="' +
-            (idx === activeIndex ? "true" : "false") +
+            (idx === selectedIdx ? "true" : "false") +
             '">' +
-            '<div class="assist-item-main">' +
-              '<span class="assist-item-label">' +
-                '<span style="opacity:0.75;margin-right:5px;">' + escapeHtml(icon) + "</span>" +
-                highlightMatchHtml(label, highlightQ) +
-              "</span>" +
-              (badge ? '<span class="assist-item-badge">' + escapeHtml(badge) + "</span>" : "") +
-            "</div>" +
-            (desc ? '<div class="assist-item-desc">' + escapeHtml(desc) + "</div>" : "") +
-          "</button>"
-        );
-      })
-      .join("");
-
-    popoverEl.innerHTML =
-      '<div class="assist-head">' + escapeHtml(headerLabel) + "</div>" +
-      tabsHtml +
-      '<div class="assist-list">' + rows + "</div>";
-    popoverEl.hidden = false;
-    positionPopover();
-
-    const activeRow = popoverEl.querySelector(".assist-item.is-active");
-    if (activeRow && typeof activeRow.scrollIntoView === "function") {
-      activeRow.scrollIntoView({ block: "nearest" });
+            '<span class="ca-item-ico">' +
+            esc(categoryIcon(item)) +
+            "</span>" +
+            '<span class="ca-item-body">' +
+            '<span class="ca-item-main">' +
+            highlightEsc(primary, highlightQ, esc) +
+            "</span>" +
+            (secondary ? '<span class="ca-item-sub">' + esc(secondary) + "</span>" : "") +
+            "</span>" +
+            badgeHtml +
+            "</button>"
+          );
+        })
+        .join("");
     }
+
+    el.innerHTML =
+      '<div class="ca-head">' +
+      '<div class="ca-head-left">' +
+      '<span class="ca-title">' +
+      esc(headerTitle) +
+      "</span>" +
+      '<span class="ca-ctx-pill">' +
+      esc(harnessLabel) +
+      (trig === "@" && cwdShort ? " · " + esc(cwdShort) : "") +
+      "</span>" +
+      (remoteLoading ? '<span class="ca-loading">同步文件…</span>' : "") +
+      "</div>" +
+      '<button type="button" class="ca-close" data-assist-close="1" title="关闭 (Esc)">✕</button>' +
+      "</div>" +
+      tabsHtml +
+      '<div class="ca-list" id="caList">' +
+      listHtml +
+      "</div>" +
+      '<div class="ca-foot"><span>↑↓ 选择</span><span>Enter / Tab 确认</span><span>Esc 关闭</span></div>';
+
+    el.classList.remove("hidden");
+    positionPopover();
+    const activeRow = el.querySelector(".ca-item.is-active");
+    if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
   }
 
-  function stripTriggerFromTextarea(trig) {
+  function refreshSuggestions({ immediateRemote = false } = {}) {
+    if (!activeTextarea || !activeTrigger) {
+      close();
+      return;
+    }
+    const ctx = getContext(activeRole);
+    const trig = activeTrigger.trigger;
+    const q = activeTrigger.query;
+
+    if (trig === "/" || trig === "$") {
+      const key = [ctx.harness, ctx.isChat ? 1 : 0, ctx.isRunning ? 1 : 0].join(":");
+      const cached = catalogCache.get(key);
+      if (cached) {
+        currentItems = filterSlashItems(cached.commands, q, activeCategory, trig);
+        remoteLoading = false;
+        renderPopover(ctx);
+      } else {
+        currentItems = filterSlashItems(buildFallbackSlashItems(ctx), q, activeCategory, trig);
+        remoteLoading = true;
+        renderPopover(ctx);
+        ensureSlashCatalog(ctx).then((commands) => {
+          if (!activeTrigger || (activeTrigger.trigger !== "/" && activeTrigger.trigger !== "$")) return;
+          currentItems = filterSlashItems(commands, activeTrigger.query, activeCategory, activeTrigger.trigger);
+          remoteLoading = false;
+          selectedIdx = Math.min(selectedIdx, Math.max(0, currentItems.length - 1));
+          renderPopover(getContext(activeRole));
+        });
+      }
+      return;
+    }
+
+    // "@" mention flow: show instant local items, then hydrate with remote files + KB entries
+    const cacheKey = [ctx.harness, ctx.cwd || "", activeCategory, q.toLowerCase()].join("|");
+    const cachedRemote = mentionCache.get(cacheKey);
+    if (cachedRemote && Date.now() - cachedRemote.at < 10_000) {
+      remoteCwdLabel = cachedRemote.cwd || ctx.cwd || "";
+      currentItems = cachedRemote.items;
+      remoteLoading = false;
+      renderPopover(ctx);
+      return;
+    }
+
+    currentItems = buildLocalMentionCandidates(ctx, q, activeCategory);
+    remoteCwdLabel = ctx.cwd || "";
+    remoteLoading = true;
+    renderPopover(ctx);
+
+    if (debounceTimer) clearTimeout(debounceTimer);
+    const runFetch = async () => {
+      if (!activeTrigger || activeTrigger.trigger !== "@") return;
+      if (abortCtrl) {
+        try {
+          abortCtrl.abort();
+        } catch {}
+      }
+      abortCtrl = new AbortController();
+      try {
+        const qs = new URLSearchParams({
+          harness: ctx.harness || "codex",
+          cwd: ctx.cwd || "",
+          q: activeTrigger.query || "",
+          category: activeCategory,
+          limit: "28",
+        });
+        const res = await api("/api/assist/mentions?" + qs.toString(), { signal: abortCtrl.signal });
+        if (!activeTrigger || activeTrigger.trigger !== "@") return;
+        const items = (Array.isArray(res?.items) ? res.items : []).map((it) =>
+          it && it.kind === "session" && !it.category
+            ? { ...it, category: "session" }
+            : it
+        );
+        remoteCwdLabel = res?.cwd || ctx.cwd || "";
+        mentionCache.set(cacheKey, { at: Date.now(), items, cwd: remoteCwdLabel });
+        if (mentionCache.size > 40) {
+          const firstKey = mentionCache.keys().next().value;
+          if (firstKey) mentionCache.delete(firstKey);
+        }
+        currentItems = items;
+        remoteLoading = false;
+        selectedIdx = Math.min(selectedIdx, Math.max(0, currentItems.length - 1));
+        renderPopover(getContext(activeRole));
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+        remoteLoading = false;
+        if (activeTrigger?.trigger === "@") renderPopover(getContext(activeRole));
+      }
+    };
+    if (immediateRemote) runFetch();
+    else debounceTimer = setTimeout(runFetch, 85);
+  }
+
+  function replaceTriggerRange(textarea, trig, replacement) {
     const val = textarea.value;
-    const start = Math.max(0, Math.min(trig.start, val.length));
-    const end = Math.max(start, Math.min(trig.end, val.length));
-    textarea.value = val.slice(0, start) + val.slice(end);
+    const before = val.slice(0, trig.start);
+    const after = val.slice(trig.end);
+    const nextVal = before + replacement + after;
+    const nextCursor = before.length + replacement.length;
+    textarea.value = nextVal;
     try {
-      textarea.setSelectionRange(start, start);
+      textarea.setSelectionRange(nextCursor, nextCursor);
     } catch {}
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
     textarea.focus();
   }
 
-  function insertTextAtTrigger(trig, textToInsert) {
-    const applied = applyAssistInsertion(textarea.value, trig, textToInsert);
-    textarea.value = applied.text;
-    try {
-      textarea.setSelectionRange(applied.cursor, applied.cursor);
-    } catch {}
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    textarea.focus();
-  }
-
-  function choose(index) {
-    const item = items[index];
-    if (!item || !activeTrigger || !textarea) return;
-    const lang = getLang();
+  function acceptItem(item) {
+    if (!item || !activeTextarea || !activeTrigger) return;
+    const ta = activeTextarea;
+    const role = activeRole;
     const trig = { ...activeTrigger };
     close();
 
-    // Handle structured actions when callbacks are wired
-    if (item.action && typeof item.action === "object") {
-      if (item.action.kind === "set_option" && typeof onApplyOption === "function") {
-        stripTriggerFromTextarea(trig);
-        onApplyOption(item.action, item);
-        if (typeof onSelect === "function") onSelect(item);
+    if (item.action) {
+      if (item.action.kind === "set_option") {
+        replaceTriggerRange(ta, trig, "");
+        onApplyOption?.(role, item.action, item);
         return;
       }
-      if (item.action.kind === "open_picker" && typeof onOpenPicker === "function") {
-        stripTriggerFromTextarea(trig);
-        onOpenPicker(item.action.target, item);
-        if (typeof onSelect === "function") onSelect(item);
+      if (item.action.kind === "open_picker") {
+        replaceTriggerRange(ta, trig, "");
+        onOpenPicker?.(role, item.action.target, item);
         return;
       }
-      if (item.action.kind === "ui_action" && typeof onUiAction === "function") {
-        stripTriggerFromTextarea(trig);
-        onUiAction(item.action.name, item);
-        if (typeof onSelect === "function") onSelect(item);
+      if (item.action.kind === "ui_action") {
+        replaceTriggerRange(ta, trig, "");
+        onUiAction?.(role, item.action.name, item);
         return;
       }
       if (item.action.kind === "insert_text") {
-        const textVal = String(
-          pickLocalized(item.action.textI18n || item.insertTextI18n || item.action.text || item.insertText, lang) || ""
-        ).trimEnd();
-        insertTextAtTrigger(trig, textVal);
-        if (typeof onSelect === "function") onSelect(item);
+        replaceTriggerRange(ta, trig, item.action.text || "");
         return;
       }
     }
-
-    // Legacy string action support (e.g. "open_diff", "open_memory", "open_handoff", "interrupt")
-    if (typeof item.action === "string" && item.action && typeof onUiAction === "function") {
-      stripTriggerFromTextarea(trig);
-      onUiAction(item.action, item);
-      if (typeof onSelect === "function") onSelect(item);
-      return;
+    if (typeof item.insertText === "string") {
+      const rawInsert = item.insertText;
+      const replacement =
+        isSessionMention(item) && rawInsert && !/\s$/.test(rawInsert)
+          ? rawInsert + " "
+          : rawInsert;
+      replaceTriggerRange(ta, trig, replacement);
     }
-
-    const rawInsert = String(
-      pickLocalized(item.insertTextI18n || item.insertText, lang) ||
-      item.command ||
-      item.cmd ||
-      item.value ||
-      pickLocalized(item.labelI18n || item.label, lang) ||
-      ""
-    ).trimEnd();
-    const hasPrefix = rawInsert.startsWith("/") || rawInsert.startsWith("@") || rawInsert.startsWith("$");
-
-    let insertion = rawInsert;
-    if (trig.kind === "skill") {
-      insertion = rawInsert.startsWith("$") ? rawInsert : "$" + rawInsert.replace(/^[/\$]/, "");
-    } else if (trig.kind === "command" && !hasPrefix) {
-      insertion = "/" + rawInsert;
-    } else if (trig.kind === "mention" && !hasPrefix) {
-      insertion = "@" + rawInsert;
-    }
-
-    insertTextAtTrigger(trig, insertion);
-    if (typeof onSelect === "function") onSelect(item);
   }
 
-  async function refresh() {
-    if (!textarea) return;
-    const trigger = detectAssistTrigger(textarea.value, textarea.selectionStart);
-    if (!trigger) {
-      close();
+  function handleTextareaInput(ta, role) {
+    const pos = ta.selectionStart ?? ta.value.length;
+    const detected = detectComposerTrigger(ta.value, pos);
+    if (!detected) {
+      if (activeTextarea === ta) close();
       return;
     }
-    const triggerKindChanged = !activeTrigger || activeTrigger.kind !== trigger.kind;
-    activeTrigger = trigger;
-    if (triggerKindChanged) {
+    const triggerChanged =
+      !activeTrigger || activeTrigger.trigger !== detected.trigger || activeTextarea !== ta;
+    activeTextarea = ta;
+    activeRole = role;
+    activeTrigger = detected;
+    if (triggerChanged) {
       activeCategory = "all";
-      activeIndex = 0;
+      selectedIdx = 0;
     }
-
-    const seq = ++fetchSeq;
-    abortInFlight();
-    abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const ctx = typeof getContext === "function" ? getContext() : {};
-
-    try {
-      let list = [];
-      if (trigger.kind === "command" || trigger.kind === "skill") {
-        const cacheKey = String(ctx.harness || "all");
-        const cached = catalogCache.get(cacheKey);
-        if (cached && Date.now() - cached.at < 15_000) {
-          list = cached.commands;
-        } else {
-          const raw = await fetchCatalog(ctx.harness || "");
-          list = Array.isArray(raw) ? raw : Array.isArray(raw?.commands) ? raw.commands : [];
-          catalogCache.set(cacheKey, { at: Date.now(), commands: list });
-        }
-      } else {
-        const raw = await fetchMentions(trigger.query, ctx.cwd || "", {
-          category: activeCategory,
-          harness: ctx.harness || "",
-          signal: abortCtrl?.signal,
-        });
-        list = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
-      }
-      if (seq !== fetchSeq) return;
-      rawItems = list;
-      applyCategoryFilter();
-      activeIndex = 0;
-      render();
-    } catch (err) {
-      if (seq !== fetchSeq || err?.name === "AbortError") return;
-      rawItems = [];
-      items = [];
-      render();
-    }
+    refreshSuggestions({ immediateRemote: triggerChanged && !detected.query });
   }
 
-  function scheduleRefresh() {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(refresh, 70);
-  }
-
-  function handleKeyDown(event) {
-    if (!activeTrigger || !popoverEl || popoverEl.hidden) return false;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      if (items.length) {
-        activeIndex = (activeIndex + 1) % items.length;
-        render();
-      }
-      return true;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (items.length) {
-        activeIndex = (activeIndex - 1 + items.length) % items.length;
-        render();
-      }
-      return true;
-    }
-    if (
-      (event.key === "Enter" || event.key === "Tab") &&
-      !event.shiftKey &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !isComposing &&
-      !event.isComposing &&
-      event.keyCode !== 229 &&
-      items.length
-    ) {
-      event.preventDefault();
-      choose(activeIndex);
-      return true;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close();
-      return true;
-    }
-    return false;
-  }
-
-  function insertTriggerChar(ch) {
+  function attach(textarea, role) {
     if (!textarea) return;
-    const start = textarea.selectionStart ?? textarea.value.length;
-    const end = textarea.selectionEnd ?? textarea.value.length;
-    const prefix = textarea.value.slice(0, start);
-    const needsSpace = prefix.length > 0 && !/\s$/.test(prefix);
-    const insert = (needsSpace ? " " : "") + ch;
-    textarea.value = prefix + insert + textarea.value.slice(end);
-    const nextPos = start + insert.length;
-    textarea.focus();
-    try {
-      textarea.setSelectionRange(nextPos, nextPos);
-    } catch {}
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    refresh();
-  }
-
-  if (textarea) {
-    textarea.addEventListener("compositionstart", () => {
-      isComposing = true;
+    textarea.addEventListener("input", () => handleTextareaInput(textarea, role));
+    textarea.addEventListener("click", () => {
+      if (activeTextarea === textarea) handleTextareaInput(textarea, role);
     });
-    textarea.addEventListener("compositionend", () => {
-      isComposing = false;
-      scheduleRefresh();
+    textarea.addEventListener("keydown", (e) => {
+      if (!isOpen() || activeTextarea !== textarea) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (currentItems.length) {
+          selectedIdx = (selectedIdx + 1) % currentItems.length;
+          renderPopover(getContext(activeRole));
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (currentItems.length) {
+          selectedIdx = (selectedIdx - 1 + currentItems.length) % currentItems.length;
+          renderPopover(getContext(activeRole));
+        }
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.isComposing && e.keyCode !== 229) {
+        if (currentItems[selectedIdx]) {
+          e.preventDefault();
+          e.stopPropagation();
+          acceptItem(currentItems[selectedIdx]);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }
     });
-    textarea.addEventListener("input", scheduleRefresh);
-    textarea.addEventListener("click", scheduleRefresh);
     textarea.addEventListener("blur", () => {
       setTimeout(() => {
-        if (typeof document !== "undefined" && popoverEl && !popoverEl.contains(document.activeElement)) {
+        if (activeTextarea === textarea && document.activeElement !== textarea) {
           close();
         }
       }, 140);
     });
   }
 
-  if (popoverEl) {
-    // Preserve desktop & iOS/iPad soft-keyboard focus when tapping tabs or options.
-    popoverEl.addEventListener("mousedown", (e) => e.preventDefault());
-    popoverEl.addEventListener("pointerdown", (e) => {
-      if (e.pointerType !== "touch") e.preventDefault();
-    });
-    popoverEl.addEventListener("click", (e) => {
-      const catBtn = e.target.closest("[data-assist-cat]");
-      if (catBtn) {
-        e.preventDefault();
-        activeCategory = catBtn.getAttribute("data-assist-cat") || "all";
-        activeIndex = 0;
-        if (activeTrigger?.kind === "mention") {
-          refresh();
-        } else {
-          applyCategoryFilter();
-          render();
-        }
-        return;
-      }
-      const btn = e.target.closest("[data-assist-idx]");
-      if (!btn) return;
-      e.preventDefault();
-      choose(Number(btn.getAttribute("data-assist-idx")));
-    });
+  function triggerInsert(textarea, role, ch) {
+    if (!textarea) return;
+    const start = textarea.selectionStart ?? textarea.value.length;
+    const end = textarea.selectionEnd ?? textarea.value.length;
+    const val = textarea.value;
+    const before = val.slice(0, start);
+    const after = val.slice(end);
+    const needSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = (needSpace ? " " : "") + ch;
+    textarea.value = before + inserted + after;
+    const nextPos = before.length + inserted.length;
+    textarea.focus();
+    try {
+      textarea.setSelectionRange(nextPos, nextPos);
+    } catch {}
+    handleTextareaInput(textarea, role);
   }
 
   if (typeof window !== "undefined") {
     window.addEventListener("resize", positionPopover);
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener("resize", positionPopover);
-      window.visualViewport.addEventListener("scroll", positionPopover);
-    }
+    window.visualViewport?.addEventListener("resize", positionPopover);
+    window.visualViewport?.addEventListener("scroll", positionPopover);
+    document.addEventListener("mousedown", (e) => {
+      if (!isOpen()) return;
+      if (popoverEl?.contains(e.target) || activeTextarea?.contains(e.target)) return;
+      if (e.target.closest?.("[data-trigger-char]")) return;
+      close();
+    });
   }
 
   return {
-    refresh,
-    render,
+    attach,
+    triggerInsert,
     close,
-    handleKeyDown,
-    insertTriggerChar,
-    invalidateCaches,
-    isOpen: () => Boolean(activeTrigger && popoverEl && !popoverEl.hidden),
+    isOpen,
+    invalidateCaches() {
+      catalogCache.clear();
+      mentionCache.clear();
+    },
   };
 }

@@ -1,5 +1,3 @@
-import { getLang, t } from "./i18n.js";
-
 const MIME_TYPES = new Map([
   ["png", "image/png"],
   ["jpg", "image/jpeg"],
@@ -11,6 +9,17 @@ const ACCEPTED_TYPES = [...new Set(MIME_TYPES.values())];
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+
+const LABELS = {
+  add: "添加图片",
+  remove: (name) => "移除图片 " + name,
+  unsupported: "当前引擎暂不支持发送图片",
+  invalid: "请选择 PNG、JPEG、WebP 或 GIF 图片",
+  count: "每条消息最多添加 4 张图片",
+  size: "单张图片须大于 0 且不超过 5 MiB",
+  total: "每条消息的图片合计不能超过 12 MiB",
+  readError: "图片读取失败，请重新选择",
+};
 
 export function normalizeImageMimeType(rawType) {
   const supplied = String(rawType || "").trim().toLowerCase().split(";", 1)[0];
@@ -36,29 +45,32 @@ function readData(file) {
   });
 }
 
-export function mountComposerImages({ button, input, previews, textarea, dropTarget, getKey, getSupport, unsupportedMessage = () => t("composer.imagesUnsupported"), notify }) {
+export function mountComposerImages({ button, input, previews, textarea, dropTarget, getKey, getSupport, unsupportedMessage, notify, labels = LABELS }) {
   const drafts = new Map();
   const doc = button.ownerDocument;
   let busy = false;
   let dragDepth = 0;
   let renderedEntries = [];
   let renderedBusy = false;
-  let renderedLang = "";
   input.accept = ACCEPTED_TYPES.join(",");
+
+  function getUnsupportedMessage() {
+    if (typeof unsupportedMessage === "function") return unsupportedMessage() || labels.unsupported;
+    if (typeof unsupportedMessage === "string" && unsupportedMessage) return unsupportedMessage;
+    return labels.unsupported;
+  }
 
   function update() {
     const entries = drafts.get(getKey()) || [];
     const unsupported = getSupport() === false;
-    const lang = getLang();
     button.disabled = busy || entries.length >= MAX_IMAGES;
-    button.title = unsupported ? unsupportedMessage() : t("composer.addImages");
+    button.title = unsupported ? getUnsupportedMessage() : labels.add;
     button.setAttribute("aria-label", button.title);
     previews.hidden = entries.length === 0;
-    if (renderedLang === lang && renderedBusy === busy && entries.length === renderedEntries.length &&
+    if (renderedBusy === busy && entries.length === renderedEntries.length &&
         entries.every((entry, index) => entry === renderedEntries[index])) return;
     renderedEntries = [...entries];
     renderedBusy = busy;
-    renderedLang = lang;
     previews.replaceChildren(...entries.map((entry) => {
       const card = doc.createElement("figure");
       card.className = "composer-image-preview";
@@ -70,7 +82,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
       remove.type = "button";
       remove.disabled = busy;
       remove.textContent = "×";
-      remove.title = t("composer.removeImage", { name: entry.name });
+      remove.title = labels.remove(entry.name);
       remove.setAttribute("aria-label", remove.title);
       remove.addEventListener("click", () => {
         clear({ key: getKey(), entries: [entry] });
@@ -84,7 +96,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
   function add(files) {
     if (busy || files.length === 0) return;
     if (getSupport() === false) {
-      notify(unsupportedMessage());
+      notify(getUnsupportedMessage());
       return;
     }
     const key = getKey();
@@ -94,13 +106,13 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
     for (const file of files) {
       const mimeType = mimeTypeFor(file);
       if (!ACCEPTED_TYPES.includes(mimeType)) {
-        errors.add(t("composer.invalidImage"));
+        errors.add(labels.invalid);
       } else if (file.size === 0 || file.size > MAX_IMAGE_BYTES) {
-        errors.add(t("composer.imageSize"));
+        errors.add(labels.size);
       } else if (entries.length >= MAX_IMAGES) {
-        errors.add(t("composer.imageCount"));
+        errors.add(labels.count);
       } else if (total + file.size > MAX_TOTAL_BYTES) {
-        errors.add(t("composer.imageTotal"));
+        errors.add(labels.total);
       } else {
         const ext = mimeType === "image/jpeg" ? "jpg" : mimeType.split("/")[1];
         entries.push({
@@ -139,12 +151,12 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
         data: await readData(file),
       })));
     } catch {
-      throw new Error(t("composer.imageReadError"));
+      throw new Error(labels.readError);
     }
   }
 
   button.addEventListener("click", () => {
-    if (getSupport() === false) notify(unsupportedMessage());
+    if (getSupport() === false) notify(getUnsupportedMessage());
     else input.click();
   });
   input.addEventListener("change", () => {
@@ -197,7 +209,7 @@ export function mountComposerImages({ button, input, previews, textarea, dropTar
     snapshot,
     clear,
     clearKey(key) {
-      clear({ key, entries: drafts.get(key) || [] });
+      clear({ key, entries: [...(drafts.get(key) || [])] });
     },
     clearAll() {
       for (const entries of drafts.values()) {

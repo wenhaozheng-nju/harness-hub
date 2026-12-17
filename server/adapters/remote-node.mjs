@@ -129,56 +129,95 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, intera
     };
   };
 
+  let modelsCache = { at: 0, data: null };
+  let sessionsCache = { at: 0, limit: 0, data: null };
+  let unreachableUntilMs = 0;
+
+  const isTemporarilyUnreachable = () => Date.now() < unreachableUntilMs;
+  const markUnreachable = () => {
+    unreachableUntilMs = Date.now() + 10_000;
+  };
+  const clearUnreachable = () => {
+    unreachableUntilMs = 0;
+  };
+
   const listModels = async () => {
+    const now = Date.now();
+    if (modelsCache.data && now - modelsCache.at < 15_000) {
+      return modelsCache.data;
+    }
+    if (isTemporarilyUnreachable()) {
+      return modelsCache.data || [];
+    }
     try {
       const peer = resolvePeer();
       const res = await fetch(`${peer.baseUrl}/api/node/info?models=1`, {
         headers: buildHeaders(peer),
-        signal: AbortSignal.timeout(3000)
+        signal: AbortSignal.timeout(1500)
       });
-      if (!res.ok) return [];
+      if (!res.ok) return modelsCache.data || [];
+      clearUnreachable();
       const info = await res.json();
       const fromMap = info?.models?.[remoteHarness];
       if (Array.isArray(fromMap) && fromMap.length > 0) {
+        modelsCache = { at: Date.now(), data: fromMap };
         return fromMap;
       }
       const harnessInfo = Array.isArray(info?.localHarnesses)
         ? info.localHarnesses.find((h) => h.id === remoteHarness)
         : null;
-      return (harnessInfo?.models || []).map((id, idx) => ({
+      const mapped = (harnessInfo?.models || []).map((id, idx) => ({
         id,
         label: `${id} (${peer.name})`,
         provider: `lan:${nodeId}`,
         ...(idx === 0 ? { default: true } : {})
       }));
+      modelsCache = { at: Date.now(), data: mapped };
+      return mapped;
     } catch {
-      return [];
+      markUnreachable();
+      return modelsCache.data || [];
     }
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
+    const cleanSearch = String(search || "").trim();
+    const numericLimit = Number(limit) || 80;
+    const now = Date.now();
+    if (!cleanSearch && sessionsCache.data && sessionsCache.limit >= numericLimit && now - sessionsCache.at < 10_000) {
+      return sessionsCache.data.slice(0, numericLimit);
+    }
+    if (isTemporarilyUnreachable()) {
+      return sessionsCache.data ? sessionsCache.data.slice(0, numericLimit) : [];
+    }
     try {
       const peer = resolvePeer();
       const qs = new URLSearchParams({
         harness: remoteHarness,
-        search: String(search || ""),
-        limit: String(limit || 80)
+        search: cleanSearch,
+        limit: String(numericLimit)
       });
       const res = await fetch(`${peer.baseUrl}/api/node/sessions?${qs.toString()}`, {
         headers: buildHeaders(peer),
-        signal: AbortSignal.timeout(4000)
+        signal: AbortSignal.timeout(1800)
       });
-      if (!res.ok) return [];
+      if (!res.ok) return sessionsCache.data ? sessionsCache.data.slice(0, numericLimit) : [];
+      clearUnreachable();
       const data = await res.json();
       const list = Array.isArray(data?.sessions) ? data.sessions : [];
-      return list.map((s) => ({
+      const mapped = list.map((s) => ({
         ...s,
         harness: localId,
         nodeId,
         nodeName: peer.name
       }));
+      if (!cleanSearch) {
+        sessionsCache = { at: Date.now(), limit: numericLimit, data: mapped };
+      }
+      return mapped;
     } catch {
-      return [];
+      markUnreachable();
+      return sessionsCache.data ? sessionsCache.data.slice(0, numericLimit) : [];
     }
   };
 
@@ -208,6 +247,8 @@ export function createRemoteNodeAdapter({ node, remoteHarness, discovery, intera
   };
 
   const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages, model, mode, sandbox, copilotMode, claudeMode, agyPermission, collaborationMode, networkAccess, reasoningEffort, thinking, title, agentId, onEvent } = {}) => {
+    sessionsCache = { at: 0, limit: 0, data: null };
+    clearUnreachable();
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const peer = resolvePeer();
     const controller = new AbortController();

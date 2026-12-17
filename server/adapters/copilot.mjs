@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { watch } from "node:fs";
+import { lstatSync, readdirSync, statSync, watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -46,8 +46,8 @@ function normalizeCopilotEffort(value) {
 }
 const MAX_EVENTS_BYTES = 32 * 1024 * 1024;
 const MAX_EVENTS_HEAD_BYTES = 65_536;
-const PARSED_EVENTS_CACHE_MAX = 8;
-const parsedEventsCache = new Map();
+const SESSION_FILE_CACHE_MAX = 1500;
+const HUB_FILE_CACHE_MAX = 500;
 const MAX_INDEXED_SESSIONS = 300;
 const PLAIN_STREAM_COPILOT_BINS = new Set();
 const INDEXED_SESSION_COLUMNS = `s.id, s.cwd, s.repository, s.summary, s.created_at, s.updated_at,
@@ -331,31 +331,13 @@ function parseCopilotEvents(rawText, sessionId, stat) {
   };
 }
 
-function cloneParsedEvents(parsed) {
+function cloneParsedEvents(parsed, { deepCloneMessages = true } = {}) {
   return {
     session: { ...parsed.session },
-    messages: parsed.messages.map((msg) => ({ ...msg })),
+    messages: deepCloneMessages ? parsed.messages.map((msg) => ({ ...msg })) : parsed.messages,
     desktopTurn: parsed.desktopTurn ? { ...parsed.desktopTurn } : null,
     nativeInterruptedAtMs: parsed.nativeInterruptedAtMs,
   };
-}
-
-async function readCachedParsedEvents(eventsPath, sessionId, stat) {
-  const sig = `${stat.size}:${Math.round(stat.mtimeMs)}`;
-  const cached = parsedEventsCache.get(eventsPath);
-  if (cached && cached.sig === sig) {
-    parsedEventsCache.delete(eventsPath);
-    parsedEventsCache.set(eventsPath, cached);
-    return cloneParsedEvents(cached.parsed);
-  }
-  const text = await readBoundedText(eventsPath);
-  const parsed = parseCopilotEvents(text, sessionId, stat);
-  parsedEventsCache.set(eventsPath, { sig, parsed });
-  if (parsedEventsCache.size > PARSED_EVENTS_CACHE_MAX) {
-    const oldestKey = parsedEventsCache.keys().next().value;
-    if (oldestKey !== undefined) parsedEventsCache.delete(oldestKey);
-  }
-  return cloneParsedEvents(parsed);
 }
 
 function isGenericSessionTitle(title, prefix, ids = []) {
@@ -603,6 +585,71 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   let catalogReconcileTimer = null;
   let catalogReconcileInFlight = null;
   let desktopSchemaCache = { mtimeMs: -1, schema: null };
+  const sessionFileCache = new Map();
+  const hubFileCache = new Map();
+  let sessionStoreSummariesCache = { sig: "", knownIds: new Set(), entries: [], extraById: new Map() };
+  let desktopDbSessionsCache = { allSig: "", allMap: null, runningSig: "", runningMap: null };
+  let sqliteModulePromise = null;
+  const loadDatabaseSync = async () => {
+    if (!sqliteModulePromise) {
+      sqliteModulePromise = import("node:sqlite").then((m) => m.DatabaseSync);
+    }
+    return sqliteModulePromise;
+  };
+  const getSqliteSignature = (dbPath) => {
+    try {
+      const mainStat = statSync(dbPath, { bigint: true });
+      if (!mainStat.isFile()) return "";
+      let walSig = "0";
+      try {
+        const walStat = statSync(`${dbPath}-wal`, { bigint: true });
+        if (walStat.isFile()) {
+          walSig = `${walStat.size}:${walStat.mtimeNs}:${walStat.ctimeNs}`;
+        }
+      } catch {}
+      return `${dbPath}|${mainStat.size}:${mainStat.mtimeNs}:${mainStat.ctimeNs}|${walSig}`;
+    } catch {
+      return "";
+    }
+  };
+  const upsertSessionFileCache = (sid, patch) => {
+    const prev = sessionFileCache.get(sid);
+    const next = prev ? { ...prev, ...patch } : {
+      confinedDirPath: "",
+      dirMtimeNs: null,
+      confinedWsPath: "",
+      wsMissing: false,
+      wsMtimeMs: -1,
+      wsMtimeNs: null,
+      wsSize: -1,
+      wsMeta: null,
+      confinedEvPath: "",
+      evMissing: false,
+      evMtimeMs: -1,
+      evMtimeNs: null,
+      evSize: -1,
+      parsed: null,
+      ...patch,
+    };
+    sessionFileCache.delete(sid);
+    if (sessionFileCache.size >= SESSION_FILE_CACHE_MAX) {
+      const oldest = sessionFileCache.keys().next().value;
+      if (oldest !== undefined) sessionFileCache.delete(oldest);
+    }
+    sessionFileCache.set(sid, next);
+    return next;
+  };
+  const invalidateSessionCaches = (...sids) => {
+    for (const raw of sids) {
+      if (!raw) continue;
+      try {
+        sessionFileCache.delete(safeSessionId(raw));
+      } catch {}
+      sessionFileCache.delete(String(raw));
+    }
+    sessionStoreSummariesCache = { sig: "", knownIds: new Set(), entries: [], extraById: new Map() };
+    desktopDbSessionsCache = { allSig: "", allMap: null, runningSig: "", runningMap: null };
+  };
 
   const defaultStateDir = path.join(home, ".harness-hub");
   const canSyncDesktopDb = () =>
@@ -620,6 +667,37 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
   const desktopSteeringAvailable = (sessionId) =>
     !config.demo && config.mode !== "node" && hasDesktopSteerEndpoint(sessionId, copilotDbRoot);
+  const buildLiveDesktopSteerCheck = () => {
+    if (config.demo || config.mode === "node" || typeof process.getuid !== "function") {
+      return () => false;
+    }
+    const directory = path.join(copilotDbRoot, ".hub-steer");
+    try {
+      const socketDirectory = lstatSync(directory);
+      if (
+        !socketDirectory.isDirectory() ||
+        socketDirectory.uid !== process.getuid() ||
+        (socketDirectory.mode & 0o077) !== 0
+      ) {
+        return () => false;
+      }
+      const liveIds = new Set();
+      for (const name of readdirSync(directory)) {
+        const m = /^(.+)\.(\d+)\.sock$/i.exec(name);
+        if (!m) continue;
+        const socketName = path.join(directory, name);
+        try {
+          const entry = lstatSync(socketName);
+          if (!entry.isSocket() || entry.uid !== process.getuid()) continue;
+          process.kill(Number(m[2]), 0);
+          liveIds.add(m[1].toLowerCase());
+        } catch {}
+      }
+      return (sid) => Boolean(sid && liveIds.has(String(sid).toLowerCase()));
+    } catch {
+      return () => false;
+    }
+  };
   const probeAcpFlag = createCliFlagProbe([], "--acp");
   const probeDisableTelemetryFlag = createCliFlagProbe([], "--disable-client-telemetry");
   const probeSessionIdFlag = createCliFlagProbe([], "--session-id");
@@ -1025,6 +1103,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
+    hubFileCache.delete(filePath);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -1032,8 +1111,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     let db;
     try {
       const dbPath = assertPathUnderRoots(database, [copilotDbRoot]);
-      if (!(await fs.stat(dbPath)).isFile()) return null;
-      const { DatabaseSync } = await import("node:sqlite");
+      if (!statSync(dbPath).isFile()) return null;
+      const DatabaseSync = await loadDatabaseSync();
       db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
       return reader(db);
     } catch {
@@ -1044,6 +1123,105 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   };
 
   const readNativeIndex = (reader) => readDatabase(copilotDbPath, reader);
+
+  const readSessionStoreSummaries = async () => {
+    let dbPath;
+    try {
+      dbPath = assertPathUnderRoots(copilotDbPath, [copilotDbRoot]);
+    } catch {
+      return null;
+    }
+    const sig = getSqliteSignature(dbPath);
+    if (!sig) return null;
+    if (sessionStoreSummariesCache.sig === sig) {
+      return sessionStoreSummariesCache;
+    }
+    const raw = await readNativeIndex((db) => ({
+      knownIds: new Set(db.prepare("SELECT id FROM sessions").all().map(({ id }) => id)),
+      rows: db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s ORDER BY s.updated_at DESC LIMIT ?`).all(MAX_INDEXED_SESSIONS),
+    }));
+    if (!raw) return null;
+    const entries = [];
+    for (const row of raw.rows || []) {
+      try {
+        entries.push({ id: row.id, data: indexedSession(row) });
+      } catch {}
+    }
+    sessionStoreSummariesCache = { sig, knownIds: raw.knownIds, entries, extraById: new Map() };
+    return sessionStoreSummariesCache;
+  };
+
+  const readNativeSummaryById = async (nativeId, stateDirNames, index) => {
+    let sid;
+    try {
+      sid = safeSessionId(nativeId);
+    } catch {
+      return null;
+    }
+    if (!stateDirNames || stateDirNames.has(sid)) {
+      const cached = sessionFileCache.get(sid);
+      let skipMissing = false;
+      if (stateDirNames && cached?.evMissing && cached.confinedDirPath) {
+        try {
+          const dirStat = lstatSync(cached.confinedDirPath, { bigint: true });
+          if (dirStat.isDirectory() && dirStat.mtimeNs === cached.dirMtimeNs) {
+            skipMissing = true;
+          }
+        } catch {}
+      }
+      if (!skipMissing) {
+        try {
+          let eventsPath = "";
+          let stat = null;
+          if (stateDirNames && cached?.confinedEvPath) {
+            try {
+              const fastStat = lstatSync(cached.confinedEvPath, { bigint: true });
+              if (fastStat.isFile()) {
+                eventsPath = cached.confinedEvPath;
+                stat = fastStat;
+              }
+            } catch {}
+          }
+          if (!eventsPath) {
+            const confinedDir = cached?.confinedDirPath || assertPathUnderRoots(path.join(copilotStateDir, sid), allowedRoots);
+            eventsPath = path.join(confinedDir, "events.jsonl");
+            try {
+              stat = lstatSync(eventsPath, { bigint: true });
+              if (stat.isSymbolicLink()) {
+                eventsPath = assertPathUnderRoots(eventsPath, allowedRoots);
+                stat = statSync(eventsPath, { bigint: true });
+              }
+            } catch {
+              try {
+                const dirStat = lstatSync(confinedDir, { bigint: true });
+                if (dirStat.isDirectory()) {
+                  upsertSessionFileCache(sid, { confinedDirPath: confinedDir, dirMtimeNs: dirStat.mtimeNs, evMissing: true, confinedEvPath: "" });
+                }
+              } catch {}
+            }
+          }
+          if (stat?.isFile()) {
+            const data = await readCachedParsedEvents(eventsPath, sid, stat, { deepCloneMessages: false });
+            upsertSessionFileCache(sid, { confinedEvPath: eventsPath, evMissing: false });
+            if (data.messages.length || data.desktopTurn) return { sid, eventsPath, data };
+          }
+        } catch {}
+      }
+    }
+    if (index && !index.knownIds.has(sid)) return null;
+    if (index?.extraById?.has(sid)) {
+      const cached = index.extraById.get(sid);
+      return cached ? { sid, data: { session: { ...cached.session }, messages: [] } } : null;
+    }
+    const fetched = await readNativeIndex((db) => {
+      const row = db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s WHERE s.id = ?`).get(sid);
+      return row ? indexedSession(row) : null;
+    });
+    if (index?.extraById) {
+      index.extraById.set(sid, fetched || null);
+    }
+    return fetched ? { sid, data: { session: { ...fetched.session }, messages: [] } } : null;
+  };
 
   const inspectDesktopDbSchema = (db, mtimeMs = 0) => {
     if (desktopSchemaCache.schema && desktopSchemaCache.mtimeMs === mtimeMs) {
@@ -1111,39 +1289,147 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   };
 
   const readDesktopSessionsMap = async ({ runningOnly = false } = {}) => {
-    const stat = await fs.stat(desktopDbPath).catch(() => null);
-    if (!stat?.isFile()) return null;
-    return readDatabase(desktopDbPath, (db) => {
-      const { selectCols, hasUpdatedAt } = inspectDesktopDbSchema(db, stat.mtimeMs);
+    let dbPath;
+    try {
+      dbPath = assertPathUnderRoots(desktopDbPath, [copilotDbRoot]);
+    } catch {
+      return null;
+    }
+    const sig = getSqliteSignature(dbPath);
+    if (!sig) return null;
+    if (runningOnly && desktopDbSessionsCache.runningSig === sig && desktopDbSessionsCache.runningMap) {
+      return new Map(desktopDbSessionsCache.runningMap);
+    }
+    if (!runningOnly && desktopDbSessionsCache.allSig === sig && desktopDbSessionsCache.allMap) {
+      return new Map(desktopDbSessionsCache.allMap);
+    }
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(dbPath).mtimeMs;
+    } catch {
+      return null;
+    }
+    const map = await readDatabase(desktopDbPath, (db) => {
+      const { selectCols, hasUpdatedAt } = inspectDesktopDbSchema(db, mtimeMs);
       const where = runningOnly ? "WHERE s.is_running = 1" : "";
       const order = hasUpdatedAt ? "ORDER BY s.updated_at DESC" : "";
       const limit = runningOnly ? "" : `LIMIT ${MAX_INDEXED_SESSIONS}`;
       const rows = db.prepare(`SELECT ${selectCols} FROM sessions s ${where} ${order} ${limit}`).all();
-      return new Map(rows.map((row) => [row.id, row]));
+      return new Map(rows.map((row) => [row.id, {
+        ...row,
+        _plainTitle: row.title ? toPlainPreview(String(row.title).trim(), 80) : "",
+        _plainTitle72: row.title ? toPlainPreview(String(row.title).trim(), 72) : "",
+        _updatedAtMs: row.updated_at ? nativeTimeMs(row.updated_at) : 0,
+        _createdAtMs: row.created_at ? nativeTimeMs(row.created_at) : 0,
+      }]));
     });
+    if (!map) return null;
+    if (runningOnly) {
+      desktopDbSessionsCache.runningSig = sig;
+      desktopDbSessionsCache.runningMap = map;
+    } else {
+      desktopDbSessionsCache.allSig = sig;
+      desktopDbSessionsCache.allMap = map;
+    }
+    return new Map(map);
   };
 
   const readRunningDesktopSessions = () => readDesktopSessionsMap({ runningOnly: true });
 
-  const readWorkspaceYamlMeta = async (sid) => {
+  const readWorkspaceYamlMeta = async (sid, stateDirNames = null) => {
     try {
       const cleanSid = safeSessionId(sid);
+      if (stateDirNames && !stateDirNames.has(cleanSid)) return null;
+      const cached = sessionFileCache.get(cleanSid);
+      if (stateDirNames && cached?.confinedWsPath) {
+        try {
+          const fastStat = lstatSync(cached.confinedWsPath, { bigint: true });
+          if (
+            fastStat.isFile() &&
+            cached.wsSize === Number(fastStat.size) &&
+            cached.wsMtimeNs === fastStat.mtimeNs
+          ) {
+            return cached.wsMeta ? { ...cached.wsMeta } : null;
+          }
+        } catch {
+          // Fall through to full confined resolution
+        }
+      }
       const wsPath = assertPathUnderRoots(path.join(copilotStateDir, cleanSid, "workspace.yaml"), allowedRoots);
+      let stat;
+      try {
+        stat = statSync(wsPath, { bigint: true });
+        if (!stat.isFile()) return null;
+      } catch {
+        if (cached && cached.wsMeta !== null) {
+          upsertSessionFileCache(cleanSid, { confinedWsPath: "", wsMtimeMs: -1, wsMtimeNs: null, wsSize: -1, wsMeta: null });
+        }
+        return null;
+      }
+      const mtimeMs = Number(stat.mtimeNs) / 1e6;
+      const size = Number(stat.size);
+      if (
+        cached &&
+        cached.wsMtimeMs === mtimeMs &&
+        cached.wsSize === size &&
+        cached.wsMtimeNs === stat.mtimeNs
+      ) {
+        upsertSessionFileCache(cleanSid, { confinedWsPath: wsPath });
+        return cached.wsMeta ? { ...cached.wsMeta } : null;
+      }
       const raw = await fs.readFile(wsPath, "utf8");
       const pick = (key) => {
         const m = new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m").exec(raw);
         if (!m) return "";
         return m[1].replace(/^(['"])(.*)\1$/, "$2").trim();
       };
-      return {
-        name: pick("name"),
+      const name = pick("name");
+      const wsMeta = {
+        name,
+        _plainName: name ? toPlainPreview(name, 80) : "",
+        _plainName72: name ? toPlainPreview(name, 72) : "",
         userNamed: /^user_named:\s*true\s*$/m.test(raw),
         clientName: pick("client_name"),
         cwd: stripWinVerbatimPrefix(pick("cwd") || pick("git_root")),
       };
+      upsertSessionFileCache(cleanSid, {
+        confinedWsPath: wsPath,
+        wsMtimeMs: mtimeMs,
+        wsMtimeNs: stat.mtimeNs,
+        wsSize: size,
+        wsMeta,
+      });
+      return { ...wsMeta };
     } catch {
       return null;
     }
+  };
+
+  const readCachedParsedEvents = async (eventsPath, sessionId, stat, { deepCloneMessages = true } = {}) => {
+    const mtimeMs = typeof stat.mtimeNs === "bigint" ? Number(stat.mtimeNs) / 1e6 : stat.mtimeMs;
+    const mtimeNs = typeof stat.mtimeNs === "bigint" ? stat.mtimeNs : null;
+    const size = Number(stat.size);
+    const cached = sessionFileCache.get(sessionId);
+    if (
+      cached?.parsed &&
+      cached.evSize === size &&
+      (mtimeNs !== null ? cached.evMtimeNs === mtimeNs : cached.evMtimeMs === mtimeMs)
+    ) {
+      upsertSessionFileCache(sessionId, {});
+      return cloneParsedEvents(cached.parsed, { deepCloneMessages });
+    }
+    const text = await readBoundedText(eventsPath);
+    const parsed = parseCopilotEvents(text, sessionId, {
+      mtimeMs,
+      birthtimeMs: typeof stat.birthtimeNs === "bigint" ? Number(stat.birthtimeNs || stat.mtimeNs) / 1e6 : (stat.birthtimeMs || mtimeMs),
+    });
+    upsertSessionFileCache(sessionId, {
+      evMtimeMs: mtimeMs,
+      evMtimeNs: mtimeNs,
+      evSize: size,
+      parsed,
+    });
+    return cloneParsedEvents(parsed, { deepCloneMessages });
   };
 
   let desktopSyncBridge = null;
@@ -1169,6 +1455,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         ensureStateDir: Boolean(opts.ensureStateDir || stat?.isDirectory()),
       });
       if (syncRes.synced) {
+        desktopDbSessionsCache = { allSig: "", allMap: null, runningSig: "", runningMap: null };
         desktopSyncBridge?.requestDesktopSidebarRefresh(syncRes);
       } else if (stat?.isDirectory()) {
         const wsPath = path.join(dir, "workspace.yaml");
@@ -1184,9 +1471,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             "",
           ].join("\n");
           await writeFileAtomic(wsPath, raw, { mode: 0o600 });
+          sessionFileCache.delete(cleanSid);
         } else if (!/^client_name:/m.test(raw)) {
           raw = raw.replace(/\s*$/, "\nclient_name: github/cli\n");
           await writeFileAtomic(wsPath, raw, { mode: 0o600 });
+          sessionFileCache.delete(cleanSid);
         }
       }
     } catch {}
@@ -1205,13 +1494,13 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     return turn.endedAtMs && refMs && turn.endedAtMs < refMs ? null : turn.id;
   }
 
-  function applyDesktopStatus(data, desktop, wsMeta = null) {
+  function applyDesktopStatus(data, desktop, wsMeta = null, steerCheck = desktopSteeringAvailable) {
     const nativeId = data?.session?.nativeSessionId || data?.session?.id || "";
     const wsRunning = Boolean(nativeId && desktopSyncBridge?.isWsSessionRunning(nativeId));
     if (!desktop && !wsMeta && !wsRunning) return data;
     const nextSession = { ...data.session };
     if (desktop || wsMeta?.clientName) nextSession.desktopRegistered = true;
-    const liveBridge = desktopSteeringAvailable(nextSession.nativeSessionId || nextSession.id);
+    const liveBridge = steerCheck(nextSession.nativeSessionId || nextSession.id);
     if (liveBridge) {
       nextSession.desktopLiveBridge = true;
       nextSession.nativeResumeMode = "shared";
@@ -1228,27 +1517,35 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (desktop?.reasoning_effort && !nextSession.reasoningEffort) {
       nextSession.reasoningEffort = normalizeCopilotEffort(desktop.reasoning_effort);
     }
-    const explicitTitle =
+    const explicitPlainTitle =
       wsMeta?.userNamed && wsMeta.name
-        ? wsMeta.name
+        ? (wsMeta._plainName ?? toPlainPreview(wsMeta.name, 80))
         : desktop?.title_source === "user" && desktop.title
-        ? String(desktop.title).trim()
+        ? (desktop._plainTitle ?? toPlainPreview(String(desktop.title).trim(), 80))
         : "";
-    const autoDesktopTitle = desktop?.title ? String(desktop.title).trim() : wsMeta?.name || "";
-    if (explicitTitle) {
-      nextSession.title = toPlainPreview(explicitTitle, 80);
+    const autoPlainTitle = desktop?.title
+      ? (desktop._plainTitle ?? toPlainPreview(String(desktop.title).trim(), 80))
+      : wsMeta?.name
+      ? (wsMeta._plainName ?? toPlainPreview(wsMeta.name, 80))
+      : "";
+    if (explicitPlainTitle) {
+      nextSession.title = explicitPlainTitle;
       nextSession.nativeTitle = nextSession.title;
-    } else if (autoDesktopTitle) {
-      nextSession.nativeTitle = toPlainPreview(autoDesktopTitle, 80);
+    } else if (autoPlainTitle) {
+      nextSession.nativeTitle = autoPlainTitle;
       if (isGenericSessionTitle(nextSession.title, "Copilot", [nextSession.id, nextSession.nativeSessionId])) {
         nextSession.title = nextSession.nativeTitle;
       }
     }
     if (desktop?.updated_at) {
-      nextSession.updatedAtMs = Math.max(nextSession.updatedAtMs || 0, nativeTimeMs(desktop.updated_at));
+      const desktopUpdatedMs = desktop._updatedAtMs ?? nativeTimeMs(desktop.updated_at);
+      nextSession.updatedAtMs = Math.max(nextSession.updatedAtMs || 0, desktopUpdatedMs);
     }
-    if (desktop?.created_at && (!nextSession.createdAtMs || nativeTimeMs(desktop.created_at) < nextSession.createdAtMs)) {
-      nextSession.createdAtMs = nativeTimeMs(desktop.created_at, nextSession.createdAtMs);
+    if (desktop?.created_at) {
+      const desktopCreatedMs = desktop._createdAtMs || nativeTimeMs(desktop.created_at, nextSession.createdAtMs);
+      if (!nextSession.createdAtMs || desktopCreatedMs < nextSession.createdAtMs) {
+        nextSession.createdAtMs = desktopCreatedMs;
+      }
     }
     if (desktop?.is_running || wsRunning) {
       nextSession.status = "running";
@@ -1278,13 +1575,38 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   const scanLocalSessions = async ({ targetId = "" } = {}) => {
     const map = new Map();
     const aliasToCanonical = new Map();
+    const steerCheck = targetId ? desktopSteeringAvailable : buildLiveDesktopSteerCheck();
     try {
-      const files = await fs.readdir(hubStoreDir);
+      const files = readdirSync(hubStoreDir);
       for (const file of files) {
         if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
-          const parsed = JSON.parse(await fs.readFile(full, "utf8"));
+          const stat = statSync(full, { bigint: true });
+          const size = Number(stat.size);
+          let parsed = null;
+          const cachedHub = hubFileCache.get(full);
+          if (cachedHub && cachedHub.mtimeNs === stat.mtimeNs && cachedHub.size === size) {
+            parsed = {
+              ...cachedHub.parsed,
+              session: { ...cachedHub.parsed.session },
+              messages: Array.isArray(cachedHub.parsed.messages) ? cachedHub.parsed.messages.slice() : [],
+            };
+          } else {
+            const rawParsed = JSON.parse(await fs.readFile(full, "utf8"));
+            if (rawParsed?.session?.id) {
+              hubFileCache.delete(full);
+              if (hubFileCache.size >= HUB_FILE_CACHE_MAX) {
+                hubFileCache.delete(hubFileCache.keys().next().value);
+              }
+              hubFileCache.set(full, { mtimeNs: stat.mtimeNs, size, parsed: rawParsed });
+              parsed = {
+                ...rawParsed,
+                session: { ...rawParsed.session },
+                messages: Array.isArray(rawParsed.messages) ? rawParsed.messages.slice() : [],
+              };
+            }
+          }
           if (parsed?.session?.id) {
             const canonicalId = parsed.session.id;
             map.set(canonicalId, {
@@ -1317,7 +1639,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
     const addNative = ({ sid, eventsPath, data, desktop, wsMeta }) => {
       if (!targetId && desktop?.archived_at) return;
-      data = applyDesktopStatus(data, desktop, wsMeta);
+      data = applyDesktopStatus(data, desktop, wsMeta, steerCheck);
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const existing = canonicalId ? map.get(canonicalId) : null;
       if (existing?.kind === "hub") {
@@ -1344,7 +1666,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       if (session) addNative({ ...session, desktop, wsMeta });
       else if (map.has(targetId)) {
         const record = map.get(targetId);
-        record.data = applyDesktopStatus(record.data, desktop, wsMeta);
+        record.data = applyDesktopStatus(record.data, desktop, wsMeta, steerCheck);
         record.desktop = desktop;
         record.wsMeta = wsMeta;
       } else if (desktop && !desktop.archived_at) {
@@ -1359,7 +1681,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               id: lookupId,
               nativeSessionId: lookupId,
               nativeClient: "copilot",
-              nativeResumeMode: desktopSteeringAvailable(lookupId) ? "shared" : "after-turn",
+              nativeResumeMode: steerCheck(lookupId) ? "shared" : "after-turn",
               harness: "copilot",
               title: toPlainPreview(desktop.title || wsMeta?.name || "", 72) || `Copilot ${lookupId.slice(0, 12)}`,
               preview: "",
@@ -1374,24 +1696,46 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           },
         });
       }
-      return { map, aliasToCanonical };
+      return { map, aliasToCanonical, steerCheck };
     }
 
-    const [index, desktopSessions] = await Promise.all([readNativeIndex((db) => ({
-      knownIds: new Set(db.prepare("SELECT id FROM sessions").all().map(({ id }) => id)),
-      rows: db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s ORDER BY s.updated_at DESC LIMIT ?`).all(MAX_INDEXED_SESSIONS),
-    })), readDesktopSessionsMap()]);
-    for (const row of index?.rows || []) {
-      const desktop = desktopSessions?.get(row.id);
+    let stateDirs = [];
+    let stateDirNames = null;
+    try {
+      stateDirs = readdirSync(copilotStateDir, { withFileTypes: true });
+      stateDirNames = new Set();
+      for (const dir of stateDirs) {
+        if (dir.isDirectory()) stateDirNames.add(dir.name);
+      }
+    } catch {
+      stateDirNames = new Set();
+    }
+
+    const [index, desktopSessions] = await Promise.all([
+      readSessionStoreSummaries(),
+      readDesktopSessionsMap(),
+    ]);
+    for (const entry of index?.entries || []) {
+      const desktop = desktopSessions?.get(entry.id);
       if (desktop?.archived_at) continue;
-      const wsMeta = await readWorkspaceYamlMeta(row.id);
-      try { addNative({ sid: row.id, data: indexedSession(row), desktop, wsMeta }); } catch {}
+      const wsMeta = await readWorkspaceYamlMeta(entry.id, stateDirNames);
+      try {
+        addNative({
+          sid: entry.id,
+          data: { session: { ...entry.data.session }, messages: [] },
+          desktop,
+          wsMeta,
+        });
+      } catch {}
     }
     for (const [sid, desktop] of desktopSessions || []) {
       if (desktop?.archived_at) continue;
       const canonical = map.has(sid) ? sid : aliasToCanonical.get(sid);
       if (canonical && map.get(canonical)?.desktop) continue;
-      const [session, wsMeta] = await Promise.all([readNativeSessionById(sid), readWorkspaceYamlMeta(sid)]);
+      const [session, wsMeta] = await Promise.all([
+        readNativeSummaryById(sid, stateDirNames, index),
+        readWorkspaceYamlMeta(sid, stateDirNames),
+      ]);
       if (session) {
         addNative({ ...session, desktop, wsMeta });
       } else if (desktop.title || desktop.is_running) {
@@ -1406,7 +1750,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               id: sid,
               nativeSessionId: sid,
               nativeClient: "copilot",
-              nativeResumeMode: desktopSteeringAvailable(sid) ? "shared" : "after-turn",
+              nativeResumeMode: steerCheck(sid) ? "shared" : "after-turn",
               harness: "copilot",
               title: toPlainPreview(desktop.title || wsMeta?.name || "", 72) || `Copilot ${sid.slice(0, 12)}`,
               preview: "",
@@ -1423,48 +1767,82 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       }
     }
 
-    try {
-      const dirs = await fs.readdir(copilotStateDir, { withFileTypes: true });
+    if (stateDirs.length > 0) {
       const candidates = [];
-      for (const dir of dirs) {
+      for (const dir of stateDirs) {
         if (!dir.isDirectory() || index?.knownIds.has(dir.name)) continue;
         try {
           const sid = safeSessionId(dir.name);
           if (desktopSessions?.get(sid)?.archived_at) continue;
-          const eventsPath = assertPathUnderRoots(path.join(copilotStateDir, sid, "events.jsonl"), allowedRoots);
-          const stat = await fs.stat(eventsPath);
-          candidates.push({ sid, eventsPath, stat });
+          const cached = sessionFileCache.get(sid);
+          if (cached?.evMissing && cached.confinedDirPath) {
+            try {
+              const dirStat = lstatSync(cached.confinedDirPath, { bigint: true });
+              if (dirStat.isDirectory() && dirStat.mtimeNs === cached.dirMtimeNs) continue;
+            } catch {}
+          }
+          let eventsPath = "";
+          let stat = null;
+          if (cached?.confinedEvPath) {
+            try {
+              const fastStat = lstatSync(cached.confinedEvPath, { bigint: true });
+              if (fastStat.isFile()) {
+                eventsPath = cached.confinedEvPath;
+                stat = fastStat;
+              }
+            } catch {}
+          }
+          if (!eventsPath) {
+            const confinedDir = cached?.confinedDirPath || assertPathUnderRoots(path.join(copilotStateDir, sid), allowedRoots);
+            eventsPath = path.join(confinedDir, "events.jsonl");
+            try {
+              stat = lstatSync(eventsPath, { bigint: true });
+              if (stat.isSymbolicLink()) {
+                eventsPath = assertPathUnderRoots(eventsPath, allowedRoots);
+                stat = statSync(eventsPath, { bigint: true });
+              }
+            } catch {
+              try {
+                const dirStat = lstatSync(confinedDir, { bigint: true });
+                if (dirStat.isDirectory()) {
+                  upsertSessionFileCache(sid, { confinedDirPath: confinedDir, dirMtimeNs: dirStat.mtimeNs, evMissing: true, confinedEvPath: "" });
+                }
+              } catch {}
+              continue;
+            }
+          }
+          const mtimeMs = Number(stat.mtimeNs) / 1e6;
+          candidates.push({ sid, eventsPath, stat, mtimeMs });
         } catch {
           // ignore invalid or missing events file
         }
       }
-      candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
       for (const { sid, eventsPath, stat } of candidates.slice(0, 60)) {
         try {
           const [data, wsMeta] = await Promise.all([
-            readCachedParsedEvents(eventsPath, sid, stat),
-            readWorkspaceYamlMeta(sid),
+            readCachedParsedEvents(eventsPath, sid, stat, { deepCloneMessages: false }),
+            readWorkspaceYamlMeta(sid, stateDirNames),
           ]);
+          upsertSessionFileCache(sid, { confinedEvPath: eventsPath });
           addNative({ sid, eventsPath, data, desktop: desktopSessions?.get(sid), wsMeta });
         } catch {
           // ignore invalid or missing events file
         }
       }
-    } catch {
-      // ~/.copilot/session-state may not exist
     }
-    return { map, aliasToCanonical };
+    return { map, aliasToCanonical, steerCheck };
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
-    const { map } = await scanLocalSessions();
+    const { map, steerCheck = desktopSteeringAvailable } = await scanLocalSessions();
     const q = String(search || "").trim().toLowerCase();
     let list = Array.from(map.values()).map(({ data }) => data.cliSessionId
       ? {
           ...data.session,
           nativeSessionId: data.cliSessionId,
           nativeClient: "copilot",
-          nativeResumeMode: desktopSteeringAvailable(data.cliSessionId) ? "shared" : "after-turn",
+          nativeResumeMode: steerCheck(data.cliSessionId) ? "shared" : "after-turn",
         }
       : data.session);
     if (q) {
@@ -3869,6 +4247,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       await saveHubSession(next).catch(() => {});
       updatedAny = true;
     }
+    invalidateSessionCaches(cleanId, canonicalId, nativeSid);
 
     if (updatedAny && !config.demo && config.mode !== "node") {
       desktopSyncBridge?.requestDesktopSidebarRefresh({
@@ -3898,6 +4277,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     try {
       const cleanFile = safeSessionFilename(canonicalId);
       const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), [hubStoreDir]);
+      hubFileCache.delete(filePath);
       await fs.unlink(filePath);
       removed = true;
     } catch {}
@@ -3963,6 +4343,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         removed = true;
       }
     } catch {}
+    invalidateSessionCaches(cleanId, canonicalId, nativeSid);
 
     if (removed && !config.demo && config.mode !== "node") {
       desktopSyncBridge?.requestDesktopSidebarRefresh({

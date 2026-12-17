@@ -1,7 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
 import { readFile } from "node:fs/promises";
-import { expandUserPath } from "../lib/platform.mjs";
-import { sanitizeMessageText } from "../lib/sanitize.mjs";
+import os from "node:os";
+import path from "node:path";
+import { expandUserPath, writeFileAtomicSync } from "../lib/platform.mjs";
+import { sanitizeMessageText, toPlainPreview as sharedToPlainPreview } from "../lib/sanitize.mjs";
+import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
 
 const MUSE_ORIGIN = "https://muse.ai";
 const MUSE_AUTH_ORIGIN = "https://auth.muse.ai";
@@ -284,3 +288,1427 @@ export function createMuseSync({ runtimeFile = "", fetchImpl = globalThis.fetch,
 
   return { enabled: Boolean(resolvedRuntimeFile), syncSession };
 }
+
+export const MUSE_MODELS = Object.freeze([
+  {
+    id: "muse-auto",
+    label: "Muse Agent (自动研究与构建)",
+    name: "Muse Agent (自动研究与构建)",
+    displayName: "Muse Agent (自动研究与构建)",
+    provider: "muse",
+    default: true,
+    efforts: [],
+    defaultEffort: "",
+  },
+]);
+
+export const MUSE_MODES = Object.freeze([
+  {
+    id: "chat",
+    name: "Chat 深度联网研究",
+    description: "围绕问题搜罗权威实时资料，返回带来源与日期的结构化结论",
+  },
+  {
+    id: "artifact",
+    name: "Artifact 交互式看板/应用",
+    description: "在 muse.ai 构建可交互网页空间（Space/App）并返回在线访问链接",
+  },
+  {
+    id: "scheduled_dashboard",
+    name: "Scheduled 自动更新看板空间",
+    description: "创建可交互看板空间并同步配置 muse.ai 定时自动刷新任务",
+  },
+]);
+
+export const MUSE_CONTEXT_PRESETS = Object.freeze([
+  {
+    id: "none",
+    name: "纯联网研究（不附带本地上下文）",
+    description: "仅发送当前提示词，由 Muse 纯联网检索与推理",
+  },
+  {
+    id: "workspace_readme",
+    name: "附带所选本地工程概览",
+    description: "读取所选本地项目目录结构与 README.md 核心摘要（截断至 4KB）作为背景上下文",
+  },
+]);
+
+const MAX_README_BYTES = 4096;
+const SESSION_CACHE_MAX_ENTRIES = 500;
+const PROBE_TIMEOUT_MS = 1500;
+const PROBE_CACHE_TTL_MS = 10_000;
+const EXCLUDED_WORKSPACE_ENTRIES = new Set([
+  "node_modules",
+  ".git",
+  ".pytest_cache",
+  "__pycache__",
+  "dist",
+  "build",
+  "coverage",
+]);
+const SENSITIVE_ENTRY_RE = /(?:^\.env|secret|password|token|credential|private[_-]?key|\.pem$|\.key$|\.db$|\.sqlite)/i;
+
+export function cleanMuseText(raw) {
+  if (!raw) return "";
+  const stripped = String(raw)
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
+    .replace(/<MUSE_RESULT_JSON>[\s\S]*?<\/MUSE_RESULT_JSON>/gi, "")
+    .replace(/\[UNTRUSTED_PAGE_CONTENT[^\]]*\][^\n]*\n?/gi, "")
+    .replace(/\[END_UNTRUSTED_PAGE_CONTENT[^\]]*\][^\n]*/gi, "")
+    .replace(/\[\/UNTRUSTED_PAGE_CONTENT[^\]]*\]/gi, "")
+    .replace(/\n*Content truncated at \d+\s*chars?\.[\s\S]*$/i, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/([^\n#`])([ \t]+)(#{2,4}[ \t]+\S)/g, "$1\n\n$3")
+    .trim();
+  return sanitizeMessageText(stripped, { role: "assistant" });
+}
+
+export function isMusePlaceholderReply(text) {
+  const s = String(text || "").trim();
+  if (!s) return true;
+  return (
+    s.includes("Muse 任务已在 BrowserOS") ||
+    s.includes("已将消息提交至 Muse，但暂未检测到新回复") ||
+    s.includes("未检测到在线的 BrowserOS MCP 服务") ||
+    s.includes("检测到 BrowserOS 已运行，但 muse.ai 处于未登录状态")
+  );
+}
+
+function toPlainPreview(raw, maxLen = 140) {
+  return sharedToPlainPreview(cleanMuseText(raw), maxLen);
+}
+
+function extractMuseArtifactUrls(text) {
+  const found = new Set();
+  const str = String(text || "");
+  for (const m of str.matchAll(/https?:\/\/muse\.ai\/library\/artifacts\/([a-z0-9-]{3,121})\/?/gi)) {
+    found.add(`${MUSE_ORIGIN}/library/artifacts/${m[1]}`);
+  }
+  for (const m of str.matchAll(/\bmuse\.ai\/library\/artifacts\/([a-z0-9-]{3,121})\/?/gi)) {
+    found.add(`${MUSE_ORIGIN}/library/artifacts/${m[1]}`);
+  }
+  return [...found];
+}
+
+function buildArtifactMarkdown({ title, url, summary, extraMarkdown = "" }) {
+  const out = [];
+  if (url) {
+    out.push(`### [${title || "打开 Muse 在线空间"}](${url})`);
+    out.push("");
+    out.push(`- **在线地址**：[${url}](${url})`);
+  }
+  if (summary) {
+    out.push(`- **核心摘要**：${summary}`);
+  }
+  if (extraMarkdown) {
+    out.push("");
+    out.push(extraMarkdown.trim());
+  }
+  return out.join("\n").trim();
+}
+
+function normalizeArtifact(item, fallbackUpdatedAt = Date.now()) {
+  if (!item || typeof item !== "object") return null;
+  const rawUrl = String(item.url || (String(item.path || "").startsWith("https://") ? item.path : "") || "").trim();
+  const safeUrls = verifiedArtifactUrls([rawUrl]);
+  const url = safeUrls[0] || (isPage(rawUrl, MUSE_ORIGIN) ? MUSE_ORIGIN : "");
+  const title = String(item.title || item.name || "Muse 空间产物").trim().slice(0, 120);
+  const summary = cleanMuseText(item.summary || "");
+  const content =
+    cleanMuseText(item.content || "") ||
+    buildArtifactMarkdown({
+      title,
+      url,
+      summary,
+    });
+  return {
+    name: String(item.name || title),
+    title,
+    url,
+    path: String(item.path || url || title),
+    kind: String(item.kind || (url.includes("/library/artifacts/") ? "muse_space" : "muse_link")),
+    summary: summary || toPlainPreview(content, 180),
+    content,
+    updatedAtMs: Number(item.updatedAtMs || fallbackUpdatedAt),
+  };
+}
+
+function truncateUtf8(text, maxBytes = MAX_README_BYTES) {
+  const buf = Buffer.from(String(text || ""), "utf8");
+  if (buf.byteLength <= maxBytes) return buf.toString("utf8");
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString("utf8").trimEnd() + "\n…[truncated to 4KB]";
+}
+
+function buildConfinedWorkspaceReadmeSnapshot(cwd, allowedRoots = []) {
+  if (!cwd || cwd === "__none__" || cwd === "__general__" || cwd === "__projectless__") return "";
+  let confinedDir;
+  try {
+    confinedDir =
+      Array.isArray(allowedRoots) && allowedRoots.length > 0
+        ? assertPathUnderRoots(cwd, allowedRoots)
+        : path.resolve(String(cwd));
+  } catch {
+    return "";
+  }
+  try {
+    const dirStat = fs.statSync(confinedDir);
+    if (!dirStat.isDirectory()) return "";
+  } catch {
+    return "";
+  }
+
+  let entries = [];
+  try {
+    entries = fs
+      .readdirSync(confinedDir, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith(".") && !EXCLUDED_WORKSPACE_ENTRIES.has(e.name) && !SENSITIVE_ENTRY_RE.test(e.name))
+      .slice(0, 36)
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
+  } catch {}
+
+  let readmeExcerpt = "";
+  for (const candidate of ["README.md", "readme.md", "Readme.md"]) {
+    const candidatePath = path.join(confinedDir, candidate);
+    try {
+      const lst = fs.lstatSync(candidatePath);
+      if (!lst.isFile() || lst.isSymbolicLink()) continue;
+      if (Array.isArray(allowedRoots) && allowedRoots.length > 0) {
+        assertPathUnderRoots(candidatePath, [confinedDir]);
+      }
+      const fd = fs.openSync(candidatePath, "r");
+      let raw = "";
+      try {
+        const buf = Buffer.alloc(MAX_README_BYTES + 256);
+        const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+        raw = buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      const redacted = raw.replace(/(password|secret|token|api[_-]?key)\s*[:=]\s*[^\s,"'`]+/gi, "$1=[REDACTED]");
+      readmeExcerpt = truncateUtf8(redacted, MAX_README_BYTES).trim();
+      if (readmeExcerpt) break;
+    } catch {}
+  }
+
+  const lines = [
+    `## 本地工程概览（${path.basename(confinedDir)}）`,
+    `- 顶层目录结构：${entries.join(", ") || "（空）"}`,
+  ];
+  if (readmeExcerpt) {
+    lines.push(`- README.md 摘要（<=4KB）：\n\`\`\`markdown\n${readmeExcerpt}\n\`\`\``);
+  }
+  return lines.join("\n");
+}
+
+function assembleMusePrompt({ prompt, museMode = "chat", contextPreset = "none", cwd = "__none__", allowedRoots = [] }) {
+  const sections = [String(prompt || "").trim()];
+
+  if (museMode === "artifact") {
+    sections.push(
+      "【执行形态要求：交互式看板/应用空间（Artifact/Space）】\n请围绕上述需求构建可交互网页空间（Space / Artifact，结构清晰、基于可核查真实信源，未核实项明确标注），并在回复中给出该空间的标题与在线入口链接。"
+    );
+  } else if (museMode === "scheduled_dashboard") {
+    sections.push(
+      "【执行形态要求：自动更新看板空间（Scheduled Dashboard）】\n请创建可交互网页看板空间（Space / Artifact），完成首轮真实联网检索与数据填充，并配置定时自动刷新任务，在回复中给出空间入口与刷新计划。"
+    );
+  }
+
+  if (contextPreset === "workspace_readme") {
+    const readmeCtx = buildConfinedWorkspaceReadmeSnapshot(cwd, allowedRoots);
+    if (readmeCtx) {
+      sections.push(`【附：本地工程概览快照】\n${readmeCtx}`);
+    }
+  }
+
+  return sections.filter(Boolean).join("\n\n---\n\n");
+}
+
+function abortableDelay(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function splitReplyChunks(text, size = 96) {
+  const str = String(text || "");
+  if (!str) return [];
+  const out = [];
+  for (let i = 0; i < str.length; i += size) {
+    out.push(str.slice(i, i + size));
+  }
+  return out;
+}
+
+function setBoundedEntry(map, key, value, maxEntries = SESSION_CACHE_MAX_ENTRIES) {
+  if (map.has(key)) map.delete(key);
+  if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function createMuseAdapter({
+  config = {},
+  discovery: _discovery,
+  interactions: _interactions,
+  fetchImpl = globalThis.fetch,
+  readFileImpl = readFile,
+  pollIntervalMs = 2500,
+  maxPollAttempts = 24,
+} = {}) {
+  const homeDir = config.homeDir ? expandUserPath(String(config.homeDir)) : os.homedir();
+  const dataDir = config.dataDir
+    ? expandUserPath(String(config.dataDir))
+    : path.join(homeDir, ".harness-hub");
+  const sessionsDir = config.museSessionsDir
+    ? expandUserPath(String(config.museSessionsDir))
+    : path.join(dataDir, "muse-sessions");
+  const deletedIdsFile = path.join(sessionsDir, ".deleted-ids.json");
+  const runtimeFile =
+    config.museBrowserosRuntimeFile === false || config.museBrowserosRuntimeFile === null
+      ? ""
+      : expandUserPath(
+          String(config.museBrowserosRuntimeFile || path.join(homeDir, ".browserclaw", "runtime.json"))
+        );
+
+  const allowedRoots =
+    Array.isArray(config.allowedRoots) && config.allowedRoots.length > 0
+      ? config.allowedRoots
+      : Array.isArray(config.workspaces)
+      ? config.workspaces
+      : [];
+
+  const museSync = createMuseSync({ runtimeFile, fetchImpl, readFileImpl });
+  const activeRunsByRunId = new Map();
+  const activeRunBySessionId = new Map();
+  const sessionFileCache = new Map();
+  const watchersBySession = new Map();
+
+  let probeState = {
+    at: 0,
+    checked: false,
+    available: false,
+    online: false,
+    loggedIn: false,
+    mode: "unprobed",
+    detail: "",
+  };
+  let runtimeStatCache = { at: 0, valid: false };
+
+  const notifyWatchers = (sessionId, event = { type: "session.updated" }) => {
+    const listeners = watchersBySession.get(sessionId);
+    if (!listeners || listeners.size === 0) return;
+    for (const fn of listeners) {
+      try {
+        fn(event);
+      } catch {}
+    }
+  };
+
+  const hasValidRuntimeEndpointSync = () => {
+    if (!runtimeFile) return false;
+    const now = Date.now();
+    if (now - runtimeStatCache.at < 3000) return runtimeStatCache.valid;
+    let valid = false;
+    try {
+      if (fs.existsSync(runtimeFile)) {
+        const parsed = JSON.parse(fs.readFileSync(runtimeFile, "utf8"));
+        endpointFromRuntime(parsed?.url);
+        valid = true;
+      }
+    } catch {
+      valid = false;
+    }
+    runtimeStatCache = { at: now, valid };
+    return valid;
+  };
+
+  const ensureSessionsDir = () => {
+    fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+  };
+
+  const sessionFilePath = (sessionId) => path.join(sessionsDir, `${safeSessionId(sessionId)}.json`);
+
+  const loadDeletedIds = () => {
+    try {
+      if (!fs.existsSync(deletedIdsFile)) return new Set();
+      const parsed = JSON.parse(fs.readFileSync(deletedIdsFile, "utf8"));
+      return new Set(Array.isArray(parsed) ? parsed.map(String) : []);
+    } catch {
+      return new Set();
+    }
+  };
+
+  const saveDeletedIds = (idsSet) => {
+    ensureSessionsDir();
+    writeFileAtomicSync(deletedIdsFile, `${JSON.stringify([...idsSet], null, 2)}\n`, { mode: 0o600 });
+  };
+
+  const normalizeStoredRecord = (rec) => {
+    const now = Date.now();
+    const cleanId = safeSessionId(rec.id);
+    const createdAtMs = Number(rec.createdAtMs || now);
+    const updatedAtMs = Number(rec.updatedAtMs || createdAtMs);
+    const museMode = MUSE_MODES.some((m) => m.id === rec.museMode) ? rec.museMode : "chat";
+    const contextPreset = MUSE_CONTEXT_PRESETS.some((p) => p.id === rec.contextPreset) ? rec.contextPreset : "none";
+    const messages = Array.isArray(rec.messages)
+      ? rec.messages.map((m, idx) => ({
+          id: String(m.id || `msg-${idx}`),
+          role: m.role || "assistant",
+          text: m.role === "user" ? sanitizeMessageText(String(m.text || ""), { role: "user" }) : cleanMuseText(m.text || ""),
+          ...(m.title ? { title: String(m.title) } : {}),
+          status: m.status || "completed",
+          createdAtMs: Number(m.createdAtMs || updatedAtMs),
+          collapsible: Boolean(m.collapsible ?? (m.role === "tool" || m.role === "reasoning")),
+        }))
+      : [];
+    const artifacts = Array.isArray(rec.artifacts)
+      ? rec.artifacts.map((a) => normalizeArtifact(a, updatedAtMs)).filter(Boolean)
+      : [];
+    const primaryArtifactUrl = String(
+      rec.artifactUrl ||
+        rec.museUrl ||
+        artifacts.find((a) => a.url && a.url.includes("/library/artifacts/"))?.url ||
+        artifacts.find((a) => a.url)?.url ||
+        MUSE_ORIGIN
+    ).trim();
+    const lastPrimary = [...messages].reverse().find((m) => (m.role === "assistant" || m.role === "user") && m.text);
+    const cwd = String(rec.cwd || "__none__");
+    const projectName = rec.projectName || (cwd === "__none__" || !cwd ? "muse.ai 云端空间" : path.basename(cwd));
+    const modeParts = [museMode];
+    if (contextPreset !== "none") modeParts.push(contextPreset);
+    const activeRunId = activeRunBySessionId.get(cleanId);
+
+    return {
+      id: cleanId,
+      harness: "muse",
+      title: String(rec.explicitName || rec.title || "Muse 研究会话").trim().slice(0, 96),
+      ...(rec.explicitName ? { explicitName: String(rec.explicitName).trim().slice(0, 96) } : {}),
+      preview: toPlainPreview(rec.preview || lastPrimary?.text || rec.title || "", 140),
+      cwd,
+      projectName,
+      model: String(rec.model || "muse-auto"),
+      museMode,
+      contextPreset,
+      modeSummary: String(rec.modeSummary || modeParts.join(" · ")),
+      artifactUrl: primaryArtifactUrl,
+      museUrl: primaryArtifactUrl,
+      spaceUrl: primaryArtifactUrl,
+      externalUrl: primaryArtifactUrl,
+      status: activeRunId ? "running" : rec.status === "error" ? "error" : "idle",
+      createdAtMs,
+      updatedAtMs,
+      archived: Boolean(rec.archived),
+      pinned: Boolean(rec.pinned),
+      groupId: rec.groupId ?? null,
+      unread: Boolean(rec.unread),
+      stepCount: Number(rec.stepCount ?? messages.length),
+      progressText: rec.progressText ? toPlainPreview(rec.progressText, 100) : "",
+      errorText: rec.errorText ? String(rec.errorText) : "",
+      messages,
+      artifacts,
+    };
+  };
+
+  const toSessionSummary = (rec) => {
+    const norm = normalizeStoredRecord(rec);
+    const { messages: _m, artifacts: _a, ...summary } = norm;
+    return {
+      ...summary,
+      artifactCount: norm.artifacts.length,
+    };
+  };
+
+  const readSessionRecord = (sessionId) => {
+    try {
+      const cleanId = safeSessionId(sessionId);
+      const fp = sessionFilePath(cleanId);
+      const st = fs.statSync(fp, { bigint: true });
+      const sig = `${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+      const cached = sessionFileCache.get(cleanId);
+      if (cached && cached.sig === sig) {
+        return structuredClone(cached.record);
+      }
+      const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+      const normalized = normalizeStoredRecord({ ...parsed, id: cleanId });
+      setBoundedEntry(sessionFileCache, cleanId, { sig, record: normalized });
+      return structuredClone(normalized);
+    } catch {
+      return null;
+    }
+  };
+
+  const writeSessionRecord = (record) => {
+    ensureSessionsDir();
+    const cleanId = safeSessionId(record.id);
+    const deleted = loadDeletedIds();
+    if (deleted.has(cleanId)) {
+      deleted.delete(cleanId);
+      saveDeletedIds(deleted);
+    }
+    const normalized = normalizeStoredRecord({ ...record, id: cleanId });
+    const fp = sessionFilePath(cleanId);
+    writeFileAtomicSync(fp, `${JSON.stringify(normalized, null, 2)}\n`, { mode: 0o600 });
+    try {
+      const st = fs.statSync(fp, { bigint: true });
+      setBoundedEntry(sessionFileCache, cleanId, {
+        sig: `${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+        record: normalized,
+      });
+    } catch {
+      sessionFileCache.delete(cleanId);
+    }
+    return structuredClone(normalized);
+  };
+
+  const countStoredSessions = () => {
+    try {
+      if (!fs.existsSync(sessionsDir)) return 0;
+      const deleted = loadDeletedIds();
+      return fs
+        .readdirSync(sessionsDir)
+        .filter((f) => f.endsWith(".json") && !f.startsWith(".") && !deleted.has(f.slice(0, -5))).length;
+    } catch {
+      return 0;
+    }
+  };
+
+  const listAllowedWorkspaces = () => {
+    const out = [
+      {
+        id: "__none__",
+        name: "云端空间（https://muse.ai · 不绑定本地目录）",
+        path: "__none__",
+        kind: "cloud",
+      },
+    ];
+    const seen = new Set();
+    for (const root of Array.isArray(config.workspaces) ? config.workspaces : []) {
+      try {
+        const resolved = path.resolve(expandUserPath(String(root)));
+        if (seen.has(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) continue;
+        seen.add(resolved);
+        out.push({
+          id: resolved,
+          name: path.basename(resolved),
+          path: resolved,
+          kind: "folder",
+        });
+      } catch {}
+    }
+    return out;
+  };
+
+  const probe = async ({ force = false } = {}) => {
+    const now = Date.now();
+    if (!force && probeState.checked && now - probeState.at < PROBE_CACHE_TTL_MS) {
+      return { ...probeState };
+    }
+    const t0 = Date.now();
+    const knownArtifactsCount = countStoredSessions();
+
+    if (!runtimeFile) {
+      const res = {
+        id: "muse",
+        name: "Muse (muse.ai)",
+        checked: true,
+        at: Date.now(),
+        available: false,
+        online: false,
+        ok: false,
+        loggedIn: false,
+        browserOsOnline: false,
+        mode: "disabled",
+        detail: "未配置 BrowserOS MCP runtime.json",
+        latencyMs: Date.now() - t0,
+        url: MUSE_ORIGIN,
+        endpoint: MUSE_ORIGIN,
+        knownArtifactsCount,
+      };
+      probeState = res;
+      return { ...res };
+    }
+
+    try {
+      const runtime = JSON.parse(await readFileImpl(runtimeFile, "utf8"));
+      const endpoint = endpointFromRuntime(runtime?.url);
+      const callTool = await connect(endpoint, fetchImpl, AbortSignal.timeout(PROBE_TIMEOUT_MS));
+      const list = await callTool("tabs", { action: "list" });
+      const pages = Array.isArray(list?.structuredContent?.pages) ? list.structuredContent.pages : [];
+      const selectable = pages.filter((tab) => tab?.ownership !== "other-agent" && /^\d{1,12}$/.test(String(tab?.page)));
+      const museTabs = selectable.filter(
+        (tab) => isPage(tab.url, MUSE_ORIGIN) && !new URL(tab.url).pathname.startsWith("/library/artifacts/")
+      );
+      const authTabs = selectable.filter((tab) => isPage(tab.url, MUSE_AUTH_ORIGIN));
+
+      let online = true;
+      let loggedIn = true;
+      let mode = "browseros-ready";
+      let detail = `BrowserOS MCP 在线（可直连 muse.ai · 已保存 ${knownArtifactsCount} 个会话）`;
+
+      if (museTabs.length > 0) {
+        mode = "browseros-neo";
+        detail = `BrowserOS 已连接 muse.ai（标签 #${museTabs[0].page} · 已保存 ${knownArtifactsCount} 个会话）`;
+      } else if (authTabs.length > 0) {
+        online = false;
+        loggedIn = false;
+        mode = "login_required";
+        detail = "BrowserOS 在线，但 muse.ai 需先完成登录（https://auth.muse.ai）";
+      }
+
+      const res = {
+        id: "muse",
+        name: "Muse (muse.ai)",
+        checked: true,
+        at: Date.now(),
+        available: true,
+        online,
+        ok: online,
+        loggedIn,
+        browserOsOnline: true,
+        mode,
+        detail,
+        latencyMs: Date.now() - t0,
+        url: MUSE_ORIGIN,
+        endpoint: MUSE_ORIGIN,
+        openTabsCount: museTabs.length,
+        knownArtifactsCount,
+      };
+      probeState = res;
+      return { ...res };
+    } catch {
+      const configuredOnDisk = hasValidRuntimeEndpointSync();
+      const res = {
+        id: "muse",
+        name: "Muse (muse.ai)",
+        checked: true,
+        at: Date.now(),
+        available: configuredOnDisk,
+        online: false,
+        ok: false,
+        loggedIn: false,
+        browserOsOnline: false,
+        mode: "browseros_offline",
+        detail: configuredOnDisk
+          ? "BrowserOS MCP 当前离线（已配置 runtime.json，离线时将记录研究指令与概览）"
+          : "未检测到运行中的 BrowserOS MCP 服务",
+        latencyMs: Date.now() - t0,
+        url: MUSE_ORIGIN,
+        endpoint: MUSE_ORIGIN,
+        knownArtifactsCount,
+      };
+      probeState = res;
+      return { ...res };
+    }
+  };
+
+  const getDescriptor = () => {
+    const runtimeConfigured = hasValidRuntimeEndpointSync();
+    const available = probeState.checked
+      ? Boolean(probeState.online || probeState.available || runtimeConfigured)
+      : runtimeConfigured;
+    return {
+      id: "muse",
+      name: "Muse (muse.ai)",
+      category: "web",
+      available,
+      running: Boolean(activeRunsByRunId.size > 0 || probeState.online),
+      remote: false,
+      safeModes: MUSE_MODES.map((m) => m.id),
+      defaultMode: "chat",
+      supportsStreaming: true,
+      supportsSessions: true,
+      icon: "globe",
+    };
+  };
+
+  const listModels = async () => MUSE_MODELS.map((m) => ({ ...m }));
+
+  const getCapabilities = async () => {
+    const p = await probe().catch(() => null);
+    return {
+      harness: "muse",
+      defaultModel: "muse-auto",
+      defaultMode: "chat",
+      defaultContextPreset: "none",
+      available: Boolean(p?.available),
+      online: Boolean(p?.online),
+      probeDetail: p?.detail || "",
+      models: MUSE_MODELS.map((m) => ({ ...m })),
+      modes: MUSE_MODES.map((m) => ({ ...m })),
+      contextPresets: MUSE_CONTEXT_PRESETS.map((pItem) => ({ ...pItem })),
+      workspaces: listAllowedWorkspaces(),
+    };
+  };
+
+  const listSessions = async ({ search = "", limit = 80, cwd = "", archived = false } = {}) => {
+    if (!fs.existsSync(sessionsDir)) return [];
+    const deleted = loadDeletedIds();
+    const q = String(search || "").trim().toLowerCase();
+    const maxItems = Math.max(1, Math.min(Number(limit) || 80, 200));
+
+    let files = [];
+    try {
+      files = fs.readdirSync(sessionsDir).filter((f) => f.endsWith(".json") && !f.startsWith("."));
+    } catch {
+      return [];
+    }
+
+    const items = [];
+    for (const file of files) {
+      const id = file.slice(0, -5);
+      if (deleted.has(id)) continue;
+      const rec = readSessionRecord(id);
+      if (!rec) continue;
+      const sum = toSessionSummary(rec);
+      if (!archived && sum.archived) continue;
+      if (cwd && cwd !== "__none__" && sum.cwd && sum.cwd !== "__none__" && !sum.cwd.includes(cwd)) {
+        continue;
+      }
+      if (
+        q &&
+        !sum.title.toLowerCase().includes(q) &&
+        !sum.preview.toLowerCase().includes(q) &&
+        !String(sum.artifactUrl || "").toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      items.push(sum);
+    }
+
+    items.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+    return items.slice(0, maxItems);
+  };
+
+  const applySyncedReply = (rec, { replyText, artifactUrls = [] } = {}) => {
+    const cleanReply = cleanMuseText(replyText || "");
+    if (!cleanReply) return null;
+    const discoveredUrls = Array.from(
+      new Set([...verifiedArtifactUrls(artifactUrls), ...extractMuseArtifactUrls(cleanReply)])
+    );
+    const primaryUrl =
+      discoveredUrls[0] ||
+      (rec.artifactUrl && rec.artifactUrl.includes("/library/artifacts/") ? rec.artifactUrl : MUSE_ORIGIN);
+
+    let finalReply = cleanReply;
+    if (primaryUrl.includes("/library/artifacts/") && !finalReply.includes(primaryUrl)) {
+      finalReply += `\n\n---\n**Muse 在线空间入口**：[${rec.title || "打开 Muse 空间"}](${primaryUrl})`;
+    }
+
+    const mergedArtifacts = Array.isArray(rec.artifacts) ? [...rec.artifacts] : [];
+    for (const url of discoveredUrls) {
+      if (mergedArtifacts.some((a) => a.url === url)) continue;
+      const slug = url.split("/").pop() || "artifact";
+      const artTitle = `${rec.title || "Muse 空间"} (${slug})`;
+      const artSummary = toPlainPreview(finalReply, 180);
+      mergedArtifacts.unshift(
+        normalizeArtifact({
+          name: artTitle,
+          title: artTitle,
+          url,
+          path: url,
+          kind: "muse_space",
+          summary: artSummary,
+          content: buildArtifactMarkdown({ title: artTitle, url, summary: artSummary }),
+          updatedAtMs: Date.now(),
+        })
+      );
+    }
+
+    const messages = Array.isArray(rec.messages) ? rec.messages.map((m) => ({ ...m })) : [];
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    let asstIdx = -1;
+    for (let i = messages.length - 1; i > lastUserIdx; i--) {
+      if (messages[i]?.role === "assistant") {
+        asstIdx = i;
+        break;
+      }
+    }
+    if (asstIdx >= 0) {
+      messages[asstIdx] = {
+        ...messages[asstIdx],
+        text: finalReply,
+        status: "completed",
+        createdAtMs: Date.now(),
+      };
+    } else {
+      messages.push({
+        id: `asst-sync-${Date.now().toString(36)}`,
+        role: "assistant",
+        text: finalReply,
+        status: "completed",
+        createdAtMs: Date.now(),
+      });
+    }
+
+    return writeSessionRecord({
+      ...rec,
+      status: "idle",
+      errorText: "",
+      preview: toPlainPreview(finalReply, 140),
+      progressText: toPlainPreview(finalReply, 100),
+      artifactUrl: primaryUrl,
+      museUrl: primaryUrl,
+      spaceUrl: primaryUrl,
+      externalUrl: primaryUrl,
+      updatedAtMs: Date.now(),
+      messages,
+      artifacts: mergedArtifacts,
+    });
+  };
+
+  const syncSession = async (sessionId, { pageId } = {}) => {
+    const cleanId = safeSessionId(sessionId);
+    const rec = readSessionRecord(cleanId);
+    if (!rec) {
+      const err = new Error(`Muse session not found: ${cleanId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const lastUser = [...(rec.messages || [])].reverse().find((m) => m.role === "user" && m.text);
+    if (!lastUser) return { status: "no_prompt", session: toSessionSummary(rec) };
+    const candidatePrompts = Array.from(
+      new Set([rec.lastSubmittedPrompt, lastUser.text].map((x) => String(x || "").trim()).filter(Boolean))
+    );
+    let lastSyncRes = { status: "disabled" };
+    for (const candidate of candidatePrompts) {
+      const res = await museSync.syncSession({ prompt: candidate, pageId });
+      lastSyncRes = res;
+      if (res.status === "synced" && res.replyText) {
+        const updated = applySyncedReply(rec, res);
+        if (updated) notifyWatchers(cleanId, { type: "session.updated", sessionId: cleanId });
+        return {
+          status: "synced",
+          replyText: res.replyText,
+          artifactUrls: res.artifactUrls || [],
+          session: toSessionSummary(updated || rec),
+        };
+      }
+      if (res.status === "browseros_offline" || res.status === "disabled" || res.status === "login_required") {
+        break;
+      }
+    }
+    return { ...lastSyncRes, session: toSessionSummary(rec) };
+  };
+
+  const getSessionDetail = async (sessionId, { limit = 160, sync = false, pageId } = {}) => {
+    const cleanId = safeSessionId(sessionId);
+    let rec = readSessionRecord(cleanId);
+    if (!rec) {
+      const err = new Error(`Muse session not found: ${cleanId}`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const lastMsg = rec.messages[rec.messages.length - 1];
+    const needsSync =
+      sync ||
+      (!activeRunBySessionId.has(cleanId) &&
+        museSync.enabled &&
+        lastMsg &&
+        (lastMsg.role === "user" || (lastMsg.role === "assistant" && isMusePlaceholderReply(lastMsg.text))));
+
+    if (needsSync && !activeRunBySessionId.has(cleanId)) {
+      const syncRes = await syncSession(cleanId, { pageId }).catch(() => null);
+      if (syncRes?.status === "synced") {
+        rec = readSessionRecord(cleanId) || rec;
+      }
+    }
+
+    const maxMsgs = Math.max(1, Math.min(Number(limit) || 160, 500));
+    const activeRunId = activeRunBySessionId.get(cleanId);
+    const activeTurnId = activeRunId ? activeRunsByRunId.get(activeRunId)?.turnId || activeRunId : null;
+    return {
+      session: toSessionSummary(rec),
+      messages: rec.messages.slice(-maxMsgs).map((m) => ({ ...m })),
+      artifacts: rec.artifacts.map((a) => ({ ...a })),
+      canReply: true,
+      activeTurnId,
+    };
+  };
+
+  const driveBrowserOsSubmission = async ({ promptToSubmit, pageId, signal }) => {
+    if (!runtimeFile) return { submitted: false, status: "disabled" };
+    let openedTempPage = null;
+    let callTool = null;
+    try {
+      const runtime = JSON.parse(await readFileImpl(runtimeFile, "utf8"));
+      const endpoint = endpointFromRuntime(runtime?.url);
+      callTool = await connect(endpoint, fetchImpl, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+      const list = await callTool("tabs", { action: "list" });
+      const pages = Array.isArray(list?.structuredContent?.pages) ? list.structuredContent.pages : [];
+      const selectable = pages.filter(
+        (tab) =>
+          tab?.ownership !== "other-agent" &&
+          /^\d{1,12}$/.test(String(tab?.page)) &&
+          (pageId == null || String(tab.page) === String(pageId))
+      );
+      if (selectable.some((tab) => isPage(tab.url, MUSE_AUTH_ORIGIN))) {
+        return { submitted: false, status: "login_required" };
+      }
+      const musePages = selectable.filter(
+        (tab) => isPage(tab.url, MUSE_ORIGIN) && !new URL(tab.url).pathname.startsWith("/library/artifacts/")
+      );
+      let targetPage = musePages[0]?.page ?? null;
+      if (targetPage == null && pageId == null) {
+        const opened = await callTool("tabs", { action: "new", url: `${MUSE_ORIGIN}/` }).catch(() => null);
+        if (opened?.structuredContent?.page != null && /^\d{1,12}$/.test(String(opened.structuredContent.page))) {
+          targetPage = opened.structuredContent.page;
+          openedTempPage = targetPage;
+        }
+      }
+      if (targetPage == null) {
+        return { submitted: false, status: "no_muse_tab" };
+      }
+
+      const snap = await callTool("snapshot", { page: targetPage }).catch(() => null);
+      const snapText = Array.isArray(snap?.content)
+        ? snap.content.filter((c) => c?.type === "text").map((c) => c.text || "").join("\n")
+        : "";
+      if (/登录或创建账户|Sign in|Log in/i.test(snapText) && !/textbox/i.test(snapText)) {
+        return { submitted: false, status: "login_required", openedTempPage, callTool };
+      }
+      const refMatch =
+        snapText.match(/textbox\s+"[^"]*(?:消息|询问|Ask|Message|输入)[^"]*"\s*(?:\[[^\]]*\]\s*)*\[ref=(e\d+)\]/i) ||
+        snapText.match(/textbox[^\n]*\[ref=(e\d+)\]/i);
+      if (!refMatch) {
+        return { submitted: false, status: "unreadable_input", pageId: targetPage, openedTempPage, callTool };
+      }
+      const inputRef = refMatch[1];
+      await callTool("act", { page: targetPage, kind: "fill", ref: inputRef, value: promptToSubmit, diff: "none" });
+      await callTool("act", { page: targetPage, kind: "press", ref: inputRef, key: "Enter", diff: "none" });
+
+      for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
+        await abortableDelay(pollIntervalMs, signal);
+        const synced = await museSync.syncSession({ prompt: promptToSubmit, pageId: targetPage });
+        if (synced.status === "synced" && synced.replyText) {
+          return { submitted: true, status: "synced", ...synced, openedTempPage, callTool };
+        }
+        if (synced.status === "login_required") {
+          return { submitted: false, status: "login_required", openedTempPage, callTool };
+        }
+      }
+      return { submitted: true, status: "still_running", pageId: targetPage, openedTempPage, callTool };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return { submitted: false, status: "browseros_offline", openedTempPage, callTool };
+    } finally {
+      if (callTool && openedTempPage != null) {
+        await callTool("tabs", { action: "close", page: openedTempPage }).catch(() => null);
+      }
+    }
+  };
+
+  const buildFallbackReply = ({ status, effectiveMode, effectivePreset, projectName, workspaceSummary }) => {
+    const modeObj = MUSE_MODES.find((m) => m.id === effectiveMode) || MUSE_MODES[0];
+    const presetObj = MUSE_CONTEXT_PRESETS.find((p) => p.id === effectivePreset) || MUSE_CONTEXT_PRESETS[0];
+    const lines = [];
+    if (status === "login_required") {
+      lines.push("检测到 **BrowserOS MCP** 在线，但 **Muse (https://muse.ai)** 当前需要登录（`https://auth.muse.ai`）。");
+      lines.push("");
+      lines.push(`- **研究模式**：${modeObj.name}`);
+      lines.push(`- **上下文预设**：${presetObj.name}`);
+      lines.push(`- **关联工作区**：${projectName}`);
+      lines.push("- **下一步**：请在 BrowserOS 中完成 [https://muse.ai](https://muse.ai) 登录后重新发起或打开会话自动同步回复。");
+    } else if (status === "still_running") {
+      lines.push("Muse 任务已在 **BrowserOS** 中提交并持续推进（复杂检索或看板构建耗时较长，可打开 [https://muse.ai](https://muse.ai) 查看实时进度，稍后重新打开本会话将自动同步最终回复与产物链接）。");
+    } else {
+      lines.push("未检测到在线的 **BrowserOS MCP** 服务，已在本地安全记录本次 Muse 研究任务与工程概览：");
+      lines.push("");
+      lines.push(`- **研究模式**：${modeObj.name}`);
+      lines.push(`- **上下文预设**：${presetObj.name}`);
+      lines.push(`- **关联工作区**：${projectName}`);
+      lines.push(`- **在线工作台**：[${MUSE_ORIGIN}](${MUSE_ORIGIN})`);
+      lines.push("- **下一步**：启动 BrowserOS 并登录 [https://muse.ai](https://muse.ai) 后，可直接投递并在 Harness Hub 中自动同步回复与 Space 链接。");
+    }
+    if (workspaceSummary) {
+      lines.push("");
+      lines.push(workspaceSummary);
+    }
+    return lines.join("\n");
+  };
+
+  const startTurn = async ({
+    runId,
+    sessionId,
+    title = "",
+    cwd = "__none__",
+    prompt = "",
+    model = "muse-auto",
+    mode = "",
+    museMode = "",
+    contextPreset = "none",
+    pageId,
+    onEvent,
+  } = {}) => {
+    const emit = typeof onEvent === "function" ? onEvent : () => {};
+    const cleanPrompt = String(prompt || "").trim();
+    if (!cleanPrompt) {
+      const err = new Error("Prompt is required");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const effectiveModeRaw = String(museMode || mode || "chat").trim();
+    const effectiveMode = MUSE_MODES.some((m) => m.id === effectiveModeRaw) ? effectiveModeRaw : "chat";
+    const effectivePresetRaw = String(contextPreset || "none").trim();
+    const effectivePreset = MUSE_CONTEXT_PRESETS.some((p) => p.id === effectivePresetRaw)
+      ? effectivePresetRaw
+      : "none";
+
+    let effectiveCwd =
+      !cwd || cwd === "__none__" || cwd === "__general__" || cwd === "__projectless__"
+        ? "__none__"
+        : String(cwd).trim();
+    if (effectiveCwd !== "__none__" && allowedRoots.length > 0) {
+      effectiveCwd = assertPathUnderRoots(effectiveCwd, allowedRoots);
+    }
+    const projectName = effectiveCwd === "__none__" ? "muse.ai 云端空间" : path.basename(effectiveCwd);
+    const resolvedModel = String(model || "muse-auto");
+    const sid = sessionId
+      ? safeSessionId(sessionId)
+      : `muse-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+
+    if (activeRunBySessionId.has(sid)) {
+      const err = new Error("Muse session already has an active turn");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const turnId = `muse_turn_${randomBytes(4).toString("hex")}`;
+    const activeKey = runId || turnId;
+    const controller = new AbortController();
+    activeRunsByRunId.set(activeKey, { runId: activeKey, sessionId: sid, turnId, controller });
+    activeRunBySessionId.set(sid, activeKey);
+
+    const now = Date.now();
+    const existing = readSessionRecord(sid);
+    const initialTitle =
+      String(title || "").trim().slice(0, 96) ||
+      existing?.explicitName ||
+      existing?.title ||
+      toPlainPreview(cleanPrompt, 48) ||
+      "Muse 研究会话";
+    const initialArtifactUrl = existing?.artifactUrl || MUSE_ORIGIN;
+
+    const userMsg = {
+      id: `msg_${randomBytes(4).toString("hex")}`,
+      role: "user",
+      text: cleanPrompt,
+      status: "completed",
+      createdAtMs: now,
+    };
+
+    const workspaceSummary =
+      effectivePreset === "workspace_readme"
+        ? buildConfinedWorkspaceReadmeSnapshot(effectiveCwd, allowedRoots)
+        : "";
+    const assembledPrompt = assembleMusePrompt({
+      prompt: cleanPrompt,
+      museMode: effectiveMode,
+      contextPreset: effectivePreset,
+      cwd: effectiveCwd,
+      allowedRoots,
+    });
+
+    const baseMessages = Array.isArray(existing?.messages) ? [...existing.messages, userMsg] : [userMsg];
+    const baseArtifacts = Array.isArray(existing?.artifacts) ? [...existing.artifacts] : [];
+
+    writeSessionRecord({
+      ...existing,
+      id: sid,
+      harness: "muse",
+      title: initialTitle,
+      ...(String(title || "").trim() ? { explicitName: String(title || "").trim().slice(0, 96) } : {}),
+      cwd: effectiveCwd,
+      projectName,
+      model: resolvedModel,
+      museMode: effectiveMode,
+      contextPreset: effectivePreset,
+      artifactUrl: initialArtifactUrl,
+      museUrl: initialArtifactUrl,
+      status: "running",
+      createdAtMs: existing?.createdAtMs || now,
+      updatedAtMs: now,
+      lastSubmittedPrompt: assembledPrompt,
+      messages: baseMessages,
+      artifacts: baseArtifacts,
+    });
+
+    emit({
+      type: "turn.started",
+      runId: activeKey,
+      harness: "muse",
+      sessionId: sid,
+      turnId,
+      model: resolvedModel,
+      mode: effectiveMode,
+      museMode: effectiveMode,
+      contextPreset: effectivePreset,
+      projectName,
+      artifactUrl: initialArtifactUrl,
+      museUrl: initialArtifactUrl,
+      externalUrl: initialArtifactUrl,
+      timestampMs: now,
+    });
+    emit({
+      type: "message.created",
+      runId: activeKey,
+      harness: "muse",
+      sessionId: sid,
+      message: { ...userMsg },
+    });
+
+    const assistantMsg = {
+      id: `msg_${randomBytes(4).toString("hex")}`,
+      role: "assistant",
+      text: "",
+      status: "running",
+      createdAtMs: Date.now(),
+    };
+
+    try {
+      if (workspaceSummary) {
+        const toolMsg = {
+          id: `msg_${randomBytes(4).toString("hex")}`,
+          role: "tool",
+          title: `muse.context.workspace_readme (${projectName})`,
+          text: workspaceSummary,
+          status: "completed",
+          createdAtMs: Date.now(),
+          collapsible: true,
+        };
+        baseMessages.push(toolMsg);
+        emit({
+          type: "message.created",
+          runId: activeKey,
+          harness: "muse",
+          sessionId: sid,
+          message: { ...toolMsg },
+        });
+      }
+
+      let syncRes = { status: "disabled", replyText: "", artifactUrls: [] };
+      if (museSync.enabled) {
+        syncRes = await museSync.syncSession({ prompt: assembledPrompt, pageId });
+        if (syncRes.status === "not_found" && assembledPrompt !== cleanPrompt) {
+          const directSync = await museSync.syncSession({ prompt: cleanPrompt, pageId });
+          if (directSync.status === "synced") syncRes = directSync;
+        }
+        if (syncRes.status === "not_found" || syncRes.status === "no_muse_tab") {
+          const driven = await driveBrowserOsSubmission({
+            promptToSubmit: assembledPrompt,
+            pageId,
+            signal: controller.signal,
+          });
+          if (driven.status === "synced") {
+            syncRes = driven;
+          } else if (driven.status) {
+            syncRes = { status: driven.status, replyText: "", artifactUrls: [] };
+          }
+        }
+      }
+
+      probeState = {
+        ...probeState,
+        checked: true,
+        at: Date.now(),
+        available: syncRes.status !== "disabled" && syncRes.status !== "browseros_offline" ? true : hasValidRuntimeEndpointSync(),
+        online: syncRes.status === "synced" || syncRes.status === "still_running",
+        loggedIn: syncRes.status !== "login_required" && syncRes.status !== "browseros_offline" && syncRes.status !== "disabled",
+      };
+
+      const discoveredUrls = Array.from(
+        new Set([
+          ...verifiedArtifactUrls(syncRes.artifactUrls || []),
+          ...extractMuseArtifactUrls(syncRes.replyText || ""),
+        ])
+      );
+      const primaryUrl = discoveredUrls[0] || initialArtifactUrl || MUSE_ORIGIN;
+
+      let finalReply =
+        syncRes.status === "synced" && syncRes.replyText
+          ? cleanMuseText(syncRes.replyText)
+          : buildFallbackReply({
+              status: syncRes.status,
+              effectiveMode,
+              effectivePreset,
+              projectName,
+              workspaceSummary,
+            });
+
+      if (primaryUrl.includes("/library/artifacts/") && !finalReply.includes(primaryUrl)) {
+        finalReply += `\n\n---\n**Muse 在线空间入口**：[${initialTitle}](${primaryUrl})`;
+      }
+
+      emit({
+        type: "message.created",
+        runId: activeKey,
+        harness: "muse",
+        sessionId: sid,
+        message: { ...assistantMsg },
+      });
+
+      for (const delta of splitReplyChunks(finalReply, 120)) {
+        if (controller.signal.aborted) throw new Error("aborted");
+        assistantMsg.text += delta;
+        emit({
+          type: "message.delta",
+          runId: activeKey,
+          harness: "muse",
+          sessionId: sid,
+          messageId: assistantMsg.id,
+          role: "assistant",
+          delta,
+          text: assistantMsg.text,
+        });
+      }
+
+      assistantMsg.status = "completed";
+      const mergedArtifacts = [...baseArtifacts];
+      for (const url of discoveredUrls) {
+        if (mergedArtifacts.some((a) => a.url === url)) continue;
+        const slug = url.split("/").pop() || "artifact";
+        const artTitle = `${initialTitle} (${slug})`;
+        const artSummary = toPlainPreview(finalReply, 180);
+        mergedArtifacts.unshift(
+          normalizeArtifact({
+            name: artTitle,
+            title: artTitle,
+            url,
+            path: url,
+            kind: "muse_space",
+            summary: artSummary,
+            content: buildArtifactMarkdown({ title: artTitle, url, summary: artSummary }),
+            updatedAtMs: Date.now(),
+          })
+        );
+      }
+
+      activeRunsByRunId.delete(activeKey);
+      if (activeRunBySessionId.get(sid) === activeKey) activeRunBySessionId.delete(sid);
+
+      const finalRecord = writeSessionRecord({
+        ...existing,
+        id: sid,
+        harness: "muse",
+        title: initialTitle,
+        ...(String(title || "").trim() ? { explicitName: String(title || "").trim().slice(0, 96) } : {}),
+        cwd: effectiveCwd,
+        projectName,
+        model: resolvedModel,
+        museMode: effectiveMode,
+        contextPreset: effectivePreset,
+        artifactUrl: primaryUrl,
+        museUrl: primaryUrl,
+        spaceUrl: primaryUrl,
+        externalUrl: primaryUrl,
+        status: "idle",
+        errorText: "",
+        preview: toPlainPreview(finalReply, 140),
+        progressText: toPlainPreview(finalReply, 100),
+        createdAtMs: existing?.createdAtMs || now,
+        updatedAtMs: Date.now(),
+        lastSubmittedPrompt: assembledPrompt,
+        messages: [...baseMessages, { ...assistantMsg }],
+        artifacts: mergedArtifacts,
+      });
+
+      const summary = toSessionSummary(finalRecord);
+      emit({ type: "message.completed", runId: activeKey, harness: "muse", sessionId: sid, message: { ...assistantMsg } });
+      emit({ type: "session.updated", harness: "muse", sessionId: sid, session: summary });
+      emit({
+        type: "turn.completed",
+        runId: activeKey,
+        harness: "muse",
+        sessionId: sid,
+        turnId,
+        reply: finalReply,
+        artifactUrl: primaryUrl,
+        artifacts: mergedArtifacts,
+        timestampMs: Date.now(),
+      });
+      notifyWatchers(sid, { type: "session.updated", sessionId: sid });
+
+      return {
+        sessionId: sid,
+        turnId,
+        reply: finalReply,
+        projectName,
+        cwd: effectiveCwd,
+        model: resolvedModel,
+        museMode: effectiveMode,
+        contextPreset: effectivePreset,
+        artifactUrl: primaryUrl,
+        museUrl: primaryUrl,
+      };
+    } catch (err) {
+      activeRunsByRunId.delete(activeKey);
+      if (activeRunBySessionId.get(sid) === activeKey) activeRunBySessionId.delete(sid);
+
+      if (controller.signal.aborted) {
+        assistantMsg.status = "completed";
+        if (!assistantMsg.text) assistantMsg.text = "[已中断 Muse 任务]";
+        const interruptedRec = writeSessionRecord({
+          ...existing,
+          id: sid,
+          harness: "muse",
+          title: initialTitle,
+          cwd: effectiveCwd,
+          projectName,
+          model: resolvedModel,
+          museMode: effectiveMode,
+          contextPreset: effectivePreset,
+          artifactUrl: initialArtifactUrl,
+          museUrl: initialArtifactUrl,
+          status: "idle",
+          createdAtMs: existing?.createdAtMs || now,
+          updatedAtMs: Date.now(),
+          lastSubmittedPrompt: assembledPrompt,
+          messages: [...baseMessages, { ...assistantMsg }],
+          artifacts: baseArtifacts,
+        });
+        emit({ type: "message.completed", runId: activeKey, harness: "muse", sessionId: sid, message: { ...assistantMsg } });
+        emit({ type: "session.updated", harness: "muse", sessionId: sid, session: toSessionSummary(interruptedRec) });
+        emit({
+          type: "turn.completed",
+          runId: activeKey,
+          harness: "muse",
+          sessionId: sid,
+          turnId,
+          interrupted: true,
+          reply: assistantMsg.text,
+          timestampMs: Date.now(),
+        });
+        notifyWatchers(sid, { type: "session.updated", sessionId: sid });
+        return { sessionId: sid, turnId, interrupted: true, reply: assistantMsg.text };
+      }
+
+      const errText = err?.message || String(err);
+      writeSessionRecord({
+        ...existing,
+        id: sid,
+        harness: "muse",
+        title: initialTitle,
+        cwd: effectiveCwd,
+        projectName,
+        model: resolvedModel,
+        museMode: effectiveMode,
+        contextPreset: effectivePreset,
+        artifactUrl: initialArtifactUrl,
+        museUrl: initialArtifactUrl,
+        status: "error",
+        errorText: errText,
+        createdAtMs: existing?.createdAtMs || now,
+        updatedAtMs: Date.now(),
+        lastSubmittedPrompt: assembledPrompt,
+        messages: baseMessages,
+        artifacts: baseArtifacts,
+      });
+      throw err;
+    }
+  };
+
+  const interruptTurn = async ({ runId = "", sessionId = "" } = {}) => {
+    const key = runId || (sessionId ? activeRunBySessionId.get(sessionId) : "") || "";
+    const entry = key ? activeRunsByRunId.get(key) : null;
+    if (!entry) return { ok: false };
+    entry.controller.abort();
+    activeRunsByRunId.delete(entry.runId);
+    if (activeRunBySessionId.get(entry.sessionId) === entry.runId) {
+      activeRunBySessionId.delete(entry.sessionId);
+    }
+    return { ok: true };
+  };
+
+  const renameSession = async (sessionId, title) => {
+    const cleanId = safeSessionId(sessionId);
+    const cleanTitle = String(title || "").trim().slice(0, 96);
+    if (!cleanTitle) return { ok: false };
+    const rec = readSessionRecord(cleanId);
+    if (!rec) return { ok: false };
+    const updated = writeSessionRecord({
+      ...rec,
+      title: cleanTitle,
+      explicitName: cleanTitle,
+      updatedAtMs: Date.now(),
+    });
+    notifyWatchers(cleanId, { type: "session.updated", sessionId: cleanId });
+    return { ok: true, title: updated.title, session: toSessionSummary(updated) };
+  };
+
+  const deleteSession = async (sessionId) => {
+    const cleanId = safeSessionId(sessionId);
+    const activeKey = activeRunBySessionId.get(cleanId);
+    if (activeKey) {
+      await interruptTurn({ runId: activeKey, sessionId: cleanId }).catch(() => null);
+    }
+    const deleted = loadDeletedIds();
+    deleted.add(cleanId);
+    saveDeletedIds(deleted);
+    sessionFileCache.delete(cleanId);
+    try {
+      const fp = sessionFilePath(cleanId);
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    } catch {}
+    notifyWatchers(cleanId, { type: "session.deleted", sessionId: cleanId });
+    return { ok: true };
+  };
+
+  const watchSession = (sessionId, notify) => {
+    if (typeof notify !== "function") return () => {};
+    const cleanId = safeSessionId(sessionId);
+    let set = watchersBySession.get(cleanId);
+    if (!set) {
+      set = new Set();
+      watchersBySession.set(cleanId, set);
+    }
+    set.add(notify);
+    return () => {
+      const cur = watchersBySession.get(cleanId);
+      if (!cur) return;
+      cur.delete(notify);
+      if (cur.size === 0) watchersBySession.delete(cleanId);
+    };
+  };
+
+  const isSessionIdle = async (sessionId) => !activeRunBySessionId.has(safeSessionId(sessionId));
+
+  return {
+    id: "muse",
+    getDescriptor,
+    getCapabilities,
+    probe,
+    listModels,
+    listSessions,
+    getSessionDetail,
+    syncSession,
+    startTurn,
+    interruptTurn,
+    renameSession,
+    deleteSession,
+    watchSession,
+    isSessionIdle,
+  };
+}
+

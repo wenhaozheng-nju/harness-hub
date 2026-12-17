@@ -1,354 +1,509 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-accent="codex">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="theme-color" id="metaThemeColor" content="#0b0f17">
-  <title>Harness Hub</title>
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="apple-touch-icon" href="/favicon.svg">
-  <link rel="manifest" href="/manifest.json">
-  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/assistant-view.css">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#090B10" id="metaThemeColor" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Harness Hub · 统一指挥台</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/kb-console.css" />
+  <link rel="stylesheet" href="/orca-ux.css" />
+  <link rel="stylesheet" href="/assistant-console.css" />
 </head>
 <body>
-  <div class="app-shell" id="appShell">
-    <header class="topbar" id="appTopbar">
-      <div class="topbar-left">
-        <button type="button" class="icon-btn drawer-toggle-btn" id="btnToggleDrawer" aria-controls="sessionRail" aria-expanded="false" data-i18n-aria="nav.toggleDrawer">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <line x1="3" y1="6" x2="21" y2="6"></line>
-            <line x1="3" y1="12" x2="21" y2="12"></line>
-            <line x1="3" y1="18" x2="21" y2="18"></line>
-          </svg>
-        </button>
-        <button type="button" class="brand-btn" id="btnBrandHome">
-          <img class="brand-logo" src="/favicon.svg" alt="" width="24" height="24">
-          <span class="brand-name" data-i18n="app.name">Harness Hub</span>
-        </button>
-        <span class="pill pill-accent mode-badge" id="modeBadge" hidden></span>
-      </div>
+  <div class="ambient-glow" aria-hidden="true"></div>
 
-      <nav class="main-tabs" role="tablist" aria-label="Primary views" data-i18n-aria="nav.primaryViews">
-        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="assistant"><span data-i18n="nav.assistant">Assistant</span><span class="nav-pill" id="navAssistantBadge" hidden></span></button>
-        <button type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-view-tab="workspace" data-i18n="nav.sessions">Workspace</button>
-        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="discovery"><span data-i18n="nav.discovery">Discovery &amp; Apps</span><span class="nav-pill" id="navHealthBadge" hidden></span></button>
-        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="skills" data-i18n="nav.skills">Skills &amp; Models</button>
-        <button type="button" role="tab" aria-selected="false" class="tab-btn" data-view-tab="memory" data-i18n="nav.memory">Unified Memory</button>
-      </nav>
-
-      <div class="topbar-right">
-        <button type="button" class="sse-pill is-connecting" id="sseStatusPill" aria-live="polite" data-i18n-title="status.reconnectTitle">
-          <span class="sse-dot" aria-hidden="true"></span>
-          <span class="sse-label" id="sseStatusLabel" data-i18n="status.connecting">Connecting</span>
-        </button>
-        <button type="button" class="topbar-alert-btn" id="btnInteractionsBanner" hidden></button>
-        <div class="activity-bell-wrap" id="activityBellWrap">
-          <button type="button" class="icon-btn activity-bell-btn" id="btnActivityPopover" aria-expanded="false" aria-controls="activityPopover" data-i18n-title="activity.title" data-i18n-aria="activity.title">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
-              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
-            </svg>
-            <span class="activity-badge" id="activityBadge" hidden></span>
-          </button>
-          <div class="activity-popover" id="activityPopover" hidden></div>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn mobile-only" id="btnToggleDrawer" aria-label="打开会话栏" title="会话列表">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+      <div class="brand" id="btnBrandHome" role="button" tabindex="0">
+        <span class="brand-mark">
+          <i class="dot-c"></i><i class="dot-o"></i><i class="dot-g"></i><i class="dot-a"></i><i class="dot-m"></i><i class="dot-gm"></i>
+        </span>
+        <div class="brand-copy">
+          <span class="brand-title">Harness Hub</span>
+          <span class="brand-sub" id="brandSubText">多端统一指挥台 · 七引擎实时协同</span>
         </div>
-        <button type="button" class="icon-btn" id="btnTopbarQr" data-i18n-title="nav.lanQr" data-i18n-aria="nav.lanQr">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
-            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
-            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
-            <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"></path>
-          </svg>
-        </button>
-        <button type="button" class="topbar-btn" id="btnCommandPalette" data-i18n-title="nav.commandPalette" data-i18n-aria="nav.commandPalette">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="7"></circle>
-            <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
-          </svg>
-          <span class="kbd-hint">⌘K</span>
-        </button>
-        <button type="button" class="topbar-btn lang-btn" id="btnLangToggle" data-i18n-title="nav.language" data-i18n-aria="nav.language">中文</button>
-        <button type="button" class="icon-btn" id="btnThemeToggle" data-i18n-title="nav.theme" data-i18n-aria="nav.theme">
-          <span id="themeIcon" aria-hidden="true">☀</span>
-        </button>
-        <button type="button" class="icon-btn" id="btnLogout" hidden data-i18n-title="nav.logout" data-i18n-aria="nav.logout">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-            <polyline points="16 17 21 12 16 7"></polyline>
-            <line x1="21" y1="12" x2="9" y2="12"></line>
-          </svg>
-        </button>
       </div>
-    </header>
+    </div>
 
-    <div class="workspace-body">
-      <div class="drawer-backdrop" id="railBackdrop" aria-hidden="true"></div>
+    <nav class="main-tabs" role="tablist" aria-label="主导航">
+      <button class="nav-tab" data-view="assistant" role="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l2.2 5.4L20 10.6l-5.8 2.2L12 18.2l-2.2-5.4L4 10.6l5.8-2.2L12 3z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>
+        <span>统一助手</span>
+        <span class="nav-pill hidden" id="navAssistantBadge"></span>
+      </button>
+      <button class="nav-tab is-active" data-view="launchpad" role="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+        <span>新开工作台</span>
+      </button>
+      <button class="nav-tab" data-view="runtime" role="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+        <span>运行与订阅</span>
+        <span class="nav-pill" id="navHealthBadge">--</span>
+      </button>
+      <button class="nav-tab" data-view="skills" role="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        <span>技能与模型</span>
+      </button>
+      <button class="nav-tab" data-view="kb" role="tab">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>统一记忆</span>
+      </button>
+    </nav>
 
-      <aside class="session-rail" id="sessionRail" aria-label="Sessions" data-i18n-aria="rail.title">
+    <div class="topbar-right">
+      <button class="topbar-action-btn" id="btnJumpPalette" type="button" title="快速跳转与指令面板 (⌘K / ⌘J)" aria-label="快速跳转与指令面板">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <span class="topbar-btn-label">快速跳转</span>
+        <kbd class="desktop-shortcut-hint">⌘K</kbd>
+      </button>
+      <button class="icon-btn topbar-activity-btn" id="btnActivityPopover" type="button" title="待处理提醒与未读动态" aria-label="待处理提醒与未读动态" aria-haspopup="dialog" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+        <span class="activity-badge hidden" id="activityBadge">0</span>
+      </button>
+      <button type="button" class="conn-indicator" id="sseStatusPill" title="实时事件连接状态（点击立即重连）">
+        <span class="pulse-dot"></span>
+        <span id="sseStatusText">在线</span>
+      </button>
+      <button class="icon-btn" id="btnThemeToggle" title="切换深浅外观" aria-label="切换深浅外观">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+      </button>
+      <button class="icon-btn" id="btnLogout" type="button" title="退出登录" aria-label="退出登录">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="global-interaction-banner hidden" id="globalInteractionBanner" role="status" aria-live="polite"></div>
+  <div class="mac-offline-banner hidden" id="macOfflineBanner" role="alert" aria-live="assertive">
+    <span class="mac-offline-text" id="macOfflineText">统一桥接服务暂未响应，当前展示已缓存的会话与内容。</span>
+    <button type="button" class="btn-mac-reconnect" id="btnMacReconnect">立即重连</button>
+  </div>
+
+  <div class="app-shell">
+    <section class="view-pane is-active" id="view-launchpad">
+      <div class="drawer-backdrop" id="drawerBackdrop"></div>
+      <aside class="session-rail" id="sessionRail">
         <div class="rail-header">
-          <h2 class="rail-title" data-i18n="rail.title">Sessions</h2>
-          <div class="rail-header-actions">
-            <button type="button" class="icon-mini-btn" id="btnRefreshSessions" data-i18n-title="rail.refresh" data-i18n-aria="rail.refresh">↻</button>
-            <button type="button" class="icon-mini-btn" id="btnToggleFoldAll" aria-pressed="false" data-i18n-title="rail.foldAll" data-i18n-aria="rail.foldAll">⊟</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btnNewSession">+ <span data-i18n="nav.newChat">New session</span></button>
-            <button type="button" class="icon-btn rail-close-btn" id="btnCloseDrawer" data-i18n-aria="common.close">✕</button>
+          <button class="btn-new-launch" id="btnNewLaunch" type="button">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+            <span>发起新会话</span>
+          </button>
+          <div class="rail-search-wrap">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <input type="search" id="railSearchInput" placeholder="搜索会话标题、项目或内容…" autocomplete="off" />
           </div>
-        </div>
-
-        <div class="rail-controls">
-          <input type="search" class="field-input rail-search" id="railSearchInput" autocomplete="off" data-i18n-placeholder="rail.searchPlaceholder" placeholder="Search sessions...">
-          <div class="rail-filter-pills" id="railHarnessPills"></div>
-          <div class="rail-group-bar">
-            <select class="field-select field-select-sm" id="railGroupMode" aria-label="Group sessions" data-i18n-aria="rail.groupBy">
-              <option value="harness" data-i18n="rail.groupMode.harness">By Harness</option>
-              <option value="group" data-i18n="rail.groupMode.group">By Group</option>
-              <option value="project" data-i18n="rail.groupMode.project">By Project</option>
-              <option value="time" data-i18n="rail.groupMode.time">By Time</option>
-              <option value="flat" data-i18n="rail.groupMode.flat">Flat List</option>
-            </select>
-            <button type="button" class="btn btn-ghost btn-sm" id="btnManageGroups" data-i18n="rail.manageGroups">Manage groups</button>
+          <div class="rail-filter-bar" id="railFilterBar" role="tablist" aria-label="引擎筛选">
+            <button type="button" class="rail-filter-pill is-active" data-rail-filter="all">全部</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="running">运行中</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="codex">Codex</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="openclaw">Claw</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="copilot">Copilot</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="antigravity">反重力</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="muse">Muse</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="claude">Claude</button>
+            <button type="button" class="rail-filter-pill" data-rail-filter="gemini">Gemini</button>
           </div>
-        </div>
-
-        <div class="rail-scroll" id="railSessionList"></div>
-      </aside>
-
-      <main class="main-stage" id="mainStage">
-        <section class="view-pane" id="viewAssistant" hidden></section>
-        <section class="view-pane" id="viewWorkspace">
-          <div class="launchpad-stage" id="launchpadStage">
-            <div class="launchpad-inner">
-              <div class="launchpad-hero">
-                <div class="section-eyebrow" data-i18n="launchpad.badge">AUTO-DISCOVERED HARNESSES</div>
-                <h1 class="launchpad-title" data-i18n="launchpad.title">Start a session on any local or LAN harness</h1>
-                <p class="launchpad-subtitle" data-i18n="launchpad.subtitle">Harnesses, desktop apps, and trusted LAN nodes are discovered automatically. Execution modes default to safe workspace policies.</p>
-              </div>
-
-              <div class="launchpad-adapters-grid" id="launchpadAdapters"></div>
-
-              <div class="launchpad-empty" id="launchpadEmpty" hidden>
-                <h3 data-i18n="launchpad.noHarnesses">No local harnesses detected yet.</h3>
-                <p data-i18n="launchpad.noHarnessesHint">Install a supported CLI or connect a LAN node in Discovery &amp; Apps.</p>
-                <button type="button" class="btn btn-primary" id="btnLaunchpadOpenDiscovery" data-i18n="launchpad.openDiscovery">Open Discovery &amp; LAN Nodes</button>
-              </div>
-
-              <form class="launchpad-composer-card" id="launchpadForm">
-                <div class="lp-controls-grid">
-                  <label class="lp-field">
-                    <span data-i18n="launchpad.workspace">Workspace</span>
-                    <input type="text" class="field-input" id="lpCwdInput" list="workspaceList" data-i18n-placeholder="launchpad.workspacePlaceholder" placeholder="Optional workspace path">
-                    <datalist id="workspaceList"></datalist>
-                  </label>
-                  <label class="lp-field">
-                    <span data-i18n="launchpad.model">Model</span>
-                    <select class="field-select" id="lpModelSelect"></select>
-                  </label>
-                  <label class="lp-field">
-                    <span data-i18n="launchpad.mode">Policy</span>
-                    <select class="field-select" id="lpModeSelect"></select>
-                  </label>
-                  <label class="lp-field">
-                    <span data-i18n="launchpad.effort">Effort</span>
-                    <select class="field-select" id="lpEffortSelect"></select>
-                  </label>
-                  <label class="lp-field" id="lpAgentField" hidden>
-                    <span data-i18n="launchpad.agent">OpenClaw agent</span>
-                    <select class="field-select" id="lpAgentSelect"></select>
-                  </label>
-                  <label class="lp-field lp-field-wide">
-                    <span data-i18n="launchpad.customTitle">Session Title</span>
-                    <input type="text" class="field-input" id="lpTitleInput" maxlength="120" data-i18n-placeholder="launchpad.customTitlePlaceholder" placeholder="Optional custom title">
-                  </label>
-                </div>
-
-                <div class="composer-box-wrap">
-                  <div class="assist-popover" id="lpAssistPopover" hidden></div>
-                  <textarea class="composer-textarea" id="lpPromptInput" rows="3" data-i18n-placeholder="launchpad.promptPlaceholder" placeholder="Describe a task, ask a question, or type / for commands and @ for files..."></textarea>
-                  <div class="composer-image-previews" id="lpImagePreviews" hidden></div>
-                  <input type="file" id="lpImageInput" multiple hidden>
-                  <div class="composer-toolbar">
-                    <div class="composer-toolbar-left">
-                      <button type="button" class="assist-trigger-btn composer-image-button" id="lpImageBtn" title="Add images" aria-label="Add images">
-                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
-                      </button>
-                      <button type="button" class="assist-trigger-btn" id="lpSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
-                      <button type="button" class="assist-trigger-btn" id="lpAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
-                      <button type="button" class="assist-trigger-btn" id="lpSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>
-                    </div>
-                    <button type="submit" class="btn btn-primary" id="lpSendBtn" data-i18n="launchpad.send">Start Session</button>
-                  </div>
-                </div>
-              </form>
-
-              <div class="lp-extras">
-                <div class="lp-starters-section">
-                  <div class="lp-section-head">
-                    <span class="section-eyebrow" data-i18n="launchpad.startersLabel">Quick Starters</span>
-                  </div>
-                  <div class="starters-grid" id="lpStarters"></div>
-                </div>
-                <div class="lp-quick-section">
-                  <div class="lp-section-head">
-                    <span class="section-eyebrow" data-i18n="launchpad.quickCommands">Quick Commands</span>
-                    <button type="button" class="btn btn-ghost btn-xs" id="btnManageQuickCommands" data-i18n="launchpad.manageQuickCommands">Manage</button>
-                  </div>
-                  <div class="quick-commands-bar" id="lpQuickCommands"></div>
-                </div>
-              </div>
+          <div class="rail-group-bar" id="railGroupBar">
+            <div class="rail-group-modes" role="tablist" aria-label="会话分组方式">
+              <button type="button" class="rg-mode-btn is-active" data-group-mode="project">项目</button>
+              <button type="button" class="rg-mode-btn" data-group-mode="custom">分组</button>
+              <button type="button" class="rg-mode-btn" data-group-mode="harness">引擎</button>
+              <button type="button" class="rg-mode-btn" data-group-mode="time">时间</button>
+              <button type="button" class="rg-mode-btn" data-group-mode="flat">平铺</button>
             </div>
           </div>
+        </div>
+        <div class="rail-section-head">
+          <span id="railCountLabel">全部会话</span>
+          <div class="rail-head-actions">
+            <button class="text-action" id="btnManageGroups" type="button" title="新建或管理自定义分组">+ 分组</button>
+            <button class="text-action" id="btnToggleFoldAll" type="button" title="展开 / 折叠全部分组">⇅</button>
+            <button class="text-action" id="btnRefreshSessions" type="button" title="立即同步本机 / 远端 / 云端各引擎最新历史与运行中会话">↻ 刷新</button>
+          </div>
+        </div>
+        <div class="rail-list" id="sessionList"></div>
+        <div class="rail-footer">
+          <div class="rail-footnote">统一工作台入口 · 本机 / 远端 / 云端多引擎实时联动</div>
+        </div>
+      </aside>
 
-          <div class="chat-stage" id="chatStage" hidden>
-            <header class="chat-header" id="chatHeader">
-              <div class="chat-header-row">
-                <div class="chat-header-left">
-                  <button type="button" class="btn btn-ghost btn-sm" id="btnBackLaunchpad">← <span class="hide-xs" data-i18n="chat.backToLaunchpad">Launchpad</span></button>
-                  <div class="chat-title-wrap">
-                    <h1 class="chat-title" id="chatTitle" data-i18n="chat.defaultTitle">Session</h1>
-                    <span class="status-badge is-muted" id="chatStatusPill" data-i18n="status.idle">Idle</span>
-                  </div>
-                </div>
-                <div class="chat-header-actions">
-                  <button type="button" class="btn btn-secondary btn-sm desktop-chat-act" id="btnChatHandoff" data-i18n="chat.handoff">Handoff</button>
-                  <button type="button" class="btn btn-secondary btn-sm desktop-chat-act" id="btnChatDiff" data-i18n="chat.gitDiff">Git Diff</button>
-                  <button type="button" class="btn btn-ghost btn-sm desktop-chat-act" id="btnChatCopyContext" data-i18n="chat.copyContext">Copy Context</button>
-                  <button type="button" class="icon-btn chat-details-toggle" id="btnChatDetailsToggle" aria-expanded="false" data-i18n-aria="chat.detailsToggle">⋯</button>
-                </div>
+      <main class="stage-main">
+        <div class="hero-stage" id="heroStage">
+          <div class="hero-header">
+            <div class="hero-eyebrow">UNIFIED MULTI-HARNESS STUDIO</div>
+            <h1>选择一个引擎，直接开启新会话</h1>
+            <p>实时同步本机、远端节点与云端七引擎会话进展 · 保留各端原生模型、推理强度与权限模式 · 新建后自动落盘至对应客户端</p>
+          </div>
+
+          <div class="harness-grid" id="harnessSelector">
+            <button class="harness-card is-selected" data-harness="codex" type="button">
+              <div class="hc-top">
+                <span class="hc-icon codex">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="15.5"/><polyline points="22 8.5 12 15.5 2 8.5"/></svg>
+                </span>
+                <span class="hc-status" id="probe-codex">在线</span>
               </div>
+              <div class="hc-name">Codex</div>
+              <div class="hc-desc">直连共享 App-Server，自动归入 ChatGPT.app 对应项目目录</div>
+              <div class="hc-tags"><span>Ultra 推理</span><span>Plan 规划</span><span>多子代理</span></div>
+              <div class="hc-quota" id="quota-codex"></div>
+            </button>
 
-              <div class="chat-meta-row" id="chatMetaRow">
-                <div class="chat-meta-chips" id="chatMetaChips"></div>
-                <div class="chat-meta-controls">
-                  <select class="field-select field-select-sm" id="chatModelSelect" aria-label="Model" data-i18n-aria="launchpad.model"></select>
-                  <select class="field-select field-select-sm" id="chatModeSelect" aria-label="Policy" data-i18n-aria="launchpad.mode"></select>
-                  <select class="field-select field-select-sm" id="chatEffortSelect" aria-label="Effort" data-i18n-aria="launchpad.effort" hidden></select>
-                  <button type="button" class="btn btn-secondary btn-sm mobile-chat-act" data-proxy-click="btnChatHandoff" data-i18n="chat.handoff">Handoff</button>
-                  <button type="button" class="btn btn-secondary btn-sm mobile-chat-act" data-proxy-click="btnChatDiff" data-i18n="chat.gitDiff">Git Diff</button>
-                  <button type="button" class="btn btn-ghost btn-sm mobile-chat-act" data-proxy-click="btnChatCopyContext" data-i18n="chat.copyContext">Copy Context</button>
-                  <button type="button" class="btn btn-ghost btn-sm" id="btnChatRename" data-i18n="chat.rename">Rename</button>
-                  <button type="button" class="btn btn-ghost btn-sm is-danger-text" id="btnChatDelete" data-i18n="chat.delete">Delete</button>
-                </div>
+            <button class="harness-card" data-harness="openclaw" type="button">
+              <div class="hc-top">
+                <span class="hc-icon openclaw">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a9 9 0 0 0-9 9c0 4.2 2.8 7.7 6.7 8.7L10 22h4l.3-2.3A9 9 0 0 0 21 11a9 9 0 0 0-9-9z"/><circle cx="9" cy="10" r="1.2" fill="currentColor"/><circle cx="15" cy="10" r="1.2" fill="currentColor"/></svg>
+                </span>
+                <span class="hc-status" id="probe-openclaw">在线</span>
               </div>
-            </header>
+              <div class="hc-name">OpenClaw</div>
+              <div class="hc-desc">直调 19 个专职 Agent，按白名单模型联动思考深度并支持飞书/微信投递</div>
+              <div class="hc-tags"><span>19 专职 Agent</span><span>白名单模型</span><span>飞书/微信</span></div>
+              <div class="hc-quota" id="quota-openclaw"></div>
+            </button>
 
-            <div class="chat-lineage-strip" id="chatLineageStrip" hidden></div>
-            <div class="live-progress-strip" id="liveProgressStrip" hidden></div>
-            <div class="plan-progress-strip" id="planProgressStrip" hidden></div>
+            <button class="harness-card" data-harness="copilot" type="button">
+              <div class="hc-top">
+                <span class="hc-icon copilot">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3c-4.5 0-8 2.8-8 6.8v4.4C4 18 7.5 21 12 21s8-3 8-6.8V9.8C20 5.8 16.5 3 12 3z"/><path d="M8 12h2.5M13.5 12H16"/><path d="M9 16.5c1.8 1 4.2 1 6 0"/></svg>
+                </span>
+                <span class="hc-status" id="probe-copilot">在线</span>
+              </div>
+              <div class="hc-name">GitHub Copilot</div>
+              <div class="hc-desc">自动出现在 Copilot 桌面端侧栏，完整支持 Plan、Autopilot 与 Fleet</div>
+              <div class="hc-tags"><span>Fleet 并发</span><span>General Chat</span><span>20 专属模型</span></div>
+              <div class="hc-quota" id="quota-copilot"></div>
+            </button>
 
-            <div class="chat-messages-shell">
-              <div class="chat-messages" id="chatMessages" role="log" aria-live="polite"></div>
-              <nav class="prompt-jump-rail" id="promptJumpRail" aria-label="Prompt navigation" hidden></nav>
-              <button type="button" class="scroll-bottom-btn" id="btnScrollBottom" hidden data-i18n-aria="chat.scrollBottom">
-                <span aria-hidden="true">↓</span>
-                <span data-i18n="chat.scrollBottom">Back to bottom</span>
-                <span class="scroll-bottom-badge" id="scrollBottomBadge" hidden></span>
+            <button class="harness-card" data-harness="antigravity" type="button">
+              <div class="hc-top">
+                <span class="hc-icon antigravity">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L4.5 20.3l.7.7L12 18l6.8 3 .7-.7L12 2z"/></svg>
+                </span>
+                <span class="hc-status" id="probe-antigravity">在线</span>
+              </div>
+              <div class="hc-name">反重力 Antigravity</div>
+              <div class="hc-desc">直连 Cascade 守护实时读取配额，支持 Orchestrator、Claude 5.5 与蜂群</div>
+              <div class="hc-tags"><span>Orchestrator</span><span>Swarm 蜂群</span><span>实时配额</span></div>
+              <div class="hc-quota" id="quota-antigravity"></div>
+            </button>
+
+            <button class="harness-card" data-harness="muse" type="button">
+              <div class="hc-top">
+                <span class="hc-icon muse">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.4 5.2L20 10.6l-5.6 2.4L12 18.2l-2.4-5.2L4 10.6l5.6-2.4L12 3z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>
+                </span>
+                <span class="hc-status" id="probe-muse">在线</span>
+              </div>
+              <div class="hc-name">Muse</div>
+              <span class="hc-mobile-sub">muse.ai · 联网研究与交互看板</span>
+              <div class="hc-desc">连接 muse.ai 云端智能体空间，一键生成联网研究与自动更新看板</div>
+              <div class="hc-tags"><span>联网深研</span><span>交互看板</span><span>空间产物</span></div>
+              <div class="hc-quota" id="quota-muse"></div>
+            </button>
+
+            <button class="harness-card" data-harness="claude" type="button">
+              <div class="hc-top">
+                <span class="hc-icon claude">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9"/></svg>
+                </span>
+                <span class="hc-status" id="probe-claude">在线</span>
+              </div>
+              <div class="hc-name">Claude Code</div>
+              <span class="hc-mobile-sub" id="sub-claude">Claude Code CLI · 本机与远端直连</span>
+              <div class="hc-desc">直连本机或远端节点 Claude Code，同步桌面/CLI 会话并支持 1M 上下文</div>
+              <div class="hc-tags"><span>本机 / 远端</span><span>1M 上下文</span><span>Plan / Auto</span></div>
+              <div class="hc-quota" id="quota-claude"></div>
+            </button>
+
+            <button class="harness-card" data-harness="gemini" type="button">
+              <div class="hc-top">
+                <span class="hc-icon gemini">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5c.8 4.9 4.6 8.7 9.5 9.5-4.9.8-8.7 4.6-9.5 9.5-.8-4.9-4.6-8.7-9.5-9.5 4.9-.8 8.7-4.6 9.5-9.5z"/></svg>
+                </span>
+                <span class="hc-status" id="probe-gemini">在线</span>
+              </div>
+              <div class="hc-name">Gemini</div>
+              <span class="hc-mobile-sub">Gemini.app / CLI · 桌面实时同步</span>
+              <div class="hc-desc">直连桌面 Gemini.app 或 Gemini CLI 实时双向同步，支持 Fast / Thinking / Pro 多模式对话</div>
+              <div class="hc-tags"><span>桌面同步</span><span>Fast / Thinking / Pro</span><span>实时联网</span></div>
+              <div class="hc-quota" id="quota-gemini"></div>
+            </button>
+          </div>
+
+          <form class="composer-studio" id="launchForm">
+            <div class="composer-title-row">
+              <span class="active-harness-pill" id="composerHarnessBadge">Codex</span>
+              <input type="text" id="inputTitle" class="title-input" placeholder="会话标题（可选，留空自动生成）" autocomplete="off" />
+              <button type="submit" class="btn-top-send" id="btnTopSend" title="立即发送并同步至桌面端">
+                <span>发送</span>
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
               </button>
             </div>
 
-            <div class="interaction-dock" id="interactionDock" hidden></div>
-            <div class="followup-queue-bar" id="followupQueueBar" hidden></div>
+            <div class="capability-bar" id="capabilityBar"></div>
 
-            <form class="composer-dock" id="chatComposerForm">
-              <div class="composer-box-wrap">
-                <div class="assist-popover" id="chatAssistPopover" hidden></div>
-                <div class="composer-image-previews" id="chatImagePreviews" hidden></div>
-                <input type="file" id="chatImageInput" multiple hidden>
-                <div class="composer-input-row">
-                  <button type="button" class="assist-trigger-btn composer-image-button" id="chatImageBtn" title="Add images" aria-label="Add images">
+            <div class="composer-body">
+              <textarea id="inputPrompt" rows="3" enterkeyhint="send" placeholder="输入任务… 输入 / 切换模式或调用技能，输入 @ 引用项目文件、Agent 与统一记忆"></textarea>
+              <div id="launchPermissionNotice" class="composer-permission-notice" aria-live="polite" hidden></div>
+              <div id="launchImagePreviews" class="composer-image-previews" hidden></div>
+              <input id="launchImageInput" type="file" multiple hidden />
+              <div class="composer-assist-strip">
+                <div class="ca-quick-triggers">
+                  <button type="button" class="ca-trigger-pill composer-image-button" id="btnLaunchImage" title="添加图片" aria-label="添加图片">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
                   </button>
-                  <button type="button" class="assist-trigger-btn" id="chatSlashBtn" data-i18n-title="assist.triggerSlash" data-i18n-aria="assist.triggerSlash">/</button>
-                  <button type="button" class="assist-trigger-btn" id="chatAtBtn" data-i18n-title="assist.triggerAt" data-i18n-aria="assist.triggerAt">@</button>
-                  <button type="button" class="assist-trigger-btn" id="chatSkillBtn" data-i18n-title="assist.triggerSkill" data-i18n-aria="assist.triggerSkill">$</button>
-                  <textarea class="composer-textarea composer-inline" id="chatInput" rows="1" data-i18n-placeholder="chat.placeholder" placeholder="Send a message..."></textarea>
-                  <button type="button" class="btn btn-danger composer-submit-btn" id="btnChatStop" hidden data-i18n="chat.stop">Stop</button>
-                  <button type="submit" class="btn btn-primary composer-submit-btn" id="btnChatSend" data-i18n="chat.send">Send</button>
-                  <button type="submit" class="btn btn-secondary composer-submit-btn" id="btnChatSteer" hidden data-i18n="chat.steerActiveTurn">Steer</button>
-                  <button type="submit" class="btn btn-secondary composer-submit-btn" id="btnChatQueueFirst" hidden data-i18n="chat.queueFirst">Queue first</button>
+                  <button type="button" class="ca-trigger-pill" data-trigger-char="/" data-trigger-role="launchpad" title="打开指令、模式与技能提示">/ 指令</button>
+                  <button type="button" class="ca-trigger-pill" data-trigger-char="@" data-trigger-role="launchpad" title="引用当前项目文件、工作区、Agent 或统一记忆">@ 引用</button>
+                  <button type="button" class="ca-trigger-pill" data-trigger-char="$" data-trigger-role="launchpad" title="快速调用跨端已安装技能">$ 技能</button>
                 </div>
+                <span class="ca-strip-hint">支持 / 模式切换 · @ 文件与记忆 · Enter 发送</span>
               </div>
-            </form>
-          </div>
-        </section>
+            </div>
 
-        <section class="view-pane view-scroll" id="viewDiscovery" hidden></section>
-        <section class="view-pane view-scroll" id="viewSkills" hidden></section>
-        <section class="view-pane view-scroll" id="viewMemory" hidden></section>
+            <div class="composer-footer">
+              <div class="quick-starters" id="quickStarters"></div>
+              <button type="submit" class="btn-launch-submit" id="btnLaunchSubmit">
+                <span>发送 · 启动并同步至桌面端</span>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <div class="chat-stage hidden" id="chatStage">
+          <div class="chat-header" id="chatHeader">
+            <div class="chat-header-main">
+              <span class="harness-badge" id="chatHarnessBadge">Codex</span>
+              <div class="chat-title-wrap">
+                <div class="chat-title-line">
+                  <h2 id="chatTitle" title="点击可修改标题">会话标题</h2>
+                  <button class="btn-edit-title" id="btnEditTitle" type="button" title="重命名标题（同步至原生端）">✎</button>
+                  <button class="btn-edit-title btn-chat-pin" id="btnChatPin" type="button" title="置顶 / 取消置顶当前会话">☆</button>
+                  <button class="btn-chat-group" id="btnChatGroup" type="button" title="归入自定义分组">📁 分组</button>
+                </div>
+                <div class="chat-mobile-meta" id="chatMobileMeta"></div>
+                <div class="mac-sync-receipt" id="chatSyncReceipt"></div>
+              </div>
+              <button class="chat-header-toggle mobile-chat-only" id="btnChatHeaderToggle" type="button" aria-expanded="false" aria-label="展开会话详情与操作" title="展开会话详情与操作">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </button>
+            </div>
+            <div class="chat-header-actions">
+              <button class="btn-ghost hidden" id="btnOpenDiff" type="button" title="查看当前项目 Git 改动与行内 Diff 批注">± Diff</button>
+              <button class="btn-ghost" id="btnHandoff" type="button" title="跨端交接或跨端提问">⇄ 跨端</button>
+              <a class="btn-ghost hidden" id="btnOpenCopilotApp" title="在桌面端打开 GitHub Copilot App">在 Copilot App 中打开 ↗</a>
+              <a class="btn-muse-open hidden" id="btnOpenMuseLink" href="https://muse.ai" target="_blank" rel="noopener noreferrer">🔗 在 Muse 打开看板 ↗</a>
+              <button class="btn-ghost hidden" id="btnArtifactsToggle" type="button">查看产物</button>
+              <button class="btn-danger hidden" id="btnStopRun" type="button">停止运行</button>
+              <button class="btn-subtle" id="btnBackLaunchpad" type="button">+ 新开另一个</button>
+            </div>
+          </div>
+
+          <div class="chat-lineage-strip hidden" id="chatLineageStrip"></div>
+          <div class="artifacts-drawer hidden" id="artifactsDrawer"></div>
+          <div class="diff-drawer hidden" id="diffDrawer"></div>
+          <div class="messages-viewport" id="messagesViewport"></div>
+          <div class="prompt-jump-rail hidden" id="promptJumpRail" aria-label="用户提问跳转轨道"></div>
+          <div class="jump-bottom-wrap hidden" id="jumpBottomWrap">
+            <button type="button" class="btn-jump-bottom" id="btnJumpBottom">↓ 回到底部</button>
+          </div>
+          <div class="live-progress-strip hidden" id="liveProgressStrip"></div>
+          <div class="interaction-dock hidden" id="interactionDock" aria-live="polite"></div>
+          <div class="plan-progress-strip hidden" id="planProgressStrip"></div>
+          <div class="followup-queue-bar hidden" id="followupQueueBar"></div>
+
+          <form class="followup-bar" id="followupForm">
+            <div class="chat-controls-bar hidden" id="chatControlsBar"></div>
+            <div class="followup-mode-chips hidden" id="followupModeChips"></div>
+            <div id="followupPermissionNotice" class="composer-permission-notice" aria-live="polite" hidden></div>
+            <div id="followupImagePreviews" class="composer-image-previews" hidden></div>
+            <input id="followupImageInput" type="file" multiple hidden />
+            <div class="followup-input-row">
+              <div class="followup-trigger-btns">
+                <button type="button" class="ca-mini-trigger composer-image-button" id="btnFollowupImage" title="添加图片" aria-label="添加图片">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
+                </button>
+                <button type="button" class="ca-mini-trigger" id="btnQuickCmds" title="快捷指令与提示词模板" aria-label="快捷指令模板">⚡</button>
+                <button type="button" class="ca-mini-trigger" data-trigger-char="/" data-trigger-role="followup" title="输入 / 切换模式、技能或操作">/</button>
+                <button type="button" class="ca-mini-trigger" data-trigger-char="@" data-trigger-role="followup" title="输入 @ 引用文件、项目或统一记忆">@</button>
+              </div>
+              <textarea id="followupInput" rows="1" enterkeyhint="send" placeholder="继续追加消息（/ 指令，@ 引用）…"></textarea>
+              <div class="followup-actions">
+                <button type="submit" class="btn-send-followup" id="btnFollowupSend">发送 ↵</button>
+                <button type="submit" class="ca-trigger-pill followup-secondary-submit" id="btnFollowupQueue" aria-label="加入排队队列" title="等待当前轮次完成后自动发送" hidden disabled>排队</button>
+                <button type="submit" class="ca-trigger-pill followup-secondary-submit" id="btnFollowupSteer" aria-label="引导当前轮次" hidden disabled>引导</button>
+                <button type="submit" class="ca-trigger-pill followup-secondary-submit" id="btnFollowupQueueFirst" hidden disabled>排到队首</button>
+              </div>
+            </div>
+          </form>
+        </div>
       </main>
-    </div>
+    </section>
 
-    <div class="drawer-backdrop" id="diffBackdrop" aria-hidden="true"></div>
-    <aside class="diff-drawer" id="diffDrawer" aria-hidden="true"></aside>
-
-    <div class="modal-backdrop" id="modalBackdrop" hidden>
-      <div class="modal-sheet" id="modalSheet" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-        <div class="modal-grabber" aria-hidden="true"></div>
-        <header class="modal-head">
-          <div class="modal-head-text">
-            <h2 id="modalTitle"></h2>
-            <p class="modal-subtitle" id="modalSubtitle" hidden></p>
+    <section class="view-pane" id="view-runtime">
+      <div class="page-container">
+        <div class="section-header-row">
+          <div>
+            <h2>各端订阅与额度使用情况</h2>
+            <p>实时汇总 GitHub Copilot、Google AI / Antigravity、ChatGPT / Codex、OpenClaw 多路由、Claude Code 及云端账号额度与近期消耗</p>
           </div>
-          <button type="button" class="icon-btn" id="btnModalClose" data-close-modal="1" data-i18n-aria="common.close">✕</button>
-        </header>
-        <div class="modal-body" id="modalBody"></div>
-      </div>
-    </div>
+          <div class="sub-head-actions">
+            <span class="sub-updated-at" id="subUpdatedLabel">加载中…</span>
+            <button class="btn-subtle" id="btnRefreshSubs" type="button">刷新额度</button>
+          </div>
+        </div>
+        <div class="sub-summary-strip" id="subSummaryStrip"></div>
+        <div class="sub-cards-grid" id="subCardsGrid"></div>
 
-    <div class="media-lightbox" id="mediaLightbox" role="dialog" aria-modal="true" aria-labelledby="mlbCaption" hidden>
-      <div class="mlb-topbar">
-        <div class="mlb-title-group">
-          <span class="mlb-counter" id="mlbCounter"></span>
-          <span class="mlb-caption" id="mlbCaption"></span>
+        <div class="section-header-row mt-lg">
+          <div>
+            <h2>七端引擎与通道运行总览</h2>
+            <p>实时探活本机、远端节点与云端七引擎、BrowserOS 通道、资源水位与 OpenClaw 定时任务</p>
+          </div>
+          <button class="btn-subtle" id="btnRefreshOverview" type="button">刷新状态</button>
         </div>
-        <div class="mlb-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="mlbZoomBtn" data-i18n="lightbox.zoom">Zoom</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="mlbCopyPathBtn" hidden data-i18n="lightbox.copyPath">Copy path</button>
-          <a class="btn btn-ghost btn-sm" id="mlbOpenRawBtn" target="_blank" rel="noopener noreferrer" hidden data-i18n="lightbox.openRaw">Open raw</a>
-          <button type="button" class="btn btn-ghost btn-sm" id="mlbDownloadSvgBtn" hidden data-i18n="lightbox.downloadSvg">Download SVG</button>
-          <button type="button" class="icon-btn" id="mlbCloseBtn" data-i18n-aria="common.close">✕</button>
-        </div>
-      </div>
-      <div class="mlb-stage" id="mlbStage">
-        <button type="button" class="mlb-nav mlb-prev" id="mlbPrevBtn" hidden data-i18n-aria="lightbox.prev">‹</button>
-        <div class="mlb-viewport" id="mlbViewport">
-          <img class="mlb-img" id="mlbImg" alt="" hidden>
-          <div class="mlb-svg-stage" id="mlbSvgStage" hidden></div>
-        </div>
-        <button type="button" class="mlb-nav mlb-next" id="mlbNextBtn" hidden data-i18n-aria="lightbox.next">›</button>
-      </div>
-    </div>
+        <div class="probe-cards-grid" id="gatewayCardsGrid"></div>
+        <div class="resource-strip" id="macResourceStrip"></div>
 
-    <div class="auth-overlay" id="authOverlay" hidden>
-      <form class="auth-card" id="authForm">
-        <div class="auth-card-top">
-          <button type="button" class="topbar-btn lang-btn auth-lang-btn" id="btnAuthLangToggle" data-i18n-title="nav.language" data-i18n-aria="nav.language">中文</button>
+        <div id="lanNodesSection">
+          <div class="section-header-row mt-lg">
+            <div>
+              <h3>局域网节点与远程连接</h3>
+              <p>自动发现局域网 mDNS 节点、展示本机扫码接入地址，并支持配对远端 Harness Hub 节点直连控制</p>
+            </div>
+            <div class="sub-head-actions">
+              <button class="btn-subtle" id="btnShowLanQr" type="button">手机扫码地址</button>
+              <button class="btn-subtle" id="btnRefreshDiscovery" type="button">刷新发现</button>
+            </div>
+          </div>
+          <div class="lan-qr-panel hidden" id="lanQrPanel"></div>
+          <div class="probe-cards-grid" id="lanNodesGrid"></div>
+          <form class="lan-connect-form" id="lanConnectForm" autocomplete="off">
+            <input type="url" id="lanNodeUrl" class="filter-input" placeholder="远端节点地址，例如 http://10.0.0.12:3456" required />
+            <input type="text" id="lanNodeName" class="filter-input" placeholder="节点备注名称（可选）" />
+            <input type="password" id="lanNodeToken" class="filter-input" placeholder="配对访问令牌（可选）" />
+            <button type="submit" class="btn-subtle lan-connect-submit" id="btnConnectLanNode">+ 连接远程节点</button>
+          </form>
         </div>
-        <div class="auth-brand">
-          <img src="/favicon.svg" alt="" width="36" height="36">
-          <h1 data-i18n="auth.title">Sign in to Harness Hub</h1>
-          <p data-i18n="auth.subtitle">Enter the credentials configured for this hub instance.</p>
-        </div>
-        <div class="auth-error" id="authError" hidden></div>
-        <label class="form-field">
-          <span data-i18n="auth.username">Username</span>
-          <input class="field-input" type="text" name="username" id="authUsername" autocomplete="username" required data-i18n-placeholder="auth.usernamePlaceholder">
-        </label>
-        <label class="form-field">
-          <span data-i18n="auth.password">Password</span>
-          <input class="field-input" type="password" name="password" id="authPassword" autocomplete="current-password" required data-i18n-placeholder="auth.passwordPlaceholder">
-        </label>
-        <button type="submit" class="btn btn-primary btn-block" id="authSubmitBtn" data-i18n="auth.submit">Sign in</button>
-      </form>
-    </div>
 
-    <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+        <div class="section-header-row mt-lg">
+          <div>
+            <h3>OpenClaw 定时任务 (Cron) 看板</h3>
+            <p>只读读取最新执行回执，不触发任何网关重载</p>
+          </div>
+          <input type="search" id="cronSearchInput" class="filter-input" placeholder="搜索任务名称或 Agent…" />
+        </div>
+        <div class="cron-table-wrap" id="cronTableWrap"></div>
+      </div>
+    </section>
+
+    <section class="view-pane" id="view-skills">
+      <div class="page-container">
+        <div class="section-header-row">
+          <div>
+            <h2>跨端技能矩阵与模型目录</h2>
+            <p>统一管理跨端技能在 Codex / OpenClaw / Copilot / Claude / 反重力 的覆盖状态与分叉差异</p>
+          </div>
+          <div class="filter-group">
+            <select id="skillStatusFilter" class="select-pill">
+              <option value="all">全部状态</option>
+              <option value="diverged">已分叉 (Diverged)</option>
+              <option value="same">完全一致 (Same)</option>
+            </select>
+            <input type="search" id="skillSearchInput" class="filter-input" placeholder="搜索技能名称或用途…" />
+          </div>
+        </div>
+        <div class="skills-summary-bar" id="skillsSummaryBar"></div>
+        <div class="skills-grid" id="skillsGrid"></div>
+
+        <div class="section-header-row mt-lg">
+          <div>
+            <h3 id="modelsSectionTitle">各端可用模型与上下文容量目录</h3>
+            <p>供给本机与远端各 Harness 使用的可用模型、推理档位与上下文容量</p>
+          </div>
+        </div>
+        <div class="models-grid" id="modelsGrid"></div>
+      </div>
+    </section>
+
+    <section class="view-pane" id="view-kb"></section>
+    <section class="view-pane" id="view-assistant"></section>
   </div>
 
+  <div class="modal-backdrop hidden" id="skillModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="skillModalTitle">技能详情</h3>
+          <p id="skillModalSub"></p>
+        </div>
+        <button class="icon-btn" id="btnCloseSkillModal" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-actions-bar" id="skillModalActions"></div>
+      <div class="modal-body" id="skillModalBody"></div>
+    </div>
+  </div>
+
+  <div class="auth-overlay hidden" id="authOverlay">
+    <form class="auth-card" id="authForm">
+      <div class="auth-logo">
+        <span class="brand-mark lg">
+          <i class="dot-c"></i><i class="dot-o"></i><i class="dot-g"></i><i class="dot-a"></i><i class="dot-m"></i><i class="dot-gm"></i>
+        </span>
+      </div>
+      <h2>解锁 Harness Hub</h2>
+      <p>输入访问密码，一次登录免密管理多端统一引擎</p>
+      <label class="auth-field">
+        <span>账号</span>
+        <input type="text" id="authUsername" value="admin" autocomplete="username" required />
+      </label>
+      <label class="auth-field">
+        <span>访问密码</span>
+        <input type="password" id="authPassword" placeholder="输入 Harness Hub 访问密码" autocomplete="current-password" required />
+      </label>
+      <div class="auth-error" id="authError"></div>
+      <button type="submit" class="btn-launch-submit full-w">进入统一工作台</button>
+    </form>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <div class="option-picker-backdrop hidden" id="optionPickerBackdrop">
+    <div class="option-picker-sheet" id="optionPickerSheet" role="dialog" aria-modal="true" aria-label="选择选项"></div>
+  </div>
+  <div class="media-lightbox hidden" id="mediaLightbox" role="dialog" aria-modal="true" aria-label="图像预览">
+    <div class="mlb-topbar">
+      <div class="mlb-meta">
+        <span class="mlb-title" id="mlbTitle">图像预览</span>
+        <span class="mlb-counter hidden" id="mlbCounter"></span>
+      </div>
+      <div class="mlb-actions">
+        <button type="button" class="mlb-btn hidden" id="mlbCopyPath" title="复制本地文件路径">复制路径</button>
+        <button type="button" class="mlb-btn" id="mlbZoomToggle" title="切换原尺寸 / 适应窗口">原尺寸</button>
+        <a class="mlb-btn" id="mlbOpenRaw" href="#" target="_blank" rel="noopener noreferrer" title="在新标签页打开原图">原图 ↗</a>
+        <button type="button" class="mlb-btn mlb-close" id="mlbClose" aria-label="关闭预览">✕</button>
+      </div>
+    </div>
+    <button type="button" class="mlb-nav mlb-prev hidden" id="mlbPrev" aria-label="上一张">‹</button>
+    <div class="mlb-stage" id="mlbStage">
+      <img id="mlbImg" class="mlb-img" alt="" />
+      <div id="mlbSvgStage" class="mlb-svg-stage hidden"></div>
+    </div>
+    <button type="button" class="mlb-nav mlb-next hidden" id="mlbNext" aria-label="下一张">›</button>
+  </div>
+  <div id="activityPopoverMount"></div>
+  <div id="jumpPaletteMount"></div>
+  <div id="quickCmdModalMount"></div>
+  <div id="handoffModalMount"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

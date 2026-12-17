@@ -291,6 +291,75 @@ await test("Direct LAN node connection works with zero PIN (open LAN + optional 
   }
 });
 
+await test("Unreachable LAN node circuit-breaker + bootstrapFastCache prevent refresh stalls", async () => {
+  const net = await import("node:net");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-lan-stall-"));
+  // Create a blackhole TCP listener that accepts connections and never replies (simulating firewalled/stalled LAN peer)
+  const sockets = new Set();
+  const blackhole = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+  });
+  await new Promise((resolve) => blackhole.listen(0, "127.0.0.1", resolve));
+  const blackholePort = blackhole.address().port;
+
+  // Seed lan-nodes.json with an online node pointing to the blackhole port
+  const hubDataDir = path.join(tmpDir, "hub-data");
+  fs.mkdirSync(hubDataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(hubDataDir, "lan-nodes.json"),
+    JSON.stringify({
+      version: 2,
+      nodes: [
+        {
+          nodeId: "node_stalled_peer",
+          name: "Stalled Peer",
+          host: "127.0.0.1",
+          port: blackholePort,
+          url: `http://127.0.0.1:${blackholePort}`,
+          mode: "node",
+          platform: "win32",
+          online: true,
+        },
+      ],
+    }),
+    "utf8"
+  );
+
+  const hub = await createHubServer({
+    mode: "hub",
+    host: "127.0.0.1",
+    port: 0,
+    demo: true,
+    noAuth: true,
+    mdns: false,
+    noMdns: true,
+    dataDir: hubDataDir,
+    memoryDir: path.join(tmpDir, "hub-mem"),
+  });
+
+  try {
+    // First bootstrap trips the remote-node circuit breaker once (~1.8s max, not 4s+)
+    const t0 = performance.now();
+    const res1 = await fetch(`${hub.url}/api/bootstrap`);
+    assert.equal(res1.status, 200);
+    const coldMs = performance.now() - t0;
+    assert.ok(coldMs < 3000, `Expected cold bootstrap with stalled LAN peer < 3000ms, got ${coldMs.toFixed(1)}ms`);
+
+    // Subsequent page refreshes must hit bootstrapFastCache + circuit breaker (< 100ms)
+    const t1 = performance.now();
+    const res2 = await fetch(`${hub.url}/api/bootstrap`);
+    assert.equal(res2.status, 200);
+    const warmMs = performance.now() - t1;
+    assert.ok(warmMs < 100, `Expected warm bootstrap refresh < 100ms, got ${warmMs.toFixed(1)}ms`);
+  } finally {
+    await hub.close();
+    for (const s of sockets) s.destroy();
+    await new Promise((resolve) => blackhole.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`Discovery suite: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length > 0) process.exit(1);

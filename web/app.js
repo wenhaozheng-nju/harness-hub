@@ -1,1825 +1,2103 @@
-// Harness Hub Main Web UI Orchestrator.
-// Zero-dependency ESM: responsive across iPhone, iPad, and Desktop with SSE live streaming,
-// dynamic auto-discovery, direct LAN nodes, Unified Memory console, and Cmd/Ctrl+K palette.
-
+import { initMemoryConsole, ensureKbLoaded as ensureUnifiedKbLoaded } from "./kb-console.js";
 import {
-  applyDefaultLang,
-  applyI18nToDom,
-  formatRelativeTime,
-  getLang,
-  onLangChange,
-  pickLocalized,
-  t,
-  toggleLang
-} from "./i18n.js";
+  initUnifiedAssistant,
+  ensureAssistantLoaded,
+  getActiveAssistantThreadId,
+  openAssistantThread,
+  handleAssistantSseEvent,
+  toggleAssistantDrawer,
+  syncAssistantLiveSessions,
+  clearAssistantComposerDrafts,
+} from "./assistant-console.js";
 import {
-  bindCodeCopyHandlers,
-  bindRichMediaHandlers,
-  copyTextToClipboard,
-  escapeHtml,
-  hydrateMermaidBlocks,
-  rehydrateMermaidForTheme,
-  renderMarkdown,
-  renderMessageImagesHtml,
-  renderUserMessageContent,
-  sanitizeUrl,
-  shortenHomePath,
-  stripRawProtocolNoise
-} from "./rich-render.js";
-import {
-  renderHarnessFilterPills,
-  renderSessionRailList
+  GROUP_COLORS_FALLBACK,
+  groupColorHex,
+  loadRailPrefs,
+  saveRailPrefs,
+  buildSessionGroups,
+  openSessionGroupDialog,
+  openGroupManagerDialog,
 } from "./session-groups.js";
-import { createComposerAssistController } from "./composer-assist.js";
+import { createComposerAssist } from "./composer-assist.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
-import { createDiffDrawerController } from "./diff-drawer.js";
-import { createDiscoveryViewController } from "./discovery-view.js";
-import { createSkillsViewController } from "./skills-view.js";
-import { createMemoryViewController } from "./memory-view.js";
-import { createAssistantViewController } from "./assistant-view.js";
-import { formatModelEffort, getModelEffortOptions } from "./model-effort.js";
 import {
-  createAttentionController,
-  createFollowupQueueController,
-  createPromptHistoryController,
-  createPromptJumpRailController,
-  formatHashRoute,
+  renderMarkdown,
+  renderUserMessageContent,
+  renderMessageImagesHtml,
+  formatToolBodyHtml,
+  buildClampedUserHtml,
+  hydrateMermaidBlocks,
+  isImageFileTarget,
+  toPlainSummary,
+  stripRawProtocolNoise,
+  shortenHomePath,
+} from "./rich-render.js";
+import {
+  computeSessionAttentionState,
+  rankSessionsByAttention,
+  buildDiffAnnotationPrompt,
   parseHashRoute,
-  renderLiveProgressStrip,
+  formatHashRoute,
+  extractActivePlanItems,
+  createFollowupQueueModel,
+  createAttentionTracker,
+  createJumpPalette,
+  createActivityPopover,
+  createDraftAndHistoryStore,
+  renderFollowupQueueBar,
+  renderPromptJumpRail,
   renderPlanProgressStrip,
-  sessionKeyOf
+  createQuickCommandsController,
 } from "./orca-ux.js";
+import { createDiffDrawer } from "./diff-drawer.js";
+import { createCrossHarnessController, renderSessionLineageStrip } from "./cross-harness.js";
 import {
-  openCrossHarnessSheet,
-  renderEnhancedLineageStrip
-} from "./cross-harness-sheet.js";
-import {
-  formatPolicyModeLabel,
-  resolveAssistOptionApplication,
-  resolveAssistPickerTarget
-} from "./session-policy.js";
+  getSessionPermissionControl,
+  parseInlinePermissionOverride,
+  parseSessionPermissionValue,
+  renderSessionPermissionOptions,
+  resolveSessionPermission,
+} from "./session-permissions.js";
 
+const CACHE_KEY = "harness_hub_swr_v7";
+const LEGACY_CACHE_KEYS = ["harness_hub_swr_v6", "harness_hub_swr_v5", "harness_hub_swr_v4", "harness_hub_swr_v3", "harness_hub_swr_v2"];
 const THEME_KEY = "harness_hub_theme";
-const GROUP_MODE_KEY = "harness_hub_group_mode";
-const SENSITIVE_STORAGE_KEYS = [
-  "harness_hub_drafts_v1",
-  "harness_hub_unread_v1",
-  "harness_hub_active_session_v1",
-  "harness_hub_swr_v1",
-  "harness_hub_followup_queue_v1",
-  "harness_hub_prompt_history_v1"
-];
+const SUBSCRIPTIONS_FRESH_MS = 45_000;
+const SUBSCRIPTIONS_REFRESH_INTERVAL_MS = 120_000;
+const COPILOT_NATIVE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const initialRailPrefs = typeof localStorage !== "undefined" ? loadRailPrefs() : { groupBy: "project", collapsed: {} };
+const zhCollator = typeof Intl !== "undefined" ? new Intl.Collator("zh-Hans-CN", { numeric: true, sensitivity: "base" }) : null;
 
-let sseClientId = "web_" + Math.random().toString(36).slice(2, 10);
+const STATIC_HARNESS_IDS = new Set([
+  "codex",
+  "openclaw",
+  "copilot",
+  "antigravity",
+  "muse",
+  "claude",
+  "gemini",
+]);
+
+const HARNESS_META = {
+  codex: {
+    label: "Codex",
+    shortLabel: "Codex",
+    macApp: "ChatGPT.app / Codex CLI",
+    starters: [
+      "排查当前项目最近一次报错并给出修复",
+      "梳理本仓库的核心模块结构与测试覆盖",
+      "检查未提交改动并按主题整理验证",
+    ],
+  },
+  openclaw: {
+    label: "OpenClaw",
+    shortLabel: "Claw",
+    macApp: "OpenClaw 控制台 (:18789)",
+    starters: [
+      "检查各定时任务的最新执行与交付状态",
+      "检查网关各通道与模型路由健康状态",
+      "汇总近期关键告警与待办事项",
+    ],
+  },
+  copilot: {
+    label: "GitHub Copilot",
+    shortLabel: "Copilot",
+    macApp: "GitHub Copilot 桌面端 / CLI",
+    starters: [
+      "比较你的 Fleet 模式、反重力蜂群与 Codex Ultra 模式的异同",
+      "启用多子代理并发审查当前仓库的潜在性能瓶颈",
+      "为当前项目制定重构规划并逐步验证",
+    ],
+  },
+  antigravity: {
+    label: "反重力 Antigravity",
+    shortLabel: "反重力",
+    macApp: "Antigravity.app (Cascade)",
+    starters: [
+      "全面分析当前项目架构并生成实施计划文档",
+      "启用蜂群模式并行审查各核心模块的边界风险",
+      "检查最近一次配置改动的兼容性并给出验证步骤",
+    ],
+  },
+  muse: {
+    label: "Muse",
+    shortLabel: "Muse",
+    macApp: "Muse 云端智能体空间 (muse.ai)",
+    starters: [
+      "联网深度追踪今日全球科技与 AI 行业核心动态并生成研报",
+      "围绕系统架构或业务指标生成可交互的多维数据可视化看板",
+      "创建每日自动刷新的技术趋势与核心指标监控看板",
+    ],
+  },
+  claude: {
+    label: "Claude Code",
+    shortLabel: "Claude",
+    macApp: "Claude Code CLI",
+    starters: [
+      "检查当前工作目录的 Git 状态与近期修改并汇总重点",
+      "排查当前项目依赖、运行进程与日志异常并定位根因",
+      "制定实施计划并在当前工程目录完成改动与测试验收",
+    ],
+  },
+  gemini: {
+    label: "Gemini",
+    shortLabel: "Gemini",
+    macApp: "Gemini.app / Gemini CLI",
+    starters: [
+      "联网梳理今日科技与 AI 行业最值得关注的核心动态",
+      "用结构化表格对比多方案优缺点并给出可落地建议",
+      "围绕指定主题做深度联网调研并附来源摘要",
+    ],
+  },
+  ollama: {
+    label: "Ollama 本地模型",
+    shortLabel: "Ollama",
+    macApp: "Ollama 本地推理引擎",
+    starters: [
+      "用本地模型快速梳理当前仓库的核心目录与模块职责",
+      "为指定函数或模块编写单元测试用例并解释边界条件",
+      "离线审查当前代码改动的潜在缺陷与优化空间",
+    ],
+  },
+  demo: {
+    label: "Demo 演示引擎",
+    shortLabel: "Demo",
+    macApp: "内置离线演示沙盒",
+    starters: [
+      "演示多步骤代码分析、工具执行折叠与实时流式输出",
+      "生成包含 Markdown 表格、代码块与架构图的完整报告",
+      "模拟一次交互式审批问答与跨端接力流程",
+    ],
+  },
+};
+
+function getHarnessMeta(harness) {
+  const key = String(harness || "").trim();
+  if (HARNESS_META[key]) {
+    if (key === "claude" && state.capabilities?.claude?.host) {
+      return {
+        ...HARNESS_META.claude,
+        macApp: "Claude Code (" + state.capabilities.claude.host + ")",
+      };
+    }
+    return HARNESS_META[key];
+  }
+  if (key.startsWith("remote:")) {
+    const parts = key.split(":");
+    const nodeId = parts[1] || "remote";
+    const baseId = parts.slice(2).join(":") || "codex";
+    const baseMeta = HARNESS_META[baseId] || { label: baseId, shortLabel: baseId, starters: HARNESS_META.codex.starters };
+    const adapter = (state.adapters || []).find((a) => a.id === key);
+    const peer = (state.discovery?.lanPeers || []).find((p) => p.nodeId === nodeId);
+    const nodeName = adapter?.nodeName || peer?.name || nodeId.replace(/^node_/, "").slice(0, 8);
+    return {
+      label: adapter?.label || (baseMeta.label + " (" + nodeName + ")"),
+      shortLabel: (baseMeta.shortLabel || baseId) + "·" + nodeName,
+      macApp: "远端节点 " + nodeName + " · " + baseMeta.label,
+      starters: baseMeta.starters || HARNESS_META.codex.starters,
+      accent: STATIC_HARNESS_IDS.has(baseId) || baseId === "ollama" ? baseId : "codex",
+    };
+  }
+  const adapter = (state.adapters || []).find((a) => a.id === key);
+  return {
+    label: adapter?.label || key || "Harness",
+    shortLabel: adapter?.shortLabel || adapter?.label || key || "Harness",
+    macApp: adapter?.label || key || "桌面端",
+    starters: HARNESS_META.codex.starters,
+    accent: "codex",
+  };
+}
+
+const EFFORT_LABELS = {
+  off: "Off (关闭思考)",
+  none: "None (极速无推理)",
+  minimal: "Minimal",
+  low: "Low (轻量)",
+  medium: "Medium (均衡)",
+  high: "High (深度)",
+  xhigh: "XHigh (高强)",
+  max: "Max (满血)",
+  ultra: "Ultra (极限)",
+};
 
 const state = {
-  auth: { authenticated: true, authRequired: false, lanMode: false, mode: "hub", username: "" },
-  view: "workspace",
-  host: {},
-  discovery: null,
-  usageSummary: null,
-  resources: null,
-  cron: null,
-  harnessConfigs: null,
-  adapters: [],
-  models: {},
-  modelScores: null,
-  openClawAgents: [],
+  authenticated: false,
+  authRequired: true,
+  csrfToken: "",
+  demo: false,
+  userPickedHarness: false,
+  selectedHarness: "codex",
+  activeView: "launchpad",
+  activeSession: null,
   sessions: [],
   groups: [],
-  quickCommands: [],
+  groupColors: GROUP_COLORS_FALLBACK,
+  skillsSummary: [],
+  railFilter: "all",
+  railSearch: "",
+  railGroupBy: initialRailPrefs.groupBy,
+  collapsedGroups: initialRailPrefs.collapsed,
+  followupOverrides: {},
+  chatControlState: {
+    sessionKey: "",
+    baselineModel: "",
+    baselineEffort: "",
+    baselinePermission: "",
+    dirty: {},
+  },
+  overview: null,
+  discovery: null,
+  lanQrOpen: false,
+  lanQrData: null,
+  adapters: [],
+  defaultWorkspace: "",
+  memoryDir: "",
+  subscriptions: null,
+  subscriptionsLoading: false,
+  capabilities: {},
+  models: { codex: [], openclaw: [], copilot: [], antigravity: [], muse: [], claude: [], gemini: [], ollama: [], demo: [] },
+  openclawAgents: [],
+  codexProjects: [],
+  workspaces: [],
+  skillsData: null,
+  kbData: null,
+  chatDetail: null,
+  liveStream: new Map(),
   pendingInteractions: [],
   interactionRevision: 0,
   interactionSnapshotSeq: 0,
   interactionDrafts: new Map(),
   interactionSubmitting: new Set(),
-  workspaces: [],
-  links: [],
-
-  railSearch: "",
-  railHarnessFilter: "all",
-  railGroupMode: readStorage(GROUP_MODE_KEY, "harness"),
-  railFoldAll: false,
-  drawerOpen: false,
-  activityPopoverOpen: false,
-  unseenScrollCount: 0,
-
-  selectedLaunchHarness: "",
-  activeSession: null,
-  activeMessages: [],
-  activeCanReply: true,
-  activeRunId: null,
-  activeTurnId: null,
-  activeTerminalTurn: null,
-  activeNativeTurnDetail: null,
-
-  sseStatus: "connecting",
-  lastEventSeq: 0
+  es: null,
+  lastSseEventAt: 0,
+  lastDataEventAt: 0,
+  lastSseSeq: 0,
+  sseRetryAttempt: 0,
+  sseReconnectTimer: null,
+  macOffline: false,
+  activeRunStartedAtMs: 0,
 };
 
-let eventSource = null;
-let sseReconnectTimer = null;
-let sseBackoffMs = 1000;
-let bootstrapRefreshTimer = null;
-let bootstrapRefreshInFlight = false;
-let modalCleanup = null;
+let composerAssist = null;
 let launchImages = null;
-let chatImages = null;
-let chatSubmitInFlight = false;
-let sessionSelection = 0;
-let transcriptRevision = 0;
-let focusedRefreshTimer;
-let focusedRefreshInFlight = false;
-let focusedRefreshAgain = false;
-let reconcileFocusedRun = false;
-let lastFocusKey = "";
-let focusRequest = Promise.resolve();
-let lastInteractionDockSig = "";
-let pendingInteractionRefresh = null;
+let followupImages = null;
+let attentionTracker = null;
+let followupQueue = null;
+let followupSubmitInFlight = false;
+let followupSteeringKey = "";
+const pendingQueueCompletions = new Map();
+let draftHistoryStore = null;
+let jumpPalette = null;
+let activityPopover = null;
+let quickCommandsCtrl = null;
+let diffDrawer = null;
+let crossHarnessCtrl = null;
+let activeSessionAbortCtrl = null;
+let sessionLoadSeq = 0;
+let activeTranscriptSeq = 0;
+let activeSessionLoadInFlight = { key: "", promise: null };
+let activeSessionRefreshInFlight = { key: "", promise: null };
+let refreshBootstrapInFlight = null;
+const queueSettlingKeys = new Set();
+let skillModalAbortCtrl = null;
+let skillModalSeq = 0;
+let lastWrittenHash = "";
+let prevRunningKeys = new Set();
+let lastWakeProbeAt = 0;
+let subscriptionsRequestId = 0;
+let lastArtifactsSig = "";
+let lastChatSyncReceiptSig = "";
+let lastChatMobileMetaSig = "";
+let lastLiveProgressSig = "";
+let lastLineageSig = "";
+let pendingOptimisticUser = null;
+const delConfirmTimers = new Map();
 
-function readStorage(key, fallback = "") {
-  try {
-    const val = localStorage.getItem(key);
-    return val !== null ? val : fallback;
-  } catch {
-    return fallback;
+function setMacOffline(offline, message = "") {
+  const next = Boolean(offline);
+  state.macOffline = next;
+  const banner = $("macOfflineBanner");
+  const txtEl = $("macOfflineText");
+  if (!banner) return;
+  banner.classList.toggle("hidden", !next);
+  if (txtEl && message) {
+    txtEl.textContent = message;
   }
 }
 
-function writeStorage(key, value) {
+function clearSensitiveUiAndCache() {
   try {
-    localStorage.setItem(key, value);
+    localStorage.removeItem(CACHE_KEY);
   } catch {}
-}
-
-function loadDrafts() {
-  try {
-    return JSON.parse(localStorage.getItem("harness_hub_drafts_v1") || "{}") || {};
-  } catch {
-    return {};
-  }
-}
-
-function saveDraft(key, text) {
-  if (!key) return;
-  const map = loadDrafts();
-  if (text && text.trim()) {
-    map[key] = text;
-  } else {
-    delete map[key];
-  }
-  writeStorage("harness_hub_drafts_v1", JSON.stringify(map));
-}
-
-function clearSensitiveLocalState() {
-  launchImages?.clearAll();
-  chatImages?.clearAll();
-  lpSlashOverrides = {};
-  chatSlashOverrides.clear();
-  assistantView.clearComposerDrafts();
-  followupQueue.clearImages();
-  for (const key of SENSITIVE_STORAGE_KEYS) {
-    try { localStorage.removeItem(key); } catch {}
+  stopSSE();
+  if (activeSessionAbortCtrl) {
+    try {
+      activeSessionAbortCtrl.abort();
+    } catch {}
+    activeSessionAbortCtrl = null;
   }
   state.sessions = [];
-  state.usageSummary = null;
-  state.resources = null;
-  state.cron = null;
-  state.harnessConfigs = null;
-  state.modelScores = null;
-  state.openClawAgents = [];
   state.activeSession = null;
-  state.activeMessages = [];
-  state.activeRunId = null;
-  state.activeTurnId = null;
-  state.activeTerminalTurn = null;
-  state.activeNativeTurnDetail = null;
-  state.lastEventSeq = 0;
+  launchImages?.clearAll();
+  followupImages?.clearAll();
+  followupQueue?.clearImages();
+  pendingQueueCompletions.clear();
+  clearAssistantComposerDrafts();
+  state.chatDetail = null;
+  state.overview = null;
+  state.subscriptions = null;
+  state.subscriptionsLoading = false;
+  subscriptionsRequestId += 1;
+  const subscriptionsRefreshButton = $("btnRefreshSubs");
+  if (subscriptionsRefreshButton) {
+    subscriptionsRefreshButton.disabled = false;
+    subscriptionsRefreshButton.textContent = "刷新额度";
+  }
   state.pendingInteractions = [];
   state.interactionRevision += 1;
   state.interactionSnapshotSeq = 0;
   state.interactionDrafts.clear();
   state.interactionSubmitting.clear();
+  state.liveStream.clear();
+  state.skillsData = null;
+  state.kbData = null;
+  state.activeRunStartedAtMs = 0;
+  state.lastSseSeq = 0;
+  lastRenderedRailHtml = "";
+  lastArtifactsSig = "";
+  lastChatSyncReceiptSig = "";
+  lastChatMobileMetaSig = "";
+  lastLiveProgressSig = "";
+  lastLineageSig = "";
   lastInteractionDockSig = "";
-  state.links = [];
+  lastChatControlsSig = "";
+  renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+  closeOptionPicker();
+  closeMediaLightbox();
+  composerAssist?.close?.();
+  jumpPalette?.close?.();
+  activityPopover?.close?.();
+  quickCommandsCtrl?.close?.();
+  diffDrawer?.close?.();
+  crossHarnessCtrl?.close?.();
+  $("skillModal")?.classList.add("hidden");
+  $("chatLineageStrip")?.classList.add("hidden");
+  if ($("chatLineageStrip")) $("chatLineageStrip").innerHTML = "";
+  $("globalInteractionBanner")?.classList.add("hidden");
+  if ($("globalInteractionBanner")) $("globalInteractionBanner").innerHTML = "";
+  $("interactionDock")?.classList.add("hidden");
+  if ($("interactionDock")) $("interactionDock").innerHTML = "";
+  if ($("sessionList")) $("sessionList").innerHTML = "";
+  if ($("messagesViewport")) $("messagesViewport").innerHTML = "";
+  setChatHeaderExpanded(false);
+  $("chatStage")?.classList.add("hidden");
+  $("heroStage")?.classList.remove("hidden");
 }
 
-function $(id) {
-  return document.getElementById(id);
+function setChatHeaderExpanded(expanded) {
+  const header = $("chatHeader");
+  const btn = $("btnChatHeaderToggle");
+  const next = Boolean(expanded);
+  if (header) header.classList.toggle("is-mobile-expanded", next);
+  if (btn) {
+    btn.setAttribute("aria-expanded", next ? "true" : "false");
+    const label = next ? "收起会话详情与操作" : "展开会话详情与操作";
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("title", label);
+  }
 }
 
-function showToast(message, tone = "info") {
+const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function toast(msg) {
   const stack = $("toastStack");
-  if (!stack || !message) return;
+  if (!stack) return;
   const el = document.createElement("div");
-  el.className = "toast" + (tone === "error" ? " is-error" : "");
-  el.textContent = String(message);
+  el.className = "toast";
+  el.textContent = msg;
   stack.appendChild(el);
-  setTimeout(() => {
-    el.remove();
-  }, 3400);
+  setTimeout(() => el.remove(), 3200);
 }
 
-async function apiFetch(url, options = {}) {
-  const headers = {
-    "X-Requested-With": "HarnessHub",
-    ...(options.headers || {})
-  };
-  if (options.body && !headers["Content-Type"]) {
-    headers["Content-Type"] = "application/json";
+async function copyTextToClipboard(rawText) {
+  const textVal = String(rawText ?? "");
+  if (!textVal) return false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(textVal);
+      return true;
+    }
+  } catch {}
+  if (typeof document !== "undefined") {
+    const previousFocus = document.activeElement;
+    const ta = document.createElement("textarea");
+    ta.value = textVal;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "0";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    try {
+      document.body.appendChild(ta);
+      ta.focus({ preventScroll: true });
+      ta.select();
+      ta.setSelectionRange(0, textVal.length);
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      ta.remove();
+      previousFocus?.focus?.({ preventScroll: true });
+    }
   }
-  const resp = await fetch(url, {
+  return false;
+}
+
+function fmtTime(ms) {
+  if (!ms) return "";
+  const d = new Date(Number(ms));
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const pad = (n) => String(n).padStart(2, "0");
+  return sameDay
+    ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtElapsed(startMs) {
+  const origin = Number(startMs) || Date.now();
+  const totalSec = Math.max(0, Math.floor((Date.now() - origin) / 1000));
+  const pad = (n) => String(n).padStart(2, "0");
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+// Markdown, KaTeX math, and image rendering imported from ./rich-render.js
+
+function readCookieValue(cookieName) {
+  if (typeof document === "undefined" || !document.cookie) return "";
+  for (const rawPart of document.cookie.split(";")) {
+    const eq = rawPart.indexOf("=");
+    if (eq <= 0) continue;
+    const key = rawPart.slice(0, eq).trim();
+    if (key !== cookieName) continue;
+    const val = rawPart.slice(eq + 1).trim();
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  }
+  return "";
+}
+
+function getCsrfToken() {
+  return (
+    readCookieValue("harness_hub_csrf") ||
+    state.csrfToken ||
+    (typeof window !== "undefined" && window.__HARNESS_CSRF_TOKEN__ ? String(window.__HARNESS_CSRF_TOKEN__) : "")
+  );
+}
+
+function setCsrfToken(token) {
+  if (typeof token !== "string" || !token) return;
+  state.csrfToken = token;
+  if (typeof window !== "undefined") {
+    window.__HARNESS_CSRF_TOKEN__ = token;
+  }
+}
+
+function syncAuthControlsVisibility() {
+  $("btnLogout")?.classList.toggle("hidden", state.authRequired === false);
+}
+
+async function api(path, opts = {}) {
+  const { headers: callerHeaders, ...restOpts } = opts;
+  const method = String(restOpts.method || "GET").toUpperCase();
+  const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+  const csrf = isMutating ? getCsrfToken() : "";
+  const res = await fetch(path, {
     credentials: "same-origin",
-    ...options,
-    headers
+    ...restOpts,
+    headers: {
+      ...(restOpts.body ? { "Content-Type": "application/json" } : {}),
+      ...(csrf ? { "X-Harness-CSRF": csrf } : {}),
+      ...(callerHeaders || {}),
+    },
   });
-
-  if (resp.status === 401) {
-    state.auth.authenticated = false;
-    state.auth.authRequired = true;
-    stopSse();
-    showAuthOverlay(true);
-    throw new Error(t("auth.error"));
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    showAuth(true);
+    throw new Error("AUTH_REQUIRED");
   }
-
-  const contentType = resp.headers.get("content-type") || "";
-  const data = contentType.includes("application/json")
-    ? await resp.json().catch(() => ({}))
-    : await resp.text().catch(() => "");
-
-  if (!resp.ok) {
-    const errMsg = (data && typeof data === "object" && (data.error || data.message)) || ("HTTP " + resp.status);
-    throw Object.assign(new Error(errMsg), { code: data?.code, activeTurnId: data?.activeTurnId });
+  const data = await res.json().catch(() => ({}));
+  if (data?.csrfToken) {
+    setCsrfToken(data.csrfToken);
+  }
+  if (res.status === 503 && data?.macOffline) {
+    setMacOffline(true, data.error || "统一桥接服务暂未响应，当前展示已缓存的会话与内容。");
+    const err = new Error(data.error || "桥接服务暂未响应 (503)");
+    err.macOffline = true;
+    throw err;
+  }
+  if (!res.ok || data.ok === false) {
+    const error = new Error(data.error || "请求失败 (" + res.status + ")");
+    if (res.status === 409 && data.code === "COPILOT_SESSION_BUSY") {
+      error.code = data.code;
+      error.activeTurnId = data.activeTurnId;
+    }
+    throw error;
+  }
+  if (state.macOffline && path.startsWith("/api/")) {
+    setMacOffline(false);
   }
   return data;
 }
 
-/* Theme & Language */
-function applyTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  writeStorage(THEME_KEY, next);
-  const meta = $("metaThemeColor");
-  if (meta) meta.setAttribute("content", next === "light" ? "#f6f8fc" : "#0b0f17");
-  const icon = $("themeIcon");
-  if (icon) icon.textContent = next === "light" ? "☾" : "☀";
-  if (typeof document !== "undefined") {
-    rehydrateMermaidForTheme(document);
-  }
-}
-
-function initTheme() {
-  const saved = readStorage(THEME_KEY, "");
-  if (saved === "light" || saved === "dark") {
-    applyTheme(saved);
+function showAuth(visible) {
+  syncAuthControlsVisibility();
+  if (visible && state.authRequired === false) {
+    state.authenticated = true;
+    $("authOverlay")?.classList.add("hidden");
     return;
   }
-  const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
-  applyTheme(prefersLight ? "light" : "dark");
-}
-
-function updateLangButton() {
-  const label = getLang() === "en" ? "中文" : "EN";
-  const topBtn = $("btnLangToggle");
-  if (topBtn) topBtn.textContent = label;
-  const authBtn = $("btnAuthLangToggle");
-  if (authBtn) authBtn.textContent = label;
-}
-
-/* Modal / Bottom Sheet Controller */
-function openModal({ title = "", subtitle = "", bodyHtml = "", onMount = null }) {
-  const backdrop = $("modalBackdrop");
-  const titleEl = $("modalTitle");
-  const subEl = $("modalSubtitle");
-  const bodyEl = $("modalBody");
-  if (!backdrop || !titleEl || !bodyEl) return;
-
-  if (typeof modalCleanup === "function") {
-    try { modalCleanup(); } catch {}
-    modalCleanup = null;
+  state.authenticated = !visible;
+  if (visible) {
+    clearSensitiveUiAndCache();
+    setMacOffline(false);
   }
-
-  titleEl.textContent = title;
-  if (subEl) {
-    subEl.textContent = subtitle || "";
-    subEl.hidden = !subtitle;
-  }
-  bodyEl.innerHTML = bodyHtml;
-  backdrop.hidden = false;
-  bindRichMediaHandlers(bodyEl);
-
-  if (typeof onMount === "function") {
-    const cleanup = onMount(bodyEl);
-    if (typeof cleanup === "function") modalCleanup = cleanup;
+  $("authOverlay")?.classList.toggle("hidden", !visible);
+  if (visible) {
+    setTimeout(() => $("authPassword")?.focus(), 50);
   }
 }
 
-function closeModal() {
-  const backdrop = $("modalBackdrop");
-  if (backdrop) backdrop.hidden = true;
-  if (typeof modalCleanup === "function") {
-    try { modalCleanup(); } catch {}
-    modalCleanup = null;
+function setTheme(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  document.documentElement.style.colorScheme = theme === "light" ? "light" : "dark";
+  $("metaThemeColor")?.setAttribute("content", theme === "light" ? "#f5f4ef" : "#090b10");
+  try {
+    localStorage.setItem(THEME_KEY, theme);
+  } catch {}
+  hydrateMermaidBlocks(document, { forceTheme: true }).catch(() => {});
+}
+
+let activePickerSelect = null;
+let activePickerTrigger = null;
+let renderActivePickerOptions = null;
+
+function syncSelectTrigger(sel) {
+  if (!sel || !sel._uiTriggerBtn) return;
+  const btn = sel._uiTriggerBtn;
+  const chosen = sel.selectedOptions?.[0] || sel.options?.[0] || null;
+  const labelText = (chosen?.textContent || "请选择").trim();
+  const lblEl = btn.querySelector(".ui-select-label");
+  if (lblEl) lblEl.textContent = labelText;
+  btn.title = labelText;
+  btn.disabled = Boolean(sel.disabled);
+  const capWrap = sel.closest(".cap-field");
+  if (capWrap) capWrap.classList.toggle("is-disabled", Boolean(sel.disabled));
+}
+
+function closeOptionPicker() {
+  const backdrop = $("optionPickerBackdrop");
+  const sheet = $("optionPickerSheet");
+  if (activePickerTrigger) {
+    activePickerTrigger.setAttribute("aria-expanded", "false");
+  }
+  activePickerSelect = null;
+  activePickerTrigger = null;
+  renderActivePickerOptions = null;
+  if (backdrop) backdrop.classList.add("hidden");
+  if (sheet) {
+    sheet.innerHTML = "";
+    sheet.removeAttribute("style");
   }
 }
 
-/* Fullscreen Media Lightbox (Images + Mermaid SVG) */
-const lightboxState = {
-  open: false,
-  mode: "image",
-  items: [],
-  index: 0,
-  zoomed: false,
-  svgMarkup: "",
-  downloadName: "mermaid-diagram.svg"
+function openOptionPicker(sel, triggerBtn) {
+  if (!sel || sel.disabled || !sel.options?.length) return;
+  if (activePickerSelect === sel) {
+    closeOptionPicker();
+    return;
+  }
+  closeOptionPicker();
+  const backdrop = $("optionPickerBackdrop");
+  const sheet = $("optionPickerSheet");
+  if (!backdrop || !sheet) return;
+
+  activePickerSelect = sel;
+  activePickerTrigger = triggerBtn;
+  triggerBtn.setAttribute("aria-expanded", "true");
+
+  const fieldLabel =
+    sel.closest(".cap-field")?.querySelector("label")?.textContent?.trim() ||
+    sel.getAttribute("aria-label") ||
+    "选择选项";
+
+  const groups = [];
+  let totalOptions = 0;
+  for (const child of Array.from(sel.children)) {
+    if (child.tagName === "OPTGROUP") {
+      const items = [];
+      for (const opt of Array.from(child.children)) {
+        if (opt.tagName !== "OPTION") continue;
+        const idx = Array.prototype.indexOf.call(sel.options, opt);
+        items.push({
+          index: idx,
+          value: opt.value,
+          text: (opt.textContent || "").trim(),
+          disabled: Boolean(opt.disabled),
+          selected: idx === sel.selectedIndex,
+        });
+        totalOptions++;
+      }
+      if (items.length) groups.push({ label: child.getAttribute("label") || "", items });
+    } else if (child.tagName === "OPTION") {
+      const idx = Array.prototype.indexOf.call(sel.options, child);
+      groups.push({
+        label: "",
+        items: [
+          {
+            index: idx,
+            value: child.value,
+            text: (child.textContent || "").trim(),
+            disabled: Boolean(child.disabled),
+            selected: idx === sel.selectedIndex,
+          },
+        ],
+      });
+      totalOptions++;
+    }
+  }
+
+  const showSearch = totalOptions >= 8;
+  sheet.innerHTML =
+    '<div class="op-head">' +
+    '<span class="op-title">选择 · ' +
+    esc(fieldLabel) +
+    "</span>" +
+    '<button type="button" class="op-close" aria-label="关闭选项面板">✕</button>' +
+    "</div>" +
+    (showSearch
+      ? '<div class="op-search-wrap"><input type="search" class="op-search" placeholder="输入关键词筛选选项…" autocomplete="off" /></div>'
+      : "") +
+    '<div class="op-list" role="listbox"></div>';
+
+  const listEl = sheet.querySelector(".op-list");
+  const optionText = (item) => (sel.options[item.index]?.textContent || item.text).trim();
+  const renderList = (query = "") => {
+    const q = query.trim().toLowerCase();
+    let html = "";
+    let shown = 0;
+    for (const grp of groups) {
+      const matched = grp.items.filter(
+        (it) =>
+          !q ||
+          optionText(it).toLowerCase().includes(q) ||
+          String(it.value).toLowerCase().includes(q) ||
+          grp.label.toLowerCase().includes(q)
+      );
+      if (!matched.length) continue;
+      if (grp.label) {
+        html += '<div class="op-group-label">' + esc(grp.label) + "</div>";
+      }
+      for (const it of matched) {
+        shown++;
+        html +=
+          '<button type="button" role="option" aria-selected="' +
+          (it.selected ? "true" : "false") +
+          '" class="op-item' +
+          (it.selected ? " is-selected" : "") +
+          '" data-opt-index="' +
+          it.index +
+          '"' +
+          (it.disabled ? " disabled" : "") +
+          '><span class="op-item-text">' +
+          esc(optionText(it)) +
+          '</span><span class="op-item-check">' +
+          (it.selected ? "✓" : "") +
+          "</span></button>";
+      }
+    }
+    if (!shown) {
+      html = '<div class="op-empty">没有匹配的选项</div>';
+    }
+    listEl.innerHTML = html;
+  };
+  renderList("");
+
+  backdrop.classList.remove("hidden");
+
+  if (window.innerWidth > 680) {
+    const anchor = sel.closest(".cap-field") || triggerBtn;
+    const rect = anchor.getBoundingClientRect();
+    const minW = Math.min(Math.max(290, Math.round(rect.width)), window.innerWidth - 24);
+    sheet.style.minWidth = minW + "px";
+    const sheetRect = sheet.getBoundingClientRect();
+    const estW = Math.max(minW, Math.round(sheetRect.width || 320));
+    let left = Math.round(rect.left);
+    if (left + estW > window.innerWidth - 12) {
+      left = Math.max(12, window.innerWidth - estW - 12);
+    }
+    sheet.style.left = left + "px";
+    const spaceBelow = window.innerHeight - rect.bottom - 14;
+    const spaceAbove = rect.top - 14;
+    if (spaceBelow >= 250 || spaceBelow >= spaceAbove) {
+      sheet.style.top = Math.round(rect.bottom + 6) + "px";
+      sheet.style.maxHeight = Math.min(430, Math.max(180, Math.floor(spaceBelow))) + "px";
+    } else {
+      sheet.style.bottom = Math.round(window.innerHeight - rect.top + 6) + "px";
+      sheet.style.maxHeight = Math.min(430, Math.max(180, Math.floor(spaceAbove))) + "px";
+    }
+  }
+
+  const activeBtn = listEl.querySelector(".op-item.is-selected");
+  if (activeBtn) {
+    activeBtn.scrollIntoView({ block: "nearest" });
+  }
+
+  const searchInput = sheet.querySelector(".op-search");
+  renderActivePickerOptions = () => renderList(searchInput?.value || "");
+  if (searchInput && window.innerWidth > 680) {
+    setTimeout(() => searchInput.focus(), 20);
+  }
+  searchInput?.addEventListener("input", (ev) => {
+    renderList(ev.target.value || "");
+  });
+
+  sheet.querySelector(".op-close")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeOptionPicker();
+  });
+
+  listEl.addEventListener("click", (ev) => {
+    const itemBtn = ev.target.closest(".op-item[data-opt-index]");
+    if (!itemBtn || itemBtn.disabled) return;
+    const idx = Number(itemBtn.dataset.optIndex);
+    if (Number.isInteger(idx) && sel.options[idx]) {
+      sel.selectedIndex = idx;
+      sel.value = sel.options[idx].value;
+      syncSelectTrigger(sel);
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    closeOptionPicker();
+  });
+}
+
+function enhanceSelects(root = document) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  const selects = root.querySelectorAll(".cap-field select, select.select-pill");
+  for (const sel of selects) {
+    if (sel.dataset.enhanced === "1") {
+      syncSelectTrigger(sel);
+      continue;
+    }
+    sel.dataset.enhanced = "1";
+    sel.classList.add("sr-native-select");
+    sel.tabIndex = -1;
+
+    const isPill = sel.classList.contains("select-pill");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = isPill ? "ui-select-trigger ui-select-pill-btn" : "ui-select-trigger";
+    btn.setAttribute("aria-haspopup", "listbox");
+    btn.setAttribute("aria-expanded", "false");
+    btn.innerHTML =
+      '<span class="ui-select-label"></span>' +
+      '<svg class="ui-select-caret" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 7.5L10 12l4.5-4.5"/></svg>';
+    sel.insertAdjacentElement("afterend", btn);
+    sel._uiTriggerBtn = btn;
+
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openOptionPicker(sel, btn);
+    });
+
+    const capWrap = sel.closest(".cap-field");
+    if (capWrap && !capWrap.dataset.pickerBound) {
+      capWrap.dataset.pickerBound = "1";
+      capWrap.addEventListener("click", (ev) => {
+        if (ev.target.closest(".ui-select-trigger") || ev.target.tagName === "INPUT") return;
+        ev.preventDefault();
+        openOptionPicker(sel, btn);
+      });
+    }
+
+    sel.addEventListener("change", () => syncSelectTrigger(sel));
+    if (typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(() => syncSelectTrigger(sel));
+      mo.observe(sel, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["disabled", "selected", "value"],
+      });
+      sel._uiMo = mo;
+    }
+    syncSelectTrigger(sel);
+  }
+}
+
+function isKnownOrDynamicHarness(harness) {
+  const key = String(harness || "").trim();
+  if (!key) return false;
+  if (HARNESS_META[key] || key.startsWith("remote:")) return true;
+  if (state.capabilities && Object.prototype.hasOwnProperty.call(state.capabilities, key)) return true;
+  return Array.isArray(state.adapters) && state.adapters.some((a) => a?.id === key);
+}
+
+function getExtraActiveHarnesses() {
+  const extra = [];
+  const seen = new Set(STATIC_HARNESS_IDS);
+  for (const adapter of state.adapters || []) {
+    if (!adapter?.id || seen.has(adapter.id)) continue;
+    if (adapter.available === false && !(adapter.id === "demo" && state.demo)) continue;
+    seen.add(adapter.id);
+    extra.push(adapter.id);
+  }
+  for (const [id, cap] of Object.entries(state.capabilities || {})) {
+    if (!id || seen.has(id) || !cap) continue;
+    if (cap.available === false && !(id === "demo" && state.demo)) continue;
+    seen.add(id);
+    extra.push(id);
+  }
+  return extra;
+}
+
+function syncDynamicHarnessUi() {
+  const extraIds = getExtraActiveHarnesses();
+  const extraSet = new Set(extraIds);
+  const selector = $("harnessSelector");
+  if (selector) {
+    for (const staleCard of selector.querySelectorAll('.harness-card[data-dynamic-harness="1"]')) {
+      if (!extraSet.has(staleCard.dataset.harness)) {
+        staleCard.remove();
+      }
+    }
+    for (const id of extraIds) {
+      let card = selector.querySelector('.harness-card[data-harness="' + CSS.escape(id) + '"]');
+      const meta = getHarnessMeta(id);
+      const isRemote = id.startsWith("remote:");
+      const iconCls = isRemote ? "remote" : id === "ollama" ? "ollama" : "demo";
+      const subText = isRemote
+        ? "局域网远端节点直连"
+        : id === "ollama"
+        ? "Ollama · 本机离线推理"
+        : "内置离线演示环境";
+      const descText = isRemote
+        ? "通过已配对的局域网 Harness Hub 节点双向转发会话与实时流"
+        : id === "ollama"
+        ? "直连本机 Ollama 模型服务，零云端依赖完成代码问答与重构"
+        : "无需外部凭据即可体验多步骤工具折叠、富文本渲染与交互问答";
+      const tagsHtml = isRemote
+        ? "<span>远端节点</span><span>实时流同步</span><span>跨机协同</span>"
+        : id === "ollama"
+        ? "<span>本地隐私</span><span>零额外费用</span><span>离线可用</span>"
+        : "<span>免配置</span><span>流式演示</span><span>全功能预览</span>";
+      if (!card) {
+        card = document.createElement("button");
+        card.type = "button";
+        card.className = "harness-card";
+        card.dataset.harness = id;
+        card.dataset.dynamicHarness = "1";
+        card.innerHTML =
+          '<div class="hc-top">' +
+          '<span class="hc-icon ' + iconCls + '">' +
+          '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10l3 2-3 2M13 14h3"/></svg>' +
+          "</span>" +
+          '<span class="hc-status" id="probe-' + esc(id) + '">在线</span>' +
+          "</div>" +
+          '<div class="hc-name">' + esc(meta.label) + "</div>" +
+          '<span class="hc-mobile-sub">' + esc(subText) + "</span>" +
+          '<div class="hc-desc">' + esc(descText) + "</div>" +
+          '<div class="hc-tags">' + tagsHtml + "</div>" +
+          '<div class="hc-quota" id="quota-' + esc(id) + '"></div>';
+        selector.appendChild(card);
+      } else {
+        const nameEl = card.querySelector(".hc-name");
+        if (nameEl) nameEl.textContent = meta.label;
+      }
+      card.classList.toggle("is-selected", state.selectedHarness === id);
+    }
+  }
+
+  const filterBar = $("railFilterBar");
+  if (filterBar) {
+    for (const stalePill of filterBar.querySelectorAll('.rail-filter-pill[data-dynamic-harness="1"]')) {
+      if (!extraSet.has(stalePill.dataset.railFilter)) {
+        if (state.railFilter === stalePill.dataset.railFilter) state.railFilter = "all";
+        stalePill.remove();
+      }
+    }
+    for (const id of extraIds) {
+      let pill = filterBar.querySelector('[data-rail-filter="' + CSS.escape(id) + '"]');
+      const meta = getHarnessMeta(id);
+      if (!pill) {
+        pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "rail-filter-pill";
+        pill.dataset.railFilter = id;
+        pill.dataset.dynamicHarness = "1";
+        pill.textContent = meta.shortLabel || meta.label || id;
+        filterBar.appendChild(pill);
+      } else {
+        pill.textContent = meta.shortLabel || meta.label || id;
+      }
+      pill.classList.toggle("is-active", state.railFilter === id);
+    }
+  }
+
+  const claudeSub = $("sub-claude");
+  if (claudeSub) {
+    const claudeHost = state.capabilities?.claude?.host;
+    claudeSub.textContent = claudeHost
+      ? "Claude Code · " + claudeHost + " 远端直连"
+      : "Claude Code CLI · 本机与远端直连";
+  }
+
+  if (state.demo && extraSet.has("demo") && !state.userPickedHarness) {
+    const curAdapter = (state.adapters || []).find((a) => a.id === state.selectedHarness);
+    if (!curAdapter || curAdapter.available === false) {
+      setSelectedHarness("demo", { userInitiated: false });
+    }
+  } else if (!STATIC_HARNESS_IDS.has(state.selectedHarness) && !extraSet.has(state.selectedHarness)) {
+    setSelectedHarness("codex", { userInitiated: false });
+  }
+}
+
+function setSelectedHarness(harness, { userInitiated = false } = {}) {
+  const target = isKnownOrDynamicHarness(harness) ? harness : "codex";
+  if (userInitiated) state.userPickedHarness = true;
+  state.selectedHarness = target;
+  const meta = getHarnessMeta(target);
+  const accent = meta.accent || (STATIC_HARNESS_IDS.has(target) || target === "ollama" ? target : "codex");
+  launchImages?.update();
+  composerAssist?.close();
+  document.documentElement.setAttribute("data-accent", accent);
+  for (const btn of document.querySelectorAll(".harness-card")) {
+    btn.classList.toggle("is-selected", btn.dataset.harness === target);
+  }
+  if ($("composerHarnessBadge")) {
+    $("composerHarnessBadge").textContent = meta.label || target;
+  }
+  const launchBtnSpan = $("btnLaunchSubmit")?.querySelector("span");
+  if (launchBtnSpan) {
+    launchBtnSpan.textContent = String(target).startsWith("remote:")
+      ? "发送 · 启动远端节点会话"
+      : target === "muse"
+      ? "发送 · 启动 Muse 云端任务"
+      : target === "gemini"
+      ? "发送 · 启动并同步至 Gemini"
+      : target === "claude" && state.capabilities?.claude?.host
+      ? "发送 · 启动并同步至远端节点"
+      : target === "ollama" || target === "demo"
+      ? "发送 · 启动本地会话"
+      : "发送 · 启动并同步至桌面端";
+  }
+  lastCapabilitiesSig = "";
+  renderCapabilityBar();
+  renderComposerPermissionNotice("launchpad");
+  renderQuickStarters();
+}
+
+function isDefaultWorkspace(w, idx = -1) {
+  if (!w) return false;
+  if (w.isDefault) return true;
+  if (state.defaultWorkspace && w.path === state.defaultWorkspace) return true;
+  return !state.defaultWorkspace && idx === 0;
+}
+
+function buildGroupedWorkspacesHtml(workspaces, primaryKind, primaryLabel, defaultMatch) {
+  if (!Array.isArray(workspaces) || !workspaces.length) {
+    const fallbackPath = state.defaultWorkspace || "";
+    const fallbackShort = fallbackPath ? shortenHomePath(fallbackPath) : "";
+    const fallbackName = fallbackShort
+      ? fallbackShort.split(/[\\/]/).filter(Boolean).pop() || fallbackShort
+      : "当前工作目录";
+    return '<option value="' + esc(fallbackPath) + '">' + esc(fallbackName) + "</option>";
+  }
+  const special = workspaces.filter((w) => w.kind !== primaryKind && w.kind !== "folder");
+  const primary = workspaces.filter((w) => w.kind === primaryKind);
+  const others = workspaces.filter((w) => w.kind === "folder");
+
+  let selectedAssigned = false;
+  const fmtOpt = (w, idx) => {
+    const matched = !selectedAssigned && Boolean(defaultMatch ? defaultMatch(w, idx) : isDefaultWorkspace(w, idx));
+    if (matched) selectedAssigned = true;
+    const isSel = matched ? " selected" : "";
+    const projAttr = w.projectId ? ' data-project-id="' + esc(w.projectId) + '"' : "";
+    const shortened = w.path && !String(w.path).startsWith("__") ? shortenHomePath(w.path) : "";
+    const shortPath = shortened && shortened !== w.name ? " (" + shortened + ")" : "";
+    const prefix = w.kind === primaryKind ? "★ " : w.kind === "folder" ? "" : "💬 ";
+    return (
+      '<option value="' +
+      esc(w.path) +
+      '"' +
+      projAttr +
+      isSel +
+      ">" +
+      prefix +
+      esc(w.name || shortened || w.path) +
+      esc(w.kind === "folder" || w.kind === primaryKind ? shortPath : "") +
+      "</option>"
+    );
+  };
+
+  const chunks = [];
+  for (let i = 0; i < special.length; i++) chunks.push(fmtOpt(special[i], i));
+  if (primary.length) {
+    chunks.push('<optgroup label="' + esc(primaryLabel) + '">' + primary.map((w, i) => fmtOpt(w, i)).join("") + "</optgroup>");
+  }
+  if (others.length) {
+    chunks.push('<optgroup label="其它本地工程目录">' + others.map((w, i) => fmtOpt(w, i)).join("") + "</optgroup>");
+  }
+  return chunks.join("");
+}
+
+function populateEffortSelect(selectEl, efforts, preferredEffort, emptyLabel = "自动调度") {
+  if (!selectEl) return;
+  const prev = selectEl.value;
+  if (!Array.isArray(efforts) || efforts.length === 0) {
+    selectEl.innerHTML = '<option value="">' + esc(emptyLabel) + "</option>";
+    selectEl.disabled = true;
+    return;
+  }
+  selectEl.disabled = false;
+  const chosen = efforts.includes(prev)
+    ? prev
+    : preferredEffort && efforts.includes(preferredEffort)
+    ? preferredEffort
+    : "";
+  const opts = [
+    '<option value=""' + (!chosen ? " selected" : "") + ">默认" + (preferredEffort ? " (" + preferredEffort + ")" : "") + "</option>",
+  ];
+  for (const ef of efforts) {
+    const sel = chosen === ef ? " selected" : "";
+    opts.push('<option value="' + esc(ef) + '"' + sel + ">" + esc(EFFORT_LABELS[ef] || ef) + "</option>");
+  }
+  selectEl.innerHTML = opts.join("");
+}
+
+const CLAUDE_DESKTOP_MODEL_ALIASES = {
+  "claude-gm-4-carbon": "gemini-4-carbon[1m]",
+  "claude-gm-4-neon": "gemini-4-neon[1m]",
+  "claude-gm-4-hydrogen": "gemini-4-hydrogen[1m]",
+  "claude-gm-4-argon": "gemini-4-argon[1m]",
+  "claude-gm-3-8-flash": "gemini-3.8-flash[1m]",
+  "claude-gk-4-7": "grok-4.7[1m]",
+  "claude-oa-6-2-sol": "gpt-6.2-sol[1m]",
+  "claude-oa-6-1-sol": "gpt-6.1-sol[1m]",
+  "claude-cx-5-3": "gpt-5.3-codex[1m]",
 };
 
-function renderLightbox() {
-  const el = $("mediaLightbox");
-  if (!el) return;
-  el.hidden = !lightboxState.open;
-  if (!lightboxState.open) return;
+function isConcreteSessionModel(m) {
+  const s = String(m || "").trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  return low !== "default" && low !== "<synthetic>" && low !== "antigravity" && low !== "unknown" && low !== "none";
+}
 
-  const counterEl = $("mlbCounter");
-  const captionEl = $("mlbCaption");
-  const imgEl = $("mlbImg");
-  const svgStageEl = $("mlbSvgStage");
-  const prevBtn = $("mlbPrevBtn");
-  const nextBtn = $("mlbNextBtn");
-  const zoomBtn = $("mlbZoomBtn");
-  const copyPathBtn = $("mlbCopyPathBtn");
-  const openRawBtn = $("mlbOpenRawBtn");
-  const downloadSvgBtn = $("mlbDownloadSvgBtn");
-  const viewportEl = $("mlbViewport");
-
-  if (viewportEl) viewportEl.classList.toggle("is-zoomed", lightboxState.zoomed);
-  if (zoomBtn) zoomBtn.textContent = lightboxState.zoomed ? t("lightbox.zoomOut") : t("lightbox.zoom");
-
-  if (lightboxState.mode === "mermaid") {
-    if (counterEl) counterEl.textContent = "Mermaid";
-    if (captionEl) captionEl.textContent = lightboxState.downloadName || "Mermaid Diagram";
-    if (imgEl) {
-      imgEl.hidden = true;
-      imgEl.removeAttribute("src");
+function resolveSessionModelDisplay(harness, rawModel, rawEffort, modelsCatalog = []) {
+  const catalog = Array.isArray(modelsCatalog) ? modelsCatalog : [];
+  let model = String(rawModel || "").trim();
+  let effort = String(rawEffort || "").trim().toLowerCase();
+  if (!isConcreteSessionModel(model)) {
+    return { modelId: "", effort, customOption: false, displayLabel: "" };
+  }
+  if (harness === "antigravity") {
+    const exact = catalog.find((m) => m.id === model);
+    if (exact) {
+      return { modelId: exact.id, effort, customOption: false, displayLabel: exact.rawLabel || exact.displayName || exact.id };
     }
-    if (svgStageEl) {
-      svgStageEl.hidden = false;
-      svgStageEl.innerHTML = lightboxState.svgMarkup || "";
-    }
-    if (prevBtn) prevBtn.hidden = true;
-    if (nextBtn) nextBtn.hidden = true;
-    if (copyPathBtn) copyPathBtn.hidden = true;
-    if (openRawBtn) openRawBtn.hidden = true;
-    if (downloadSvgBtn) downloadSvgBtn.hidden = !lightboxState.svgMarkup;
-    return;
-  }
-
-  const total = lightboxState.items.length;
-  const item = lightboxState.items[lightboxState.index] || null;
-  if (!item) {
-    closeMediaLightbox();
-    return;
-  }
-  if (counterEl) counterEl.textContent = total > 1 ? (lightboxState.index + 1) + " / " + total : "";
-  if (captionEl) captionEl.textContent = item.alt || item.source || "";
-  if (svgStageEl) {
-    svgStageEl.hidden = true;
-    svgStageEl.innerHTML = "";
-  }
-  if (imgEl) {
-    imgEl.hidden = false;
-    imgEl.src = item.src;
-    imgEl.alt = item.alt || "";
-  }
-  if (prevBtn) prevBtn.hidden = total <= 1;
-  if (nextBtn) nextBtn.hidden = total <= 1;
-  if (copyPathBtn) {
-    copyPathBtn.hidden = !item.source;
-    copyPathBtn.dataset.path = item.source || "";
-  }
-  if (openRawBtn) {
-    const safeHref = sanitizeUrl(item.src, { allowImageData: true });
-    openRawBtn.hidden = !safeHref;
-    if (safeHref) openRawBtn.href = safeHref;
-  }
-  if (downloadSvgBtn) downloadSvgBtn.hidden = true;
-}
-
-function openImageLightbox(clickedEl) {
-  if (!clickedEl) return;
-  const scope = clickedEl.closest("#chatMessages, #viewAssistant, #viewMemory, #viewSkills, #modalBody") || document;
-  const nodes = Array.from(scope.querySelectorAll("[data-lightbox-src]")).filter((n) => !n.classList.contains("is-error"));
-  const items = [];
-  let activeIdx = 0;
-  for (const node of nodes) {
-    const src = node.getAttribute("data-lightbox-src") || "";
-    if (!src) continue;
-    const entry = {
-      src,
-      alt: node.getAttribute("data-lightbox-alt") || "",
-      source: node.getAttribute("data-lightbox-source") || ""
-    };
-    if (node === clickedEl) activeIdx = items.length;
-    items.push(entry);
-  }
-  if (!items.length) {
-    const fallbackSrc = clickedEl.getAttribute("data-lightbox-src") || "";
-    if (!fallbackSrc) return;
-    items.push({
-      src: fallbackSrc,
-      alt: clickedEl.getAttribute("data-lightbox-alt") || "",
-      source: clickedEl.getAttribute("data-lightbox-source") || ""
-    });
-  }
-  lightboxState.open = true;
-  lightboxState.mode = "image";
-  lightboxState.items = items;
-  lightboxState.index = activeIdx;
-  lightboxState.zoomed = false;
-  lightboxState.svgMarkup = "";
-  renderLightbox();
-}
-
-function openMermaidLightbox(blockEl) {
-  if (!blockEl) return;
-  const svgEl = blockEl.querySelector(".mermaid-stage svg");
-  if (!svgEl) return;
-  lightboxState.open = true;
-  lightboxState.mode = "mermaid";
-  lightboxState.items = [];
-  lightboxState.index = 0;
-  lightboxState.zoomed = false;
-  lightboxState.svgMarkup = svgEl.outerHTML || "";
-  lightboxState.downloadName = blockEl.getAttribute("data-lightbox-download") || "mermaid-diagram.svg";
-  renderLightbox();
-}
-
-function closeMediaLightbox() {
-  lightboxState.open = false;
-  lightboxState.zoomed = false;
-  renderLightbox();
-}
-
-function stepMediaLightbox(delta) {
-  if (!lightboxState.open || lightboxState.mode !== "image" || lightboxState.items.length <= 1) return;
-  const len = lightboxState.items.length;
-  lightboxState.index = (lightboxState.index + delta + len) % len;
-  lightboxState.zoomed = false;
-  renderLightbox();
-}
-
-function downloadActiveLightboxSvg() {
-  if (!lightboxState.svgMarkup || typeof Blob === "undefined") return;
-  const blob = new Blob([lightboxState.svgMarkup], { type: "image/svg+xml;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = lightboxState.downloadName || "mermaid-diagram.svg";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-/* Activity Bell Popover */
-function setActivityPopoverOpen(open) {
-  state.activityPopoverOpen = Boolean(open);
-  const pop = $("activityPopover");
-  const btn = $("btnActivityPopover");
-  if (pop) pop.hidden = !state.activityPopoverOpen;
-  if (btn) btn.setAttribute("aria-expanded", state.activityPopoverOpen ? "true" : "false");
-  if (state.activityPopoverOpen) {
-    attentionCtrl.renderPopover(pop, $("activityBadge"));
-  }
-}
-
-function syncAttentionUi() {
-  attentionCtrl.observeSessions(state.sessions, { pendingInteractions: state.pendingInteractions });
-  attentionCtrl.renderPopover(
-    state.activityPopoverOpen ? $("activityPopover") : null,
-    $("activityBadge")
-  );
-}
-
-/* Accessible Drawer & Edge-Swipe Gestures */
-function setDrawerOpen(open) {
-  state.drawerOpen = Boolean(open);
-  const rail = $("sessionRail");
-  const backdrop = $("railBackdrop");
-  const toggleBtn = $("btnToggleDrawer");
-  if (rail) rail.classList.toggle("is-open", state.drawerOpen);
-  if (backdrop) backdrop.classList.toggle("is-open", state.drawerOpen);
-  if (toggleBtn) toggleBtn.setAttribute("aria-expanded", state.drawerOpen ? "true" : "false");
-}
-
-function initEdgeSwipeDrawer() {
-  let startX = 0;
-  let startY = 0;
-  let tracking = false;
-
-  window.addEventListener(
-    "touchstart",
-    (e) => {
-      if (window.innerWidth > 1024 || e.touches.length !== 1) return;
-      const touch = e.touches[0];
-      if (!state.drawerOpen && touch.clientX <= 26) {
-        startX = touch.clientX;
-        startY = touch.clientY;
-        tracking = true;
-      } else if (state.drawerOpen) {
-        startX = touch.clientX;
-        startY = touch.clientY;
-        tracking = true;
-      }
-    },
-    { passive: true }
-  );
-
-  window.addEventListener(
-    "touchend",
-    (e) => {
-      if (!tracking || !e.changedTouches.length) return;
-      tracking = false;
-      const touch = e.changedTouches[0];
-      const dx = touch.clientX - startX;
-      const dy = Math.abs(touch.clientY - startY);
-      if (dy > 48) return;
-      if (!state.drawerOpen && dx > 56) {
-        setDrawerOpen(true);
-      } else if (state.drawerOpen && dx < -56) {
-        setDrawerOpen(false);
-      }
-    },
-    { passive: true }
-  );
-}
-
-/* visualViewport Soft-Keyboard Adaptation (Portrait Phone, Landscape Phone, AND Touch iPad <= 1024px) */
-function isTouchCompactViewport() {
-  const coarse = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse), (hover: none)").matches);
-  return (
-    window.innerWidth <= 680 ||
-    window.innerHeight <= 500 ||
-    (coarse && window.innerWidth <= 1024)
-  );
-}
-
-function syncVisualViewport() {
-  const root = document.documentElement;
-  const vv = window.visualViewport;
-  const height = vv ? vv.height : window.innerHeight;
-  const offsetTop = vv ? vv.offsetTop : 0;
-
-  root.style.setProperty("--app-h", Math.round(height) + "px");
-  root.style.setProperty("--vv-top", Math.round(offsetTop) + "px");
-
-  const activeEl = document.activeElement;
-  const isTextFocus =
-    activeEl &&
-    (activeEl.tagName === "TEXTAREA" ||
-      (activeEl.tagName === "INPUT" && !["checkbox", "radio", "button", "submit"].includes(activeEl.type)));
-
-  const heightDelta = window.innerHeight - height;
-  const keyboardOpen = isTouchCompactViewport() && (heightDelta > 110 || (isTextFocus && height < 560));
-
-  const wasOpen = root.classList.contains("kbd-open");
-  root.classList.toggle("kbd-open", Boolean(keyboardOpen));
-
-  if (keyboardOpen && !wasOpen && state.activeSession && state.view === "workspace") {
-    requestAnimationFrame(() => scrollChatToBottom(true));
-  }
-}
-
-function initVisualViewportAdaptation() {
-  syncVisualViewport();
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", syncVisualViewport);
-    window.visualViewport.addEventListener("scroll", syncVisualViewport);
-  }
-  window.addEventListener("resize", syncVisualViewport);
-  window.addEventListener("orientationchange", () => setTimeout(syncVisualViewport, 120));
-  document.addEventListener("focusin", () => setTimeout(syncVisualViewport, 60));
-  document.addEventListener("focusout", () => setTimeout(syncVisualViewport, 100));
-}
-
-/* View Controllers */
-const diffDrawer = createDiffDrawerController({
-  drawerEl: $("diffDrawer"),
-  backdropEl: $("diffBackdrop"),
-  apiFetch,
-  showToast,
-  onSendNotes(promptText) {
-    if (state.activeSession) {
-      const input = $("chatInput");
-      if (input) {
-        input.value = (input.value ? input.value + "\n\n" : "") + promptText;
-        autoGrowTextarea(input);
-        input.focus();
-      }
-    } else {
-      switchView("workspace");
-      const input = $("lpPromptInput");
-      if (input) {
-        input.value = (input.value ? input.value + "\n\n" : "") + promptText;
-        input.focus();
+    for (const m of catalog) {
+      if (Array.isArray(m.efforts) && m.efforts.length && model.startsWith(m.id + "-")) {
+        const suf = model.slice(m.id.length + 1).toLowerCase();
+        if (m.efforts.includes(suf)) {
+          return { modelId: m.id, effort: effort || suf, customOption: false, displayLabel: m.rawLabel || m.displayName || m.id };
+        }
       }
     }
-  },
-  async onSendDirect(promptText) {
-    const clean = String(promptText || "").trim();
-    if (!clean) return;
-    if (state.activeSession) {
-      const s = state.activeSession;
-      await sendMessage({
-        harness: s.harness,
-        sessionId: s.id,
-        cwd: s.cwd || "",
-        prompt: clean,
-        ...readChatTurnControls(s),
-      });
-    } else if (state.selectedLaunchHarness) {
-      switchView("workspace");
-      await sendMessage({
-        harness: state.selectedLaunchHarness,
-        cwd: String($("lpCwdInput")?.value || "").trim(),
-        prompt: clean,
-        ...readLaunchTurnControls(),
-        title: String($("lpTitleInput")?.value || "").trim()
-      });
+    const mSuffix = model.match(/^(.+)-(low|medium|high|xhigh|max|ultra)$/i);
+    if (mSuffix) {
+      const base = mSuffix[1];
+      const suf = mSuffix[2].toLowerCase();
+      const baseMatch = catalog.find((m) => m.id === base);
+      if (baseMatch) {
+        return { modelId: baseMatch.id, effort: effort || suf, customOption: false, displayLabel: baseMatch.rawLabel || baseMatch.displayName || baseMatch.id };
+      }
     }
-  }
-});
-
-const discoveryView = createDiscoveryViewController({
-  containerEl: $("viewDiscovery"),
-  apiFetch,
-  openModal,
-  closeModal,
-  showToast,
-  getSnapshot: () => state.discovery,
-  setSnapshot(snap) {
-    state.discovery = snap;
-    if (snap?.host) state.host = snap.host;
-  },
-  getUsageSummary: () => state.usageSummary,
-  getResources: () => state.resources,
-  getCron: () => state.cron,
-  getHarnessConfigs: () => state.harnessConfigs,
-  onOverviewLoaded(ov) {
-    if (!ov || typeof ov !== "object") return;
-    if (ov.resources) state.resources = ov.resources;
-    if (ov.cron) state.cron = ov.cron;
-    if (ov.harnessConfigs) state.harnessConfigs = ov.harnessConfigs;
-    updateNavHealthBadge();
-  },
-  onLaunchHarness(harnessId, fallbackId) {
-    const target = state.adapters.find((a) => a.id === harnessId) || state.adapters.find((a) => a.id === fallbackId);
-    if (target) {
-      state.selectedLaunchHarness = target.id;
+  } else if (harness === "claude") {
+    let clean = model.replace(/^my-claude-/i, "");
+    const no1m = clean.replace(/\[1m\]$/i, "");
+    if (CLAUDE_DESKTOP_MODEL_ALIASES[no1m]) {
+      clean = CLAUDE_DESKTOP_MODEL_ALIASES[no1m];
     }
-    state.activeSession = null;
-    switchView("workspace");
-    renderLaunchpad();
-    const promptEl = $("lpPromptInput");
-    if (promptEl) promptEl.focus();
-  },
-  getActiveHandoffContext(appName) {
-    return buildExternalHandoffContext(appName);
-  },
-  async onDiscoveryChanged() {
-    try {
-      const boot = await apiFetch("/api/bootstrap");
-      applyBootstrap(boot);
-    } catch {}
-  }
-});
-
-const memoryView = createMemoryViewController({
-  containerEl: $("viewMemory"),
-  apiFetch,
-  openModal,
-  closeModal,
-  showToast,
-  getAdapters: () => state.adapters,
-  onOpenSkills: () => switchView("skills")
-});
-
-const skillsView = createSkillsViewController({
-  containerEl: $("viewSkills"),
-  apiFetch,
-  openModal,
-  closeModal,
-  showToast,
-  getAdapters: () => state.adapters,
-  getModels: () => state.models,
-  getModelScores: () => state.modelScores,
-  onLaunchModel(harnessId, modelId) {
-    const target = state.adapters.find((a) => a.id === harnessId);
-    if (target) {
-      state.selectedLaunchHarness = target.id;
-    } else if (harnessId) {
-      state.selectedLaunchHarness = harnessId;
+    const exact = catalog.find((m) => m.id === clean);
+    if (exact) {
+      return { modelId: exact.id, effort, customOption: false, displayLabel: exact.displayName || exact.name || exact.id };
     }
-    state.activeSession = null;
-    switchView("workspace");
-    if (window.innerWidth <= 1024) setDrawerOpen(false);
-    const modelSelect = $("lpModelSelect");
-    if (modelSelect && modelId) {
-      populateModelSelect(modelSelect, state.selectedLaunchHarness, modelId);
-      modelSelect.value = modelId;
-      populateEffortSelect(false);
+    const with1m = catalog.find((m) => m.id === clean + "[1m]" || m.id === no1m + "[1m]");
+    if (with1m) {
+      return { modelId: with1m.id, effort, customOption: false, displayLabel: with1m.displayName || with1m.name || with1m.id };
     }
-    const promptEl = $("lpPromptInput");
-    if (promptEl) promptEl.focus();
-  }
-});
-
-const assistantView = createAssistantViewController({
-  containerEl: $("viewAssistant"),
-  apiFetch,
-  showToast,
-  getAdapters: () => state.adapters,
-  getModels: () => state.models,
-  getWorkspaces: () => state.workspaces,
-  getLiveSession: (harness, sessionId) =>
-    state.sessions.find((s) => s.harness === harness && s.id === sessionId) || null,
-  onOpenSession: (harness, sessionId) => {
-    selectSession(harness, sessionId);
-  },
-  onOpenDiscovery: () => switchView("discovery"),
-  syncBrowserHash: (route) => syncBrowserHash(route)
-});
-
-/* Composer Autocomplete */
-async function fetchAssistCatalog(harness, opts = {}) {
-  const qs = new URLSearchParams({ harness: harness || "" });
-  if (opts.isChat) qs.set("isChat", "1");
-  if (opts.isRunning) qs.set("isRunning", "1");
-  const res = await apiFetch("/api/assist/catalog?" + qs.toString());
-  return Array.isArray(res?.commands) ? res.commands : [];
-}
-
-async function fetchAssistMentions(q, cwd, opts = {}) {
-  const qs = new URLSearchParams({ q: q || "" });
-  if (cwd) qs.set("cwd", cwd);
-  if (opts.category && opts.category !== "all") qs.set("category", opts.category);
-  if (opts.harness) qs.set("harness", opts.harness);
-  const res = await apiFetch("/api/assist/mentions?" + qs.toString(), opts.signal ? { signal: opts.signal } : {});
-  return Array.isArray(res?.items) ? res.items : [];
-}
-
-function handleAssistUiAction(actionName) {
-  const name = String(actionName || "").trim().toLowerCase();
-  if (name === "open_diff" || name === "diff") {
-    diffDrawer.open(state.activeSession?.cwd || state.workspaces[0] || "");
-    return;
-  }
-  if (name === "open_memory" || name === "memory") {
-    switchView("memory");
-    return;
-  }
-  if (name === "open_skills" || name === "skills") {
-    switchView("skills");
-    return;
-  }
-  if (name === "open_discovery" || name === "discovery") {
-    switchView("discovery");
-    return;
-  }
-  if (name === "open_handoff" || name === "handoff") {
-    if (state.activeSession) openHandoffModal();
-    else showToast(t("handoff.noTargets"), "error");
-    return;
-  }
-  if (name === "interrupt" || name === "stop") {
-    interruptActiveRun();
-    return;
-  }
-  if (name === "new_session" || name === "new") {
-    state.activeSession = null;
-    switchView("workspace");
-    $("lpPromptInput")?.focus();
-    return;
-  }
-  if (name === "pin" && state.activeSession) {
-    togglePinSession(state.activeSession.harness, state.activeSession.id);
-    return;
-  }
-  if (name === "rename" && state.activeSession) {
-    openRenameSessionModal(state.activeSession.harness, state.activeSession.id);
-    return;
-  }
-  if (name === "group" && state.activeSession) {
-    openAssignGroupModal(state.activeSession.harness, state.activeSession.id);
-  }
-}
-
-let lpSlashOverrides = {};
-const chatSlashOverrides = new Map();
-
-function mergeComposerSlashOverrides(isChat, patch) {
-  if (!patch || typeof patch !== "object") return;
-  const entries = Object.entries(patch).filter(([, v]) => v !== undefined && v !== null && v !== "");
-  if (!entries.length) return;
-  if (!isChat) {
-    lpSlashOverrides = { ...lpSlashOverrides, ...Object.fromEntries(entries) };
-    return;
-  }
-  const key = state.activeSession ? sessionKeyOf(state.activeSession) : "";
-  if (!key) return;
-  chatSlashOverrides.set(key, {
-    ...(chatSlashOverrides.get(key) || {}),
-    ...Object.fromEntries(entries)
-  });
-}
-
-function clearComposerPolicyOverrides(isChat) {
-  const clearKeys = (obj) => {
-    if (!obj || typeof obj !== "object") return {};
-    const next = { ...obj };
-    delete next.mode;
-    delete next.sandbox;
-    delete next.claudeMode;
-    delete next.agyPermission;
-    return next;
-  };
-  if (!isChat) {
-    lpSlashOverrides = clearKeys(lpSlashOverrides);
-    return;
-  }
-  const key = state.activeSession ? sessionKeyOf(state.activeSession) : "";
-  if (!key || !chatSlashOverrides.has(key)) return;
-  const next = clearKeys(chatSlashOverrides.get(key));
-  if (Object.keys(next).length) chatSlashOverrides.set(key, next);
-  else chatSlashOverrides.delete(key);
-}
-
-function clearComposerThinkingOverride(isChat) {
-  const overrides = isChat ? chatSlashOverrides.get(sessionKeyOf(state.activeSession)) : lpSlashOverrides;
-  if (overrides) delete overrides.thinking;
-}
-
-function handleAssistApplyOption(action, isChat) {
-  if (!action || typeof action !== "object") return;
-  const modeSel = $(isChat ? "chatModeSelect" : "lpModeSelect");
-  const modelSel = $(isChat ? "chatModelSelect" : "lpModelSelect");
-  const effortSel = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
-  const applied = resolveAssistOptionApplication(action, {
-    modeOptions: modeSel ? Array.from(modeSel.options).map((o) => o.value) : [],
-    modelOptions: modelSel ? Array.from(modelSel.options).map((o) => o.value) : [],
-    effortOptions: effortSel ? Array.from(effortSel.options).map((o) => o.value) : [],
-    effortDisabled: Boolean(effortSel?.disabled)
-  });
-  if (!applied) {
-    if (String(action.option || action.key || "").trim().toLowerCase() === "copilotmode") {
-      showToast(t("assist.modeUnavailable", { mode: action.chipLabel || action.value }), "error");
+    model = clean;
+  } else if (harness === "openclaw") {
+    const exact = catalog.find((m) => m.id === model);
+    if (exact) {
+      return { modelId: exact.id, effort, customOption: false, displayLabel: exact.name || exact.shortId || exact.id };
     }
-    return;
-  }
-
-  if (applied.target === "mode" && applied.selectValue && modeSel) {
-    modeSel.value = applied.selectValue;
-    modeSel.dispatchEvent(new Event("change"));
-  } else if (applied.target === "model" && applied.selectValue && modelSel) {
-    modelSel.value = applied.selectValue;
-    modelSel.dispatchEvent(new Event("change"));
-  } else if (applied.target === "effort" && applied.selectValue && effortSel) {
-    effortSel.value = applied.selectValue;
-    effortSel.dispatchEvent(new Event("change"));
-  }
-
-  if (applied.overridePatch && Object.keys(applied.overridePatch).length) {
-    mergeComposerSlashOverrides(isChat, applied.overridePatch);
-  }
-  if (applied.toastText) {
-    showToast(applied.toastText);
-  }
-}
-
-function handleAssistOpenPicker(target, isChat) {
-  const mapped = resolveAssistPickerTarget(target);
-  if (mapped === "model") $(isChat ? "chatModelSelect" : "lpModelSelect")?.focus();
-  else if (mapped === "mode") $(isChat ? "chatModeSelect" : "lpModeSelect")?.focus();
-  else if (mapped === "effort") $(isChat ? "chatEffortSelect" : "lpEffortSelect")?.focus();
-  else if (mapped === "group" && state.activeSession) openAssignGroupModal(state.activeSession.harness, state.activeSession.id);
-}
-
-const lpAssist = createComposerAssistController({
-  textarea: $("lpPromptInput"),
-  popoverEl: $("lpAssistPopover"),
-  getContext: () => ({
-    harness: state.selectedLaunchHarness,
-    cwd: $("lpCwdInput")?.value || ""
-  }),
-  fetchCatalog: fetchAssistCatalog,
-  fetchMentions: fetchAssistMentions,
-  onUiAction: handleAssistUiAction,
-  onApplyOption: (action) => handleAssistApplyOption(action, false),
-  onOpenPicker: (target) => handleAssistOpenPicker(target, false)
-});
-
-const chatAssist = createComposerAssistController({
-  textarea: $("chatInput"),
-  popoverEl: $("chatAssistPopover"),
-  getContext: () => ({
-    harness: state.activeSession?.harness || "",
-    cwd: state.activeSession?.cwd || ""
-  }),
-  fetchCatalog: (h) => fetchAssistCatalog(h, { isChat: true, isRunning: Boolean(state.activeRunId) }),
-  fetchMentions: fetchAssistMentions,
-  onUiAction: handleAssistUiAction,
-  onApplyOption: (action) => handleAssistApplyOption(action, true),
-  onOpenPicker: (target) => handleAssistOpenPicker(target, true)
-});
-
-/* Orca Workspace UX Controllers */
-const attentionCtrl = createAttentionController({
-  getSessions: () => state.sessions,
-  getPendingInteractions: () => state.pendingInteractions,
-  getActiveSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
-  onJumpSession(harness, sessionId) {
-    setActivityPopoverOpen(false);
-    selectSession(harness, sessionId);
-  },
-  onOpenApprovals(harness, sessionId) {
-    // Security rule: NEVER blind-approve from popover; open full inspection dock in the session.
-    setActivityPopoverOpen(false);
-    selectSession(harness, sessionId).then(() => {
-      requestAnimationFrame(() => {
-        $("interactionDock")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      });
-    });
-  }
-});
-
-async function sendQueuedMessage(item, key, steer = false) {
-  const active = state.activeSession;
-  const session = active && sessionKeyOf(active) === key
-    ? active
-    : state.sessions.find((entry) => sessionKeyOf(entry) === key);
-  if (!session) throw new Error(t("chat.readOnly"));
-  if (steer && session.harness === "copilot") {
-    const turnId = session === active ? activeSteeringTurn() : null;
-    if (!turnId) throw new Error(t("chat.steerChanged"));
-    if (item.images?.length) throw new Error(t("chat.steerTextOnly"));
-    await steerActiveTurn(session, turnId, item.text, []);
-    return { nativeSteer: true, desktopTurnId: turnId };
-  }
-
-  if (steer && getAdapter(session.harness)?.supportsTurnSteering) {
-    const steerTurnId = (session === active ? state.activeTurnId : "") || session.activeTurnId || "";
-    if (steerTurnId) {
-      await steerActiveTurn(session, steerTurnId, item.text, item.images || []);
-      return { nativeSteer: true };
+    if (!model.includes("/")) {
+      const byShort = catalog.find((m) => m.shortId === model || String(m.id || "").endsWith("/" + model));
+      if (byShort) {
+        return { modelId: byShort.id, effort, customOption: false, displayLabel: byShort.name || byShort.shortId || byShort.id };
+      }
     }
-  }
-
-  if (steer && session === active && state.activeRunId) await interruptActiveRun();
-  const overrides = item.overrides && typeof item.overrides === "object" ? item.overrides : {};
-  const sent = await sendMessage({
-    harness: session.harness,
-    sessionId: session.id,
-    cwd: session.cwd || "",
-    prompt: item.text,
-    images: item.images,
-    model: overrides.model ?? "",
-    mode: overrides.mode ?? (session === active ? $("chatModeSelect")?.value || "" : ""),
-    effort: overrides.effort ?? "",
-    collaborationMode: overrides.collaborationMode || "",
-    agyMode: overrides.agyMode || "",
-    thinking: overrides.thinking || "",
-    sandbox: overrides.sandbox || "",
-    claudeMode: overrides.claudeMode || "",
-    agyPermission: overrides.agyPermission || "",
-    keepFocus: true,
-    deferDesktopBusy: true,
-  }).catch((error) => {
-    if (error.code !== "COPILOT_DESKTOP_BUSY") throw error;
-    if (isActiveSession(session.harness, session.id)) scheduleFocusedRefresh();
-    return { deferred: true, activeTurnId: error.activeTurnId };
-  });
-  if (!sent) throw new Error(t("chat.sendFailed", { error: t("orca.queue.pausedDefault") }));
-  return sent;
-}
-
-function isSessionRunningByKey(key) {
-  const k = key || (state.activeSession ? sessionKeyOf(state.activeSession) : "");
-  if (!k) return false;
-  if (state.activeSession && sessionKeyOf(state.activeSession) === k) {
-    return Boolean(state.activeRunId || state.activeSession.status === "running");
-  }
-  return state.sessions.some((s) => sessionKeyOf(s) === k && s.status === "running");
-}
-
-const followupQueue = createFollowupQueueController({
-  containerEl: $("followupQueueBar"),
-  getSessionKey: () => (state.activeSession ? sessionKeyOf(state.activeSession) : ""),
-  isSessionRunning: (key) => isSessionRunningByKey(key),
-  canSteer: (key, item) => {
-    if (hasModelOrEffortOverride(item?.overrides)) return false;
-    if (state.activeSession?.harness !== "copilot") return isSessionRunningByKey(key);
-    return !chatSubmitInFlight && key === sessionKeyOf(state.activeSession) &&
-      !item?.images?.length && Boolean(activeSteeringTurn());
-  },
-  onRender({ key, count, sending }) {
-    const first = $("btnChatQueueFirst");
-    if (!first) return;
-    first.hidden = state.activeSession?.harness !== "copilot" || !count || !(sending || isSessionRunningByKey(key));
-    first.disabled = !state.activeCanReply || chatSubmitInFlight;
-  },
-  onSendNext: (item, key) => sendQueuedMessage(item, key, false),
-  onSteerNow: (item, key) => sendQueuedMessage(item, key, true)
-});
-
-const lpPromptHistory = createPromptHistoryController({ storageKey: "harness_hub_prompt_history_lp_v1" });
-const chatPromptHistory = createPromptHistoryController({ storageKey: "harness_hub_prompt_history_v1" });
-const promptJumpRail = createPromptJumpRailController({
-  railEl: $("promptJumpRail"),
-  viewportEl: $("chatMessages")
-});
-
-/* Navigation */
-let suppressHashSync = false;
-
-function syncBrowserHash(route) {
-  if (suppressHashSync || typeof window === "undefined" || !window.history?.replaceState) return;
-  const nextHash = formatHashRoute(route);
-  if (window.location.hash !== nextHash) {
-    try {
-      window.history.replaceState(null, "", nextHash);
-    } catch {}
-  }
-}
-
-function switchView(viewName, { syncHash = true } = {}) {
-  state.view = viewName;
-  reportFocus();
-  document.body?.classList?.toggle("view-assistant-active", viewName === "assistant");
-  for (const btn of document.querySelectorAll("[data-view-tab]")) {
-    const active = btn.getAttribute("data-view-tab") === viewName;
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-  }
-  const astEl = $("viewAssistant");
-  const ws = $("viewWorkspace");
-  const disc = $("viewDiscovery");
-  const skills = $("viewSkills");
-  const mem = $("viewMemory");
-  if (astEl) astEl.hidden = viewName !== "assistant";
-  if (ws) ws.hidden = viewName !== "workspace";
-  if (disc) disc.hidden = viewName !== "discovery";
-  if (skills) skills.hidden = viewName !== "skills";
-  if (mem) mem.hidden = viewName !== "memory";
-
-  if (syncHash) {
-    if (viewName === "workspace" && state.activeSession) {
-      syncBrowserHash({ view: "workspace", harness: state.activeSession.harness, sessionId: state.activeSession.id });
-    } else {
-      syncBrowserHash({ view: viewName });
-    }
-  }
-
-  if (viewName === "assistant") {
-    assistantView.activate({ force: false, probe: true });
-  } else if (viewName === "discovery") {
-    discoveryView.render();
-    if (!state.resources) discoveryView.refreshOverview();
-  } else if (viewName === "skills") {
-    skillsView.activate();
-  } else if (viewName === "memory") {
-    memoryView.activate();
   } else {
-    renderWorkspaceStage();
-  }
-}
-
-async function applyHashRoute(hashStr) {
-  const parsed = parseHashRoute(hashStr);
-  suppressHashSync = true;
-  try {
-    if (parsed.harness && parsed.sessionId) {
-      const same = state.activeSession && state.activeSession.harness === parsed.harness && state.activeSession.id === parsed.sessionId;
-      if (!same) {
-        await selectSession(parsed.harness, parsed.sessionId, { syncHash: false });
-      } else {
-        switchView("workspace", { syncHash: false });
-      }
-    } else if (parsed.view === "assistant") {
-      switchView("assistant", { syncHash: false });
-      if (parsed.threadId || parsed.id) {
-        await assistantView.openThread(parsed.threadId || parsed.id, { syncHash: false });
-      }
-    } else if (parsed.view) {
-      switchView(parsed.view, { syncHash: false });
+    const exact = catalog.find((m) => m.id === model);
+    if (exact) {
+      return { modelId: exact.id, effort, customOption: false, displayLabel: exact.displayName || exact.name || exact.id };
     }
-  } finally {
-    suppressHashSync = false;
   }
+  return { modelId: model, effort, customOption: true, displayLabel: model };
 }
 
-function updateNavHealthBadge() {
-  const badge = $("navHealthBadge");
-  if (!badge) return;
-  const usage = state.usageSummary;
-  let ready = Number(usage?.readyHarnesses);
-  let total = Number(usage?.totalHarnesses);
-  if (!Number.isFinite(total) || total <= 0) {
-    const locals = Array.isArray(state.discovery?.localHarnesses) ? state.discovery.localHarnesses : [];
-    total = locals.length;
-    ready = locals.filter((h) => h.available || h.running).length;
-  }
-  if (total > 0) {
-    badge.textContent = ready + "/" + total;
-    badge.hidden = false;
-  } else {
-    badge.hidden = true;
-  }
-}
-
-/* Helpers */
-function autoGrowTextarea(el) {
-  if (!el) return;
-  el.style.height = "auto";
-  el.style.height = Math.min(200, Math.max(42, el.scrollHeight)) + "px";
-}
-
-function getAdapter(id) {
-  return state.adapters.find((a) => a.id === id) || null;
-}
-
-function getAdapterModels(harnessId) {
-  const list = state.models?.[harnessId];
-  return Array.isArray(list) ? list : [];
-}
-
-function populateModelSelect(selectEl, harnessId, currentModel) {
-  if (!selectEl) return;
-  const list = getAdapterModels(harnessId);
-  const options = ['<option value="">' + escapeHtml(t("launchpad.modelDefault")) + "</option>"];
-  for (const m of list) {
-    const id = typeof m === "string" ? m : m.id;
-    const label = typeof m === "string" ? m : (m.label || m.id);
-    const selected = currentModel === undefined ? Boolean(m?.default) : id === currentModel;
-    options.push('<option value="' + escapeHtml(id) + '"' + (selected ? " selected" : "") + ">" + escapeHtml(label) + "</option>");
-  }
-  if (currentModel && !list.some((m) => (typeof m === "string" ? m : m.id) === currentModel)) {
-    options.push('<option value="' + escapeHtml(currentModel) + '" selected>' + escapeHtml(currentModel) + "</option>");
-  }
-  selectEl.innerHTML = options.join("");
-}
-
-function populateModeSelect(selectEl, harnessId, currentMode = "") {
-  if (!selectEl) return;
-  const adapter = getAdapter(harnessId);
-  const modes = Array.isArray(adapter?.safeModes) && adapter.safeModes.length
-    ? adapter.safeModes
-    : [adapter?.defaultMode || "workspace-write"];
-  const selectedMode = modes.includes(currentMode) ? currentMode : adapter?.defaultMode || modes[0];
-  selectEl.innerHTML = modes
-    .map((m) => '<option value="' + escapeHtml(m) + '"' + (m === selectedMode ? " selected" : "") + ">" + escapeHtml(formatPolicyModeLabel(m)) + "</option>")
-    .join("");
-}
-
-function populateEffortSelect(isChat, selectedEffort = "") {
-  const select = $(isChat ? "chatEffortSelect" : "lpEffortSelect");
-  if (!select) return;
-  const session = isChat ? state.activeSession : null;
-  const harness = isChat ? session?.harness : state.selectedLaunchHarness;
-  const modelId = $(isChat ? "chatModelSelect" : "lpModelSelect")?.value;
-  const selectedAgent = !isChat && harness === "openclaw" && !modelId
-    ? state.openClawAgents.find((agent) => agent.id === $("lpAgentSelect")?.value)
-    : null;
-  const { efforts, defaultEffort } = getModelEffortOptions(
-    getAdapterModels(harness), modelId || session?.model || selectedAgent?.model, getAdapter(harness)
-  );
-  const nativeEffort = session && (!modelId || session.model === modelId)
-    ? session.reasoningEffort || session.thinking
+function renderCapabilityBar({ preserveSelection = false } = {}) {
+  const h = state.selectedHarness;
+  const bar = $("capabilityBar");
+  if (!bar) return;
+  const caps = state.capabilities || {};
+  const permissionControl = getSessionPermissionControl(h);
+  const permissionOptions = permissionControl
+    ? renderSessionPermissionOptions(permissionControl, caps[h], "", esc)
     : "";
-  const defaultLabel = formatModelEffort(nativeEffort || selectedAgent?.thinkingDefault || defaultEffort);
-  const fallbackLabel = t(nativeEffort ? "launchpad.effortKeepCurrent" : "launchpad.effortDefault") +
-    (defaultLabel ? " · " + defaultLabel : "");
-  select.innerHTML = '<option value="">' + escapeHtml(fallbackLabel) + "</option>" + efforts
-    .map((effort) => '<option value="' + escapeHtml(effort) + '">' + escapeHtml(formatModelEffort(effort)) + "</option>")
-    .join("");
-  select.value = efforts.includes(selectedEffort) ? selectedEffort : "";
-  select.disabled = efforts.length === 0;
-  if (isChat) select.hidden = efforts.length === 0 && !defaultLabel;
-}
+  const prevVals = {};
+  if (preserveSelection && bar.children.length) {
+    for (const sel of bar.querySelectorAll("select[id]")) {
+      prevVals[sel.id] = sel.value;
+    }
+  }
 
-function readTurnControls(isChat, session) {
-  const prefix = isChat ? "chat" : "lp";
-  const model = $(prefix + "ModelSelect")?.value || "";
-  const effort = $(prefix + "EffortSelect");
-  const slash = isChat ? chatSlashOverrides.get(sessionKeyOf(session)) || {} : lpSlashOverrides;
-  return {
-    model: isChat && model === session.model ? "" : model,
-    mode: slash.mode || $(prefix + "ModeSelect")?.value || "",
-    effort: effort?.disabled ? "" : effort?.value || "",
-    ...(slash.collaborationMode ? { collaborationMode: slash.collaborationMode } : {}),
-    ...(slash.agyMode ? { agyMode: slash.agyMode } : {}),
-    ...(slash.thinking ? { thinking: slash.thinking } : {}),
-    ...(slash.sandbox ? { sandbox: slash.sandbox } : {}),
-    ...(slash.claudeMode ? { claudeMode: slash.claudeMode } : {}),
-    ...(slash.agyPermission ? { agyPermission: slash.agyPermission } : {}),
-  };
-}
+  if (h === "codex") {
+    const c = caps.codex || {};
+    const models = c.models || state.models.codex || [];
+    const defModelId = c.defaultModel || "gemini-4-carbon";
+    const defEffort = c.defaultEffort || "ultra";
+    const wsHtml = buildGroupedWorkspacesHtml(
+      c.workspaces || state.workspaces || [],
+      "codex_project",
+      "ChatGPT.app 原生项目",
+      (w, idx) => isDefaultWorkspace(w, idx)
+    );
+    const mOpts = [
+      '<option value="">默认 (' + esc(defModelId) + ")</option>",
+      ...models.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.displayName || m.id) + "</option>"),
+    ].join("");
+    bar.innerHTML = `
+      <div class="cap-field"><label>项目归属</label><select id="capCwd">${wsHtml}</select></div>
+      <div class="cap-field"><label>模型</label><select id="capModel">${mOpts}</select></div>
+      <div class="cap-field"><label>推理强度</label><select id="capEffort"></select></div>
+      <div class="cap-field"><label>协作模式</label>
+        <select id="capCollab">
+          <option value="default">Default 直接推进</option>
+          <option value="plan">Plan 原生规划</option>
+        </select>
+      </div>
+      <div class="cap-field"><label>权限</label>
+        <select id="capSandbox">
+          ${permissionOptions}
+        </select>
+      </div>`;
 
-function readChatTurnControls(session) {
-  return readTurnControls(true, session);
-}
-
-function readLaunchTurnControls() {
-  const agentId = state.selectedLaunchHarness === "openclaw" ? $("lpAgentSelect")?.value : "";
-  return {
-    ...readTurnControls(false),
-    ...(agentId && state.openClawAgents.some((agent) => agent.id === agentId) ? { agentId } : {}),
-  };
-}
-
-function hasModelOrEffortOverride(controls) {
-  return Boolean(controls?.model || controls?.effort || controls?.thinking);
-}
-
-function buildExternalHandoffContext(appName) {
-  if (!state.activeSession) {
-    const draft = String($("lpPromptInput")?.value || "").trim();
-    return {
-      hasSession: Boolean(draft),
-      text:
-        draft ||
-        "# Context Handoff -> " +
-          appName +
-          "\n\nWorkspace: " +
-          (shortenHomePath(state.workspaces[0]) || ".") +
-          "\n\nTask:\n"
+    const syncCodexEffort = () => {
+      const chosenId = $("capModel").value || defModelId;
+      const mObj = models.find((m) => m.id === chosenId);
+      const efforts = mObj?.efforts || [];
+      populateEffortSelect($("capEffort"), efforts, mObj?.defaultEffort || defEffort);
     };
-  }
-  const s = state.activeSession;
-  const recent = state.activeMessages
-    .filter((m) => (m.role === "user" || m.role === "assistant") && m.text)
-    .slice(-6)
-    .map((m) => "**" + (m.role === "user" ? "User" : "Assistant") + ":**\n" + String(m.text).slice(0, 1400))
-    .join("\n\n");
-  const text = [
-    "# Harness Hub Context Handoff -> " + appName,
-    "- Session: " + (s.title || s.id) + " (" + s.harness + ")",
-    s.cwd ? "- Workspace: " + shortenHomePath(s.cwd) : "",
-    s.model ? "- Model: " + s.model : "",
-    "",
-    recent
-  ]
-    .filter((line) => line !== "")
-    .join("\n");
-  return { hasSession: true, text };
-}
+    $("capModel").addEventListener("change", syncCodexEffort);
+    syncCodexEffort();
+  } else if (h === "openclaw") {
+    const c = caps.openclaw || {};
+    const agents = c.agents || state.openclawAgents || [{ id: "main", name: "👻 Ghost 主助手 (main)", interactive: true }];
+    const models = c.models || state.models.openclaw || [];
+    const channels = c.channels || [{ id: "", name: "仅同步在 OpenClaw 面板" }];
 
-/* Bootstrap & Rendering */
-function applyBootstrap(data, { preserveChatDom = false, interactionRevision = state.interactionRevision } = {}) {
-  if (!data || typeof data !== "object") return;
-  state.host = data.host || state.host;
-  state.discovery = data.discovery || state.discovery;
-  state.usageSummary = data.usageSummary || null;
-  if (data.resources) state.resources = data.resources;
-  if (data.cron) state.cron = data.cron;
-  if (data.harnessConfigs) state.harnessConfigs = data.harnessConfigs;
-  state.adapters = Array.isArray(data.adapters) ? data.adapters : [];
-  state.models = data.models && typeof data.models === "object" ? data.models : {};
-  state.modelScores = data.modelScores?.version === 1 ? data.modelScores : null;
-  state.openClawAgents = Array.isArray(data.openClawAgents) ? data.openClawAgents : [];
-  state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
-  state.groups = Array.isArray(data.groups) ? data.groups : [];
-  state.quickCommands = Array.isArray(data.quickCommands) ? data.quickCommands : [];
-  if (interactionRevision === state.interactionRevision && Array.isArray(data.pendingInteractions)) {
-    applyInteractionSnapshot(data.pendingInteractions, data.pendingInteractionsSeq);
-  }
-  state.workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
+    const interactiveAgents = agents.filter((a) => a.interactive !== false);
+    const internalAgents = agents.filter((a) => a.interactive === false);
+    const fmtAgent = (a) =>
+      '<option value="' +
+      esc(a.id) +
+      '">' +
+      esc(a.name || a.id) +
+      (a.model ? " · " + esc(a.model.split("/").pop()) : "") +
+      "</option>";
+    const aHtml =
+      '<optgroup label="主力交互 Agent (完整工具权限)">' +
+      interactiveAgents.map(fmtAgent).join("") +
+      "</optgroup>" +
+      (internalAgents.length
+        ? '<optgroup label="内部评分节点 (无工具权限)">' + internalAgents.map(fmtAgent).join("") + "</optgroup>"
+        : "");
 
-  const available = state.adapters.filter((a) => a.available);
-  if (!state.selectedLaunchHarness || !state.adapters.some((a) => a.id === state.selectedLaunchHarness && a.available)) {
-    state.selectedLaunchHarness = available[0]?.id || state.adapters[0]?.id || "";
-  }
+    const byProvider = new Map();
+    for (const m of models) {
+      const p = m.provider || "other";
+      if (!byProvider.has(p)) byProvider.set(p, []);
+      byProvider.get(p).push(m);
+    }
+    let mHtml = '<option value="">沿用所选 Agent 默认模型</option>';
+    for (const [prov, list] of byProvider.entries()) {
+      mHtml +=
+        '<optgroup label="Provider: ' +
+        esc(prov) +
+        '">' +
+        list.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.name || m.shortId || m.id) + "</option>").join("") +
+        "</optgroup>";
+    }
 
-  const wsList = $("workspaceList");
-  if (wsList) {
-    wsList.innerHTML = state.workspaces
-      .map((w) => '<option value="' + escapeHtml(w) + '"></option>')
+    const chHtml = channels.map((ch) => '<option value="' + esc(ch.id) + '">' + esc(ch.name) + "</option>").join("");
+
+    bar.innerHTML = `
+      <div class="cap-field"><label>专职 Agent</label><select id="capAgent">${aHtml}</select></div>
+      <div class="cap-field"><label>白名单模型</label><select id="capModel">${mHtml}</select></div>
+      <div class="cap-field"><label>思考深度</label><select id="capThinking"></select></div>
+      <div class="cap-field"><label>通道投递</label><select id="capDeliver">${chHtml}</select></div>
+      <span class="cap-readonly" id="capOcWsBadge" title="OpenClaw 工作区由所选 Agent 专属绑定"></span>`;
+
+    const syncOcControls = () => {
+      const ag = agents.find((a) => a.id === $("capAgent").value) || agents[0];
+      const wsShort = shortenHomePath(ag?.workspace || "~/.openclaw/workspace");
+      $("capOcWsBadge").textContent = "绑定目录: " + wsShort;
+      const effectiveModelId = $("capModel").value || ag?.model || c.defaultModel || "";
+      const mObj = models.find((m) => m.id === effectiveModelId);
+      const efforts = mObj?.efforts || ["off", "low", "medium", "high"];
+      if (efforts.length === 1 && efforts[0] === "off") {
+        $("capThinking").innerHTML = '<option value="off">非推理模型 (Off)</option>';
+        $("capThinking").disabled = true;
+      } else {
+        populateEffortSelect($("capThinking"), efforts, ag?.thinkingDefault || "");
+      }
+    };
+    $("capAgent").addEventListener("change", syncOcControls);
+    $("capModel").addEventListener("change", syncOcControls);
+    syncOcControls();
+  } else if (h === "copilot") {
+    const c = caps.copilot || {};
+    const models = c.models || state.models.copilot || [];
+    const defModel = c.defaultModel || "gpt-6.2-sol";
+    const wsHtml = buildGroupedWorkspacesHtml(
+      c.workspaces || [],
+      "copilot_project",
+      "Copilot 桌面端项目",
+      (w) => w.path === "__general__"
+    );
+    const mHtml = models
+      .map(
+        (m) =>
+          '<option value="' +
+          esc(m.id) +
+          '"' +
+          (m.id === defModel ? " selected" : "") +
+          ">" +
+          esc(m.displayName || m.id) +
+          "</option>"
+      )
       .join("");
-  }
-  const cwdInput = $("lpCwdInput");
-  if (cwdInput && !cwdInput.value && state.workspaces[0]) {
-    cwdInput.value = state.workspaces[0];
-  }
+    const modes = c.modes || [
+      { id: "standard", name: "Standard 标准代理" },
+      { id: "fleet", name: "Fleet 多子代理并发" },
+      { id: "plan", name: "Plan 交互规划" },
+      { id: "autopilot", name: "Autopilot 自动规划落地" },
+    ];
+    const modeHtml = modes.map((md) => '<option value="' + esc(md.id) + '">' + esc(md.name) + "</option>").join("");
 
-  updateModeBadge();
-  updateNavHealthBadge();
-  renderInteractionsBanner();
-  syncAttentionUi();
-  renderRail();
-  if (!preserveChatDom || !state.activeSession) {
-    renderWorkspaceStage();
-  }
-  if (state.view === "discovery") discoveryView.render();
-  if (state.view === "skills") skillsView.render();
-  assistantView.syncLiveSessions();
-}
+    bar.innerHTML = `
+      <div class="cap-field"><label>会话归属</label><select id="capCwd">${wsHtml}</select></div>
+      <div class="cap-field"><label>专属模型</label><select id="capModel">${mHtml}</select></div>
+      <div class="cap-field"><label>推理档位</label><select id="capEffort"></select></div>
+      <div class="cap-field"><label>执行引擎</label><select id="capCopilotMode">${modeHtml}</select></div>
+      <div class="cap-field"><label>边界</label>
+        <select id="capSandbox">
+          ${permissionOptions}
+        </select>
+      </div>`;
 
-function scheduleBootstrapRefresh(delayMs = 250) {
-  clearTimeout(bootstrapRefreshTimer);
-  bootstrapRefreshTimer = setTimeout(async () => {
-    if (bootstrapRefreshInFlight || !state.auth.authenticated) return;
-    bootstrapRefreshInFlight = true;
-    const interactionRevision = state.interactionRevision;
-    try {
-      const boot = await apiFetch("/api/bootstrap");
-      applyBootstrap(boot, { preserveChatDom: true, interactionRevision });
-    } catch {
-      // Ignore transient refresh errors; next event or manual rescan will retry.
-    } finally {
-      bootstrapRefreshInFlight = false;
+    const syncCopilotEffort = () => {
+      const chosenId = $("capModel").value;
+      const mObj = models.find((m) => m.id === chosenId);
+      populateEffortSelect($("capEffort"), mObj?.efforts || [], mObj?.defaultEffort || "", "由 Auto 自动决定");
+    };
+    $("capModel").addEventListener("change", syncCopilotEffort);
+    syncCopilotEffort();
+  } else if (h === "antigravity") {
+    const c = caps.antigravity || {};
+    const models = c.models || state.models.antigravity || [];
+    const defModel = c.defaultModel || "gemini-pro-orchestrator-neon";
+    const wsHtml = buildGroupedWorkspacesHtml(
+      c.workspaces || state.workspaces || [],
+      "agy_project",
+      "Antigravity 已注册项目",
+      (w, idx) => isDefaultWorkspace(w, idx)
+    );
+
+    const byGroup = new Map();
+    for (const m of models) {
+      const g = m.group || "Models";
+      if (!byGroup.has(g)) byGroup.set(g, []);
+      byGroup.get(g).push(m);
     }
-  }, delayMs);
-}
+    let mHtml = "";
+    for (const [grp, list] of byGroup.entries()) {
+      mHtml +=
+        '<optgroup label="' +
+        esc(grp) +
+        '">' +
+        list
+          .map(
+            (m) =>
+              '<option value="' +
+              esc(m.id) +
+              '"' +
+              (m.id === defModel ? " selected" : "") +
+              ">" +
+              esc(m.displayName || m.id) +
+              "</option>"
+          )
+          .join("") +
+        "</optgroup>";
+    }
 
-function updateModeBadge() {
-  const badge = $("modeBadge");
-  if (!badge) return;
-  const hasDemo = state.adapters.some((a) => a.id === "demo" && a.available);
-  if (state.host?.mode === "node") {
-    badge.textContent = t("status.nodeMode");
-    badge.hidden = false;
-  } else if (hasDemo) {
-    badge.textContent = t("status.demo");
-    badge.hidden = false;
-  } else {
-    badge.hidden = true;
-  }
-}
+    const modes = c.modes || [
+      { id: "cascade", name: "Cascade 标准模式" },
+      { id: "swarm", name: "Swarm 蜂群协作 (/swarm)" },
+    ];
+    const modeHtml = modes.map((md) => '<option value="' + esc(md.id) + '">' + esc(md.name) + "</option>").join("");
+    bar.innerHTML = `
+      <div class="cap-field"><label>项目归属</label><select id="capCwd">${wsHtml}</select></div>
+      <div class="cap-field"><label>专属模型与配额</label><select id="capModel">${mHtml}</select></div>
+      <div class="cap-field"><label>思考档位</label><select id="capEffort"></select></div>
+      <div class="cap-field"><label>协作模式</label><select id="capAgyMode">${modeHtml}</select></div>
+      <div class="cap-field"><label>权限模式</label><select id="capAgyPermission">${permissionOptions}</select></div>`;
 
-function renderSseStatus() {
-  const pill = $("sseStatusPill");
-  const label = $("sseStatusLabel");
-  if (!pill || !label) return;
-  pill.classList.remove("is-live", "is-connecting", "is-offline");
-  if (state.sseStatus === "live") {
-    pill.classList.add("is-live");
-    label.textContent = t("status.live");
-  } else if (state.sseStatus === "offline") {
-    pill.classList.add("is-offline");
-    label.textContent = t("status.offline");
-  } else {
-    pill.classList.add("is-connecting");
-    label.textContent = t("status.connecting");
-  }
-}
+    const syncAgyEffort = () => {
+      const chosenId = $("capModel").value;
+      const mObj = models.find((m) => m.id === chosenId);
+      populateEffortSelect($("capEffort"), mObj?.efforts || [], mObj?.defaultEffort || "", "Orchestrator 自动编排");
+    };
+    $("capModel").addEventListener("change", syncAgyEffort);
+    syncAgyEffort();
+  } else if (h === "muse") {
+    const c = caps.muse || {};
+    const defMode = c.defaultMode || "chat";
+    const defCtx = c.defaultContextPreset || "none";
+    const modes = c.modes || [
+      { id: "chat", name: "Chat 深度联网研究" },
+      { id: "artifact", name: "Artifact 交互式看板应用" },
+      { id: "scheduled_dashboard", name: "Scheduled 自动更新看板空间" },
+    ];
+    const contextPresets = c.contextPresets || [
+      { id: "none", name: "纯联网研究（不附带本地上下文）" },
+      { id: "workspace_readme", name: "附带所选本地工程概览" },
+      { id: "git_summary", name: "附带本地工程最近变更摘要" },
+    ];
+    const rawWs = c.workspaces?.length
+      ? c.workspaces
+      : state.workspaces?.length
+      ? state.workspaces
+      : caps.codex?.workspaces || [];
+    const localFolders = rawWs.filter(
+      (w) =>
+        w &&
+        w.path &&
+        !["__none__", "__general__", "__outside__", "__projectless__"].includes(w.path) &&
+        w.kind !== "cloud"
+    );
 
-function renderInteractionsBanner() {
-  const btn = $("btnInteractionsBanner");
-  if (!btn) return;
-  const count = state.pendingInteractions.length;
-  btn.hidden = count === 0;
-  if (count > 0) {
-    btn.textContent = t("interaction.banner", { count });
-  }
-}
+    const modeHtml = modes
+      .map(
+        (md) =>
+          '<option value="' +
+          esc(md.id) +
+          '"' +
+          (md.id === defMode ? " selected" : "") +
+          ">" +
+          esc(md.name || md.label || md.id) +
+          "</option>"
+      )
+      .join("");
+    const ctxHtml = contextPresets
+      .map(
+        (cp) =>
+          '<option value="' +
+          esc(cp.id) +
+          '"' +
+          (cp.id === defCtx ? " selected" : "") +
+          ">" +
+          esc(cp.name || cp.label || cp.id) +
+          "</option>"
+      )
+      .join("");
 
-function renderRail() {
-  const groupSelect = $("railGroupMode");
-  if (groupSelect && groupSelect.value !== state.railGroupMode) {
-    groupSelect.value = state.railGroupMode;
-  }
-  const pillsEl = $("railHarnessPills");
-  renderHarnessFilterPills(pillsEl, {
-    adapters: state.adapters,
-    sessions: state.sessions,
-    selected: state.railHarnessFilter === "__running" ? "" : state.railHarnessFilter,
-    lang: getLang()
-  });
-  if (pillsEl) {
-    const runningCount = state.sessions.filter((s) => s.status === "running" || s.status === "waiting_input").length;
-    const runBtn = document.createElement("button");
-    runBtn.type = "button";
-    runBtn.className = "filter-pill" + (state.railHarnessFilter === "__running" ? " is-active" : "");
-    runBtn.setAttribute("data-harness-filter", "__running");
-    runBtn.textContent = t("rail.runningFilter") + (runningCount > 0 ? " (" + runningCount + ")" : "");
-    const firstPill = pillsEl.firstElementChild;
-    if (firstPill && firstPill.nextSibling) {
-      pillsEl.insertBefore(runBtn, firstPill.nextSibling);
+    bar.innerHTML = `
+      <div class="cap-field"><label>任务形态</label><select id="capMuseMode">${modeHtml}</select></div>
+      <div class="cap-field"><label>本地上下文</label><select id="capMuseContext">${ctxHtml}</select></div>
+      <div class="cap-field"><label>参考目录</label><select id="capCwd"></select></div>
+      <span class="cap-readonly" title="通过 BrowserOS neo / Muse 云端智能体空间执行并同步产物链接">云端: muse.ai</span>`;
+
+    const syncMuseControls = () => {
+      const ctxVal = $("capMuseContext").value;
+      const cwdSel = $("capCwd");
+      if (ctxVal === "workspace_readme" || ctxVal === "git_summary") {
+        cwdSel.disabled = false;
+        if (localFolders.length) {
+          cwdSel.innerHTML = localFolders
+            .map((w, idx) => {
+              const isDef = isDefaultWorkspace(w, idx) ? " selected" : "";
+              const shortened = w.path ? shortenHomePath(w.path) : "";
+              const shortP = shortened && shortened !== w.name ? " (" + shortened + ")" : "";
+              return '<option value="' + esc(w.path) + '"' + isDef + ">" + esc(w.name || shortened || w.path) + esc(shortP) + "</option>";
+            })
+            .join("");
+        } else {
+          const defWs = state.defaultWorkspace || "";
+          const defLabel = defWs ? shortenHomePath(defWs) : "当前本地工作区";
+          cwdSel.innerHTML = '<option value="' + esc(defWs) + '">' + esc(defLabel) + "</option>";
+        }
+      } else {
+        cwdSel.innerHTML = '<option value="__none__" selected>云端空间 (muse.ai)</option>';
+        cwdSel.disabled = true;
+      }
+    };
+    $("capMuseContext").addEventListener("change", syncMuseControls);
+    syncMuseControls();
+  } else if (h === "claude") {
+    const c = caps.claude || {};
+    const models = c.models || state.models.claude || [];
+    const defModel = c.defaultModel || models[0]?.id || "claude-sonnet-4-6";
+    const defEffort = c.defaultEffort || "high";
+    const rawWs = Array.isArray(c.workspaces) && c.workspaces.length
+      ? c.workspaces
+      : state.workspaces || [];
+    const homeWs = rawWs.filter((w) => w.kind === "win_home");
+    let wsHtml = "";
+    if (homeWs.length) {
+      const projWs = rawWs.filter((w) => w.kind !== "win_home");
+      const fmtWinOpt = (w, idx, isHome) => {
+        const sel = isHome && idx === 0 ? " selected" : "";
+        const shortened = w.path ? shortenHomePath(w.path) : "";
+        const suffix = !isHome && shortened ? " (" + shortened + ")" : "";
+        return '<option value="' + esc(w.path) + '"' + sel + ">" + esc((isHome ? "🏠 " : "★ ") + (w.name || shortened || w.path) + suffix) + "</option>";
+      };
+      wsHtml += '<optgroup label="远端常用目录">' + homeWs.map((w, i) => fmtWinOpt(w, i, true)).join("") + "</optgroup>";
+      if (projWs.length) {
+        wsHtml += '<optgroup label="远端工程目录">' + projWs.map((w, i) => fmtWinOpt(w, i, false)).join("") + "</optgroup>";
+      }
     } else {
-      pillsEl.appendChild(runBtn);
+      wsHtml = buildGroupedWorkspacesHtml(
+        rawWs,
+        "claude_project",
+        "Claude Code 工作目录",
+        (w, idx) => isDefaultWorkspace(w, idx)
+      );
     }
-  }
-  const activeKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
-  const baseSessions = state.railHarnessFilter === "__running"
-    ? state.sessions.filter((s) => s.status === "running" || s.status === "waiting_input")
-    : state.sessions;
-  const railListEl = $("railSessionList");
-  renderSessionRailList(railListEl, {
-    sessions: baseSessions,
-    adapters: state.adapters,
-    groups: state.groups,
-    activeKey,
-    mode: state.railGroupMode,
-    harnessFilter: state.railHarnessFilter === "__running" ? "all" : state.railHarnessFilter,
-    searchQuery: state.railSearch,
-    lang: getLang()
-  });
-  if (railListEl && state.railFoldAll) {
-    for (const sec of railListEl.querySelectorAll(".rail-section")) {
-      sec.classList.add("is-collapsed");
-    }
-  }
-}
+    const mHtml = [
+      '<option value="">默认 (' + esc(defModel) + ")</option>",
+      ...models.map(
+        (m) =>
+          '<option value="' +
+          esc(m.id) +
+          '"' +
+          (m.id === defModel ? " selected" : "") +
+          ">" +
+          esc(m.displayName || m.name || m.id) +
+          "</option>"
+      ),
+    ].join("");
+    const hostBadgeHtml = c.host
+      ? `<span class="cap-readonly" title="直连远端 Claude Code 节点">主机: ${esc(c.host)}</span>`
+      : `<span class="cap-readonly" title="直连本机 Claude Code CLI">本机: Claude CLI</span>`;
+    bar.innerHTML = `
+      <div class="cap-field"><label>${homeWs.length ? "远端目录" : "工作目录"}</label><select id="capCwd">${wsHtml}</select></div>
+      <div class="cap-field"><label>模型</label><select id="capModel">${mHtml}</select></div>
+      <div class="cap-field"><label>思考档位</label><select id="capEffort"></select></div>
+      <div class="cap-field"><label>权限模式</label><select id="capClaudeMode">${permissionOptions}</select></div>
+      ${hostBadgeHtml}`;
 
-function renderWorkspaceStage() {
-  reportFocus();
-  const lp = $("launchpadStage");
-  const chat = $("chatStage");
-  if (!lp || !chat) return;
-  if (state.activeSession) {
-    lp.hidden = true;
-    chat.hidden = false;
-    renderChatHeader();
-    renderChatLineage();
-    renderChatMessages();
-    renderInteractionDock();
-    renderChatComposerState();
+    const syncClaudeEffort = () => {
+      const chosenId = $("capModel").value || defModel;
+      const mObj = models.find((m) => m.id === chosenId);
+      const efforts = mObj?.efforts || ["low", "medium", "high", "xhigh", "max"];
+      populateEffortSelect($("capEffort"), efforts, mObj?.defaultEffort || defEffort);
+    };
+    $("capModel").addEventListener("change", syncClaudeEffort);
+    syncClaudeEffort();
+  } else if (h === "gemini") {
+    const c = caps.gemini || {};
+    const fallbackModels = [
+      { id: "gemini-auto", displayName: "Gemini (自动/当前)" },
+      { id: "gemini-fast", displayName: "Gemini 快速 (Fast)" },
+      { id: "gemini-thinking", displayName: "Gemini 思考 (Thinking)" },
+      { id: "gemini-pro", displayName: "Gemini Pro" },
+    ];
+    const models = Array.isArray(c.models) && c.models.length
+      ? c.models
+      : state.models.gemini?.length
+      ? state.models.gemini
+      : fallbackModels;
+    const defModel = c.defaultModel || "gemini-auto";
+    const mHtml = models
+      .map(
+        (m) =>
+          '<option value="' +
+          esc(m.id) +
+          '"' +
+          (m.id === defModel ? " selected" : "") +
+          ">" +
+          esc(m.displayName || m.name || m.id) +
+          "</option>"
+      )
+      .join("");
+    bar.innerHTML =
+      '<div class="cap-field"><label>模式 / 模型</label><select id="capModel">' +
+      mHtml +
+      '</select></div>' +
+      '<span class="cap-readonly" title="直连桌面 Gemini.app 或 Gemini CLI 实时双向同步，支持 Fast / Thinking / Pro">桌面: Gemini</span>';
   } else {
-    lp.hidden = false;
-    chat.hidden = true;
-    renderLaunchpad();
+    const c = caps[h] || {};
+    const models = Array.isArray(c.models) && c.models.length
+      ? c.models
+      : Array.isArray(state.models[h])
+      ? state.models[h]
+      : [];
+    const defModel = c.defaultModel || models[0]?.id || "default";
+    const defEffort = c.defaultEffort || "";
+    const wsList = Array.isArray(c.workspaces) && c.workspaces.length ? c.workspaces : state.workspaces || [];
+    const wsHtml = buildGroupedWorkspacesHtml(
+      wsList,
+      "project",
+      "工作目录",
+      (w, idx) => isDefaultWorkspace(w, idx)
+    );
+    const mHtml = models.length
+      ? [
+          '<option value="">默认 (' + esc(defModel) + ")</option>",
+          ...models.map(
+            (m) =>
+              '<option value="' +
+              esc(m.id) +
+              '">' +
+              esc(m.displayName || m.name || m.id) +
+              "</option>"
+          ),
+        ].join("")
+      : '<option value="">默认模型</option>';
+    const hasEfforts = models.some((m) => Array.isArray(m?.efforts) && m.efforts.length > 0);
+    const permFieldHtml = permissionControl
+      ? `<div class="cap-field"><label>权限</label><select id="capSandbox">${permissionOptions}</select></div>`
+      : "";
+    const badgeLabel = String(h).startsWith("remote:")
+      ? "远端节点直连"
+      : h === "ollama"
+      ? "本机: Ollama"
+      : h === "demo"
+      ? "演示沙盒"
+      : getHarnessMeta(h).shortLabel;
+    bar.innerHTML =
+      `<div class="cap-field"><label>工作目录</label><select id="capCwd">${wsHtml}</select></div>` +
+      `<div class="cap-field"><label>模型</label><select id="capModel">${mHtml}</select></div>` +
+      (hasEfforts ? `<div class="cap-field"><label>推理强度</label><select id="capEffort"></select></div>` : "") +
+      permFieldHtml +
+      `<span class="cap-readonly">${esc(badgeLabel)}</span>`;
+    if (hasEfforts) {
+      const syncGenericEffort = () => {
+        const chosenId = $("capModel")?.value || defModel;
+        const mObj = models.find((m) => m.id === chosenId);
+        populateEffortSelect($("capEffort"), mObj?.efforts || [], mObj?.defaultEffort || defEffort);
+      };
+      $("capModel")?.addEventListener("change", syncGenericEffort);
+      syncGenericEffort();
+    }
+  }
+  if (preserveSelection && Object.keys(prevVals).length) {
+    const primaryIds = ["capAgent", "capMuseContext", "capModel"];
+    for (const id of primaryIds) {
+      const sel = $(id);
+      if (sel && prevVals[id] !== undefined && Array.from(sel.options).some((o) => o.value === prevVals[id])) {
+        sel.value = prevVals[id];
+        sel.dispatchEvent(new Event("change"));
+      }
+    }
+    for (const [id, val] of Object.entries(prevVals)) {
+      if (primaryIds.includes(id)) continue;
+      const sel = $(id);
+      if (sel && !sel.disabled && Array.from(sel.options).some((o) => o.value === val)) {
+        sel.value = val;
+      }
+    }
+  }
+  enhanceSelects(bar);
+  if (h === "antigravity") renderAntigravityModelQuotaLabels();
+}
+
+function renderQuickStarters() {
+  const el = $("quickStarters");
+  if (!el) return;
+  const starters = getHarnessMeta(state.selectedHarness)?.starters || [];
+  el.innerHTML = starters
+    .map((s) => '<button type="button" class="starter-chip" data-prompt="' + esc(s) + '">' + esc(s) + "</button>")
+    .join("");
+}
+
+function getHarnessOnlineMap() {
+  const gw = state.overview?.gateways || {};
+  const probes = {
+    codex: gw.codexAppServer,
+    openclaw: gw.openclawGateway,
+    copilot: gw.copilotApi,
+    antigravity: gw.antigravityHub,
+    muse: gw.museEngine || gw.muse,
+    claude: gw.claudeWin || gw.claude,
+    gemini: gw.geminiDesktop || gw.gemini,
+  };
+  const out = {};
+  for (const [h, info] of Object.entries(probes)) {
+    if (info) out[h] = info.online !== false && info.ok !== false;
+  }
+  for (const adapter of state.adapters || []) {
+    if (adapter?.id && out[adapter.id] === undefined) {
+      out[adapter.id] = adapter.available !== false;
+    }
+  }
+  return out;
+}
+
+function renderProbeBadges() {
+  const gw = state.overview?.gateways || {};
+  const museProbe = gw.museEngine || gw.muse;
+  const geminiProbe = gw.geminiDesktop || gw.gemini;
+  const claudeProbe = gw.claudeWin || gw.claude;
+  const map = [
+    ["probe-codex", gw.codexAppServer, "本机在线"],
+    ["probe-openclaw", gw.openclawGateway, "网关在线"],
+    ["probe-copilot", gw.copilotApi, "本机在线"],
+    ["probe-antigravity", gw.antigravityHub, "本机在线"],
+    ["probe-muse", museProbe, "云端就绪"],
+    ["probe-claude", claudeProbe, state.capabilities?.claude?.host ? "远端在线" : "在线"],
+    ["probe-gemini", geminiProbe, "桌面在线"],
+  ];
+  let upCount = 0;
+  const allSeven = [
+    gw.codexAppServer,
+    gw.openclawGateway,
+    gw.copilotApi,
+    gw.antigravityHub,
+    museProbe,
+    claudeProbe,
+    geminiProbe,
+    gw.browserosNeo,
+  ];
+  const presentProbes = allSeven.filter(Boolean);
+  for (const item of presentProbes) {
+    if (item?.online !== false && item?.ok !== false) upCount += 1;
+  }
+  const denom = presentProbes.length || allSeven.length;
+  if ($("navHealthBadge") && presentProbes.length > 0) {
+    $("navHealthBadge").textContent = upCount + "/" + denom;
+  }
+
+  for (const [elId, info, upText] of map) {
+    const el = $(elId);
+    if (!el || !info) continue;
+    const online = info.online !== false && info.ok !== false;
+    el.textContent = online ? upText : "离线";
+    el.classList.toggle("down", !online);
+  }
+  for (const extraId of getExtraActiveHarnesses()) {
+    const el = document.getElementById("probe-" + extraId);
+    if (!el) continue;
+    const adapter = (state.adapters || []).find((a) => a.id === extraId);
+    const online = adapter ? adapter.available !== false : true;
+    el.textContent = online ? (extraId.startsWith("remote:") ? "远端在线" : "在线") : "离线";
+    el.classList.toggle("down", !online);
+  }
+  renderHarnessQuotas();
+}
+
+function renderHarnessQuotas() {
+  const badges = state.subscriptions?.harnessBadges || null;
+  const harnesses = ["codex", "openclaw", "copilot", "antigravity", "muse", "claude", "gemini", ...getExtraActiveHarnesses()];
+  for (const h of harnesses) {
+    const el = $("quota-" + h);
+    if (!el) continue;
+    const info = badges?.[h];
+    if (!info || !info.text) {
+      el.classList.remove("is-ready");
+      el.innerHTML = "";
+      continue;
+    }
+    const pct = info.pct != null && Number.isFinite(Number(info.pct)) ? Math.max(0, Math.min(100, Number(info.pct))) : null;
+    const tone = info.tone || "muted";
+    el.classList.add("is-ready");
+    el.title = "点击顶部「运行与订阅」查看各端完整订阅与重置时间";
+    el.innerHTML =
+      '<div class="hc-quota-row">' +
+      '<span class="hc-quota-txt ' + esc(tone) + '">' + esc(info.text) + "</span>" +
+      "</div>" +
+      (pct != null
+        ? '<div class="hc-quota-track"><div class="hc-quota-fill ' +
+          esc(tone) +
+          '" style="width:' +
+          pct +
+          '%"></div></div>'
+        : "");
+  }
+  renderAntigravityModelQuotaLabels();
+}
+
+function renderAntigravityModelQuotaLabels() {
+  if (state.selectedHarness !== "antigravity") return;
+  const select = $("capModel");
+  if (!select) return;
+  const models = state.capabilities?.antigravity?.models || state.models.antigravity || [];
+  const modelQuotas = state.subscriptions?.items.find((item) => item.id === "antigravity_google")?.modelQuotas;
+  if (modelQuotas && updateAntigravityModelOptions(select.options, models, modelQuotas)) {
+    syncSelectTrigger(select);
+    if (activePickerSelect === select) renderActivePickerOptions?.();
   }
 }
 
-function renderLaunchAgentSelect() {
-  const field = $("lpAgentField");
-  const select = $("lpAgentSelect");
-  if (!field || !select) return;
-  const agents = state.selectedLaunchHarness === "openclaw" ? state.openClawAgents : [];
-  const previous = select.value;
-  field.hidden = !agents.length;
-  const options = ['<option value="">' + escapeHtml(t("launchpad.agentDefault")) + "</option>"];
-  for (const { id, name } of agents) {
-    const label = name && name !== id ? name + " (" + id + ")" : id;
-    options.push('<option value="' + escapeHtml(id) + '">' + escapeHtml(label) + "</option>");
+function updateAntigravityModelOptions(options, models, modelQuotas) {
+  const modelsById = new Map(models.map((model) => [model.id, model]));
+  let changed = false;
+  for (const option of options) {
+    const model = modelsById.get(option.value);
+    if (!model) continue;
+    const pct = modelQuotas[model.id];
+    const name = model.rawLabel || model.id;
+    const quotaLabel = Number.isFinite(pct) ? " · " + pct + "% 配额" : "";
+    const availabilityLabel = model.leavingSoon ? " · 即将下线" : "";
+    const label = name + quotaLabel + availabilityLabel;
+    if (option.textContent !== label) {
+      option.textContent = label;
+      changed = true;
+    }
   }
-  select.innerHTML = options.join("");
-  select.value = agents.some((agent) => agent.id === previous) ? previous : "";
+  return changed;
 }
 
-function renderLaunchpad() {
-  const grid = $("launchpadAdapters");
-  const empty = $("launchpadEmpty");
-  const form = $("launchpadForm");
-  if (!grid) return;
-  launchImages?.update();
-  renderLaunchAgentSelect();
+function fmtCompactTok(num) {
+  const n = Number(num);
+  if (!Number.isFinite(n)) return "-";
+  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(Math.round(n));
+}
 
-  const available = state.adapters.filter((a) => a.available);
-  if (empty) empty.hidden = available.length > 0;
-  if (form) form.hidden = available.length === 0;
+function toneFromPct(pct) {
+  if (pct == null || !Number.isFinite(Number(pct))) return "";
+  const n = Number(pct);
+  if (n < 20) return "critical";
+  if (n < 50) return "warn";
+  return "ok";
+}
 
-  grid.innerHTML = state.adapters
-    .map((a) => {
-      const selected = a.id === state.selectedLaunchHarness;
-      const badgeCls = a.running ? "is-good" : (a.available ? "is-info" : "is-muted");
-      const badgeLabel = a.running ? t("status.running") : (a.available ? t("status.available") : t("status.unavailable"));
+function renderSubscriptionsSection() {
+  const strip = $("subSummaryStrip");
+  const grid = $("subCardsGrid");
+  const updatedEl = $("subUpdatedLabel");
+  if (!strip || !grid) return;
+
+  const subs = state.subscriptions;
+  if (!subs || !Array.isArray(subs.items)) {
+    if (updatedEl) updatedEl.textContent = state.subscriptionsLoading ? "正在采集各端额度…" : "待加载";
+    strip.innerHTML = "";
+    grid.innerHTML = '<div class="sub-empty">正在读取 GitHub Copilot、Google AI Pro、ChatGPT/Codex 与各路由订阅配额…</div>';
+    return;
+  }
+
+  if (updatedEl) {
+    const ts = subs.checkedAt ? fmtTime(Date.parse(subs.checkedAt)) : "";
+    updatedEl.textContent = (ts ? "更新于 " + ts : "已更新") + (subs.cached ? " · 缓存" : " · 实时");
+  }
+
+  const s = subs.summary || {};
+  const copilotItem = subs.items.find((i) => i.id === "copilot_enterprise");
+  const agyItem = subs.items.find((i) => i.id === "antigravity_google");
+  const codexItem = subs.items.find((i) => i.id === "codex_chatgpt");
+  const azureItem = subs.items.find((i) => i.id === "azure_grant");
+  const museItem = subs.items.find((i) => i.id === "muse_ai");
+  const azureGrant = azureItem?.azureGrant || null;
+
+  const kpis = [
+    {
+      k: "GitHub Copilot Enterprise",
+      v: s.copilotRemainingPct != null ? "剩 " + s.copilotRemainingPct + "%" : copilotItem?.statusLabel || "-",
+      cls: toneFromPct(s.copilotRemainingPct),
+      s: copilotItem?.resetLabel || "Codex / OpenClaw / Copilot / Claude 共用",
+    },
+    {
+      k: "Google AI Pro (反重力)",
+      v: s.antigravityMinPct != null ? (s.antigravityMinPct === 100 ? "满额 100%" : "最低 " + s.antigravityMinPct + "%") : agyItem?.statusLabel || "-",
+      cls: toneFromPct(s.antigravityMinPct),
+      s: agyItem?.resetLabel || "按模型池滑动窗口重置",
+    },
+    {
+      k: "ChatGPT / Codex 账号",
+      v: codexItem ? (codexItem.tier || "Codex") + (s.codexPrimaryRemainingPct != null ? " · " + s.codexPrimaryRemainingPct + "%" : "") : "-",
+      cls: toneFromPct(s.codexPrimaryRemainingPct),
+      s: codexItem?.resetLabel || "主力走 Copilot API 通道",
+    },
+    {
+      k:
+        "Azure 赠金" +
+        (s.azureMonthlyCreditUsd != null ? " ($" + Number(s.azureMonthlyCreditUsd).toFixed(0) + "/月)" : ""),
+      v:
+        s.azureRemainingUsd != null
+          ? (s.azureStale ? "参考剩 $" : "剩 $") + Number(s.azureRemainingUsd).toFixed(2)
+          : azureItem?.statusLabel || "-",
+      cls: s.azureStale ? "warn" : toneFromPct(s.azureRemainingPct),
+      s:
+        s.azureUsedUsd != null
+          ? "本期已入账 $" +
+            Number(s.azureUsedUsd).toFixed(2) +
+            (s.azureResetLabel ? " · " + s.azureResetLabel : azureGrant?.latestUsageDate ? " · 至 " + azureGrant.latestUsageDate : "")
+          : azureItem?.resetLabel || "Visual Studio Enterprise",
+    },
+    {
+      k: "近 24h / 本月网关消耗",
+      v: s.gatewayMonthCostUsd != null ? "$" + Number(s.gatewayMonthCostUsd).toFixed(2) : fmtCompactTok(s.gatewayMonthRequests) + " 次",
+      cls: "",
+      s:
+        "24h " +
+        fmtCompactTok(s.gateway24hRequests) +
+        " 次 (" +
+        fmtCompactTok(s.gateway24hTokens) +
+        " tok" +
+        (s.gateway24hCostUsd != null ? " · ~$" + Number(s.gateway24hCostUsd).toFixed(2) : "") +
+        ")",
+    },
+    {
+      k: "Muse (muse.ai)",
+      v: s.museRemainingPct != null ? "剩 " + s.museRemainingPct + "%" : museItem?.statusLabel || "-",
+      cls: s.museRemainingPct != null ? toneFromPct(s.museRemainingPct) : "",
+      s:
+        (s.museTierLabel ? s.museTierLabel + " · " : "") +
+        (s.museResetLabel || s.museExtraLabel || museItem?.note || "BrowserOS neo"),
+    },
+  ];
+
+  strip.innerHTML = kpis
+    .map(
+      (k) =>
+        '<div class="sub-kpi">' +
+        '<div class="sub-kpi-k"><span>' + esc(k.k) + "</span></div>" +
+        '<div class="sub-kpi-v ' + esc(k.cls) + '">' + esc(k.v) + "</div>" +
+        '<div class="sub-kpi-s">' + esc(k.s) + "</div>" +
+        "</div>"
+    )
+    .join("");
+
+  grid.innerHTML = subs.items
+    .map((item) => {
+      const statusCls = item.status || "info";
+      const sharedHtml =
+        Array.isArray(item.sharedBy) && item.sharedBy.length
+          ? '<div class="sub-shared-row"><span>适用端：</span>' +
+            item.sharedBy.map((u) => '<span class="sub-shared-chip">' + esc(u) + "</span>").join("") +
+            "</div>"
+          : "";
+
+      const barsHtml =
+        Array.isArray(item.bars) && item.bars.length
+          ? '<div class="sub-bars">' +
+            item.bars
+              .map((b) => {
+                const isUnlim = Boolean(b.unlimited);
+                const pct = !isUnlim && b.remainingPct != null ? Math.max(0, Math.min(100, Number(b.remainingPct))) : null;
+                const tone = isUnlim ? "ok" : toneFromPct(pct);
+                const fillCls = isUnlim ? "unlimited" : tone;
+                const valText = isUnlim ? "无限" : pct != null ? pct + "%" : "-";
+                return (
+                  '<div class="sub-bar-item">' +
+                  '<div class="sub-bar-top">' +
+                  '<span class="sub-bar-label">' + esc(b.label) + "</span>" +
+                  '<span class="sub-bar-val ' + esc(tone) + '">' + esc(valText) + "</span>" +
+                  "</div>" +
+                  '<div class="sub-bar-track"><div class="sub-bar-fill ' +
+                  esc(fillCls) +
+                  '" style="width:' +
+                  (isUnlim ? 100 : pct ?? 0) +
+                  '%"></div></div>' +
+                  '<div class="sub-bar-meta">' +
+                  "<span>" + esc(b.detail || "") + "</span>" +
+                  (b.subtext ? "<span>" + esc(b.subtext) + "</span>" : "") +
+                  "</div>" +
+                  "</div>"
+                );
+              })
+              .join("") +
+            "</div>"
+          : "";
+
+      const metricsHtml =
+        Array.isArray(item.metrics) && item.metrics.length
+          ? '<div class="sub-metrics">' +
+            item.metrics
+              .map(
+                (m) =>
+                  '<div class="sub-metric">' +
+                  '<div class="sub-metric-k">' + esc(m.label) + "</div>" +
+                  '<div class="sub-metric-v" title="' + esc(m.value) + '">' + esc(m.value) + "</div>" +
+                  (m.sub ? '<div class="sub-metric-s">' + esc(m.sub) + "</div>" : "") +
+                  "</div>"
+              )
+              .join("") +
+            "</div>"
+          : "";
+
+      const bdHtml =
+        Array.isArray(item.breakdown) && item.breakdown.length
+          ? '<div class="sub-breakdown">' +
+            (item.breakdownTitle ? '<div class="sub-breakdown-title">' + esc(item.breakdownTitle) + "</div>" : "") +
+            item.breakdown
+              .map(
+                (r) =>
+                  '<div class="sub-bd-row">' +
+                  '<span class="sub-bd-name" title="' + esc(r.label) + '">' + esc(r.label) + "</span>" +
+                  '<span class="sub-bd-right">' +
+                  '<span class="sub-bd-val ' + esc(r.tone || "muted") + '">' + esc(r.value) + "</span>" +
+                  (r.sub ? '<span class="sub-bd-sub">' + esc(r.sub) + "</span>" : "") +
+                  "</span>" +
+                  "</div>"
+              )
+              .join("") +
+            "</div>"
+          : "";
+
       return (
-        '<button type="button" class="adapter-card' + (selected ? " is-selected" : "") + '" data-select-adapter="' + escapeHtml(a.id) + '"' + (a.available ? "" : " disabled") + ">" +
-          '<div class="adapter-card-top">' +
-            '<span class="adapter-name">' + escapeHtml(a.name || a.id) + "</span>" +
-            '<span class="status-badge ' + badgeCls + '">' + escapeHtml(badgeLabel) + "</span>" +
-          "</div>" +
-          '<div class="adapter-meta">' +
-            '<span>' + escapeHtml(a.remote ? (a.nodeName || t("status.remote")) : t("status.local")) + "</span>" +
-            (a.defaultMode ? '<span>· ' + escapeHtml(a.defaultMode) + "</span>" : "") +
-          "</div>" +
-        "</button>"
+        '<article class="sub-card" data-sub-id="' + esc(item.id) + '" data-accent="' + esc(item.accent || "codex") + '">' +
+        '<div class="sub-card-head">' +
+        '<div class="sub-card-title-wrap">' +
+        '<div class="sub-card-title"><span>' + esc(item.name) + '</span><span class="sub-tier-pill">' + esc(item.tier || "") + "</span></div>" +
+        (item.account ? '<div class="sub-card-account">' + esc(item.account) + "</div>" : "") +
+        "</div>" +
+        '<span class="sub-status-pill ' + esc(statusCls) + '">' + esc(item.statusLabel || "") + "</span>" +
+        "</div>" +
+        sharedHtml +
+        barsHtml +
+        metricsHtml +
+        bdHtml +
+        '<div class="sub-card-foot">' +
+        (item.note ? "<span>" + esc(item.note) + "</span>" : "") +
+        (item.source ? '<span class="sub-source">来源：' + esc(item.source) + "</span>" : "") +
+        "</div>" +
+        "</article>"
       );
     })
     .join("");
-
-  const lpModeSelect = $("lpModeSelect");
-  const sameHarness = lpModeSelect?.dataset.harness === state.selectedLaunchHarness;
-  const prevLpMode = sameHarness ? lpModeSelect.value : "";
-  const lpModelSelect = $("lpModelSelect");
-  const prevLpModel = sameHarness ? lpModelSelect?.value : state.selectedLaunchHarness === "openclaw" ? "" : undefined;
-  const prevLpEffort = sameHarness ? $("lpEffortSelect")?.value : "";
-  populateModelSelect(lpModelSelect, state.selectedLaunchHarness, prevLpModel);
-  populateModeSelect(lpModeSelect, state.selectedLaunchHarness, prevLpMode);
-  if (lpModeSelect) lpModeSelect.dataset.harness = state.selectedLaunchHarness;
-  populateEffortSelect(false, prevLpEffort);
-
-  const startersEl = $("lpStarters");
-  if (startersEl) {
-    const starterKeys = ["review", "tests", "diff", "debug"];
-    startersEl.innerHTML = starterKeys
-      .map((k) => {
-        const title = t("launchpad.starter." + k + ".title");
-        const prompt = t("launchpad.starter." + k + ".prompt");
-        return (
-          '<button type="button" class="starter-card" data-use-starter="' + escapeHtml(prompt) + '">' +
-            '<span class="starter-title">' + escapeHtml(title) + "</span>" +
-            '<span class="starter-desc">' + escapeHtml(prompt) + "</span>" +
-          "</button>"
-        );
-      })
-      .join("");
-  }
-
-  const qcEl = $("lpQuickCommands");
-  if (qcEl) {
-    const lang = getLang();
-    qcEl.innerHTML = state.quickCommands
-      .map((qc) => {
-        const label = pickLocalized(qc.labelI18n || qc.label, lang);
-        const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
-        return (
-          '<button type="button" class="chip-btn" data-use-quick-cmd="' + escapeHtml(prompt) + '">' +
-            escapeHtml(label) +
-          "</button>"
-        );
-      })
-      .join("");
-  }
 }
 
-/* Chat Stage Rendering */
-function applySessionModelReadback(session, detail) {
-  if (detail.model && detail.model !== session.model) {
-    session.model = detail.model;
-    delete session.reasoningEffort;
-    delete session.thinking;
+function shouldApplySubscriptionSnapshot(current, data) {
+  if (!Array.isArray(data?.items)) return false;
+  const currentAt = Date.parse(current?.checkedAt);
+  const nextAt = Date.parse(data.checkedAt);
+  if (Number.isFinite(currentAt)) {
+    if (!Number.isFinite(nextAt) || nextAt < currentAt) return false;
+    if (nextAt === currentAt && data.cached && !current.cached) return false;
   }
-  if (Object.hasOwn(detail, "reasoningEffort") || Object.hasOwn(detail, "thinking")) {
-    for (const field of ["reasoningEffort", "thinking"]) {
-      if (Object.hasOwn(detail, field)) session[field] = detail[field];
-      else delete session[field];
+  return true;
+}
+
+function updateSubscriptions(data) {
+  if (!shouldApplySubscriptionSnapshot(state.subscriptions, data)) return false;
+  state.subscriptions = data;
+  return true;
+}
+
+async function ensureSubscriptionsLoaded({ force = false, silent = false } = {}) {
+  if (state.subscriptionsLoading && !force) return state.subscriptions;
+  if (!force && state.subscriptions?.checkedAt) {
+    const age = Date.now() - Date.parse(state.subscriptions.checkedAt);
+    if (Number.isFinite(age) && age < SUBSCRIPTIONS_FRESH_MS) return state.subscriptions;
+  }
+  const requestId = ++subscriptionsRequestId;
+  state.subscriptionsLoading = true;
+  const btn = $("btnRefreshSubs");
+  if (btn && force) {
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+  }
+  if (state.activeView === "runtime" && !state.subscriptions) renderSubscriptionsSection();
+  try {
+    const data = await api("/api/subscriptions" + (force ? "?fresh=1" : ""));
+    if (requestId !== subscriptionsRequestId || !Array.isArray(data?.items)) return null;
+    if (updateSubscriptions(data)) {
+      renderHarnessQuotas();
+      if (state.activeView === "runtime") renderSubscriptionsSection();
     }
-  }
-}
-
-function renderChatHeader() {
-  const s = state.activeSession;
-  if (!s) return;
-  const titleEl = $("chatTitle");
-  if (titleEl) titleEl.textContent = s.title || s.id;
-
-  const statusEl = $("chatStatusPill");
-  if (statusEl) {
-    statusEl.className = "status-badge " + (
-      s.status === "running"
-        ? "is-good"
-        : (s.status === "waiting_input" ? "is-warn" : (s.status === "error" ? "is-error" : "is-muted"))
-    );
-    statusEl.textContent = s.status === "running"
-      ? t("status.running")
-      : (s.status === "waiting_input" ? t("status.waiting") : (s.status === "error" ? t("status.error") : t("status.idle")));
-  }
-
-  const chipsEl = $("chatMetaChips");
-  if (chipsEl) {
-    const adapter = getAdapter(s.harness);
-    chipsEl.innerHTML =
-      '<span class="pill pill-accent">' + escapeHtml(adapter ? adapter.name : s.harness) + "</span>" +
-      (s.nodeName ? '<span class="pill">' + escapeHtml(s.nodeName) + "</span>" : "") +
-      (s.agentId ? '<span class="pill">' + escapeHtml(
-        s.agentName || state.openClawAgents.find((agent) => agent.id === s.agentId)?.name || s.agentId
-      ) + "</span>" : "") +
-      (s.cwd ? '<span class="pill chip-mono">' + escapeHtml(shortenHomePath(s.cwd)) + "</span>" : "") +
-      (s.model ? '<span class="pill chip-mono">' + escapeHtml(s.model +
-        (s.reasoningEffort || s.thinking ? " · " + formatModelEffort(s.reasoningEffort || s.thinking) : "")) + "</span>" : "") +
-      (s.nativeSessionId && s.nativeClient
-        ? '<button type="button" class="chip-btn" data-native-session>' + escapeHtml(t("chat.nativeSession")) + "</button>"
-        : "");
-  }
-
-  const modelSelect = $("chatModelSelect");
-  const modeSelect = $("chatModeSelect");
-  const key = sessionKeyOf(s);
-  const isSameSession = modelSelect?.dataset.sessionKey === key;
-  const chosenModel = isSameSession ? modelSelect.dataset.override : "";
-  const chosenEffort = isSameSession ? $("chatEffortSelect")?.value : "";
-  const chosenMode = isSameSession
-    ? modeSelect?.value
-    : (s.mode || s.claudeMode || s.agyPermission || s.sandbox || "");
-  const selectedModel = chosenModel || s.model || "";
-  const previousModel = modelSelect?.value;
-  populateModelSelect(modelSelect, s.harness, selectedModel);
-  if (modelSelect) {
-    modelSelect.dataset.sessionKey = key;
-    modelSelect.dataset.override = chosenModel || "";
-  }
-  populateModeSelect(modeSelect, s.harness, chosenMode);
-  populateEffortSelect(true, previousModel === selectedModel ? chosenEffort : "");
-}
-
-function renderChatLineage() {
-  const strip = $("chatLineageStrip");
-  if (!strip) return;
-  renderEnhancedLineageStrip(strip, {
-    activeSession: state.activeSession,
-    links: state.links,
-    adapters: state.adapters,
-    onJumpSession: (harness, sid) => selectSession(harness, sid)
-  });
-}
-
-function renderSingleMessage(msg) {
-  const role = msg.role || "assistant";
-  const isCollapsible = msg.collapsible !== undefined ? Boolean(msg.collapsible) : (role === "reasoning" || role === "tool");
-  const timeStr = formatRelativeTime(msg.createdAtMs, getLang());
-  const renderCtx = {
-    cwd: state.activeSession?.cwd || "",
-    harness: state.activeSession?.harness || "",
-    streaming: msg.status === "running",
-    lang: getLang()
-  };
-  const imagesHtml = Array.isArray(msg.images) && msg.images.length
-    ? renderMessageImagesHtml(msg.images, { compact: isCollapsible, cwd: renderCtx.cwd, harness: renderCtx.harness, lang: renderCtx.lang })
-    : "";
-
-  if (isCollapsible) {
-    const roleLabel = role === "reasoning" ? t("chat.role.reasoning") : t("chat.role.tool");
-    const stepTitle = msg.title || roleLabel;
-    const statusCls = msg.status === "running" ? "is-info" : (msg.status === "error" ? "is-error" : "is-good");
-    const bodyHtml = role === "tool"
-      ? renderMarkdown(String.fromCharCode(96, 96, 96) + "\n" + (msg.text || "") + "\n" + String.fromCharCode(96, 96, 96), renderCtx)
-      : renderMarkdown(msg.text || "", renderCtx);
-    return (
-      '<div class="msg-row is-step" data-msg-id="' + escapeHtml(msg.id || "") + '">' +
-        '<details class="step-details"' + (msg.status === "running" ? " open" : "") + ">" +
-          '<summary>' +
-            '<span class="step-summary-left">' +
-              '<span class="status-badge ' + statusCls + '">' + escapeHtml(roleLabel) + "</span>" +
-              '<span>' + escapeHtml(stepTitle) + "</span>" +
-            "</span>" +
-            '<span class="meta-muted">' + escapeHtml(timeStr) + "</span>" +
-          "</summary>" +
-          '<div class="step-body">' + bodyHtml + "</div>" +
-        "</details>" +
-        imagesHtml +
-      "</div>"
-    );
-  }
-
-  const roleLabel = t("chat.role." + role);
-  const cls = "msg-row is-" + role + (msg.status === "error" ? " is-error" : "");
-  const contentHtml = role === "user"
-    ? renderUserMessageContent(msg.text || "", msg.images || [], renderCtx)
-    : renderMarkdown(msg.text || "", renderCtx) + imagesHtml;
-  const copyReplyBtn = role === "assistant" && msg.text
-    ? '<button type="button" class="msg-copy-reply-btn" data-copy-msg-reply="' + escapeHtml(msg.id || "") + '" title="' + escapeHtml(t("chat.copyReply")) + '">' + escapeHtml(t("chat.copyReply")) + "</button>"
-    : "";
-
-  return (
-    '<article class="' + cls + '" data-msg-id="' + escapeHtml(msg.id || "") + '" data-msg-role="' + escapeHtml(role) + '">' +
-      '<div class="msg-meta">' +
-        '<span>' + escapeHtml(roleLabel) + "</span>" +
-        (timeStr ? '<span>' + escapeHtml(timeStr) + "</span>" : "") +
-        copyReplyBtn +
-      "</div>" +
-      '<div class="msg-bubble">' + contentHtml + "</div>" +
-    "</article>"
-  );
-}
-
-function updateScrollBottomButton() {
-  const el = $("chatMessages");
-  const btn = $("btnScrollBottom");
-  const badge = $("scrollBottomBadge");
-  if (!el || !btn) return;
-  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-  const farUp = dist > 160;
-  btn.hidden = !farUp;
-  if (!farUp) {
-    state.unseenScrollCount = 0;
-  }
-  if (badge) {
-    badge.hidden = state.unseenScrollCount <= 0;
-    badge.textContent = state.unseenScrollCount > 99 ? "99+" : String(state.unseenScrollCount);
-  }
-}
-
-function scrollChatToBottom(force = false) {
-  const el = $("chatMessages");
-  if (!el) return;
-  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
-  if (force || nearBottom) {
-    el.scrollTop = el.scrollHeight;
-    state.unseenScrollCount = 0;
-  } else {
-    state.unseenScrollCount += 1;
-  }
-  updateScrollBottomButton();
-}
-
-function hasEmptyCompletedReply(messages, terminalTurn) {
-  if (!terminalTurn?.transcriptConfirmed || terminalTurn.status !== "completed") return false;
-  const lastUserIndex = messages.findLastIndex((message) => message.role === "user");
-  if (lastUserIndex < 0) return false;
-  const user = messages[lastUserIndex];
-  if (user.turnId && terminalTurn.id && user.turnId !== terminalTurn.id) return false;
-  if (terminalTurn.endedAtMs && Number(user.createdAtMs || 0) > terminalTurn.endedAtMs) return false;
-  return !messages.slice(lastUserIndex + 1).some((message) =>
-    (message.role === "assistant" && (stripRawProtocolNoise(message.text) || message.images?.length)) ||
-    (message.role === "system" && message.status === "error")
-  );
-}
-
-function renderChatMessages() {
-  const el = $("chatMessages");
-  if (!el) return;
-  if (!state.activeMessages.length) {
-    el.innerHTML = '<div class="panel-empty">' + escapeHtml(t("chat.emptyMessages")) + "</div>";
-    renderLiveProgressStrip($("liveProgressStrip"), [], false);
-    renderPlanProgressStrip($("planProgressStrip"), []);
-    promptJumpRail.update([]);
-    updateScrollBottomButton();
-    return;
-  }
-  const running = state.activeSession?.status === "running" || Boolean(state.activeRunId);
-  const emptyReply = !running && state.activeSession?.status === "idle" && !state.activeTurnId &&
-    hasEmptyCompletedReply(state.activeMessages, state.activeTerminalTurn);
-  const openStepIds = new Set();
-  for (const row of el.querySelectorAll(".msg-row.is-step[data-msg-id]")) {
-    if (row.querySelector("details.step-details")?.open) {
-      openStepIds.add(row.getAttribute("data-msg-id"));
+    return state.subscriptions;
+  } catch (err) {
+    if (!silent && err.message !== "AUTH_REQUIRED") {
+      toast("订阅额度刷新失败：" + err.message);
     }
-  }
-  el.innerHTML =
-    state.activeMessages.map(renderSingleMessage).join("") +
-    (running ? '<div class="streaming-indicator"><span class="status-dot is-running"></span><span>' + escapeHtml(t("chat.streaming")) + "</span></div>" : "") +
-    (emptyReply ? '<div class="panel-empty">' + escapeHtml(t("chat.emptyCompletedReply")) + "</div>" : "");
-  if (openStepIds.size > 0) {
-    for (const row of el.querySelectorAll(".msg-row.is-step[data-msg-id]")) {
-      if (openStepIds.has(row.getAttribute("data-msg-id"))) {
-        const details = row.querySelector("details.step-details");
-        if (details) details.open = true;
+    return null;
+  } finally {
+    if (requestId === subscriptionsRequestId) {
+      state.subscriptionsLoading = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "刷新额度";
       }
     }
   }
-  bindRichMediaHandlers(el);
-  hydrateMermaidBlocks(el).catch(() => {});
-  renderLiveProgressStrip($("liveProgressStrip"), state.activeMessages, running);
-  renderPlanProgressStrip($("planProgressStrip"), state.activeMessages);
-  promptJumpRail.update(state.activeMessages);
-  scrollChatToBottom(false);
 }
 
-function renderChatComposerState() {
-  const input = $("chatInput");
-  const sendBtn = $("btnChatSend");
-  const steerBtn = $("btnChatSteer");
-  const stopBtn = $("btnChatStop");
-  const s = state.activeSession;
-  if (!s) return;
-  chatImages?.update();
-
-  const adapter = getAdapter(s.harness);
-  if (input) {
-    input.placeholder = state.activeCanReply
-      ? t("chat.composerPlaceholder", { harness: adapter ? adapter.name : s.harness })
-      : t("chat.readOnly");
-    input.disabled = !state.activeCanReply;
-  }
-  const isRunning = Boolean(state.activeRunId) || s.status === "running";
-  const canSteer = Boolean(activeSteeringTurn());
-  const canInterruptExternal = Boolean(state.activeCanInterrupt && s.status === "running");
-  const changesTurnSettings = hasModelOrEffortOverride(readChatTurnControls(s));
-  if (stopBtn) stopBtn.hidden = !(state.activeRunId || canInterruptExternal);
-  if (steerBtn) {
-    steerBtn.hidden = s.harness !== "copilot" || !canSteer;
-    steerBtn.disabled = chatSubmitInFlight || changesTurnSettings || followupQueue.isSending(sessionKeyOf(s));
-  }
-  if (sendBtn) {
-    sendBtn.disabled = !state.activeCanReply || chatSubmitInFlight;
-    const willSteer = canSteer && s.harness !== "copilot" && !changesTurnSettings;
-    sendBtn.textContent = willSteer ? t("chat.steerActiveTurn") : isRunning ? t("chat.enqueuedBtn") : t("chat.send");
-  }
-  followupQueue.render();
+function getPendingInteractionsForSession(harness, sessionId) {
+  if (!harness || !sessionId) return [];
+  const sid = String(sessionId);
+  return (state.pendingInteractions || [])
+    .filter((it) => it && it.harness === harness && String(it.sessionId || "") === sid)
+    .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
 }
 
-/* Pending Interaction Approval Dock — All 4 Normalized Kinds (approval, user_input, form_elicitation, exit_plan_mode) */
-function convertLegacyFieldsToSchema(fields) {
-  if (!Array.isArray(fields) || !fields.length) return null;
-  const properties = {};
-  const required = [];
-  for (const f of fields) {
-    if (!f || !f.name) continue;
-    properties[f.name] = {
-      type: f.type || "string",
-      title: f.title || f.name,
-      description: f.description || "",
-      ...(f.default !== undefined ? { default: f.default } : {}),
-      ...(Array.isArray(f.enum) ? { enum: f.enum } : {}),
-      ...(Array.isArray(f.oneOf) ? { oneOf: f.oneOf } : {}),
-      ...(f.secret ? { format: "password" } : {})
-    };
-    if (f.required) required.push(f.name);
-  }
-  return { type: "object", properties, required };
+function isSessionWaitingInput(s) {
+  if (!s) return false;
+  if (s.status === "waiting_input" || s.waitingInput) return true;
+  if (Number(s.pendingInteractionCount || 0) > 0) return true;
+  return getPendingInteractionsForSession(s.harness, s.id).length > 0;
 }
+
+function getPendingCountForSession(s) {
+  if (!s) return 0;
+  const liveCount = getPendingInteractionsForSession(s.harness, s.id).length;
+  const metaCount = Number(s.pendingInteractionCount || 0);
+  return Math.max(liveCount, metaCount, s.status === "waiting_input" || s.waitingInput ? 1 : 0);
+}
+
+function isSessionRunning(s) {
+  if (!s) return false;
+  const liveSt = state.liveStream.get(s.harness + ":" + s.id)?.status;
+  return s.status === "running" || s.status === "waiting_input" || liveSt === "running" || isSessionWaitingInput(s);
+}
+
+let lastRenderedRailHtml = "";
+let renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+let lastInteractionDockSig = "";
+let pendingInteractionRefresh = null;
 
 function normalizeInteraction(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -1827,14 +2105,6 @@ function normalizeInteraction(raw) {
   const harness = String(raw.harness || "").trim();
   const sessionId = String(raw.sessionId || raw.threadId || "").trim();
   if (!requestId || !harness || !sessionId) return null;
-  const rawSchema = raw.schema && typeof raw.schema === "object"
-    ? raw.schema
-    : convertLegacyFieldsToSchema(Array.isArray(raw.formSchema?.fields) ? raw.formSchema.fields : raw.fields);
-  const baseDetails = raw.details && typeof raw.details === "object" ? { ...raw.details } : {};
-  if (raw.command && !baseDetails.command) baseDetails.command = raw.command;
-  if (raw.cwd && !baseDetails.cwd) baseDetails.cwd = raw.cwd;
-  if (raw.diff && !baseDetails.patch) baseDetails.patch = raw.diff;
-  if (raw.authUrl && !baseDetails.url) baseDetails.url = raw.authUrl;
   return {
     requestId,
     rawRequestId: raw.rawRequestId,
@@ -1843,29 +2113,20 @@ function normalizeInteraction(raw) {
     runId: raw.runId ? String(raw.runId) : "",
     turnId: raw.turnId ? String(raw.turnId) : "",
     method: raw.method ? String(raw.method) : "",
-    kind: String(raw.kind || "approval"),
+    kind: String(raw.kind || "user_input"),
     title: String(raw.title || ""),
-    message: String(raw.message ?? raw.planMarkdown ?? raw.plan ?? raw.prompt ?? ""),
+    message: String(raw.message || ""),
     questions: Array.isArray(raw.questions) ? raw.questions : [],
-    schema: rawSchema,
+    schema: raw.schema && typeof raw.schema === "object" ? raw.schema : null,
     actions: Array.isArray(raw.actions) ? raw.actions : [],
-    details: baseDetails,
+    details: raw.details && typeof raw.details === "object" ? raw.details : {},
     isBlocking: raw.isBlocking !== false,
     source: raw.source ? String(raw.source) : "hub",
-    createdAtMs: Number(raw.createdAtMs || Date.now())
+    createdAtMs: Number(raw.createdAtMs || Date.now()),
   };
 }
 
-function getPendingInteractionsForSession(harness, sessionId) {
-  if (!harness || !sessionId) return [];
-  const sid = String(sessionId);
-  return (state.pendingInteractions || []).filter(
-    (item) => item.harness === harness && String(item.sessionId) === sid
-  );
-}
-
 function pruneStaleInteractionDrafts() {
-  if (!state.interactionDrafts || !state.interactionSubmitting) return;
   const activeIds = new Set((state.pendingInteractions || []).map((it) => it.requestId));
   for (const key of Array.from(state.interactionDrafts.keys())) {
     if (!activeIds.has(key)) state.interactionDrafts.delete(key);
@@ -1875,54 +2136,35 @@ function pruneStaleInteractionDrafts() {
   }
 }
 
-function summarizeInteractionPrompt(interaction) {
-  if (!interaction) return t("interaction.title");
-  if (interaction.kind === "user_input") {
-    const qs = getNormalizedQuestions(interaction);
-    const first = qs[0];
-    if (first?.question) return String(first.question).slice(0, 72);
-  }
-  if (interaction.message) return String(interaction.message).slice(0, 72);
-  if (interaction.title) return String(interaction.title).slice(0, 72);
-  return t("interaction.title");
-}
-
 function syncSessionWaitingMetadata(harness, sessionId) {
   if (!harness || !sessionId) return;
   const list = getPendingInteractionsForSession(harness, sessionId);
   const count = list.length;
-  const isActive = state.activeSession?.harness === harness && String(state.activeSession?.id) === String(sessionId);
   const applyTo = (sess) => {
     if (!sess) return;
     sess.waitingInput = count > 0;
     sess.pendingInteractionCount = count;
     if (count > 0) {
-      if (sess.status !== "waiting_input") sess._preWaitingStatus = sess.status;
       sess.status = "waiting_input";
-      sess.progressText = summarizeInteractionPrompt(list[0]);
     } else if (sess.status === "waiting_input") {
-      const hasActiveRun = Boolean(
-        (isActive && (state.activeRunId || state.activeTurnId)) ||
-        sess.activeRunId ||
-        sess.activeTurnId ||
-        sess._preWaitingStatus === "running"
-      );
-      sess.status = hasActiveRun ? "running" : "idle";
-      sess.progressText = "";
-      delete sess._preWaitingStatus;
+      const liveSt = state.liveStream.get(harness + ":" + sessionId)?.status;
+      sess.status = liveSt === "running" ? "running" : "idle";
     }
   };
   for (const s of state.sessions || []) {
     if (s.harness === harness && String(s.id) === String(sessionId)) applyTo(s);
   }
-  if (isActive && state.activeSession) {
-    applyTo(state.activeSession);
+  if (
+    state.activeSession?.harness === harness &&
+    String(state.activeSession?.id) === String(sessionId) &&
+    state.chatDetail?.session
+  ) {
+    applyTo(state.chatDetail.session);
   }
 }
 
 function replaceAllPendingInteractions(list) {
-  state.interactionRevision = (state.interactionRevision || 0) + 1;
-  const affected = new Map((state.pendingInteractions || []).map((item) => [item.harness + ":" + item.sessionId, item]));
+  const affected = new Map(state.pendingInteractions.map((item) => [item.harness + ":" + item.sessionId, item]));
   const map = new Map();
   for (const item of Array.isArray(list) ? list : []) {
     const norm = normalizeInteraction(item);
@@ -1932,6 +2174,7 @@ function replaceAllPendingInteractions(list) {
     }
   }
   state.pendingInteractions = Array.from(map.values()).sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+  state.interactionRevision += 1;
   pruneStaleInteractionDrafts();
   for (const item of affected.values()) syncSessionWaitingMetadata(item.harness, item.sessionId);
 }
@@ -1939,27 +2182,27 @@ function replaceAllPendingInteractions(list) {
 function applyInteractionSnapshot(list, seq, { reset = false } = {}) {
   if (!Array.isArray(list)) return;
   const watermark = Number(seq) || 0;
-  if (!reset && watermark && watermark < (state.interactionSnapshotSeq || 0)) return;
+  if (!reset && watermark && watermark < state.interactionSnapshotSeq) return;
   if (reset || watermark) state.interactionSnapshotSeq = watermark;
   replaceAllPendingInteractions(list);
 }
 
 function isCoveredInteractionEvent(seq) {
   const cursor = Number(seq) || 0;
-  return cursor > 0 && cursor <= (state.interactionSnapshotSeq || 0);
+  return cursor > 0 && cursor <= state.interactionSnapshotSeq;
 }
 
 function refreshPendingInteractions() {
   if (pendingInteractionRefresh) return pendingInteractionRefresh;
-  const revision = state.interactionRevision || 0;
-  const task = apiFetch("/api/interactions").then((data) => {
-    if (revision !== (state.interactionRevision || 0)) return;
+  const revision = state.interactionRevision;
+  const task = api("/api/interactions").then((data) => {
+    if (revision !== state.interactionRevision) return;
     applyInteractionSnapshot(data.interactions, data.pendingInteractionsSeq);
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderInteractionDock();
-    assistantView.syncLiveSessions();
+    renderSessionRail();
+    renderGlobalInteractionBanner();
+    refreshActivityUi();
+    if (state.activeSession && state.chatDetail) renderActiveChat({ scrollToBottom: false });
+    else renderInteractionDock();
   }).catch(() => {}).finally(() => {
     if (pendingInteractionRefresh === task) pendingInteractionRefresh = null;
   });
@@ -1976,23 +2219,23 @@ function replaceSessionPendingInteractions(harness, sessionId, list) {
   const seen = new Set(kept.map((it) => it.requestId));
   for (const item of Array.isArray(list) ? list : []) {
     const norm = normalizeInteraction(item);
-    if (norm && norm.harness === harness && String(norm.sessionId) === sid && !seen.has(norm.requestId)) {
+    if (norm && norm.harness === harness && norm.sessionId === sid && !seen.has(norm.requestId)) {
       seen.add(norm.requestId);
       kept.push(norm);
     }
   }
   state.pendingInteractions = kept.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
-  state.interactionRevision = (state.interactionRevision || 0) + 1;
+  state.interactionRevision += 1;
   pruneStaleInteractionDrafts();
   syncSessionWaitingMetadata(harness, sid);
 }
 
 function reconcileSessionInteractions(harness, sessionId, detail, revision) {
-  if (!detail || !Array.isArray(detail.pendingInteractions)) return;
-  const detailSeq = Number(detail.pendingInteractionsSeq) || 0;
-  if (revision === (state.interactionRevision || 0) && (!detailSeq || detailSeq >= (state.interactionSnapshotSeq || 0))) {
+  if (!Array.isArray(detail.pendingInteractions)) return;
+  if (revision === state.interactionRevision) {
     replaceSessionPendingInteractions(harness, sessionId, detail.pendingInteractions);
   } else if (detail.pendingInteractions.length || getPendingInteractionsForSession(harness, sessionId).length) {
+    // The returned summary can predate an SSE request or resolution too.
     syncSessionWaitingMetadata(harness, sessionId);
   }
 }
@@ -2000,8 +2243,8 @@ function reconcileSessionInteractions(harness, sessionId, detail, revision) {
 function upsertPendingInteraction(raw) {
   const norm = normalizeInteraction(raw);
   if (!norm) return false;
-  state.interactionRevision = (state.interactionRevision || 0) + 1;
-  const idx = (state.pendingInteractions || []).findIndex((it) => it.requestId === norm.requestId);
+  state.interactionRevision += 1;
+  const idx = state.pendingInteractions.findIndex((it) => it.requestId === norm.requestId);
   if (idx >= 0) {
     const previous = state.pendingInteractions[idx];
     state.pendingInteractions[idx] = norm;
@@ -2020,11 +2263,11 @@ function upsertPendingInteraction(raw) {
 function removePendingInteraction(requestId, fallbackHarness = "", fallbackSessionId = "") {
   const reqId = String(requestId || "").trim();
   if (!reqId) return;
-  state.interactionRevision = (state.interactionRevision || 0) + 1;
-  const existing = (state.pendingInteractions || []).find((it) => it.requestId === reqId);
-  state.pendingInteractions = (state.pendingInteractions || []).filter((it) => it.requestId !== reqId);
-  state.interactionDrafts?.delete(reqId);
-  state.interactionSubmitting?.delete(reqId);
+  state.interactionRevision += 1;
+  const existing = state.pendingInteractions.find((it) => it.requestId === reqId);
+  state.pendingInteractions = state.pendingInteractions.filter((it) => it.requestId !== reqId);
+  state.interactionDrafts.delete(reqId);
+  state.interactionSubmitting.delete(reqId);
   const h = existing?.harness || fallbackHarness;
   const sid = existing?.sessionId || fallbackSessionId;
   if (h && sid) syncSessionWaitingMetadata(h, sid);
@@ -2034,17 +2277,11 @@ function getElicitationChoices(property) {
   if (Array.isArray(property?.enum)) {
     return property.enum.map((value, index) => ({
       value,
-      label: String(property.enumNames?.[index] ?? value)
+      label: String(property.enumNames?.[index] ?? value),
     }));
   }
-  const variants = Array.isArray(property?.oneOf)
-    ? property.oneOf
-    : Array.isArray(property?.anyOf)
-      ? property.anyOf
-      : null;
-  if (variants) {
-    return variants
-      .filter((entry) => entry && Object.hasOwn(entry, "const"))
+  if (Array.isArray(property?.oneOf)) {
+    return property.oneOf.filter((entry) => entry && Object.hasOwn(entry, "const"))
       .map((entry) => ({ value: entry.const, label: String(entry.title ?? entry.const) }));
   }
   return [];
@@ -2054,40 +2291,37 @@ function getNormalizedQuestions(interaction) {
   const rawQs = Array.isArray(interaction?.questions) ? interaction.questions : [];
   if (rawQs.length > 0) {
     return rawQs.map((q, idx) => ({
-      id: String(q.id || "q" + (idx + 1)),
+      id: String(q.id || "q_" + idx),
       header: String(q.header || ""),
       question: String(q.question || q.prompt || q.message || ""),
       options: Array.isArray(q.options)
         ? q.options
             .map((opt) =>
               typeof opt === "string"
-                ? { label: opt, value: opt, description: "", recommended: false }
+                ? { label: opt, value: opt, description: "" }
                 : {
-                    label: String(opt?.label ?? opt?.title ?? opt?.value ?? ""),
-                    value: String(opt?.value ?? opt?.label ?? opt?.title ?? ""),
-                    description: String(opt?.description || ""),
-                    recommended: Boolean(opt?.recommended)
-                  }
+                  label: String(opt?.label ?? opt?.title ?? opt?.value ?? ""),
+                  value: String(opt?.value ?? opt?.label ?? opt?.title ?? ""),
+                  description: String(opt?.description || ""),
+                }
             )
             .filter((o) => o.label)
         : [],
       allowFreeform: q.allowFreeform === undefined ? q.isOther !== false : q.allowFreeform !== false,
       isSecret: Boolean(q.isSecret),
       multiSelect: q.multiSelect === true,
-      allowEmpty: q.allowEmpty === true || q.required === false
+      allowEmpty: q.allowEmpty === true,
     }));
   }
   return [
     {
       id: "answer",
-      header: interaction?.title || "",
-      question: interaction?.message || t("interaction.answerPlaceholder"),
+      header: interaction?.title || "问题",
+      question: interaction?.message || "请输入你的回复",
       options: [],
       allowFreeform: true,
       isSecret: false,
-      multiSelect: false,
-      allowEmpty: false
-    }
+    },
   ];
 }
 
@@ -2100,18 +2334,6 @@ function getOrInitInteractionDraft(interaction) {
   const reqId = interaction.requestId;
   const previous = state.interactionDrafts.get(reqId);
   if (previous?.kind === interaction.kind) {
-    if (interaction.kind === "user_input") {
-      for (const q of getNormalizedQuestions(interaction)) {
-        if (!previous.answers[q.id]) {
-          previous.answers[q.id] = {
-            selectedOption: null,
-            selectedOptions: [],
-            customText: "",
-            mode: q.options.length > 0 ? "option" : "custom"
-          };
-        }
-      }
-    }
     return previous;
   }
   let draft;
@@ -2120,9 +2342,8 @@ function getOrInitInteractionDraft(interaction) {
     for (const q of getNormalizedQuestions(interaction)) {
       answers[q.id] = {
         selectedOption: null,
-        selectedOptions: [],
         customText: "",
-        mode: q.options.length > 0 ? "option" : "custom"
+        mode: q.options.length > 0 ? "option" : "custom",
       };
     }
     draft = { kind: "user_input", answers };
@@ -2131,11 +2352,10 @@ function getOrInitInteractionDraft(interaction) {
     const props = interaction.schema?.properties || {};
     for (const [k, prop] of Object.entries(props)) {
       if (!prop || typeof prop !== "object") continue;
-      const choices = getElicitationChoices(prop);
       if (prop.default !== undefined) {
         fields[k] = prop.default;
-      } else if (choices.length) {
-        fields[k] = choices[0].value;
+      } else if (getElicitationChoices(prop).length) {
+        fields[k] = getElicitationChoices(prop)[0].value;
       } else if (prop.type === "boolean") {
         fields[k] = false;
       } else {
@@ -2144,37 +2364,48 @@ function getOrInitInteractionDraft(interaction) {
     }
     draft = { kind: "form_elicitation", fields };
   } else {
-    draft = { kind: interaction.kind, feedback: "", note: "" };
+    draft = { kind: interaction.kind, feedback: "" };
   }
   state.interactionDrafts.set(reqId, draft);
   return draft;
 }
 
+function summarizeInteractionPrompt(interaction) {
+  if (!interaction) return "等待你回复";
+  if (interaction.kind === "user_input") {
+    const qs = getNormalizedQuestions(interaction);
+    const first = qs[0];
+    if (first?.question) return toPlainSummary(first.question, 72);
+  }
+  if (interaction.message) return toPlainSummary(interaction.message, 72);
+  if (interaction.title) return toPlainSummary(interaction.title, 72);
+  return "等待你回复";
+}
+
 function formatApprovalDetails(details) {
   if (!details || typeof details !== "object") return "";
   const lines = [];
-  if (details.toolName) lines.push("tool: " + String(details.toolName));
-  if (details.mcpServer || details.serverName) lines.push("mcp: " + String(details.mcpServer || details.serverName));
   if (details.command) {
     const cmd = Array.isArray(details.command) ? details.command.join(" ") : String(details.command);
     lines.push("$ " + cmd);
   }
-  if (details.cwd) lines.push("cwd: " + String(details.cwd));
-  if (details.grantRoot) lines.push("grantRoot: " + String(details.grantRoot));
-  if (details.reason) lines.push("reason: " + String(details.reason));
+  if (details.cwd) lines.push("目录: " + String(details.cwd));
+  if (details.serverName) lines.push("MCP 服务: " + String(details.serverName));
+  if (details.reason) lines.push("原因: " + String(details.reason));
   if (Array.isArray(details.files) && details.files.length) {
-    lines.push("files:\n" + details.files.slice(0, 12).map((f) => "  - " + String(f)).join("\n"));
+    lines.push("涉及文件:\n" + details.files.slice(0, 12).map((f) => "  • " + String(f)).join("\n"));
   }
+  if (details.grantRoot) lines.push("目录授权: " + String(details.grantRoot));
   if (details.patch && typeof details.patch === "string") {
-    lines.push(details.patch.slice(0, 1200));
+    lines.push(details.patch.slice(0, 800));
   }
   if (details.permissions && typeof details.permissions === "object") {
     try {
-      lines.push("permissions:\n" + JSON.stringify(details.permissions, null, 2).slice(0, 800));
+      lines.push("申请权限:\n" + JSON.stringify(details.permissions, null, 2).slice(0, 800));
     } catch {}
   }
   if (!lines.length) {
-    const keys = Object.keys(details).filter((k) => k !== "url" && k !== "canDismiss");
+    const keys = Object.keys(details).filter((k) => k !== "url");
     if (keys.length) {
       try {
         return JSON.stringify(details, null, 2).slice(0, 900);
@@ -2184,14 +2415,67 @@ function formatApprovalDetails(details) {
   return lines.join("\n").trim();
 }
 
+function renderGlobalInteractionBanner() {
+  const el = $("globalInteractionBanner");
+  if (!el) return;
+  const activeKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
+  const others = (state.pendingInteractions || []).filter((it) => {
+    const k = it.harness + ":" + it.sessionId;
+    if (state.activeView !== "launchpad") return true;
+    return !activeKey || k !== activeKey;
+  });
+  if (!others.length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const first = others[0];
+  const hLabel = getHarnessMeta(first.harness).shortLabel || first.harness;
+  const matchedSess = (state.sessions || []).find(
+    (s) => s.harness === first.harness && String(s.id) === String(first.sessionId)
+  );
+  const sessTitle = toPlainSummary(matchedSess?.title || matchedSess?.preview || first.sessionId.slice(0, 12), 42);
+  const extraText = others.length > 1 ? "（共 " + others.length + " 个待回答）" : "";
+  const promptPreview = summarizeInteractionPrompt(first);
+  el.classList.remove("hidden");
+  el.innerHTML =
+    '<div class="gib-main">' +
+    '<span class="gib-dot"></span>' +
+    '<span class="gib-badge">' +
+    esc(hLabel) +
+    "</span>" +
+    '<span class="gib-text"><strong>' +
+    esc(sessTitle) +
+    "</strong> 正在等你回答" +
+    esc(extraText) +
+    "：" +
+    esc(promptPreview) +
+    "</span>" +
+    "</div>" +
+    '<button type="button" class="gib-jump-btn" data-jump-harness="' +
+    esc(first.harness) +
+    '" data-jump-session="' +
+    esc(first.sessionId) +
+    '">立即前往回答 →</button>';
+}
+
 function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
   const draft = getOrInitInteractionDraft(interaction);
   const reqId = interaction.requestId;
-  const hLabel = harnessDisplayName(interaction.harness);
-  const cardTitle = interaction.title || t("interaction.title");
-  const queueBadge = totalCount > 1
-    ? '<span class="pill pill-accent">' + escapeHtml(t("interaction.queueCounter", { current: 1, total: totalCount })) + "</span>"
-    : "";
+  const hLabel = getHarnessMeta(interaction.harness).shortLabel || interaction.harness;
+  const kindMeta = {
+    user_input: { icon: "💬", defaultTitle: "需要你回答问题", badge: "等待回答" },
+    form_elicitation: { icon: "📝", defaultTitle: "需要填写确认表单", badge: "等待填写" },
+    approval: { icon: "🛡️", defaultTitle: "需要执行审批", badge: "等待审批" },
+    exit_plan_mode: { icon: "🗺️", defaultTitle: "确认规划方案", badge: "规划确认" },
+  }[interaction.kind] || { icon: "💬", defaultTitle: "等待你的回复", badge: "待回复" };
+
+  const cardTitle = interaction.title || kindMeta.defaultTitle;
+  const queueBadge = totalCount > 1 ? '<span class="iq-queue-pill">待处理 1 / ' + totalCount + "</span>" : "";
+  const srcBadge =
+    interaction.source === "observer"
+      ? '<span class="iq-src-pill" title="来自引擎原生会话">原生同步</span>'
+      : "";
   const disabledAttr = isSubmitting ? " disabled" : "";
 
   let bodyHtml = "";
@@ -2201,37 +2485,37 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
     const questions = getNormalizedQuestions(interaction);
     const qBlocks = questions
       .map((q, qIdx) => {
-        const qState = draft.answers[q.id] || { selectedOption: null, selectedOptions: [], customText: "", mode: "option" };
+        const qState = draft.answers[q.id] || { selectedOption: null, customText: "", mode: "option" };
         const selected = selectedInteractionOptions(q, qState);
         const numPrefix = questions.length > 1 ? '<span class="iq-q-num">' + (qIdx + 1) + "/" + questions.length + "</span>" : "";
-        const headerPill = q.header ? '<span class="iq-q-header">' + escapeHtml(q.header) + "</span>" : "";
+        const headerPill = q.header ? '<span class="iq-q-header">' + esc(q.header) + "</span>" : "";
         const optionsHtml = q.options.length
           ? '<div class="iq-options">' +
             q.options
               .map((opt) => {
                 const isSelected = qState.mode === "option" && selected.includes(opt.value);
-                const isRec = opt.recommended || /\(recommended\)|（推荐）/i.test(opt.label);
+                const isRec = /\(recommended\)|（推荐）/i.test(opt.label);
                 const cleanLabel = opt.label.replace(/\s*\(recommended\)\s*/i, "").replace(/\s*（推荐）\s*/, "").trim() || opt.label;
                 return (
                   '<button type="button" class="iq-option' +
                   (isSelected ? " is-selected" : "") +
-                  (q.multiSelect ? " is-multi" : "") +
                   '" data-iq-select-opt="1" data-req-id="' +
-                  escapeHtml(reqId) +
+                  esc(reqId) +
                   '" data-qid="' +
-                  escapeHtml(q.id) +
+                  esc(q.id) +
                   '" data-opt-value="' +
-                  escapeHtml(opt.value) +
-                  '" aria-pressed="' + String(isSelected) + '"' +
+                  esc(opt.value) +
+                  '"' +
+                  ' aria-pressed="' + String(isSelected) + '"' +
                   disabledAttr +
                   ">" +
                   '<span class="iq-radio" aria-hidden="true"></span>' +
                   '<span class="iq-opt-copy">' +
                   '<span class="iq-opt-label">' +
-                  escapeHtml(cleanLabel) +
-                  (isRec ? ' <span class="pill pill-accent">' + escapeHtml(t("interaction.recommended")) + "</span>" : "") +
+                  esc(cleanLabel) +
+                  (isRec ? '<span class="iq-rec-pill">推荐</span>' : "") +
                   "</span>" +
-                  (opt.description ? '<span class="iq-opt-desc">' + escapeHtml(opt.description) + "</span>" : "") +
+                  (opt.description ? '<span class="iq-opt-desc">' + esc(opt.description) + "</span>" : "") +
                   "</span>" +
                   "</button>"
                 );
@@ -2241,21 +2525,27 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
           : "";
         const showFreeform = q.options.length === 0 || q.allowFreeform;
         const inputType = q.isSecret ? "password" : "text";
-        const placeholder = q.options.length ? t("interaction.otherPlaceholder") : t("interaction.answerPlaceholder");
+        const placeholder = q.options.length
+          ? q.isSecret
+            ? "或输入自定义敏感内容…"
+            : "或输入其他 / 补充回答（可选）…"
+          : q.isSecret
+          ? "请输入敏感内容…"
+          : "请输入你的回答…";
         const freeformHtml = showFreeform
           ? '<div class="iq-freeform-wrap">' +
             '<input type="' +
             inputType +
-            '" class="field-input iq-input' +
+            '" class="iq-input' +
             (qState.mode === "custom" && qState.customText ? " is-active" : "") +
             '" data-iq-custom="1" data-req-id="' +
-            escapeHtml(reqId) +
+            esc(reqId) +
             '" data-qid="' +
-            escapeHtml(q.id) +
+            esc(q.id) +
             '" value="' +
-            escapeHtml(qState.customText || "") +
+            esc(qState.customText || "") +
             '" placeholder="' +
-            escapeHtml(placeholder) +
+            esc(placeholder) +
             '" autocomplete="off"' +
             disabledAttr +
             " />" +
@@ -2263,13 +2553,13 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
           : "";
         return (
           '<div class="iq-question" data-iq-qwrap="' +
-          escapeHtml(q.id) +
+          esc(q.id) +
           '">' +
           '<div class="iq-q-top">' +
           numPrefix +
           headerPill +
           '<div class="iq-q-text">' +
-          escapeHtml(q.question) +
+          esc(q.question) +
           "</div>" +
           "</div>" +
           optionsHtml +
@@ -2282,38 +2572,39 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
       interaction.message &&
       !questions.some((q) => q.question === interaction.message) &&
       interaction.message.trim() !== questions.map((q) => q.question).filter(Boolean).join("\n").trim()
-        ? '<div class="iq-message">' + escapeHtml(interaction.message) + "</div>"
+        ? '<div class="iq-message">' + esc(interaction.message) + "</div>"
         : "";
     bodyHtml = introMsg + '<div class="iq-questions-list">' + qBlocks + "</div>";
+    const submitLabel = isSubmitting
+      ? "提交中…"
+      : questions.length > 1
+      ? "提交全部回答"
+      : "提交回答";
     footerHtml =
-      (interaction.details?.canDismiss === false
-        ? ""
-        : '<button type="button" class="btn btn-secondary btn-sm" data-iq-action="dismiss" data-req-id="' +
-          escapeHtml(reqId) +
-          '"' +
-          disabledAttr +
-          ">" +
-          escapeHtml(t("interaction.deny")) +
-          "</button>") +
-      '<button type="button" class="btn btn-primary btn-sm" data-iq-action="submit_user_input" data-req-id="' +
-      escapeHtml(reqId) +
+      (interaction.details?.canDismiss === false ? "" : '<button type="button" class="iq-btn iq-btn-ghost" data-iq-action="dismiss" data-req-id="' +
+      esc(reqId) +
+      '"' +
+      disabledAttr +
+      ">跳过 / 取消</button>") +
+      '<button type="button" class="iq-btn iq-btn-primary" data-iq-action="submit_user_input" data-req-id="' +
+      esc(reqId) +
       '"' +
       disabledAttr +
       ">" +
-      escapeHtml(t("interaction.submit")) +
+      esc(submitLabel) +
       "</button>";
   } else if (interaction.kind === "form_elicitation") {
     const schema = interaction.schema || {};
     const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
     const reqFields = new Set(Array.isArray(schema.required) ? schema.required : []);
-    const msgHtml = interaction.message ? '<div class="iq-message">' + escapeHtml(interaction.message) + "</div>" : "";
-    const extUrl = sanitizeUrl(typeof interaction.details?.url === "string" ? interaction.details.url.trim() : "");
+    const msgHtml = interaction.message ? '<div class="iq-message">' + esc(interaction.message) + "</div>" : "";
+    const extUrl = typeof interaction.details?.url === "string" && /^https?:\/\//i.test(interaction.details.url.trim())
+      ? interaction.details.url.trim()
+      : "";
     const urlHtml = extUrl
-      ? '<div class="interaction-auth-row"><a class="btn btn-secondary btn-sm" href="' +
-        escapeHtml(extUrl) +
-        '" target="_blank" rel="noopener noreferrer">' +
-        escapeHtml(t("interaction.openAuth")) +
-        " ↗</a></div>"
+      ? '<div class="iq-url-box"><a href="' +
+        esc(extUrl) +
+        '" target="_blank" rel="noopener noreferrer">打开授权/确认链接 ↗</a></div>'
       : "";
     const fieldsHtml = Object.entries(props)
       .map(([key, prop]) => {
@@ -2321,28 +2612,29 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
         const label = prop.title || key;
         const isReq = reqFields.has(key);
         const curVal = draft.fields[key];
-        const descHtml = prop.description ? '<div class="iq-field-desc">' + escapeHtml(prop.description) + "</div>" : "";
+        const descHtml = prop.description ? '<div class="iq-field-desc">' + esc(prop.description) + "</div>" : "";
         const choices = getElicitationChoices(prop);
         let ctrlHtml = "";
         if (choices.length) {
           ctrlHtml =
             '<div class="iq-enum-group">' +
             choices
-              .map(({ value, label: choiceLabel }, idx) => {
+              .map(({ value, label }, idx) => {
                 const sel = Object.is(curVal, value);
                 return (
                   '<button type="button" class="iq-pill-btn' +
                   (sel ? " is-selected" : "") +
                   '" data-iq-enum="1" data-req-id="' +
-                  escapeHtml(reqId) +
+                  esc(reqId) +
                   '" data-field="' +
-                  escapeHtml(key) +
+                  esc(key) +
                   '" data-opt-index="' +
                   idx +
-                  '" aria-pressed="' + String(sel) + '"' +
+                  '"' +
+                  ' aria-pressed="' + String(sel) + '"' +
                   disabledAttr +
                   ">" +
-                  escapeHtml(choiceLabel) +
+                  esc(label) +
                   "</button>"
                 );
               })
@@ -2355,36 +2647,36 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
             '<button type="button" class="iq-pill-btn' +
             (bVal ? " is-selected" : "") +
             '" data-iq-bool="1" data-req-id="' +
-            escapeHtml(reqId) +
+            esc(reqId) +
             '" data-field="' +
-            escapeHtml(key) +
+            esc(key) +
             '" data-val="true"' +
             disabledAttr +
-            ">" + escapeHtml(t("interaction.approve")) + "</button>" +
+            ">是</button>" +
             '<button type="button" class="iq-pill-btn' +
             (!bVal ? " is-selected" : "") +
             '" data-iq-bool="1" data-req-id="' +
-            escapeHtml(reqId) +
+            esc(reqId) +
             '" data-field="' +
-            escapeHtml(key) +
+            esc(key) +
             '" data-val="false"' +
             disabledAttr +
-            ">" + escapeHtml(t("interaction.deny")) + "</button>" +
+            ">否</button>" +
             "</div>";
         } else if (prop.type === "integer" || prop.type === "number") {
           ctrlHtml =
-            '<input type="number" class="field-input iq-input" step="' +
+            '<input type="number" class="iq-input" step="' +
             (prop.type === "integer" ? "1" : "any") +
             '" data-iq-field="1" data-field-type="' +
-            escapeHtml(prop.type) +
+            esc(prop.type) +
             '" data-req-id="' +
-            escapeHtml(reqId) +
+            esc(reqId) +
             '" data-field="' +
-            escapeHtml(key) +
+            esc(key) +
             '" value="' +
-            escapeHtml(curVal ?? "") +
+            esc(curVal ?? "") +
             '" placeholder="' +
-            escapeHtml(prop.description || "") +
+            esc(prop.description || "请输入数字…") +
             '"' +
             disabledAttr +
             " />";
@@ -2393,14 +2685,14 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
           ctrlHtml =
             '<input type="' +
             (isSecret ? "password" : "text") +
-            '" class="field-input iq-input" data-iq-field="1" data-field-type="string" data-req-id="' +
-            escapeHtml(reqId) +
+            '" class="iq-input" data-iq-field="1" data-field-type="string" data-req-id="' +
+            esc(reqId) +
             '" data-field="' +
-            escapeHtml(key) +
+            esc(key) +
             '" value="' +
-            escapeHtml(curVal ?? "") +
+            esc(curVal ?? "") +
             '" placeholder="' +
-            escapeHtml(prop.description || t("interaction.answerPlaceholder")) +
+            esc(prop.description || "请输入…") +
             '" autocomplete="off"' +
             disabledAttr +
             " />";
@@ -2408,8 +2700,8 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
         return (
           '<div class="iq-form-field">' +
           '<label class="iq-field-label">' +
-          escapeHtml(label) +
-          (isReq ? '<span class="is-danger-text">*</span>' : "") +
+          esc(label) +
+          (isReq ? '<span class="iq-req-star">*</span>' : "") +
           "</label>" +
           descHtml +
           ctrlHtml +
@@ -2419,111 +2711,93 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
       .join("");
     bodyHtml = msgHtml + urlHtml + (fieldsHtml ? '<div class="iq-form-grid">' + fieldsHtml + "</div>" : "");
     footerHtml =
-      '<button type="button" class="btn btn-secondary btn-sm" data-iq-action="form_cancel" data-req-id="' +
-      escapeHtml(reqId) +
+      '<button type="button" class="iq-btn iq-btn-ghost" data-iq-action="form_cancel" data-req-id="' +
+      esc(reqId) +
       '"' +
       disabledAttr +
-      ">Cancel</button>" +
-      '<button type="button" class="btn btn-danger btn-sm" data-iq-action="form_decline" data-req-id="' +
-      escapeHtml(reqId) +
+      ">取消</button>" +
+      '<button type="button" class="iq-btn iq-btn-danger" data-iq-action="form_decline" data-req-id="' +
+      esc(reqId) +
+      '"' +
+      disabledAttr +
+      ">拒绝</button>" +
+      '<button type="button" class="iq-btn iq-btn-primary" data-iq-action="form_accept" data-req-id="' +
+      esc(reqId) +
       '"' +
       disabledAttr +
       ">" +
-      escapeHtml(t("interaction.deny")) +
-      "</button>" +
-      '<button type="button" class="btn btn-primary btn-sm" data-iq-action="form_accept" data-req-id="' +
-      escapeHtml(reqId) +
-      '"' +
-      disabledAttr +
-      ">" +
-      escapeHtml(t("interaction.submit")) +
+      esc(isSubmitting ? "提交中…" : "确认提交") +
       "</button>";
   } else if (interaction.kind === "exit_plan_mode") {
     const msgHtml = interaction.message
-      ? '<div class="interaction-plan-box"><div class="section-eyebrow">' +
-        escapeHtml(t("interaction.planHeading")) +
-        '</div><div class="interaction-plan-md">' +
-        renderMarkdown(interaction.message) +
-        "</div></div>"
+      ? '<div class="iq-message markdown-body">' + renderMarkdown(interaction.message) + "</div>"
       : "";
     const actions =
-      Array.isArray(interaction.actions) && interaction.actions.length
+      interaction.actions && interaction.actions.length
         ? interaction.actions
         : [
-            { id: "interactive", label: t("interaction.approve"), style: "primary" },
-            { id: "autopilot", label: "Autopilot", style: "secondary" },
-            { id: "exit_only", label: t("interaction.deny"), style: "danger" }
+            { id: "interactive", label: "按规划执行", style: "primary" },
+            { id: "autopilot", label: "自动推进", style: "secondary" },
+            { id: "exit_only", label: "仅退出规划", style: "ghost" },
           ];
     bodyHtml =
       msgHtml +
       '<div class="iq-freeform-wrap">' +
-      '<input type="text" class="field-input iq-input" data-iq-feedback="1" data-req-id="' +
-      escapeHtml(reqId) +
+      '<input type="text" class="iq-input" data-iq-feedback="1" data-req-id="' +
+      esc(reqId) +
       '" value="' +
-      escapeHtml(draft.feedback || "") +
-      '" placeholder="' +
-      escapeHtml(t("interaction.feedbackPlaceholder")) +
-      '" autocomplete="off"' +
+      esc(draft.feedback || "") +
+      '" placeholder="补充修改意见（可选）…" autocomplete="off"' +
       disabledAttr +
       " />" +
       "</div>";
     footerHtml = actions
       .map((act) => {
-        const cls = act.style === "danger" ? "btn-danger" : act.style === "primary" ? "btn-primary" : "btn-secondary";
+        const st = act.style === "danger" ? "iq-btn-danger" : act.style === "primary" ? "iq-btn-primary" : "iq-btn-ghost";
         return (
-          '<button type="button" class="btn ' +
-          cls +
-          ' btn-sm" data-iq-action="exit_plan" data-action-id="' +
-          escapeHtml(act.id) +
+          '<button type="button" class="iq-btn ' +
+          st +
+          '" data-iq-action="exit_plan" data-action-id="' +
+          esc(act.id) +
           '" data-req-id="' +
-          escapeHtml(reqId) +
+          esc(reqId) +
           '"' +
           disabledAttr +
           ">" +
-          escapeHtml(act.label || act.id) +
+          esc(isSubmitting ? "提交中…" : act.label || act.id) +
           "</button>"
         );
       })
       .join("");
   } else {
-    const msgHtml = interaction.message ? '<p class="interaction-notice">' + escapeHtml(interaction.message) + "</p>" : '<p class="interaction-notice">' + escapeHtml(t("interaction.reviewNotice")) + "</p>";
+    const msgHtml = interaction.message ? '<div class="iq-message">' + esc(interaction.message) + "</div>" : "";
     const detText = formatApprovalDetails(interaction.details);
-    const detHtml = detText ? '<pre class="interaction-payload">' + escapeHtml(detText) + "</pre>" : "";
+    const detHtml = detText ? '<pre class="iq-details-pre">' + esc(detText) + "</pre>" : "";
     const actions =
-      Array.isArray(interaction.actions) && interaction.actions.length
+      interaction.actions && interaction.actions.length
         ? interaction.actions
         : [
-            { id: "decline", label: t("interaction.deny"), style: "danger" },
-            { id: "accept", label: t("interaction.approve"), style: "primary" }
+            { id: "decline", label: "拒绝", style: "danger" },
+            { id: "acceptForSession", label: "本会话允许", style: "secondary" },
+            { id: "accept", label: "允许一次", style: "primary" },
           ];
-    bodyHtml =
-      msgHtml +
-      detHtml +
-      '<input type="text" class="field-input iq-input" data-iq-note="1" data-req-id="' +
-      escapeHtml(reqId) +
-      '" value="' +
-      escapeHtml(draft.note || "") +
-      '" placeholder="' +
-      escapeHtml(t("interaction.notePlaceholder")) +
-      '" autocomplete="off"' +
-      disabledAttr +
-      " />";
+    bodyHtml = msgHtml + detHtml;
     footerHtml = actions
       .map((act) => {
-        const cls = act.style === "danger" ? "btn-danger" : act.style === "primary" ? "btn-primary" : "btn-secondary";
+        const st = act.style === "danger" ? "iq-btn-danger" : act.style === "primary" ? "iq-btn-primary" : "iq-btn-ghost";
         return (
-          '<button type="button" class="btn ' +
-          cls +
-          ' btn-sm" data-iq-action="approval_decision" data-decision="' +
-          escapeHtml(act.id) +
+          '<button type="button" class="iq-btn ' +
+          st +
+          '" data-iq-action="approval_decision" data-decision="' +
+          esc(act.id) +
           '" data-scope="' +
-          escapeHtml(act.scope || "") +
+          esc(act.scope || "") +
           '" data-req-id="' +
-          escapeHtml(reqId) +
+          esc(reqId) +
           '"' +
           disabledAttr +
           ">" +
-          escapeHtml(act.label || act.id) +
+          esc(isSubmitting ? "处理中…" : act.label || act.id) +
           "</button>"
         );
       })
@@ -2531,26 +2805,32 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
   }
 
   return (
-    '<div class="interaction-card iq-card" data-req-id="' +
-    escapeHtml(reqId) +
+    '<div class="iq-card" data-req-id="' +
+    esc(reqId) +
     '" data-kind="' +
-    escapeHtml(interaction.kind) +
+    esc(interaction.kind) +
     '">' +
-    '<div class="interaction-head">' +
-    '<strong>' +
-    escapeHtml(cardTitle) +
-    "</strong>" +
-    '<div class="interaction-head-pills">' +
-    queueBadge +
-    '<span class="pill">' +
-    escapeHtml(hLabel + " · " + interaction.kind) +
+    '<div class="iq-card-head">' +
+    '<div class="iq-card-head-left">' +
+    '<span class="iq-wait-dot"></span>' +
+    '<span class="iq-title">' +
+    kindMeta.icon +
+    " " +
+    esc(cardTitle) +
     "</span>" +
+    '<span class="iq-harness-pill">' +
+    esc(hLabel) +
+    " · " +
+    esc(kindMeta.badge) +
+    "</span>" +
+    srcBadge +
     "</div>" +
+    queueBadge +
     "</div>" +
     '<div class="iq-card-body">' +
     bodyHtml +
     "</div>" +
-    '<div class="interaction-actions">' +
+    '<div class="iq-card-footer">' +
     footerHtml +
     "</div>" +
     "</div>"
@@ -2560,32 +2840,30 @@ function buildInteractionCardHtml(interaction, totalCount, isSubmitting) {
 function renderInteractionDock({ force = false } = {}) {
   const dock = $("interactionDock");
   if (!dock) return;
-  const s = state.activeSession;
-  if (!s) {
+  if (!state.activeSession) {
     if (lastInteractionDockSig !== "") {
       lastInteractionDockSig = "";
-      dock.hidden = true;
-      dock.classList?.add?.("hidden");
+      dock.classList.add("hidden");
       dock.innerHTML = "";
     }
     return;
   }
-  const list = getPendingInteractionsForSession(s.harness, s.id);
+  const { harness, id } = state.activeSession;
+  const list = getPendingInteractionsForSession(harness, id);
   if (!list.length) {
     if (lastInteractionDockSig !== "") {
       lastInteractionDockSig = "";
-      dock.hidden = true;
-      dock.classList?.add?.("hidden");
+      dock.classList.add("hidden");
       dock.innerHTML = "";
     }
     return;
   }
-  const first = normalizeInteraction(list[0]) || list[0];
-  const isSub = Boolean(state.interactionSubmitting?.has(first.requestId));
+  const first = list[0];
+  const isSub = state.interactionSubmitting.has(first.requestId);
   const sig =
-    s.harness +
+    harness +
     ":" +
-    s.id +
+    id +
     "|" +
     first.requestId +
     "|" +
@@ -2595,18 +2873,15 @@ function renderInteractionDock({ force = false } = {}) {
     "|" +
     JSON.stringify([first.kind, first.source, first.title, first.message, first.questions, first.schema, first.actions, first.details]);
   if (!force && sig === lastInteractionDockSig) {
-    dock.hidden = false;
-    dock.classList?.remove?.("hidden");
+    dock.classList.remove("hidden");
     return;
   }
   lastInteractionDockSig = sig;
   dock.innerHTML = buildInteractionCardHtml(first, list.length, isSub);
-  dock.hidden = false;
-  dock.classList?.remove?.("hidden");
-  bindRichMediaHandlers(dock);
+  dock.classList.remove("hidden");
 }
 
-async function submitInteractionResponse(interaction, body) {
+async function submitInteractionResponse(interaction, body, { successMsg = "已发送回答" } = {}) {
   const reqId = interaction.requestId;
   if (state.interactionSubmitting.has(reqId)) return;
   state.interactionSubmitting.add(reqId);
@@ -2620,33 +2895,43 @@ async function submitInteractionResponse(interaction, body) {
       "/interactions/" +
       encodeURIComponent(reqId) +
       "/respond";
-    const result = await apiFetch(url, {
+    const result = await api(url, {
       method: "POST",
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
     });
-    if (result?.ok === false) throw new Error(result.error || "Interaction response rejected");
+    if (result?.ok === false) throw new Error(result.error || "引擎未接收此回复");
     removePendingInteraction(reqId, interaction.harness, interaction.sessionId);
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderInteractionDock({ force: true });
-    assistantView.syncLiveSessions();
-    showToast(t("interaction.sent"));
+    toast(successMsg);
+    renderSessionRail();
+    renderGlobalInteractionBanner();
+    refreshActivityUi();
+    if (state.activeSession && state.chatDetail) {
+      renderActiveChat({ scrollToBottom: false });
+    } else {
+      renderInteractionDock({ force: true });
+    }
   } catch (err) {
     state.interactionSubmitting.delete(reqId);
-    showToast(err?.message || String(err), "error");
+    toast("提交回答失败：" + err.message);
     renderInteractionDock({ force: true });
   }
 }
 
-function bindInteractionDockEvents() {
+function bindInteractionEvents() {
+  $("globalInteractionBanner")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-jump-session]");
+    if (!btn) return;
+    const h = btn.dataset.jumpHarness;
+    const sid = btn.dataset.jumpSession;
+    if (!h || !sid) return;
+    if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+    openSession(h, sid);
+  });
+
   const dock = $("interactionDock");
   if (!dock) return;
 
-  const findInteraction = (reqId) => {
-    const found = (state.pendingInteractions || []).find((it) => it.requestId === reqId);
-    return found ? normalizeInteraction(found) || found : null;
-  };
+  const findInteraction = (reqId) => state.pendingInteractions.find((it) => it.requestId === reqId) || null;
 
   const trySubmitUserInput = async (interaction) => {
     const draft = getOrInitInteractionDraft(interaction);
@@ -2654,20 +2939,20 @@ function bindInteractionDockEvents() {
     const answersPayload = Object.create(null);
     for (const q of questions) {
       const qState = draft.answers[q.id] || {};
-      const customVal = q.allowFreeform || !q.options.length ? String(qState.customText || "").trim() : "";
+      const customVal = (q.allowFreeform || !q.options.length) ? String(qState.customText || "").trim() : "";
       const selected = selectedInteractionOptions(q, qState);
       const chosen = qState.mode === "custom" && customVal ? [customVal] : selected;
       if (!chosen.length && !q.allowEmpty) {
-        showToast(t("interaction.requiredField", { field: q.header || q.question || q.id }), "error");
+        toast("请先回答：「" + (q.header || toPlainSummary(q.question, 22)) + "」");
         const safeId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(q.id) : q.id;
-        const qWrap = dock.querySelector?.('[data-iq-qwrap="' + safeId + '"]');
+        const qWrap = dock.querySelector('[data-iq-qwrap="' + safeId + '"]');
         qWrap?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-        qWrap?.querySelector?.("input")?.focus?.();
+        qWrap?.querySelector("input")?.focus?.();
         return;
       }
       answersPayload[q.id] = { answers: chosen };
     }
-    await submitInteractionResponse(interaction, { action: "submit", answers: answersPayload });
+    await submitInteractionResponse(interaction, { action: "submit", answers: answersPayload }, { successMsg: "已发送回答" });
   };
 
   dock.addEventListener("click", async (e) => {
@@ -2695,7 +2980,7 @@ function bindInteractionDockEvents() {
         ...previous,
         selectedOption: question.multiSelect ? null : selectedOptions[0] ?? null,
         selectedOptions,
-        mode: "option"
+        mode: "option",
       };
       const qWrap = optBtn.closest("[data-iq-qwrap]");
       if (qWrap) {
@@ -2761,7 +3046,7 @@ function bindInteractionDockEvents() {
       await trySubmitUserInput(interaction);
     } else if (action === "dismiss") {
       if (interaction.details?.canDismiss === false) return;
-      await submitInteractionResponse(interaction, { action: "dismiss", answers: {} });
+      await submitInteractionResponse(interaction, { action: "dismiss", answers: {} }, { successMsg: "已跳过该问题" });
     } else if (action === "form_accept") {
       const draft = getOrInitInteractionDraft(interaction);
       const schema = interaction.schema || {};
@@ -2774,7 +3059,7 @@ function bindInteractionDockEvents() {
         const choices = getElicitationChoices(prop);
         if (choices.length) {
           if (!choices.some(({ value }) => Object.is(value, raw))) {
-            showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+            toast("请先选择：「" + (prop.title || k) + "」");
             return;
           }
           content[k] = raw;
@@ -2784,13 +3069,13 @@ function bindInteractionDockEvents() {
           const trimmed = String(raw ?? "").trim();
           if (!trimmed) {
             if (reqFields.has(k)) {
-              showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+              toast("请填写必填项：「" + (prop.title || k) + "」");
               return;
             }
           } else {
             const num = Number(trimmed);
             if (!Number.isFinite(num)) {
-              showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+              toast("「" + (prop.title || k) + "」需要输入有效数字");
               return;
             }
             content[k] = prop.type === "integer" ? Math.trunc(num) : num;
@@ -2798,7 +3083,7 @@ function bindInteractionDockEvents() {
         } else {
           const str = String(raw ?? "");
           if (!str.trim() && reqFields.has(k)) {
-            showToast(t("interaction.requiredField", { field: prop.title || k }), "error");
+            toast("请填写必填项：「" + (prop.title || k) + "」");
             return;
           }
           if (str.trim() || reqFields.has(k) || prop.default !== undefined) {
@@ -2806,26 +3091,31 @@ function bindInteractionDockEvents() {
           }
         }
       }
-      await submitInteractionResponse(interaction, { action: "accept", content });
+      await submitInteractionResponse(interaction, { action: "accept", content }, { successMsg: "已提交表单确认" });
     } else if (action === "form_decline") {
-      await submitInteractionResponse(interaction, { action: "decline" });
+      await submitInteractionResponse(interaction, { action: "decline" }, { successMsg: "已拒绝该请求" });
     } else if (action === "form_cancel") {
-      await submitInteractionResponse(interaction, { action: "cancel" });
+      await submitInteractionResponse(interaction, { action: "cancel" }, { successMsg: "已取消该请求" });
     } else if (action === "approval_decision") {
-      const draft = getOrInitInteractionDraft(interaction);
       const decision = actBtn.dataset.decision || "decline";
       const scope = actBtn.dataset.scope || undefined;
-      const note = String(draft.note || "").trim();
       const payload = { decision };
       if (scope) payload.scope = scope;
-      if (note) payload.note = note;
       if (interaction.details?.permissions) payload.permissions = interaction.details.permissions;
-      await submitInteractionResponse(interaction, payload);
+      await submitInteractionResponse(
+        interaction,
+        payload,
+        { successMsg: decision === "decline" || decision === "cancel" ? "已拒绝操作" : "已发送审批结果" }
+      );
     } else if (action === "exit_plan") {
       const draft = getOrInitInteractionDraft(interaction);
       const actId = actBtn.dataset.actionId || "interactive";
       const fb = String(draft.feedback || "").trim();
-      await submitInteractionResponse(interaction, { action: actId, ...(fb ? { feedback: fb } : {}) });
+      await submitInteractionResponse(
+        interaction,
+        { action: actId, ...(fb ? { feedback: fb } : {}) },
+        { successMsg: "已确认规划操作" }
+      );
     }
   });
 
@@ -2847,7 +3137,7 @@ function bindInteractionDockEvents() {
       draft.answers[qid] = {
         ...(draft.answers[qid] || {}),
         customText: val,
-        mode: hasText || !selected.length ? "custom" : "option"
+        mode: hasText || !selected.length ? "custom" : "option",
       };
       target.classList.toggle("is-active", hasText);
       const qWrap = target.closest("[data-iq-qwrap]");
@@ -2862,8 +3152,6 @@ function bindInteractionDockEvents() {
       draft.fields[target.dataset.field] = target.value;
     } else if (target.dataset.iqFeedback) {
       draft.feedback = target.value;
-    } else if (target.dataset.iqNote) {
-      draft.note = target.value;
     }
   });
 
@@ -2876,1882 +3164,5169 @@ function bindInteractionDockEvents() {
     if (interaction.kind === "user_input") {
       const qs = getNormalizedQuestions(interaction);
       if (qs.length === 1 || e.metaKey || e.ctrlKey) {
-        e.preventDefault?.();
+        e.preventDefault();
         await trySubmitUserInput(interaction);
       }
     } else if (interaction.kind === "form_elicitation" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault?.();
-      dock.querySelector?.('[data-iq-action="form_accept"]')?.click?.();
+      e.preventDefault();
+      dock.querySelector('[data-iq-action="form_accept"]')?.click();
     }
   });
 }
 
-function openGlobalInteractionsModal() {
-  const list = state.pendingInteractions;
-  if (!list.length) return;
-  const bodyHtml = list
-    .map((item) => (
-      '<div class="entity-card" style="margin-bottom:10px">' +
-        '<div class="entity-card-head">' +
-          '<div><h4>' + escapeHtml(item.title || t("interaction.title")) + '</h4><div class="entity-sub">' + escapeHtml(item.harness + " · " + item.sessionId) + "</div></div>" +
-          '<span class="status-badge is-warn">' + escapeHtml(item.kind || "approval") + "</span>" +
-        "</div>" +
-        (item.command ? '<pre class="interaction-payload">' + escapeHtml(item.command) + "</pre>" : "") +
-        '<div class="entity-actions">' +
-          '<button type="button" class="btn btn-primary btn-sm" data-open-int-harness="' + escapeHtml(item.harness) + '" data-open-int-session="' + escapeHtml(item.sessionId) + '">' + escapeHtml(t("interaction.viewSession")) + "</button>" +
-        "</div>" +
-      "</div>"
-    ))
-    .join("");
+const ATT_LABELS = {
+  "needs-you": "需要你处理 / 等待回复",
+  working: "执行中",
+  "done-unread": "已完成 · 未读",
+  error: "执行异常",
+  idle: "空闲",
+};
 
-  openModal({
-    title: t("interaction.title"),
-    subtitle: t("interaction.reviewNotice"),
-    bodyHtml,
-    onMount(root) {
-      root.addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-open-int-session]");
-        if (!btn) return;
-        closeModal();
-        selectSession(btn.getAttribute("data-open-int-harness"), btn.getAttribute("data-open-int-session"));
-      });
-    }
-  });
-}
-
-/* Session Operations */
-async function selectSession(harness, sessionId, { syncHash = true } = {}) {
-  if (!harness || !sessionId) return;
-  const selection = ++sessionSelection;
-  if (window.innerWidth <= 1024) setDrawerOpen(false);
-  switchView("workspace", { syncHash: false });
-
-  const existing = state.sessions.find((s) => s.harness === harness && s.id === sessionId);
-  state.activeSession = existing || { harness, id: sessionId, title: sessionId, status: "idle" };
-  state.activeMessages = [];
-  state.activeRunId = null;
-  state.activeTurnId = null;
-  state.activeTerminalTurn = null;
-  state.activeNativeTurnDetail = null;
-  state.activeCanReply = false;
-  state.unseenScrollCount = 0;
-  attentionCtrl.markRead(sessionKeyOf(harness, sessionId));
-  if (syncHash) {
-    syncBrowserHash({ view: "workspace", harness, sessionId });
-  }
-  renderRail();
-  syncAttentionUi();
-  renderWorkspaceStage();
-
-  const revision = transcriptRevision;
-  const interactionRevision = state.interactionRevision || 0;
-  try {
-    const [detail, linksRes] = await Promise.all([
-      apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId) + "?limit=2000"),
-      apiFetch("/api/cross-harness/links").catch(() => ({ links: [] }))
-    ]);
-    if (selection !== sessionSelection || !isActiveSession(harness, sessionId)) return;
-    reconcileSessionInteractions(harness, sessionId, detail, interactionRevision);
-    if (revision === transcriptRevision) {
-      applyFocusedDetail(detail);
-    } else {
-      // Load the earlier history while keeping messages already delivered by the stream.
-      state.activeMessages = mergeActiveTranscript(detail?.messages, state.activeMessages);
-      state.activeCanReply = detail?.canReply !== false;
-      scheduleFocusedRefresh();
-    }
-    if (Array.isArray(linksRes?.links)) state.links = linksRes.links;
-
-    const draft = loadDrafts()[harness + ":" + sessionId] || "";
-    const input = $("chatInput");
-    if (input) {
-      input.value = draft;
-      autoGrowTextarea(input);
-    }
-
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderWorkspaceStage();
-    scrollChatToBottom(true);
-    if (harness === "copilot" && detail === state.activeNativeTurnDetail) {
-      void followupQueue.reconcileNativeTurn(sessionKeyOf(harness, sessionId), detail);
-    }
-  } catch (err) {
-    if (selection === sessionSelection && isActiveSession(harness, sessionId)) {
-      showToast(err?.message || String(err), "error");
+function getPendingInteractionKeys({ includeSessionHints = true } = {}) {
+  const keys = new Set();
+  for (const it of state.pendingInteractions || []) {
+    if (it?.harness && it?.sessionId) {
+      keys.add(it.harness + ":" + it.sessionId);
     }
   }
-}
-
-function isActiveSession(harness, sessionId) {
-  return state.activeSession?.harness === harness && state.activeSession?.id === sessionId;
-}
-
-function activeSteeringTurn() {
-  const session = state.activeSession;
-  if (session?.status !== "running" || !state.activeCanReply) return null;
-  if (session.harness === "copilot") {
-    const detail = state.activeNativeTurnDetail;
-    return detail?.canSteer && detail.session?.id === session.id && detail.activeTurnId
-      ? detail.activeTurnId : null;
-  }
-  if (!getAdapter(session.harness)?.supportsTurnSteering) return null;
-  return state.activeTurnId;
-}
-
-function reportFocus() {
-  if (!state.auth.authenticated || !sseClientId.startsWith("sse_")) return;
-  const session = state.view === "workspace" && document.visibilityState !== "hidden" ? state.activeSession : null;
-  const focus = { clientId: sseClientId, harness: session?.harness || "", sessionId: session?.id || "" };
-  const key = JSON.stringify(focus);
-  if (lastFocusKey === key) return;
-  lastFocusKey = key;
-  focusRequest = focusRequest.then(() => apiFetch("/api/events/focus", {
-    method: "POST",
-    body: key,
-  })).catch(() => {
-    if (lastFocusKey === key) lastFocusKey = "";
-  });
-}
-
-function mergeActiveTranscript(messages, liveMessages) {
-  const merged = new Map((messages || []).map((message) => [message.id, message]));
-  for (const message of liveMessages) {
-    const saved = merged.get(message.id);
-    if (!saved || message.status === "completed" ||
-        (saved.status !== "completed" && String(message.text || "").length >= String(saved.text || "").length)) {
-      merged.set(message.id, message);
-    }
-  }
-  return [...merged.values()];
-}
-
-function applyFocusedDetail(detail, { mergeLive = false } = {}) {
-  if (!detail?.session) return;
-  const messages = Array.isArray(detail.messages) ? detail.messages : [];
-  let terminalTurn = null;
-  if (detail.terminalTurnId || detail.terminalRunId) {
-    terminalTurn = {
-      id: detail.terminalTurnId,
-      runId: detail.terminalRunId,
-      status: detail.terminalTurnStatus,
-      endedAtMs: detail.terminalTurnEndedAtMs,
-      transcriptConfirmed: true,
-    };
-  }
-  const previous = state.activeTerminalTurn;
-  const sameTerminalTurn = Boolean(terminalTurn && (
-    (previous?.id && terminalTurn.id === previous.id) ||
-    (previous?.runId && terminalTurn.runId === previous.runId)
-  ));
-  if (sameTerminalTurn &&
-      hasEmptyCompletedReply(messages, terminalTurn) &&
-      !hasEmptyCompletedReply(state.activeMessages, terminalTurn)) {
-    // The terminal SSE event may carry the reply before the adapter persists it.
-    mergeLive = true;
-  }
-  state.activeSession = detail.session;
-  state.activeMessages = mergeLive ? mergeActiveTranscript(messages, state.activeMessages) : messages;
-  state.activeCanReply = detail.canReply !== false;
-  state.activeCanInterrupt = detail.canInterrupt === true;
-  state.activeRunId = detail.activeRunId || (mergeLive && detail.session.status === "running" ? state.activeRunId : null);
-  state.activeTurnId = detail.activeTurnId || null;
-  state.activeTerminalTurn = terminalTurn;
-  if (detail.session.harness === "copilot") state.activeNativeTurnDetail = detail;
-  transcriptRevision += 1;
-}
-
-function scheduleFocusedRefresh({ reconcileRun = false } = {}) {
-  reconcileFocusedRun ||= reconcileRun;
-  if (focusedRefreshInFlight) {
-    focusedRefreshAgain = true;
-    return;
-  }
-  if (focusedRefreshTimer) return;
-  focusedRefreshTimer = setTimeout(() => {
-    focusedRefreshTimer = null;
-    const reconcileRun = reconcileFocusedRun;
-    reconcileFocusedRun = false;
-    void refreshFocusedSession({ reconcileRun });
-  }, 450);
-}
-
-async function refreshFocusedSession({ reconcileRun = false } = {}) {
-  const active = state.activeSession;
-  if (!active || state.view !== "workspace" || document.visibilityState === "hidden") return;
-  const runId = state.activeRunId;
-  if (runId && !reconcileRun) return;
-  const turnId = state.activeTurnId;
-  const selection = sessionSelection;
-  const revision = transcriptRevision;
-  const interactionRevision = state.interactionRevision || 0;
-  const { harness, id } = active;
-  focusedRefreshInFlight = true;
-  try {
-    const detail = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000");
-    if (!detail?.session || selection !== sessionSelection || revision !== transcriptRevision || !isActiveSession(harness, id)) return;
-    if (runId && runId !== detail.activeRunId && runId !== detail.terminalRunId &&
-        !(turnId && (turnId === detail.activeTurnId || turnId === detail.terminalTurnId))) return;
-    const wasRunning = state.activeSession.status === "running";
-    applyFocusedDetail(detail, { mergeLive: Boolean(runId && detail.session.status === "running") });
-    upsertSessionSummary(detail.session);
-    if (Array.isArray(detail.pendingInteractions) && typeof reconcileSessionInteractions === "function") {
-      reconcileSessionInteractions(harness, id, detail, interactionRevision);
-      renderInteractionsBanner();
-      syncAttentionUi();
-      renderInteractionDock();
-    }
-    renderChatHeader();
-    renderChatMessages();
-    renderChatComposerState();
-    renderRail();
-    assistantView.syncLiveSessions();
-    const focusedKey = sessionKeyOf(harness, id);
-    if (wasRunning && runId && !state.activeRunId && detail.terminalRunId === runId) {
-      if (detail.terminalTurnStatus === "completed") {
-        void followupQueue.onTurnComplete({ sessionKey: focusedKey, runId });
-      } else if (detail.terminalTurnStatus === "interrupted" || detail.terminalTurnStatus === "error") {
-        followupQueue.pauseOnError(t(detail.terminalTurnStatus === "error" ? "status.error" : "orca.queue.pausedInterrupted"), focusedKey);
+  if (includeSessionHints) {
+    for (const s of state.sessions || []) {
+      if (s && (s.status === "waiting_input" || s.waitingInput || Number(s.pendingInteractionCount || 0) > 0)) {
+        keys.add(s.harness + ":" + s.id);
       }
-    } else if (harness === "copilot") {
-      void followupQueue.reconcileNativeTurn(focusedKey, detail);
-    } else if (wasRunning && detail.session.status === "idle") {
-      void followupQueue.onTurnComplete({ sessionKey: focusedKey });
-    } else if (wasRunning && detail.session.status === "error") {
-      followupQueue.pauseOnError(t("status.error"), focusedKey);
-    }
-  } catch { /* The next focused event or reconnect can refresh the session. */ }
-  finally {
-    focusedRefreshInFlight = false;
-    if (focusedRefreshAgain) {
-      focusedRefreshAgain = false;
-      scheduleFocusedRefresh();
     }
   }
+  return keys;
 }
 
-async function steerActiveTurn(session, expectedTurnId, prompt, images) {
-  const result = await apiFetch("/api/sessions/" + encodeURIComponent(session.harness) + "/" + encodeURIComponent(session.id) + "/steer", {
-    method: "POST",
-    body: JSON.stringify({ expectedTurnId, prompt, ...(images.length ? { images } : {}) }),
-  }).catch((error) => {
-    if (session.harness === "copilot") {
-      const messageKey = {
-        COPILOT_DESKTOP_TURN_CHANGED: "chat.steerChanged",
-        COPILOT_ACP_TURN_CHANGED: "chat.steerChanged",
-        COPILOT_DESKTOP_STEER_TEXT_ONLY: "chat.steerTextOnly",
-        COPILOT_ACP_STEER_TEXT_ONLY: "chat.steerTextOnly",
-        COPILOT_DESKTOP_STEER_UNAVAILABLE: "chat.steerUnavailable",
-        COPILOT_ACP_STEER_UNAVAILABLE: "chat.acpSteerUnavailable",
-        COPILOT_DESKTOP_STEER_UNCONFIRMED: "chat.steerUnconfirmed",
-        COPILOT_ACP_STEER_UNCONFIRMED: "chat.acpSteerUnconfirmed",
-        COPILOT_DESKTOP_STEER_BUSY: "chat.steerBusy",
-        COPILOT_ACP_STEER_BUSY: "chat.steerBusy",
-      }[error.code];
-      if (messageKey) error.message = t(messageKey);
-    }
-    throw error;
-  });
-  if (session.harness === "copilot" && (result?.steered !== true || result.turnId !== expectedTurnId)) {
-    throw new Error(t("chat.steerUnconfirmed"));
-  }
-  if (!isActiveSession(session.harness, session.id)) return;
-  const uploaded = result?.images || [];
-  const alreadyShown = uploaded.length && state.activeMessages.some((message) =>
-    message.images?.some((image) => uploaded.some((input) => input.url === image.url)));
-  if (uploaded.length && !alreadyShown) {
-    transcriptRevision += 1;
-    state.activeMessages.push({
-      id: "steered-image-" + Date.now(),
-      role: "user", text: prompt, turnId: expectedTurnId, images: uploaded,
-      createdAtMs: Date.now(),
-    });
-    renderChatMessages();
-  }
-  scheduleFocusedRefresh();
-  if (session.harness === "copilot") showToast(t("chat.steeredFeedback"));
+function getUnreadMap() {
+  if (!attentionTracker) return {};
+  if (typeof attentionTracker.getUnreadMap === "function") return attentionTracker.getUnreadMap() || {};
+  return attentionTracker.unreadMap || {};
 }
 
-async function sendMessage({
-  harness,
-  sessionId = "",
-  cwd = "",
-  prompt,
-  model = "",
-  mode = "",
-  effort = "",
-  collaborationMode = "",
-  agyMode = "",
-  thinking = "",
-  sandbox = "",
-  claudeMode = "",
-  agyPermission = "",
-  agentId = "",
-  title = "",
-  images,
-  keepFocus = false,
-  deferDesktopBusy = false,
-}) {
-  const cleanPrompt = String(prompt || "").trim();
-  if ((!cleanPrompt && !images?.length) || !harness) return false;
+function getSessionAttentionState(session) {
+  if (!session) return "idle";
   try {
-    const res = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/send", {
+    return computeSessionAttentionState(session, {
+      unreadMap: getUnreadMap(),
+      pendingInteractionKeys: getPendingInteractionKeys(),
+    });
+  } catch {
+    if (isSessionWaitingInput(session)) return "needs-you";
+    if (isSessionRunning(session)) return "working";
+    if (session.status === "error") return "error";
+    return "idle";
+  }
+}
+
+function refreshActivityUi() {
+  activityPopover?.refresh?.();
+  const badgeEl = $("activityBadge");
+  if (badgeEl) {
+    const pendingKeys = getPendingInteractionKeys();
+    const unreadMap = getUnreadMap();
+    const unreadKeys = new Set(Object.keys(unreadMap).filter((k) => Boolean(unreadMap[k])));
+    const waitingCnt = pendingKeys.size;
+    let total = waitingCnt;
+    for (const k of unreadKeys) {
+      if (!pendingKeys.has(k)) total += 1;
+    }
+    badgeEl.textContent = total > 99 ? "99+" : String(total);
+    badgeEl.classList.toggle("hidden", total === 0);
+    badgeEl.classList.toggle("is-waiting", waitingCnt > 0);
+  }
+  attentionTracker?.updateDocumentTitle?.({
+    sessions: state.sessions,
+    pendingInteractionKeys: getPendingInteractionKeys(),
+    baseTitle: "Harness Hub · 统一指挥台",
+  });
+}
+
+function syncAttentionAfterSessionsUpdate(sessions) {
+  const list = Array.isArray(sessions) ? sessions : [];
+  const nextRunning = new Set();
+  const activeKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
+  const pageVisible = typeof document !== "undefined" && document.visibilityState === "visible";
+  for (const s of list) {
+    if (!s?.harness || !s?.id) continue;
+    const k = s.harness + ":" + s.id;
+    if (isSessionRunning(s)) {
+      nextRunning.add(k);
+    } else if (prevRunningKeys.has(k) && s.status !== "error") {
+      const isViewingNow = pageVisible && state.activeView === "launchpad" && activeKey === k;
+      if (!isViewingNow) {
+        attentionTracker?.markUnread?.(k);
+        const hLabel = getHarnessMeta(s.harness).shortLabel || s.harness;
+        const sTitle = toPlainSummary(s.title || s.preview || s.id, 48);
+        attentionTracker?.maybeNotify?.({
+          title: hLabel + " 已完成",
+          body: sTitle,
+          key: k,
+          onOpen: () => {
+            switchToView("launchpad", { syncHash: false });
+            openSession(s.harness, s.id);
+          },
+        });
+      }
+    }
+  }
+  prevRunningKeys = nextRunning;
+  refreshActivityUi();
+}
+
+function syncHashRoute(route) {
+  if (typeof window === "undefined" || !route) return;
+  try {
+    const nextHash = formatHashRoute(route);
+    if (nextHash && window.location.hash !== nextHash) {
+      lastWrittenHash = nextHash;
+      window.location.hash = nextHash;
+    }
+  } catch {}
+}
+
+function syncAssistantHashRoute(route) {
+  if (state.activeView === "assistant") syncHashRoute(route);
+}
+
+function switchToView(view, { syncHash = true } = {}) {
+  const target = ["assistant", "launchpad", "runtime", "skills", "kb"].includes(view) ? view : "launchpad";
+  closeOptionPicker();
+  crossHarnessCtrl?.close?.();
+  state.activeView = target;
+  for (const t of document.querySelectorAll(".nav-tab")) {
+    t.classList.toggle("is-active", t.dataset.view === target);
+  }
+  for (const p of document.querySelectorAll(".view-pane")) {
+    p.classList.toggle("is-active", p.id === "view-" + target);
+  }
+  const drawerBtn = $("btnToggleDrawer");
+  if (drawerBtn) {
+    const hasDrawer = target === "launchpad" || target === "assistant";
+    drawerBtn.hidden = !hasDrawer;
+    drawerBtn.classList.toggle("no-drawer-view", !hasDrawer);
+  }
+  if (target === "assistant") {
+    ensureAssistantLoaded({ force: false, probe: true });
+  } else if (target === "runtime") {
+    renderRuntimeView();
+    ensureSubscriptionsLoaded({ force: false, silent: true });
+    void refreshDiscoverySilent();
+  } else if (target === "skills") {
+    ensureSkillsLoaded();
+  } else if (target === "kb") {
+    ensureKbLoaded();
+  }
+  if (syncHash) {
+    if (target === "launchpad" && state.activeSession) {
+      syncHashRoute({ view: "session", harness: state.activeSession.harness, sessionId: state.activeSession.id });
+    } else {
+      syncHashRoute({ view: target });
+    }
+  }
+  renderGlobalInteractionBanner();
+}
+
+function getActiveSessionCwd() {
+  if (!state.activeSession) return "";
+  const { harness } = state.activeSession;
+  if (harness === "muse" || harness === "gemini") return "";
+  const s = state.chatDetail?.session || {};
+  if (harness === "openclaw") {
+    const ag = (state.openclawAgents || []).find((a) => a.id === (s.agentId || "main"));
+    if (ag?.workspace && !String(ag.workspace).startsWith("__")) return ag.workspace;
+  }
+  const cwd = String(s.cwd || "").trim();
+  if (!cwd || cwd.startsWith("__")) return "";
+  return cwd;
+}
+
+function insertTextIntoActiveComposer(textToInsert, { focus = true } = {}) {
+  const inChat = Boolean(state.activeSession && !$("chatStage")?.classList.contains("hidden"));
+  const ta = inChat ? $("followupInput") : $("inputPrompt");
+  if (!ta) return;
+  const cur = ta.value || "";
+  const sep = cur && !cur.endsWith("\n") ? "\n\n" : "";
+  ta.value = cur + sep + String(textToInsert || "");
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  if (focus) ta.focus();
+}
+
+function collectFollowupSubmissionParams(promptText) {
+  const { harness, id } = state.activeSession || {};
+  const s = state.chatDetail?.session || {};
+  const ov = state.followupOverrides || {};
+  const overrideFields = {};
+  for (const [k, v] of Object.entries(ov)) {
+    if (v && v.value !== undefined) overrideFields[k] = v.value;
+  }
+  const cs = state.chatControlState || { dirty: {} };
+  const dirty = cs.dirty || {};
+  const explicitModel =
+    overrideFields.model !== undefined
+      ? overrideFields.model
+      : dirty.model && $("chatModel")?.value
+      ? $("chatModel").value
+      : undefined;
+  const explicitEffortVal =
+    dirty.effort && $("chatEffort") && !$("chatEffort").disabled && $("chatEffort").value
+      ? $("chatEffort").value
+      : undefined;
+  const explicitReasoningEffort =
+    overrideFields.reasoningEffort !== undefined
+      ? overrideFields.reasoningEffort
+      : harness !== "openclaw"
+      ? explicitEffortVal
+      : undefined;
+  const explicitThinking =
+    overrideFields.thinking !== undefined
+      ? overrideFields.thinking
+      : harness === "openclaw"
+      ? explicitEffortVal
+      : undefined;
+  const permissionControl = getSessionPermissionControl(harness);
+  const inlinePermission = parseInlinePermissionOverride(harness, promptText);
+  if (permissionControl) {
+    if (inlinePermission) {
+      overrideFields[permissionControl.field] = inlinePermission;
+    } else if (!overrideFields[permissionControl.field]) {
+      const selected = dirty.permission ? $(permissionControl.chatId)?.value : "";
+      overrideFields[permissionControl.field] =
+        selected ||
+        cs.baselinePermission ||
+        resolveSessionPermission(harness, s) ||
+        $(permissionControl.chatId)?.value ||
+        permissionControl.options[0].id;
+    }
+  }
+  return {
+    harness,
+    id,
+    sessionKey: s.sessionKey || undefined,
+    agentId: s.agentId || undefined,
+    cwd: s.cwd || undefined,
+    museMode: s.museMode || undefined,
+    contextPreset: s.contextPreset || undefined,
+    overrideFields,
+    explicitModel,
+    explicitReasoningEffort,
+    explicitThinking,
+    prompt: promptText,
+  };
+}
+
+function renderComposerPermissionNotice(role) {
+  const followup = role === "followup";
+  const notice = $(followup ? "followupPermissionNotice" : "launchPermissionNotice");
+  if (!notice) return;
+  const harness = followup ? state.activeSession?.harness : state.selectedHarness;
+  const prompt = $(followup ? "followupInput" : "inputPrompt")?.value;
+  const permission = parseInlinePermissionOverride(harness, prompt);
+  const label = getSessionPermissionControl(harness)?.options.find((row) => row.id === permission)?.name;
+  const text = label
+    ? "发送此条时，/ 指令将覆盖权限选择：" + label +
+      (followup && harness === "codex" ? "（引导仍沿用当前轮次权限）" : "")
+    : "";
+  if (notice.textContent !== text) notice.textContent = text;
+  notice.hidden = !text;
+}
+
+async function sendFollowupPayload(params, { fromQueue = false } = {}) {
+  if (!params?.harness || !params?.id || (!params.prompt && !params.images?.length)) return false;
+  const {
+    harness,
+    id,
+    sessionKey,
+    agentId,
+    cwd,
+    museMode,
+    contextPreset,
+    overrideFields = {},
+    explicitModel,
+    explicitReasoningEffort,
+    explicitThinking,
+    prompt,
+    images,
+    expectedTurnId,
+  } = params;
+  const copilotSteer = harness === "copilot" && Boolean(expectedTurnId);
+  if (copilotSteer && (!prompt || images?.length)) return false;
+  // Keep the Copilot composer available while an earlier queued message is acknowledged.
+  const sendBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSend");
+  const steerBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSteer");
+  if (sendBtn) sendBtn.disabled = true;
+  if (steerBtn) steerBtn.disabled = true;
+  try {
+    const turnSettings = expectedTurnId ? { expectedTurnId } : {
+      sessionKey,
+      agentId,
+      cwd,
+      museMode,
+      contextPreset,
+      ...overrideFields,
+      ...(explicitModel ? { model: explicitModel } : {}),
+      ...(explicitReasoningEffort ? { reasoningEffort: explicitReasoningEffort } : {}),
+      ...(explicitThinking ? { thinking: explicitThinking } : {}),
+    };
+    const res = await api("/api/sessions/" + encodeURIComponent(harness) + "/send", {
       method: "POST",
       body: JSON.stringify({
-        sessionId: sessionId || undefined,
-        cwd: cwd || undefined,
-        prompt: cleanPrompt,
-        model: model || undefined,
-        mode: mode || undefined,
-        reasoningEffort: effort || undefined,
-        collaborationMode: collaborationMode || undefined,
-        agyMode: agyMode || undefined,
-        thinking: thinking || undefined,
-        sandbox: sandbox || undefined,
-        claudeMode: claudeMode || undefined,
-        agyPermission: agyPermission || undefined,
-        agentId: agentId || undefined,
-        title: title || undefined,
-        ...(images?.length ? { images } : {})
-      })
+        sessionId: id,
+        ...turnSettings,
+        prompt,
+        ...(images?.length ? { images } : {}),
+      }),
     });
-    const nextSessionId = res?.sessionId || sessionId;
-    const queuedRun = harness === "copilot" && deferDesktopBusy && res?.runId ? { runId: res.runId } : null;
-    if (queuedRun && followupQueue.completedBeforeAcknowledgement(sessionKeyOf(harness, nextSessionId), queuedRun.runId)) {
-      return queuedRun;
+    const key = harness + ":" + id;
+    if (copilotSteer) {
+      if (res.steered !== true || res.turnId !== expectedTurnId) {
+        throw new Error("Copilot 未确认已收到本轮引导，请先核对会话");
+      }
+      draftHistoryStore?.pushHistory?.(prompt);
+      if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
+        void refreshActiveSessionInPlace(harness, id);
+      }
+      toast("已引导 Copilot 当前轮次");
+      return true;
     }
-    const activeMatches = state.activeSession?.id === nextSessionId && state.activeSession?.harness === harness;
-    if (keepFocus && !activeMatches) {
-      upsertSessionSummary({ id: nextSessionId, harness, status: "running", updatedAtMs: Date.now() });
-      renderRail();
-      return queuedRun ?? true;
+    draftHistoryStore?.pushHistory?.(prompt);
+    if (!expectedTurnId && state.activeSession?.harness === harness && state.activeSession?.id === id) {
+      if (!fromQueue) state.followupOverrides = {};
+      const permissionControl = getSessionPermissionControl(harness);
+      const sentPermission = permissionControl
+        ? parseSessionPermissionValue(
+            permissionControl,
+            parseInlinePermissionOverride(harness, prompt) || overrideFields[permissionControl.field] || ""
+          )
+        : "";
+      if (state.chatControlState.sessionKey === key) {
+        if (explicitModel) state.chatControlState.baselineModel = explicitModel;
+        if (explicitReasoningEffort || explicitThinking) {
+          state.chatControlState.baselineEffort = explicitReasoningEffort || explicitThinking;
+        }
+        const permissionChanged =
+          Boolean(state.chatControlState.dirty.permission) ||
+          Boolean(sentPermission && sentPermission !== state.chatControlState.baselinePermission);
+        if (sentPermission) {
+          state.chatControlState.baselinePermission = sentPermission;
+          if (state.chatDetail?.session && permissionControl) {
+            state.chatDetail.session[permissionControl.field] = sentPermission;
+          }
+        }
+        if (!fromQueue) state.chatControlState.dirty = {};
+        if (permissionChanged) renderChatControlsBar({ force: !fromQueue });
+        else updateChatControlHint();
+      }
+      renderFollowupModeChips();
     }
-    if (!activeMatches) {
-      const summaryText = cleanPrompt || t("composer.imageMessage");
-      const summary = {
-        id: nextSessionId,
-        harness,
-        title: title || summaryText.slice(0, 64),
-        preview: summaryText.slice(0, 120),
-        cwd,
-        model: res?.model || model,
-        ...(res?.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
-        status: "running",
-        updatedAtMs: Date.now(),
-        createdAtMs: Date.now()
-      };
-      upsertSessionSummary(summary);
-      await selectSession(harness, nextSessionId);
+    const nowMs = Date.now();
+    const acceptedTurnId = res.turnId || res.runId || undefined;
+    if (!expectedTurnId) followupQueue?.bindPendingTurn(key, acceptedTurnId, { replace: true });
+    const activeStream = expectedTurnId ? state.liveStream.get(key) : null;
+    const acknowledgedTurnId = expectedTurnId || acceptedTurnId;
+    if (pendingQueueCompletions.get(key)?.has(acknowledgedTurnId) ||
+        (expectedTurnId && (
+          (activeStream?.turnId === expectedTurnId && activeStream.status !== "running") ||
+          (state.activeSession?.harness === harness && state.activeSession.id === id &&
+            getFollowupSteeringTurn(harness, id) !== expectedTurnId)
+        ))) {
+      return true;
     }
-    if (isActiveSession(harness, nextSessionId) &&
-        (!res?.runId || state.activeTerminalTurn?.runId !== res.runId) &&
-        (!state.activeRunId || !res?.runId || state.activeRunId === res.runId)) {
-      transcriptRevision += 1;
-      state.activeRunId = res?.runId || state.activeRunId;
-      state.activeTurnId = res?.turnId || state.activeTurnId;
-      state.activeTerminalTurn = null;
-      if (harness === "copilot" && res?.canSteer === true && (res.turnId || state.activeTurnId)) {
-        state.activeNativeTurnDetail = {
-          session: { id: nextSessionId, harness: "copilot" },
-          canSteer: true,
-          canInterrupt: true,
-          activeTurnId: res.turnId || state.activeTurnId,
+    const startProgressText =
+      harness === "claude"
+        ? "正在连接 Claude Code 并加载上下文…"
+        : harness === "gemini"
+        ? "正在连接 Gemini 并发送消息…"
+        : harness === "muse"
+        ? "正在连接 Muse 云端并启动研究…"
+        : "正在启动本轮执行并等待引擎响应…";
+    const activeRunId = activeStream?.runId && activeStream.turnId === expectedTurnId ? activeStream.runId : res.runId;
+    state.liveStream.set(key, {
+      ...(activeStream || {}),
+      runId: activeRunId,
+      turnId: acceptedTurnId || expectedTurnId,
+      text: activeStream?.text || "",
+      reasoning: activeStream?.reasoning || "",
+      tools: activeStream?.tools || [],
+      status: "running",
+      startedAtMs: activeStream?.startedAtMs || nowMs,
+      localStartedAtMs: activeStream?.localStartedAtMs || nowMs,
+    });
+    if (state.activeSession?.harness === harness && state.activeSession?.id === id && state.chatDetail?.messages) {
+      const optId = "u-" + nowMs;
+      pendingOptimisticUser = { sessionKey: key, text: prompt, id: optId };
+      state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [] });
+      if (!expectedTurnId && acceptedTurnId) state.chatDetail.activeTurnId = acceptedTurnId;
+      if (!expectedTurnId && Object.hasOwn(res, "canSteer")) state.chatDetail.canSteer = res.canSteer === true;
+      if (state.chatDetail.session) {
+        state.chatDetail.session = {
+          ...state.chatDetail.session,
+          status: "running",
+          activeRunId,
+          startedAtMs: nowMs,
+          updatedAtMs: nowMs,
+          progressText: startProgressText,
         };
       }
-      if (res) applySessionModelReadback(state.activeSession, res);
-      state.activeSession.status = "running";
-      upsertSessionSummary({ ...state.activeSession, status: "running", updatedAtMs: Date.now() });
-      renderRail();
-      renderChatHeader();
-      renderChatComposerState();
-    }
-    if (state.activeSession?.id === nextSessionId && state.activeSession?.harness === harness && res?.images?.length) {
-      const sentUrls = res.images.map((image) => image.url);
-      const exists = state.activeMessages.some((message) =>
-        message.role === "user" && message.images?.some((image) => sentUrls.includes(image.url))
-      );
-      if (!exists) {
-        transcriptRevision += 1;
-        state.activeMessages.push({
-          id: "image-message-" + (res.runId || Date.now()),
-          role: "user",
-          text: cleanPrompt,
-          images: res.images,
-          createdAtMs: Date.now()
-        });
-        renderChatMessages();
+      const railIdx = state.sessions.findIndex((x) => x.harness === harness && x.id === id);
+      if (railIdx >= 0) {
+        state.sessions[railIdx] = {
+          ...state.sessions[railIdx],
+          status: "running",
+          activeRunId,
+          updatedAtMs: nowMs,
+          progressText: startProgressText,
+        };
+        scheduleRailRender();
       }
+      renderActiveChat({ scrollToBottom: true });
     }
-    return queuedRun ?? true;
+    renderActiveFollowupQueue();
+    return true;
   } catch (err) {
-    if (deferDesktopBusy && err.code === "COPILOT_DESKTOP_BUSY") throw err;
-    showToast(t("chat.sendFailed", { error: err?.message || String(err) }), "error");
+    if (harness === "copilot" && !expectedTurnId && err.code === "COPILOT_SESSION_BUSY" && followupQueue) {
+      const key = harness + ":" + id;
+      if (fromQueue) followupQueue.bindPendingTurn(key, err.activeTurnId, { replace: true, clearUnknown: true });
+      else if (!enqueueFollowup(params, { afterTurnId: err.activeTurnId })) return false;
+      renderActiveFollowupQueue();
+      if (!fromQueue) toast("Copilot 当前轮次仍在执行，消息已排队");
+      void refreshActiveSessionInPlace(harness, id);
+      return fromQueue ? "deferred" : true;
+    }
+    toast("发送失败：" + err.message);
     return false;
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+    if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
   }
 }
 
-async function interruptActiveRun() {
-  const s = state.activeSession;
-  const isDesktopLiveRun = String(state.activeRunId || "").startsWith("desktop_live_");
-  if (!state.activeRunId && !(s && state.activeCanInterrupt)) return;
+function getFollowupSteeringTurn(harness, id) {
+  if (state.activeSession?.harness !== harness || state.activeSession?.id !== id) return null;
+  const detail = state.chatDetail;
+  if (detail?.session?.id !== id || detail.canReply === false || detail.session.archived || !isSessionRunning(detail.session) ||
+      isSessionWaitingInput(detail.session)) return null;
+  if (harness === "copilot") {
+    if (detail.canSteer !== true) return null;
+    return detail.activeTurnId || getFollowupActiveTurn(harness, id);
+  }
+  return harness === "codex" ? getFollowupActiveTurn(harness, id) : null;
+}
+
+function canDirectSteerFollowup(harness, id, { hasImages = false, queueSendInFlight = false } = {}) {
+  const turnId = getFollowupSteeringTurn(harness, id);
+  if (!turnId) return false;
+  if (harness === "copilot" && (hasImages || queueSendInFlight)) return false;
+  return true;
+}
+
+function getFollowupActiveTurn(harness, id) {
+  if (state.activeSession?.harness !== harness || state.activeSession?.id !== id || state.chatDetail?.session?.id !== id) return null;
+  const live = state.liveStream.get(harness + ":" + id);
+  return (live?.status === "running" && (live.turnId || (harness === "copilot" && live.runId))) || state.chatDetail.activeTurnId || null;
+}
+
+function enqueueFollowup(params, { afterTurnId = getFollowupActiveTurn(params.harness, params.id), first = false } = {}) {
+  const { harness, id, prompt } = params;
+  return followupQueue.enqueue(harness + ":" + id, {
+    prompt,
+    payload: params,
+    afterTurnId: afterTurnId || undefined,
+  }, null, { first });
+}
+
+async function settleFollowupQueue(harness, id, turnId, { interrupted = false, transcript = false } = {}) {
+  if (!followupQueue || !turnId || !id) return;
+  const key = harness + ":" + id;
+  if (isFollowupQueueSendLocked(key)) {
+    let turns = pendingQueueCompletions.get(key);
+    if (!turns) pendingQueueCompletions.set(key, turns = new Map());
+    const previous = turns.get(turnId);
+    turns.set(turnId, {
+      interrupted: interrupted || previous?.interrupted || false,
+      transcript: transcript && (!previous || previous.transcript),
+    });
+    return;
+  }
+  const next = followupQueue.peekNext(key);
+  if (!next || followupQueue.isPaused(key) || (next.afterTurnId ? next.afterTurnId !== turnId : transcript)) return;
+  if (!followupQueue.recordCompletion(key, turnId)) return;
+  if (interrupted) {
+    followupQueue.pauseOnError(key, "当前轮次已停止，队列已暂停");
+    renderActiveFollowupQueue();
+    if (typeof toast === "function") toast("当前轮次已停止，后续排队消息已暂停");
+    return;
+  }
+  await dispatchNextQueuedFollowup(harness, id);
+}
+
+function isFollowupQueueSendLocked(key) {
+  return followupSteeringKey === key || Boolean(followupQueue?.isSending(key));
+}
+
+async function flushQueueCompletion(harness, id) {
+  const key = harness + ":" + id;
+  const turns = pendingQueueCompletions.get(key);
+  if (!turns || isFollowupQueueSendLocked(key)) return;
+  pendingQueueCompletions.delete(key);
+  const next = followupQueue?.peekNext(key);
+  if (!next) return;
+  const matching = next.afterTurnId
+    ? [next.afterTurnId, turns.get(next.afterTurnId)]
+    : Array.from(turns).find(([, completion]) => !completion.transcript);
+  if (matching?.[1]) await settleFollowupQueue(harness, id, matching[0], matching[1]);
+}
+
+function reconcileNativeQueue(harness, id, detail) {
+  if ((harness !== "codex" && harness !== "copilot") || !id || !detail?.session) return;
+  const key = harness + ":" + id;
+  if (detail.session.status === "running" || detail.session.status === "waiting_input") {
+    followupQueue?.bindPendingTurn(key, detail.activeTurnId);
+  } else if (detail.session.status === "idle" && detail.terminalTurnId &&
+      ["completed", "interrupted"].includes(detail.terminalTurnStatus)) {
+    const live = state.liveStream.get(key);
+    if (live?.status === "running" && live.turnId && live.turnId !== detail.terminalTurnId) return;
+    const next = followupQueue?.peekNext(key);
+    if (next && !next.afterTurnId) {
+      const endedAt = Number(detail.terminalTurnEndedAtMs || detail.mtimeMs || 0);
+      const createdAt = Number(next.createdAtMs || 0);
+      if (endedAt ? endedAt + 2000 >= createdAt : harness === "codex") {
+        followupQueue.bindPendingTurn(key, detail.terminalTurnId);
+      }
+    }
+    return settleFollowupQueue(harness, id, detail.terminalTurnId, {
+      transcript: true,
+      interrupted: detail.terminalTurnStatus === "interrupted",
+    });
+  }
+}
+
+function renderActiveFollowupQueue() {
+  const containerEl = $("followupQueueBar");
+  if (!containerEl || !followupQueue) return;
+  if (!state.activeSession) {
+    containerEl.classList.add("hidden");
+    containerEl.innerHTML = "";
+    return;
+  }
+  const { harness, id } = state.activeSession;
+  const key = harness + ":" + id;
+  const queue = followupQueue.getQueue(key) || [];
+  const paused = Boolean(followupQueue.isPaused(key));
+  const sending = followupQueue.isSending(key);
+  const s = state.chatDetail?.session || {};
+  const isRunning = isSessionRunning(s);
+  const firstBtn = $("btnFollowupQueueFirst");
+  if (firstBtn) {
+    const showFirst = harness === "copilot" && queue.length > 0 && (isRunning || sending);
+    firstBtn.hidden = !showFirst;
+    firstBtn.disabled = !showFirst || followupSubmitInFlight;
+  }
+  renderFollowupQueueBar({
+    containerEl,
+    queue,
+    paused,
+    isRunning,
+    canSteer: !followupSubmitInFlight && Boolean(getFollowupSteeringTurn(harness, id)),
+    steerWithImages: harness !== "copilot",
+    steerTitle: harness === "copilot" ? "把这条消息发送到 Copilot App 当前轮次" : undefined,
+    sending: sending || followupSteeringKey === key,
+    pauseReason: followupQueue.getPauseReason(key),
+    onDelete: (idOrIdx) => {
+      followupQueue.remove(key, idOrIdx);
+      renderActiveFollowupQueue();
+    },
+    onMoveUp: (idx) => {
+      if (idx > 0) followupQueue.move(key, idx, idx - 1);
+      renderActiveFollowupQueue();
+    },
+    onMoveDown: (idx) => {
+      if (idx + 1 < queue.length) followupQueue.move(key, idx, idx + 1);
+      renderActiveFollowupQueue();
+    },
+    onSteerNow: async (itemOrIdx) => {
+      const idx = typeof itemOrIdx === "number" ? itemOrIdx : queue.findIndex((q) => q === itemOrIdx || q.id === itemOrIdx?.id);
+      const item = typeof itemOrIdx === "object" && itemOrIdx ? itemOrIdx : queue[idx];
+      const expectedTurnId = getFollowupSteeringTurn(harness, id);
+      if (!item || !expectedTurnId || followupSubmitInFlight || isFollowupQueueSendLocked(key)) return;
+      const prompt = item.prompt || item.text || "";
+      if (harness === "copilot" && (!prompt || item.payload?.images?.length)) return;
+      await followupQueue.sendItem(key, item.id, () => sendFollowupPayload({
+        harness, id, expectedTurnId, prompt, images: item.payload?.images,
+      }, { fromQueue: true }), { onChange: renderActiveFollowupQueue });
+      await flushQueueCompletion(harness, id);
+    },
+    onResume: async () => {
+      followupQueue.resume(key);
+      const curSess = state.chatDetail?.session || {};
+      if (isSessionRunning(curSess)) {
+        const curTurn = getFollowupActiveTurn(harness, id);
+        if (curTurn) followupQueue.bindPendingTurn(key, curTurn, { replace: true });
+      }
+      renderActiveFollowupQueue();
+      if (!isSessionRunning(curSess)) {
+        await dispatchNextQueuedFollowup(harness, id);
+      }
+    },
+    onClear: () => {
+      followupQueue.clear(key);
+      renderActiveFollowupQueue();
+    },
+  });
+}
+
+async function dispatchNextQueuedFollowup(harness, id) {
+  if (!followupQueue || !harness || !id) return false;
+  const key = harness + ":" + id;
+  if (followupQueue.isPaused(key) || isFollowupQueueSendLocked(key)) return false;
+  const next = followupQueue.peekNext(key);
+  if (!next) return false;
+  if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
+    renderActiveFollowupQueue();
+  }
+  const sess =
+    (state.activeSession?.harness === harness && state.activeSession?.id === id ? state.chatDetail?.session : null) ||
+    state.sessions.find((x) => x.harness === harness && x.id === id) ||
+    {};
+  const prompt = next.prompt || next.text || "";
+  if (!prompt && !next.payload?.images?.length) return false;
+  toast("队列自动发送下一条跟进消息");
+  const payload = next.payload || {
+    harness,
+    id,
+    sessionKey: sess.sessionKey || undefined,
+    agentId: sess.agentId || undefined,
+    cwd: sess.cwd || undefined,
+    museMode: sess.museMode || undefined,
+    contextPreset: sess.contextPreset || undefined,
+    prompt,
+  };
+  const sent = await followupQueue.sendItem(key, next.id,
+    () => sendFollowupPayload({ ...payload, harness, id, prompt, expectedTurnId: undefined }, { fromQueue: true }),
+    { onChange: renderActiveFollowupQueue }
+  );
+  await flushQueueCompletion(harness, id);
+  return sent;
+}
+
+function renderSessionRail() {
+  const list = $("sessionList");
+  if (!list) return;
+
+  const runningCount = state.sessions.filter(isSessionRunning).length;
+  const waitingCount = state.sessions.filter(isSessionWaitingInput).length;
+  const filterBar = $("railFilterBar");
+  if (filterBar) {
+    for (const pill of filterBar.querySelectorAll("[data-rail-filter]")) {
+      const f = pill.dataset.railFilter;
+      pill.classList.toggle("is-active", f === state.railFilter);
+      if (f === "running") {
+        pill.textContent =
+          waitingCount > 0
+            ? "运行中 (" + runningCount + " · " + waitingCount + "待回)"
+            : runningCount > 0
+            ? "运行中 (" + runningCount + ")"
+            : "运行中";
+        pill.classList.toggle("has-waiting", waitingCount > 0);
+      }
+    }
+  }
+
+  const groupBar = $("railGroupBar");
+  if (groupBar) {
+    for (const btn of groupBar.querySelectorAll("[data-group-mode]")) {
+      btn.classList.toggle("is-active", btn.dataset.groupMode === state.railGroupBy);
+    }
+    const foldBtn = $("btnToggleFoldAll");
+    if (foldBtn) {
+      foldBtn.classList.toggle("hidden", state.railGroupBy === "flat");
+    }
+  }
+
+  const q = state.railSearch.trim().toLowerCase();
+  const filtered = state.sessions.filter((s) => {
+    if (state.railFilter === "running" && !isSessionRunning(s)) return false;
+    if (state.railFilter !== "all" && state.railFilter !== "running" && s.harness !== state.railFilter) {
+      return false;
+    }
+    if (!q) return true;
+    const hay = [
+      s.title,
+      s.preview,
+      s.progressText,
+      s.projectName,
+      s.groupName,
+      s.cwd,
+      s.agentId,
+      getHarnessMeta(s.harness).label,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+  filtered.sort((a, b) => {
+    const waitDiff = Number(isSessionWaitingInput(b)) - Number(isSessionWaitingInput(a));
+    if (waitDiff !== 0) return waitDiff;
+    const timeDiff = (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+    if (timeDiff !== 0) return timeDiff;
+    return zhCollator ? zhCollator.compare(a.title || "", b.title || "") : 0;
+  });
+
+  if ($("railCountLabel")) {
+    $("railCountLabel").textContent =
+      state.railFilter === "all" && !q
+        ? `全部会话 (${state.sessions.length})`
+        : `筛选结果 (${filtered.length}/${state.sessions.length})`;
+  }
+
+  if (!state.sessions.length) {
+    const emptyHtml =
+      '<div class="rail-empty">暂未加载到会话。<br/>点击上方「刷新」同步七端历史与运行中会话，或在右侧直接发起新会话。</div>';
+    if (lastRenderedRailHtml !== emptyHtml) {
+      lastRenderedRailHtml = emptyHtml;
+      list.innerHTML = emptyHtml;
+    }
+    return;
+  }
+  if (!filtered.length) {
+    const emptyFilteredHtml =
+      '<div class="rail-empty">未匹配到符合筛选条件的会话。<br/><button type="button" class="text-action" id="btnResetRailFilter" style="margin-top:6px;color:var(--accent)">重置筛选条件</button></div>';
+    if (lastRenderedRailHtml !== emptyFilteredHtml) {
+      lastRenderedRailHtml = emptyFilteredHtml;
+      list.innerHTML = emptyFilteredHtml;
+    }
+    return;
+  }
+
+  const renderSessionCard = (s, { hideGroupChip = false } = {}) => {
+    const isAct = state.activeSession && state.activeSession.harness === s.harness && state.activeSession.id === s.id;
+    const liveKey = s.harness + ":" + s.id;
+    const liveSt = state.liveStream.get(liveKey)?.status;
+    const pendingList = getPendingInteractionsForSession(s.harness, s.id);
+    const isWait = isSessionWaitingInput(s);
+    const waitCount = getPendingCountForSession(s);
+    const isRun = isSessionRunning(s);
+    const isErr = !isRun && (s.status === "error" || liveSt === "error");
+    const attState = getSessionAttentionState(s);
+    const isUnread = attState === "done-unread" || Boolean(attentionTracker?.isUnread?.(liveKey));
+    const attTitle = ATT_LABELS[attState] || attState;
+    const proj =
+      s.projectName ||
+      (s.cwd && !s.cwd.startsWith("__")
+        ? s.cwd.split(/[\\/]/).filter(Boolean).pop()
+        : s.agentId || (s.harness === "muse" ? "muse.ai" : s.harness === "gemini" ? "Gemini.app" : ""));
+    const stepLabel = s.stepCount ? " · " + s.stepCount + "步" : "";
+    const cleanTitle = toPlainSummary(s.title || s.preview || "新会话", 64);
+    const waitPreview = isWait && pendingList.length ? "待回复：" + summarizeInteractionPrompt(pendingList[0]) : "";
+    const cleanProg = waitPreview || (isRun && s.progressText ? toPlainSummary(s.progressText, 80) : "");
+    const cleanPrev = !isRun && s.preview ? toPlainSummary(s.preview, 76) : "";
+    const subLine = cleanProg
+      ? '<div class="si-sub' + (isWait ? " is-waiting-sub" : "") + '">' + esc(cleanProg) + "</div>"
+      : cleanPrev && cleanPrev !== cleanTitle
+      ? '<div class="si-preview">' + esc(cleanPrev) + "</div>"
+      : "";
+    const statusHtml = isWait
+      ? '<span class="si-waiting">● 待回复' + (waitCount > 1 ? " (" + waitCount + ")" : "") + "</span>"
+      : isRun
+      ? '<span class="si-running">● 执行中' + esc(stepLabel) + "</span>"
+      : isErr
+      ? '<span class="si-error">● 报错</span>'
+      : "<span>" + esc(fmtTime(s.updatedAtMs)) + "</span>";
+    const badgeLabel = getHarnessMeta(s.harness).shortLabel || s.harness;
+    const syncTag = String(s.harness || "").startsWith("remote:")
+      ? "远端节点"
+      : s.harness === "muse" || s.origin === "cloud"
+      ? "云端联动"
+      : s.harness === "gemini"
+      ? "桌面同步"
+      : s.origin === "windows"
+      ? "远端同步"
+      : s.origin === "mac" || s.origin === "desktop"
+      ? "桌面同步"
+      : "本台发起";
+    const canDelete = s.harness === "muse" || s.harness === "gemini" || s.origin === "hub";
+    const groupChipHtml =
+      !hideGroupChip && s.groupName
+        ? '<span class="si-group-chip" style="--gc:' +
+          esc(groupColorHex(s.groupColor)) +
+          '"><i></i>' +
+          esc(s.groupName) +
+          "</span>"
+        : "";
+    const pinBtnHtml =
+      '<button type="button" class="si-act-btn si-pin' +
+      (s.pinned ? " is-pinned" : "") +
+      '" data-pin-harness="' +
+      esc(s.harness) +
+      '" data-pin-id="' +
+      esc(s.id) +
+      '" title="' +
+      (s.pinned ? "取消置顶" : "置顶会话") +
+      '">' +
+      (s.pinned ? "★" : "☆") +
+      "</button>";
+    const grpBtnHtml =
+      '<button type="button" class="si-act-btn si-grp' +
+      (s.groupId ? " has-group" : "") +
+      '" data-grp-harness="' +
+      esc(s.harness) +
+      '" data-grp-id="' +
+      esc(s.id) +
+      '" title="' +
+      (s.groupName ? "分组：" + esc(s.groupName) + "（点击切换）" : "归入自定义分组") +
+      '">📁</button>';
+    const delHtml = canDelete
+      ? '<button type="button" class="si-act-btn si-del" data-del-harness="' +
+        esc(s.harness) +
+        '" data-del-id="' +
+        esc(s.id) +
+        '" title="' +
+        (s.harness === "muse"
+          ? "删除 Muse 会话"
+          : s.harness === "gemini"
+          ? "删除 Gemini 会话记录"
+          : "移除工作台置顶记录（保留 Mac 原记录）") +
+        '">✕</button>'
+      : "";
+    const unreadBtnHtml =
+      '<button type="button" class="si-act-btn si-unread-btn' +
+      (isUnread ? " is-unread" : "") +
+      '" data-unread-harness="' +
+      esc(s.harness) +
+      '" data-unread-id="' +
+      esc(s.id) +
+      '" title="' +
+      (isUnread ? "标为已读" : "标为未读") +
+      '">' +
+      (isUnread ? "●" : "○") +
+      "</button>";
+    return (
+      '<div class="session-item' +
+      (isAct ? " is-active" : "") +
+      (s.pinned ? " is-pinned-item" : "") +
+      (isWait ? " is-waiting-input" : "") +
+      (isUnread ? " is-unread" : "") +
+      '" role="button" tabindex="0" data-harness="' +
+      esc(s.harness) +
+      '" data-id="' +
+      esc(s.id) +
+      '">' +
+      '<div class="si-top">' +
+      '<div class="si-badges-left"><span class="att-glyph is-' +
+      esc(attState) +
+      '" title="' +
+      esc(attTitle) +
+      '" aria-label="' +
+      esc(attTitle) +
+      '"></span><span class="si-badge ' +
+      esc(s.harness) +
+      '">' +
+      esc(badgeLabel) +
+      "</span>" +
+      groupChipHtml +
+      "</div>" +
+      '<div class="si-actions">' +
+      unreadBtnHtml +
+      pinBtnHtml +
+      grpBtnHtml +
+      delHtml +
+      "</div>" +
+      "</div>" +
+      '<div class="si-title">' +
+      esc(cleanTitle) +
+      "</div>" +
+      subLine +
+      '<div class="si-meta"><span>' +
+      esc(proj ? proj + " · " + syncTag : syncTag) +
+      "</span>" +
+      statusHtml +
+      "</div></div>"
+    );
+  };
+
+  const sections = buildSessionGroups(filtered, {
+    groupBy: state.railGroupBy,
+    groups: state.groups,
+    isRunningFn: isSessionRunning,
+    harnessLabels: {
+      codex: "Codex",
+      openclaw: "OpenClaw",
+      copilot: "GitHub Copilot",
+      antigravity: "反重力 Antigravity",
+      muse: "Muse",
+      claude: "Claude Code (Win)",
+      gemini: "Gemini 桌面",
+    },
+  });
+  const searching = Boolean(q);
+  const nextRailHtml = sections
+    .map((sec) => {
+      if (sec.kind === "flat") {
+        return sec.items.map((s) => renderSessionCard(s)).join("");
+      }
+      const isCollapsed = !searching && Boolean(state.collapsedGroups?.[sec.key]);
+      const hasActiveChild =
+        state.activeSession &&
+        sec.items.some((s) => s.harness === state.activeSession.harness && s.id === state.activeSession.id);
+      const bodyHtml = isCollapsed
+        ? ""
+        : sec.items.length
+        ? sec.items.map((s) => renderSessionCard(s, { hideGroupChip: sec.isCustomGroup })).join("")
+        : '<div class="rail-group-empty">暂无会话，点击任意会话上的 📁 即可归入</div>';
+      return (
+        '<div class="rail-group' +
+        (isCollapsed ? " is-collapsed" : "") +
+        (sec.kind === "running" ? " is-running-group" : "") +
+        (hasActiveChild ? " has-active" : "") +
+        '" data-group-section="' +
+        esc(sec.key) +
+        '">' +
+        '<button type="button" class="rail-group-head" data-toggle-group="' +
+        esc(sec.key) +
+        '" aria-expanded="' +
+        (isCollapsed ? "false" : "true") +
+        '">' +
+        '<span class="rg-caret">' +
+        (isCollapsed ? "▸" : "▾") +
+        "</span>" +
+        '<span class="rg-dot" style="color:' +
+        esc(sec.colorHex || "var(--text-3)") +
+        '">' +
+        esc(sec.icon || "•") +
+        "</span>" +
+        '<span class="rg-label">' +
+        esc(sec.label) +
+        "</span>" +
+        (sec.runningCount > 0 ? '<span class="rg-live-pulse" title="组内有运行中会话"></span>' : "") +
+        '<span class="rg-count">' +
+        sec.items.length +
+        "</span>" +
+        "</button>" +
+        (isCollapsed ? "" : '<div class="rail-group-body">' + bodyHtml + "</div>") +
+        "</div>"
+      );
+    })
+    .join("");
+  if (nextRailHtml !== lastRenderedRailHtml) {
+    const prevRailTop = list.scrollTop;
+    lastRenderedRailHtml = nextRailHtml;
+    list.innerHTML = nextRailHtml;
+    list.scrollTop = prevRailTop;
+  }
+}
+
+function extractMuseUrl(detail) {
+  if (!detail) return "";
+  const s = detail.session || {};
+  const candidates = [s.externalUrl, s.artifactUrl];
+  for (const c of candidates) {
+    if (typeof c === "string" && /^https?:\/\//i.test(c.trim()) && c.trim() !== "https://muse.ai") {
+      return c.trim();
+    }
+  }
+  const artifacts = Array.isArray(detail.artifacts) ? detail.artifacts : [];
+  for (const a of artifacts) {
+    const direct = a?.url || a?.externalUrl || (typeof a?.path === "string" && /^https?:\/\//i.test(a.path) ? a.path : "");
+    if (direct && /^https?:\/\//i.test(direct.trim())) return direct.trim();
+    const inContent = String(a?.content || a?.summary || "").match(/https:\/\/(?:[a-z0-9-]+\.)?muse\.ai\/[^\s)"'<>\]]+/i);
+    if (inContent) return inContent[0];
+  }
+  if (s.harness === "muse") {
+    for (const m of detail.messages || []) {
+      const found = String(m?.text || "").match(/https:\/\/(?:[a-z0-9-]+\.)?muse\.ai\/[^\s)"'<>\]]+/i);
+      if (found) return found[0];
+    }
+    const fallback = s.externalUrl || s.artifactUrl || s.museUrl || "";
+    if (typeof fallback === "string" && /^https?:\/\//i.test(fallback.trim())) return fallback.trim();
+  }
+  return "";
+}
+
+function updateJumpBottomButton({ markNew = false } = {}) {
+  const vp = $("messagesViewport");
+  const wrap = $("jumpBottomWrap");
+  const btn = $("btnJumpBottom");
+  if (!vp || !wrap || !btn) return;
+  const distFromBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
+  if (distFromBottom <= 60) {
+    renderedChatState.hasUnseenUpdates = false;
+    wrap.classList.add("hidden");
+    btn.classList.remove("has-new");
+    btn.textContent = "↓ 回到底部";
+    return;
+  }
+  if (markNew) {
+    renderedChatState.hasUnseenUpdates = true;
+  }
+  const shouldShow = renderedChatState.hasUnseenUpdates || distFromBottom > 180;
+  wrap.classList.toggle("hidden", !shouldShow);
+  btn.classList.toggle("has-new", renderedChatState.hasUnseenUpdates);
+  btn.textContent = renderedChatState.hasUnseenUpdates ? "↓ 有新进展 · 跳到底部" : "↓ 回到底部";
+}
+
+function syncLiveStreamFromDetail(harness, id, detail) {
+  if (!harness || !id || !detail) return;
+  const key = harness + ":" + id;
+  if (detail.liveRun && (detail.liveRun.status === "running" || detail.liveRun.status === "waiting_input")) {
+    const prevLive = state.liveStream.get(key);
+    state.liveStream.set(key, {
+      runId: detail.liveRun.runId,
+      turnId: detail.liveRun.turnId || detail.activeTurnId,
+      text: detail.liveRun.assistantText || "",
+      reasoning: detail.liveRun.reasoningText || "",
+      tools: detail.liveRun.tools || [],
+      status: detail.liveRun.status,
+      startedAtMs: detail.liveRun.startedAtMs || detail.session?.createdAtMs || Date.now(),
+      ...(prevLive?.localStartedAtMs ? { localStartedAtMs: prevLive.localStartedAtMs } : {}),
+    });
+    return;
+  }
+  const s = detail.session;
+  if (s && s.status !== "running" && s.status !== "waiting_input") {
+    const curLive = state.liveStream.get(key);
+    const recentlyStarted = Boolean(curLive?.localStartedAtMs && Date.now() - Number(curLive.localStartedAtMs) < 5000);
+    if (!recentlyStarted) {
+      state.liveStream.delete(key);
+      const idx = state.sessions.findIndex((x) => x.harness === harness && x.id === id);
+      if (idx >= 0) {
+        state.sessions[idx] = { ...state.sessions[idx], status: s.status };
+      }
+    }
+  }
+}
+
+function isActiveJobStatus(status) {
+  return status === "running" || status === "waiting_input";
+}
+
+function applyActiveSessionSummary(session, turnState = {}) {
+  const active = state.activeSession;
+  const current = state.chatDetail?.session;
+  if (!active || current?.harness !== active.harness || current.id !== active.id) return;
+  const live = state.liveStream.get(active.harness + ":" + active.id);
+  if (session.status && !isActiveJobStatus(session.status) &&
+      (isActiveJobStatus(current.status) || isActiveJobStatus(live?.status) ||
+        (turnState.terminalTurnId && turnState.terminalTurnId !== state.chatDetail.terminalTurnId))) {
+    // An idle summary can arrive before the messages for that terminal turn.
+    void refreshActiveSessionInPlace(active.harness, active.id);
+    return;
+  }
+  state.chatDetail.session = { ...current, ...session };
+  if (Object.hasOwn(turnState, "activeTurnId")) state.chatDetail.activeTurnId = turnState.activeTurnId;
+  if (Object.hasOwn(turnState, "canSteer")) state.chatDetail.canSteer = turnState.canSteer;
+  if (Object.hasOwn(turnState, "canInterrupt")) state.chatDetail.canInterrupt = turnState.canInterrupt;
+  if (Object.hasOwn(turnState, "desktopRegistered")) state.chatDetail.desktopRegistered = turnState.desktopRegistered;
+  if (Object.hasOwn(turnState, "desktopLiveBridge")) state.chatDetail.desktopLiveBridge = turnState.desktopLiveBridge;
+  renderActiveChat();
+}
+
+async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconcile = false } = {}) {
+  const key = harness + ":" + id;
+  if (activeSessionRefreshInFlight.key === key && activeSessionRefreshInFlight.promise) {
+    return activeSessionRefreshInFlight.promise;
+  }
+  const reqSeq = sessionLoadSeq;
+  const transcriptSeq = activeTranscriptSeq;
+  const interactionRevision = state.interactionRevision;
+  const task = (async () => {
+    try {
+      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000");
+      if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
+          state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
+      state.chatDetail = detail;
+      reconcileSessionInteractions(harness, id, detail, interactionRevision);
+      syncLiveStreamFromDetail(harness, id, detail);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      renderActiveChat({ scrollToBottom: false });
+      renderChatControlsBar();
+      if (!skipNativeQueueReconcile) void reconcileNativeQueue(harness, id, detail);
+    } catch {}
+  })();
+  activeSessionRefreshInFlight = { key, promise: task };
   try {
-    if (state.activeRunId && !isDesktopLiveRun) {
-      await apiFetch("/api/runs/" + encodeURIComponent(state.activeRunId) + "/interrupt", { method: "POST" });
-    } else if (s?.harness && s?.id) {
-      await apiFetch(
-        "/api/sessions/" + encodeURIComponent(s.harness) + "/" + encodeURIComponent(s.id) + "/interrupt",
-        { method: "POST" }
+    return await task;
+  } finally {
+    if (activeSessionRefreshInFlight.promise === task) {
+      activeSessionRefreshInFlight = { key: "", promise: null };
+    }
+  }
+}
+
+async function openSession(harness, id, { syncHash = true } = {}) {
+  const prevKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
+  const nextKey = harness + ":" + id;
+  const sameSession = state.activeSession?.harness === harness && state.activeSession?.id === id;
+  if (sameSession && activeSessionLoadInFlight.key === nextKey && activeSessionLoadInFlight.promise) {
+    return activeSessionLoadInFlight.promise;
+  }
+  if (!sameSession && prevKey && $("followupInput")) {
+    draftHistoryStore?.saveDraft?.(prevKey, $("followupInput").value || "");
+  }
+  if (activeSessionAbortCtrl) {
+    try {
+      activeSessionAbortCtrl.abort();
+    } catch {}
+  }
+  activeSessionAbortCtrl = new AbortController();
+  const reqSeq = ++sessionLoadSeq;
+  const interactionRevision = state.interactionRevision;
+  state.activeSession = { harness, id };
+  followupImages?.update();
+  attentionTracker?.markRead?.(nextKey);
+  refreshActivityUi();
+  sendSseFocus();
+  if (syncHash) {
+    syncHashRoute({ view: "session", harness, sessionId: id });
+  }
+  document.documentElement.setAttribute("data-accent", harness);
+  $("heroStage").classList.add("hidden");
+  $("chatStage").classList.remove("hidden");
+  $("sessionRail").classList.remove("is-open");
+  $("drawerBackdrop").classList.remove("is-open");
+  renderSessionRail();
+  renderGlobalInteractionBanner();
+  renderInteractionDock({ force: !sameSession });
+
+  if (!sameSession) {
+    renderCopilotDesktopLink();
+    diffDrawer?.close?.();
+    crossHarnessCtrl?.close?.();
+    renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+    lastArtifactsSig = "";
+    lastChatSyncReceiptSig = "";
+    lastChatMobileMetaSig = "";
+    lastLiveProgressSig = "";
+    lastLineageSig = "";
+    setChatHeaderExpanded(false);
+    pendingOptimisticUser = null;
+    state.followupOverrides = {};
+    state.chatControlState = {
+      sessionKey: harness + ":" + id,
+      baselineModel: "",
+      baselineEffort: "",
+      baselinePermission: "",
+      dirty: {},
+    };
+    lastChatControlsSig = "";
+    renderFollowupModeChips();
+    $("jumpBottomWrap")?.classList.add("hidden");
+    $("artifactsDrawer")?.classList.add("hidden");
+    $("chatLineageStrip")?.classList.add("hidden");
+    if ($("chatLineageStrip")) $("chatLineageStrip").innerHTML = "";
+    const savedDraft = draftHistoryStore?.loadDraft?.(nextKey) || "";
+    if ($("followupInput")) {
+      $("followupInput").value = savedDraft;
+      $("followupInput").style.height = "";
+    }
+    renderActiveFollowupQueue();
+    $("messagesViewport").innerHTML = '<div class="msg-row"><div class="msg-bubble">正在同步会话内容…</div></div>';
+  }
+  const loadTask = (async () => {
+    try {
+      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000", {
+        signal: activeSessionAbortCtrl.signal,
+      });
+      if (reqSeq !== sessionLoadSeq || !state.activeSession || state.activeSession.harness !== harness || state.activeSession.id !== id) return;
+      state.chatDetail = detail;
+      reconcileSessionInteractions(harness, id, detail, interactionRevision);
+      syncLiveStreamFromDetail(harness, id, detail);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      renderActiveChat({ scrollToBottom: !sameSession });
+      void reconcileNativeQueue(harness, id, detail);
+    } catch (err) {
+      if (err?.name === "AbortError" || reqSeq !== sessionLoadSeq) return;
+      renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+      $("messagesViewport").innerHTML =
+        '<div class="msg-row"><div class="msg-bubble">读取失败：' + esc(err.message) + "</div></div>";
+    }
+  })();
+  activeSessionLoadInFlight = { key: nextKey, promise: loadTask };
+  try {
+    return await loadTask;
+  } finally {
+    if (activeSessionLoadInFlight.promise === loadTask) {
+      activeSessionLoadInFlight = { key: "", promise: null };
+    }
+  }
+}
+
+function showHeroLaunchpad({ syncHash = true } = {}) {
+  if (state.activeSession && $("followupInput")) {
+    draftHistoryStore?.saveDraft?.(state.activeSession.harness + ":" + state.activeSession.id, $("followupInput").value || "");
+  }
+  if (activeSessionAbortCtrl) {
+    try {
+      activeSessionAbortCtrl.abort();
+    } catch {}
+    activeSessionAbortCtrl = null;
+  }
+  sessionLoadSeq += 1;
+  state.activeSession = null;
+  state.chatDetail = null;
+  state.activeRunStartedAtMs = 0;
+  state.followupOverrides = {};
+  pendingOptimisticUser = null;
+  lastArtifactsSig = "";
+  lastChatSyncReceiptSig = "";
+  lastChatMobileMetaSig = "";
+  lastLiveProgressSig = "";
+  lastLineageSig = "";
+  setChatHeaderExpanded(false);
+  sendSseFocus();
+  diffDrawer?.close?.();
+  crossHarnessCtrl?.close?.();
+  $("chatLineageStrip")?.classList.add("hidden");
+  if ($("chatLineageStrip")) $("chatLineageStrip").innerHTML = "";
+  state.chatControlState = {
+    sessionKey: "",
+    baselineModel: "",
+    baselineEffort: "",
+    baselinePermission: "",
+    dirty: {},
+  };
+  lastChatControlsSig = "";
+  if ($("chatControlsBar")) {
+    $("chatControlsBar").classList.add("hidden");
+    $("chatControlsBar").innerHTML = "";
+  }
+  $("planProgressStrip")?.classList.add("hidden");
+  if ($("planProgressStrip")) $("planProgressStrip").innerHTML = "";
+  $("followupQueueBar")?.classList.add("hidden");
+  if ($("followupQueueBar")) $("followupQueueBar").innerHTML = "";
+  $("promptJumpRail")?.classList.add("hidden");
+  if ($("promptJumpRail")) $("promptJumpRail").innerHTML = "";
+  renderFollowupModeChips();
+  composerAssist?.close();
+  renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+  lastInteractionDockSig = "";
+  $("interactionDock")?.classList.add("hidden");
+  if ($("interactionDock")) $("interactionDock").innerHTML = "";
+  $("jumpBottomWrap")?.classList.add("hidden");
+  document.documentElement.setAttribute("data-accent", state.selectedHarness);
+  $("chatStage").classList.add("hidden");
+  $("heroStage").classList.remove("hidden");
+  if (syncHash && state.activeView === "launchpad") {
+    syncHashRoute({ view: "launchpad" });
+  }
+  renderSessionRail();
+  renderGlobalInteractionBanner();
+}
+
+function renderFollowupModeChips() {
+  const box = $("followupModeChips");
+  if (!box) return;
+  const entries = Object.entries(state.followupOverrides || {});
+  if (!entries.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = entries
+    .map(
+      ([k, v]) =>
+        '<span class="fm-chip"><span>' +
+        esc(v.label || v.value) +
+        '</span><button type="button" data-clear-override="' +
+        esc(k) +
+        '" title="取消该项">✕</button></span>'
+    )
+    .join("");
+}
+
+let lastChatControlsSig = "";
+
+function buildChatModelOptionsHtml(harness, models, selectedModelId, isCustomOption) {
+  const chunks = [];
+  if (!selectedModelId) {
+    chunks.push('<option value="" selected>保持原会话模型</option>');
+  } else if (isCustomOption) {
+    chunks.push('<option value="' + esc(selectedModelId) + '" selected>' + esc(selectedModelId) + " (当前会话)</option>");
+  }
+  if (harness === "antigravity") {
+    const byGroup = new Map();
+    for (const m of models) {
+      const g = m.group || "Models";
+      if (!byGroup.has(g)) byGroup.set(g, []);
+      byGroup.get(g).push(m);
+    }
+    for (const [grp, list] of byGroup.entries()) {
+      chunks.push(
+        '<optgroup label="' +
+          esc(grp) +
+          '">' +
+          list
+            .map(
+              (m) =>
+                '<option value="' +
+                esc(m.id) +
+                '"' +
+                (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
+                ">" +
+                esc(m.rawLabel || m.displayName || m.id) +
+                "</option>"
+            )
+            .join("") +
+          "</optgroup>"
       );
     }
-    showToast(t("chat.interrupted"));
-  } catch (err) {
-    showToast(err?.message || String(err), "error");
-  }
-}
-
-function upsertSessionSummary(patch) {
-  if (!patch || !patch.harness || !patch.id) return;
-  const idx = state.sessions.findIndex((s) => s.harness === patch.harness && s.id === patch.id);
-  if (idx >= 0) {
-    state.sessions[idx] = { ...state.sessions[idx], ...patch };
+  } else if (harness === "openclaw") {
+    const byProvider = new Map();
+    for (const m of models) {
+      const p = m.provider || "other";
+      if (!byProvider.has(p)) byProvider.set(p, []);
+      byProvider.get(p).push(m);
+    }
+    for (const [prov, list] of byProvider.entries()) {
+      chunks.push(
+        '<optgroup label="Provider: ' +
+          esc(prov) +
+          '">' +
+          list
+            .map(
+              (m) =>
+                '<option value="' +
+                esc(m.id) +
+                '"' +
+                (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
+                ">" +
+                esc(m.name || m.shortId || m.id) +
+                "</option>"
+            )
+            .join("") +
+          "</optgroup>"
+      );
+    }
   } else {
-    state.sessions.unshift(patch);
+    for (const m of models) {
+      chunks.push(
+        '<option value="' +
+          esc(m.id) +
+          '"' +
+          (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
+          ">" +
+          esc(m.displayName || m.name || m.id) +
+          "</option>"
+      );
+    }
+  }
+  return chunks.join("");
+}
+
+function updateChatControlHint() {
+  const hint = $("chatCtrlHint");
+  if (!hint) return;
+  const d = state.chatControlState.dirty || {};
+  const modelOrEffort = Boolean(d.model || d.effort);
+  const perm = Boolean(d.permission);
+  if (modelOrEffort && perm) {
+    hint.textContent = "下轮将切换为所选模型/档位与权限";
+  } else if (perm) {
+    hint.textContent = "下轮将切换为所选权限";
+  } else if (modelOrEffort) {
+    hint.textContent = "下轮将切换为所选模型/档位";
+  } else {
+    hint.textContent = "沿用本会话模型";
   }
 }
 
-async function togglePinSession(harness, sessionId) {
-  const s = state.sessions.find((item) => item.harness === harness && item.id === sessionId);
-  if (!s) return;
-  try {
-    await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
-      method: "PATCH",
-      body: JSON.stringify({ pinned: !s.pinned })
-    });
-    s.pinned = !s.pinned;
-    if (state.activeSession && state.activeSession.harness === harness && state.activeSession.id === sessionId) {
-      state.activeSession.pinned = s.pinned;
-    }
-    renderRail();
-  } catch (err) {
-    showToast(err?.message || String(err), "error");
+function renderChatControlsBar({ force = false } = {}) {
+  const bar = $("chatControlsBar");
+  if (!bar) return;
+  if (!state.activeSession || !state.chatDetail) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    lastChatControlsSig = "";
+    return;
   }
-}
+  const { harness, id } = state.activeSession;
+  if (harness === "muse") {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    lastChatControlsSig = "";
+    return;
+  }
+  const s = state.chatDetail.session || {};
+  const sessionKey = harness + ":" + id;
+  const cap = state.capabilities?.[harness] || {};
+  const fallbackGeminiModels =
+    harness === "gemini"
+      ? [
+          { id: "gemini-auto", displayName: "Gemini (自动/当前)", efforts: [] },
+          { id: "gemini-fast", displayName: "Gemini 快速 (Fast)", efforts: [] },
+          { id: "gemini-thinking", displayName: "Gemini 思考 (Thinking)", efforts: [] },
+          { id: "gemini-pro", displayName: "Gemini Pro", efforts: [] },
+        ]
+      : [];
+  const models = (cap.models?.length ? cap.models : state.models?.[harness]?.length ? state.models[harness] : fallbackGeminiModels) || [];
+  const resolved = resolveSessionModelDisplay(harness, s.model, s.reasoningEffort || s.thinking || "", models);
+  const permissionControl = getSessionPermissionControl(harness);
+  const resolvedPermission = resolveSessionPermission(harness, s);
 
-function openRenameSessionModal(harness, sessionId) {
-  const s = state.sessions.find((item) => item.harness === harness && item.id === sessionId) || state.activeSession;
-  if (!s) return;
-  openModal({
-    title: t("rail.renamePrompt"),
-    bodyHtml:
-      '<form class="modal-form" data-rename-form="1">' +
-        '<input class="field-input" type="text" name="title" required maxlength="120" value="' + escapeHtml(s.title || "") + '">' +
-        '<div class="modal-actions">' +
-          '<button type="button" class="btn btn-ghost" data-close-modal="1">' + escapeHtml(t("common.cancel")) + "</button>" +
-          '<button type="submit" class="btn btn-primary">' + escapeHtml(t("common.save")) + "</button>" +
-        "</div>" +
-      "</form>",
-    onMount(root) {
-      const form = root.querySelector("[data-rename-form]");
-      const input = form?.elements?.title;
-      if (input) input.focus();
-      form?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const title = String(input?.value || "").trim();
-        if (!title) return;
-        try {
-          const res = await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
-            method: "PATCH",
-            body: JSON.stringify({ title })
-          });
-          const confirmedTitle = res?.session?.title || res?.meta?.title || res?.title || title;
-          s.title = confirmedTitle;
-          upsertSessionSummary({ harness, id: sessionId, title: confirmedTitle });
-          if (state.activeSession && state.activeSession.harness === harness && state.activeSession.id === sessionId) {
-            state.activeSession.title = confirmedTitle;
-            renderChatHeader();
-          }
-          renderRail();
-          closeModal();
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
+  if (state.chatControlState.sessionKey !== sessionKey) {
+    state.chatControlState = {
+      sessionKey,
+      baselineModel: resolved.modelId,
+      baselineEffort: resolved.effort,
+      baselinePermission: resolvedPermission || (permissionControl ? permissionControl.options[0].id : ""),
+      dirty: {},
+    };
+  } else {
+    if (!state.chatControlState.dirty?.model && resolved.modelId) {
+      state.chatControlState.baselineModel = resolved.modelId;
     }
+    if (!state.chatControlState.dirty?.effort && resolved.effort) {
+      state.chatControlState.baselineEffort = resolved.effort;
+    }
+    if (!state.chatControlState.dirty?.permission) {
+      if (resolvedPermission) {
+        state.chatControlState.baselinePermission = resolvedPermission;
+      } else if (!state.chatControlState.baselinePermission && permissionControl) {
+        state.chatControlState.baselinePermission = permissionControl.options[0].id;
+      }
+    }
+  }
+
+  const cs = state.chatControlState;
+  const dirty = cs.dirty || {};
+  // Don't rebuild while user has manually modified controls in this session unless forced
+  if (!force && (dirty.model || dirty.effort || dirty.permission) && bar.children.length) {
+    bar.classList.remove("hidden");
+    return;
+  }
+
+  const currentModelId = cs.baselineModel || "";
+  const currentEffort = cs.baselineEffort || "";
+  const currentPermission = cs.baselinePermission || (permissionControl ? permissionControl.options[0].id : "");
+  const isCustomOption = Boolean(currentModelId && !models.some((m) => m.id === currentModelId));
+  const sig = JSON.stringify({
+    sessionKey,
+    currentModelId,
+    currentEffort,
+    currentPermission,
+    modelIds: models.map((m) => m.id),
   });
-}
-
-function openAssignGroupModal(harness, sessionId) {
-  const s = state.sessions.find((item) => item.harness === harness && item.id === sessionId);
-  if (!s) return;
-  const options =
-    '<option value="">' + escapeHtml(t("groups.none")) + "</option>" +
-    state.groups
-      .map((g) => '<option value="' + escapeHtml(g.id) + '"' + (s.groupId === g.id ? " selected" : "") + ">" + escapeHtml(g.name) + "</option>")
-      .join("");
-
-  openModal({
-    title: t("groups.assignTitle"),
-    bodyHtml:
-      '<form class="modal-form" data-assign-group-form="1">' +
-        '<select class="field-select" name="groupId">' + options + "</select>" +
-        '<div class="modal-actions">' +
-          '<button type="button" class="btn btn-ghost" data-close-modal="1">' + escapeHtml(t("common.cancel")) + "</button>" +
-          '<button type="submit" class="btn btn-primary">' + escapeHtml(t("common.save")) + "</button>" +
-        "</div>" +
-      "</form>",
-    onMount(root) {
-      root.querySelector("[data-assign-group-form]")?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const groupId = e.target.elements.groupId?.value || null;
-        try {
-          await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
-            method: "PATCH",
-            body: JSON.stringify({ groupId })
-          });
-          s.groupId = groupId;
-          renderRail();
-          closeModal();
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
-    }
-  });
-}
-
-function cleanupDeletedSessionLocalState(harness, sessionId) {
-  const key = sessionKeyOf(harness, sessionId);
-  if (key) {
-    chatImages?.clearKey(key);
-    followupQueue.clear(key, { force: true });
-    chatSlashOverrides.delete(key);
-    saveDraft(key, "");
+  if (!force && sig === lastChatControlsSig && bar.children.length) {
+    bar.classList.remove("hidden");
+    return;
   }
-  state.pendingInteractions = state.pendingInteractions.filter(
-    (item) => !(item.harness === harness && item.sessionId === sessionId)
-  );
-  state.sessions = state.sessions.filter(
-    (item) => !(item.harness === harness && item.id === sessionId)
-  );
-  const wasCurrent = Boolean(
-    state.activeSession &&
-    state.activeSession.harness === harness &&
-    state.activeSession.id === sessionId
-  );
-  if (wasCurrent) {
-    state.activeSession = null;
-    state.activeMessages = [];
-    state.activeRunId = null;
-    state.activeTurnId = null;
-    state.activeTerminalTurn = null;
-    state.activeNativeTurnDetail = null;
-    state.activeCanReply = false;
-    if (state.view === "workspace") {
-      syncBrowserHash({ view: "workspace" });
-    }
-  }
-  renderInteractionsBanner();
-  syncAttentionUi();
-  assistantView.syncLiveSessions();
-  return wasCurrent;
-}
+  lastChatControlsSig = sig;
 
-function openDeleteSessionConfirm(harness, sessionId) {
-  const s = state.sessions.find((item) => item.harness === harness && item.id === sessionId) || state.activeSession;
-  const title = s?.title || sessionId;
-  openModal({
-    title: t("rail.action.delete"),
-    bodyHtml:
-      '<p class="modal-confirm-text">' + escapeHtml(t("rail.confirmDelete", { title })) + "</p>" +
-      '<div class="modal-actions">' +
-        '<button type="button" class="btn btn-ghost" data-close-modal="1">' + escapeHtml(t("common.cancel")) + "</button>" +
-        '<button type="button" class="btn btn-danger" data-confirm-del-session="1">' + escapeHtml(t("common.delete")) + "</button>" +
-      "</div>",
-    onMount(root) {
-      root.querySelector("[data-confirm-del-session]")?.addEventListener("click", async () => {
-        try {
-          await apiFetch("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(sessionId), {
-            method: "DELETE"
-          });
-          cleanupDeletedSessionLocalState(harness, sessionId);
-          closeModal();
-          showToast(t("rail.deleted"));
-          renderRail();
-          renderWorkspaceStage();
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
-    }
-  });
-}
+  const mHtml = buildChatModelOptionsHtml(harness, models, currentModelId, isCustomOption);
+  const extraHtml = permissionControl
+    ? '<div class="cap-field"><label>权限</label><select id="' + permissionControl.chatId + '">' +
+      renderSessionPermissionOptions(permissionControl, cap, currentPermission, esc) + "</select></div>"
+    : "";
 
-/* Groups & Quick Commands CRUD Modals */
-function openManageGroupsModal() {
-  const renderList = () => {
-    if (!state.groups.length) return '<div class="panel-empty">' + escapeHtml(t("groups.empty")) + "</div>";
-    return state.groups
-      .map((g) => (
-        '<div class="entity-card-head" style="padding:8px 0;border-bottom:1px solid var(--border)">' +
-          '<span>' + escapeHtml((g.icon ? g.icon + " " : "") + g.name) + ' <span class="meta-muted">(' + (g.memberCount || 0) + ")</span></span>" +
-          '<button type="button" class="btn btn-ghost btn-xs is-danger-text" data-del-group="' + escapeHtml(g.id) + '">' + escapeHtml(t("groups.delete")) + "</button>" +
-        "</div>"
-      ))
-      .join("");
+  const effortLabel = harness === "openclaw" ? "思考" : "推理";
+  bar.innerHTML = `
+    <div class="cap-field"><label>模型</label><select id="chatModel">${mHtml}</select></div>
+    <div class="cap-field"><label>${effortLabel}</label><select id="chatEffort"></select></div>
+    ${extraHtml}
+    <span class="chat-ctrl-hint" id="chatCtrlHint">沿用本会话模型</span>`;
+  bar.classList.remove("hidden");
+
+  const syncChatEffort = (preserveCurrent = false) => {
+    const modelSel = $("chatModel");
+    const effSel = $("chatEffort");
+    if (!modelSel || !effSel) return;
+    const chosenModel = modelSel.value;
+    const mObj = models.find((m) => m.id === chosenModel);
+    let efforts = Array.isArray(mObj?.efforts) ? [...mObj.efforts] : [];
+    if (!efforts.length && harness === "claude" && chosenModel) efforts = ["low", "medium", "high", "xhigh", "max"];
+    if (!efforts.length && harness === "openclaw") efforts = ["off", "low", "medium", "high"];
+    const targetEffort = preserveCurrent ? effSel.value : currentEffort;
+    if (!efforts.length) {
+      effSel.innerHTML =
+        '<option value="">' + esc(harness === "antigravity" ? "自动编排" : harness === "gemini" ? "随模式自动" :
+          targetEffort ? "保持原档位 · " + (EFFORT_LABELS[targetEffort] || targetEffort) : "保持原档位") + "</option>";
+      effSel.disabled = true;
+      syncSelectTrigger(effSel);
+      return;
+    }
+    effSel.disabled = false;
+    let effectiveSelectedEffort = targetEffort;
+    if (effectiveSelectedEffort && !efforts.includes(effectiveSelectedEffort)) {
+      if (!preserveCurrent) {
+        efforts.push(effectiveSelectedEffort);
+      } else {
+        effectiveSelectedEffort = mObj?.defaultEffort && efforts.includes(mObj.defaultEffort) ? mObj.defaultEffort : "";
+      }
+    }
+    const opts = ['<option value=""' + (!effectiveSelectedEffort ? " selected" : "") + ">保持原档位</option>"];
+    for (const ef of efforts) {
+      const sel = effectiveSelectedEffort === ef ? " selected" : "";
+      opts.push('<option value="' + esc(ef) + '"' + sel + ">" + esc(EFFORT_LABELS[ef] || ef) + "</option>");
+    }
+    effSel.innerHTML = opts.join("");
+    syncSelectTrigger(effSel);
   };
 
-  openModal({
-    title: t("groups.title"),
-    bodyHtml:
-      '<form class="modal-form" data-add-group-form="1">' +
-        '<div class="composer-input-row">' +
-          '<input class="field-input" type="text" name="name" required maxlength="32" placeholder="' + escapeHtml(t("groups.namePlaceholder")) + '">' +
-          '<button type="submit" class="btn btn-primary">' + escapeHtml(t("groups.add")) + "</button>" +
-        "</div>" +
-      "</form>" +
-      '<div id="groupsModalList" style="margin-top:14px">' + renderList() + "</div>",
-    onMount(root) {
-      root.querySelector("[data-add-group-form]")?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const name = String(e.target.elements.name?.value || "").trim();
-        if (!name) return;
-        try {
-          const res = await apiFetch("/api/groups", { method: "POST", body: JSON.stringify({ name }) });
-          state.groups = Array.isArray(res?.groups) ? res.groups : [...state.groups, res.group || res].filter(Boolean);
-          e.target.reset();
-          const listEl = root.querySelector("#groupsModalList");
-          if (listEl) listEl.innerHTML = renderList();
-          renderRail();
-          showToast(t("groups.saved"));
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
+  syncChatEffort(false);
+  enhanceSelects(bar);
+  updateChatControlHint();
 
-      root.addEventListener("click", async (e) => {
-        const delBtn = e.target.closest("[data-del-group]");
-        if (!delBtn) return;
-        const id = delBtn.getAttribute("data-del-group");
-        try {
-          await apiFetch("/api/groups/" + encodeURIComponent(id), { method: "DELETE" });
-          state.groups = state.groups.filter((g) => g.id !== id);
-          const listEl = root.querySelector("#groupsModalList");
-          if (listEl) listEl.innerHTML = renderList();
-          renderRail();
-          showToast(t("groups.removed"));
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
+  $("chatModel")?.addEventListener("change", () => {
+    state.chatControlState.dirty.model = $("chatModel").value !== state.chatControlState.baselineModel;
+    syncChatEffort(true);
+    if ($("chatEffort") && !$("chatEffort").disabled && $("chatEffort").value !== state.chatControlState.baselineEffort) {
+      state.chatControlState.dirty.effort = Boolean($("chatEffort").value);
     }
+    updateChatControlHint();
+  });
+  $("chatEffort")?.addEventListener("change", () => {
+    state.chatControlState.dirty.effort = $("chatEffort").value !== state.chatControlState.baselineEffort;
+    updateChatControlHint();
+  });
+  if (permissionControl) {
+    $(permissionControl.chatId)?.addEventListener("change", (event) => {
+      const basePerm = state.chatControlState.baselinePermission || permissionControl.options[0].id;
+      state.chatControlState.dirty.permission = event.target.value !== basePerm;
+      if (state.followupOverrides[permissionControl.field]) {
+        delete state.followupOverrides[permissionControl.field];
+        renderFollowupModeChips();
+      }
+      updateChatControlHint();
+    });
+  }
+}
+
+const mediaLightboxState = { items: [], index: 0, zoomed: false, tempBlobUrl: "" };
+
+function revokeLightboxTempBlob() {
+  if (mediaLightboxState.tempBlobUrl) {
+    try {
+      URL.revokeObjectURL(mediaLightboxState.tempBlobUrl);
+    } catch {}
+    mediaLightboxState.tempBlobUrl = "";
+  }
+}
+
+function renderMediaLightboxCurrent() {
+  const lb = $("mediaLightbox");
+  const img = $("mlbImg");
+  const svgStage = $("mlbSvgStage");
+  if (!lb || !img || !mediaLightboxState.items.length) return;
+  const cur = mediaLightboxState.items[mediaLightboxState.index] || mediaLightboxState.items[0];
+  revokeLightboxTempBlob();
+  const isSvg = cur.kind === "svg";
+  img.classList.toggle("hidden", isSvg);
+  svgStage?.classList.toggle("hidden", !isSvg);
+  if (isSvg) {
+    img.removeAttribute("src");
+    if (svgStage) {
+      svgStage.innerHTML = cur.svgHtml || "";
+      svgStage.classList.toggle("is-zoomed", mediaLightboxState.zoomed);
+    }
+  } else {
+    if (svgStage) svgStage.innerHTML = "";
+    img.src = cur.src;
+    img.alt = cur.alt || "图像预览";
+    img.classList.toggle("is-zoomed", mediaLightboxState.zoomed);
+  }
+  const titleEl = $("mlbTitle");
+  if (titleEl) titleEl.textContent = cur.alt || cur.source || "图像预览";
+  const counterEl = $("mlbCounter");
+  if (counterEl) {
+    const multi = mediaLightboxState.items.length > 1;
+    counterEl.classList.toggle("hidden", !multi);
+    if (multi) counterEl.textContent = (mediaLightboxState.index + 1) + " / " + mediaLightboxState.items.length;
+  }
+  const copyEl = $("mlbCopyPath");
+  if (copyEl) {
+    copyEl.classList.toggle("hidden", !cur.source);
+    copyEl.dataset.source = cur.source || "";
+  }
+  const rawEl = $("mlbOpenRaw");
+  if (rawEl) {
+    if (isSvg && cur.svgHtml) {
+      const blob = new Blob([cur.svgHtml], { type: "image/svg+xml;charset=utf-8" });
+      const bUrl = URL.createObjectURL(blob);
+      mediaLightboxState.tempBlobUrl = bUrl;
+      rawEl.href = bUrl;
+      rawEl.setAttribute("download", "mermaid-diagram.svg");
+      rawEl.textContent = "下载 SVG";
+      rawEl.classList.remove("hidden");
+    } else {
+      rawEl.removeAttribute("download");
+      rawEl.textContent = "原图 ↗";
+      rawEl.href = cur.src || "#";
+      rawEl.classList.toggle("hidden", !cur.src || cur.src.startsWith("data:"));
+    }
+  }
+  const zoomBtn = $("mlbZoomToggle");
+  if (zoomBtn) zoomBtn.textContent = mediaLightboxState.zoomed ? "适应窗口" : "原尺寸";
+  $("mlbPrev")?.classList.toggle("hidden", mediaLightboxState.items.length <= 1);
+  $("mlbNext")?.classList.toggle("hidden", mediaLightboxState.items.length <= 1);
+}
+
+function openMediaLightboxFromElement(triggerEl) {
+  const src = triggerEl?.dataset?.lightboxSrc || "";
+  if (!src) return;
+  const scope =
+    triggerEl.closest("#messagesViewport, #astStream, #artifactsDrawer, #view-kb, #skillModal") || document.body;
+  const seen = new Set();
+  const items = [];
+  let startIndex = 0;
+  for (const el of scope.querySelectorAll("[data-lightbox-src]")) {
+    if (el.classList.contains("is-error")) continue;
+    const s = el.dataset.lightboxSrc || "";
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    const item = {
+      src: s,
+      alt: el.dataset.lightboxAlt || "",
+      source: el.dataset.lightboxSource || "",
+    };
+    if (s === src) startIndex = items.length;
+    items.push(item);
+  }
+  if (!items.length) {
+    items.push({
+      src,
+      alt: triggerEl.dataset.lightboxAlt || "",
+      source: triggerEl.dataset.lightboxSource || "",
+    });
+  }
+  mediaLightboxState.items = items;
+  mediaLightboxState.index = startIndex;
+  mediaLightboxState.zoomed = false;
+  $("mediaLightbox")?.classList.remove("hidden");
+  renderMediaLightboxCurrent();
+}
+
+function openMediaLightboxFromSvg(svgEl, title = "Mermaid 图表") {
+  if (!svgEl) return;
+  const clone = svgEl.cloneNode(true);
+  clone.removeAttribute("style");
+  if (!clone.getAttribute("xmlns")) {
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  }
+  mediaLightboxState.items = [{ kind: "svg", svgHtml: clone.outerHTML, alt: title, source: "" }];
+  mediaLightboxState.index = 0;
+  mediaLightboxState.zoomed = false;
+  $("mediaLightbox")?.classList.remove("hidden");
+  renderMediaLightboxCurrent();
+}
+
+function closeMediaLightbox() {
+  const lb = $("mediaLightbox");
+  if (!lb) return;
+  lb.classList.add("hidden");
+  mediaLightboxState.zoomed = false;
+  revokeLightboxTempBlob();
+  const img = $("mlbImg");
+  if (img) {
+    img.classList.remove("is-zoomed");
+    img.removeAttribute("src");
+  }
+  const svgStage = $("mlbSvgStage");
+  if (svgStage) {
+    svgStage.classList.add("hidden");
+    svgStage.classList.remove("is-zoomed");
+    svgStage.innerHTML = "";
+  }
+}
+
+function stepMediaLightbox(delta) {
+  if (mediaLightboxState.items.length <= 1) return;
+  const len = mediaLightboxState.items.length;
+  mediaLightboxState.index = (mediaLightboxState.index + delta + len) % len;
+  mediaLightboxState.zoomed = false;
+  renderMediaLightboxCurrent();
+}
+
+function toggleMediaLightboxZoom() {
+  mediaLightboxState.zoomed = !mediaLightboxState.zoomed;
+  renderMediaLightboxCurrent();
+}
+
+function bindMediaLightboxEvents() {
+  $("mlbClose")?.addEventListener("click", closeMediaLightbox);
+  $("mlbPrev")?.addEventListener("click", () => stepMediaLightbox(-1));
+  $("mlbNext")?.addEventListener("click", () => stepMediaLightbox(1));
+  $("mlbZoomToggle")?.addEventListener("click", toggleMediaLightboxZoom);
+  $("mlbCopyPath")?.addEventListener("click", async () => {
+    const srcPath = $("mlbCopyPath")?.dataset?.source || "";
+    if (srcPath) {
+      await copyTextToClipboard(srcPath);
+      toast("已复制本地路径：" + srcPath);
+    }
+  });
+  $("mlbImg")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMediaLightboxZoom();
+  });
+  $("mlbSvgStage")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMediaLightboxZoom();
+  });
+  $("mlbStage")?.addEventListener("click", (e) => {
+    if (e.target === $("mlbStage")) closeMediaLightbox();
   });
 }
 
-function openQuickCommandsModal() {
-  const renderList = () => {
-    if (!state.quickCommands.length) return '<div class="panel-empty">' + escapeHtml(t("quickCmd.empty")) + "</div>";
-    const lang = getLang();
-    return state.quickCommands
-      .map((qc) => {
-        const label = pickLocalized(qc.labelI18n || qc.label, lang);
-        const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
+function buildAssistantBubbleHtml(rawText, roleLabel, timeLabel = "", opts = {}) {
+  const cleanedCopy = stripRawProtocolNoise(rawText);
+  const encoded = encodeURIComponent(cleanedCopy);
+  const renderCtx = { cwd: opts.cwd || "", harness: opts.harness || "" };
+  const mdHtml = cleanedCopy ? '<div class="markdown-body">' + renderMarkdown(rawText, renderCtx) + "</div>" : "";
+  const mediaHtml = renderMessageImagesHtml(opts.images || [], renderCtx);
+  const kicker = roleLabel + (timeLabel ? " · " + timeLabel : "");
+  const copyBtnHtml = cleanedCopy
+    ? '<button type="button" class="msg-copy-btn" data-copy="' + encoded + '" title="一键复制完整回复全文">复制全文</button>'
+    : "";
+  const msgIdAttr = opts.rowKey ? ' data-msg-id="' + esc(opts.rowKey) + '"' : "";
+  return (
+    '<div class="msg-row assistant"' + msgIdAttr + '><div class="msg-bubble">' +
+    '<div class="msg-bubble-tools"><span class="msg-role-kicker">' +
+    esc(kicker) +
+    "</span>" +
+    copyBtnHtml +
+    "</div>" +
+    mdHtml +
+    mediaHtml +
+    "</div></div>"
+  );
+}
+
+function renderArtifactsDrawerIfNeeded({ force = false } = {}) {
+  const drawer = $("artifactsDrawer");
+  const toggleBtn = $("btnArtifactsToggle");
+  if (!drawer || !toggleBtn || !state.activeSession || !state.chatDetail) return;
+  const s = state.chatDetail.session || {};
+  const renderCtx = { cwd: s.cwd || "", harness: state.activeSession.harness };
+  const artifacts = state.chatDetail.artifacts || [];
+  toggleBtn.classList.toggle("hidden", !artifacts.length);
+  if (!artifacts.length) {
+    drawer.classList.add("hidden");
+    lastArtifactsSig = "";
+    return;
+  }
+  toggleBtn.textContent = "查看产物 (" + artifacts.length + ")";
+  const isHidden = drawer.classList.contains("hidden");
+  const sig =
+    state.activeSession.harness +
+    ":" +
+    state.activeSession.id +
+    "|" +
+    artifacts
+      .map((a) => [a.title || a.name || "", a.url || a.externalUrl || a.path || "", String(a.content || a.summary || "").length].join(":"))
+      .join(";");
+  if (!force && (isHidden || sig === lastArtifactsSig)) {
+    return;
+  }
+  lastArtifactsSig = sig;
+  drawer.innerHTML = artifacts
+    .map((a) => {
+      const label = a.title || a.name || "产物";
+      const isImgArtifact = a.kind === "image" || isImageFileTarget(a.url || a.path || a.name || "");
+      if (isImgArtifact) {
+        const imgItem = {
+          url: a.url || a.path || "",
+          alt: label,
+          sourcePath: typeof a.path === "string" && !/^https?:\/\//i.test(a.path) ? a.path : "",
+        };
         return (
-          '<div class="entity-card" style="margin-bottom:8px">' +
-            '<div class="entity-card-head">' +
-              '<strong>' + escapeHtml(label) + "</strong>" +
-              '<div class="view-header-actions">' +
-                '<button type="button" class="btn btn-secondary btn-xs" data-qc-use="' + escapeHtml(prompt) + '">' + escapeHtml(t("quickCmd.insert")) + "</button>" +
-                '<button type="button" class="btn btn-ghost btn-xs is-danger-text" data-qc-del="' + escapeHtml(qc.id) + '">' + escapeHtml(t("common.delete")) + "</button>" +
-              "</div>" +
-            "</div>" +
-            '<p class="entity-desc">' + escapeHtml(prompt) + "</p>" +
-          "</div>"
+          '<details class="msg-fold" open style="margin-bottom:8px"><summary>🖼️ ' +
+          esc(label) +
+          '</summary><div class="fold-body">' +
+          renderMessageImagesHtml([imgItem], renderCtx) +
+          "</div></details>"
         );
-      })
-      .join("");
+      }
+      const rawExt = a.url || a.externalUrl || a.path || "";
+      const extUrl = typeof rawExt === "string" && /^https?:\/\//i.test(rawExt.trim()) ? rawExt.trim() : "";
+      const openLinkHtml = extUrl
+        ? ' <a href="' + esc(extUrl) + '" target="_blank" rel="noopener noreferrer" style="margin-left:8px;color:var(--accent);font-size:12px">打开链接 ↗</a>'
+        : "";
+      return (
+        '<details class="msg-fold" style="margin-bottom:8px"><summary>📄 ' +
+        esc(label) +
+        openLinkHtml +
+        '</summary><div class="fold-body markdown-body">' +
+        renderMarkdown(a.content || a.summary || extUrl || "", renderCtx) +
+        "</div></details>"
+      );
+    })
+    .join("");
+  hydrateMermaidBlocks(drawer).catch(() => {});
+}
+
+function computeLineageSig(harness, id, links) {
+  const inc = Array.isArray(links?.incoming) ? links.incoming : [];
+  const out = Array.isArray(links?.outgoing) ? links.outgoing : [];
+  if (!inc.length && !out.length) return harness + ":" + id + "|empty";
+  const fmt = (l) =>
+    [
+      l?.id || "",
+      l?.kind || "",
+      l?.from?.harness || "",
+      l?.from?.sessionId || "",
+      l?.from?.title || "",
+      l?.to?.harness || "",
+      l?.to?.sessionId || "",
+      l?.to?.title || "",
+    ].join("~");
+  return harness + ":" + id + "|I:" + inc.map(fmt).join(",") + "|O:" + out.map(fmt).join(",");
+}
+
+function renderSessionLineageIfNeeded({ force = false } = {}) {
+  const el = $("chatLineageStrip");
+  if (!el || !state.activeSession || !state.chatDetail) return;
+  const { harness, id } = state.activeSession;
+  const links = state.chatDetail.links || null;
+  const sig = computeLineageSig(harness, id, links);
+  if (!force && sig === lastLineageSig) return;
+  lastLineageSig = sig;
+  renderSessionLineageStrip({
+    containerEl: el,
+    links,
+    onOpenSession: (h, sid) => {
+      if (!h || !sid) return;
+      if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+      openSession(h, sid);
+    },
+  });
+}
+
+function eventTouchesActiveSession(evt) {
+  if (!state.activeSession || !evt) return false;
+  const { harness: ah, id: aid } = state.activeSession;
+  const matches = (h, sid) => h === ah && String(sid || "") === String(aid);
+  const lnk = evt.link;
+  if (lnk?.from && matches(lnk.from.harness, lnk.from.sessionId)) return true;
+  if (lnk?.to && matches(lnk.to.harness, lnk.to.sessionId)) return true;
+  if (matches(evt.fromHarness, evt.fromSessionId)) return true;
+  if (matches(evt.toHarness, evt.toSessionId)) return true;
+  if (matches(evt.harness, evt.sessionId)) return true;
+  return false;
+}
+
+function upsertActiveSessionLink(link) {
+  if (!link || !state.activeSession || !state.chatDetail) return false;
+  const { harness: ah, id: aid } = state.activeSession;
+  const cur = state.chatDetail.links || { incoming: [], outgoing: [] };
+  const incoming = Array.isArray(cur.incoming) ? [...cur.incoming] : [];
+  const outgoing = Array.isArray(cur.outgoing) ? [...cur.outgoing] : [];
+  const upsertArr = (arr, item) => {
+    const idx = item.id ? arr.findIndex((x) => x?.id === item.id) : -1;
+    if (idx >= 0) arr[idx] = { ...arr[idx], ...item };
+    else arr.unshift(item);
   };
-
-  openModal({
-    title: t("quickCmd.title"),
-    bodyHtml:
-      '<form class="modal-form" data-qc-form="1">' +
-        '<input class="field-input" type="text" name="label" required placeholder="' + escapeHtml(t("quickCmd.labelPlaceholder")) + '">' +
-        '<textarea class="field-textarea" rows="2" name="prompt" required placeholder="' + escapeHtml(t("quickCmd.promptPlaceholder")) + '"></textarea>' +
-        '<div class="modal-actions"><button type="submit" class="btn btn-primary btn-sm">' + escapeHtml(t("quickCmd.add")) + "</button></div>" +
-      "</form>" +
-      '<div id="qcModalList" style="margin-top:14px">' + renderList() + "</div>",
-    onMount(root) {
-      root.querySelector("[data-qc-form]")?.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const label = String(e.target.elements.label?.value || "").trim();
-        const prompt = String(e.target.elements.prompt?.value || "").trim();
-        if (!label || !prompt) return;
-        try {
-          const res = await apiFetch("/api/quick-commands", { method: "POST", body: JSON.stringify({ label, prompt }) });
-          if (Array.isArray(res?.commands)) state.quickCommands = res.commands;
-          e.target.reset();
-          const listEl = root.querySelector("#qcModalList");
-          if (listEl) listEl.innerHTML = renderList();
-          renderLaunchpad();
-        } catch (err) {
-          showToast(err?.message || String(err), "error");
-        }
-      });
-
-      root.addEventListener("click", async (e) => {
-        const useBtn = e.target.closest("[data-qc-use]");
-        if (useBtn) {
-          const text = useBtn.getAttribute("data-qc-use") || "";
-          closeModal();
-          const targetInput = state.activeSession ? $("chatInput") : $("lpPromptInput");
-          if (targetInput) {
-            targetInput.value = text;
-            targetInput.focus();
-          }
-          return;
-        }
-        const delBtn = e.target.closest("[data-qc-del]");
-        if (delBtn) {
-          const id = delBtn.getAttribute("data-qc-del");
-          try {
-            const res = await apiFetch("/api/quick-commands/" + encodeURIComponent(id), { method: "DELETE" });
-            state.quickCommands = Array.isArray(res?.commands) ? res.commands : state.quickCommands.filter((c) => c.id !== id);
-            const listEl = root.querySelector("#qcModalList");
-            if (listEl) listEl.innerHTML = renderList();
-            renderLaunchpad();
-          } catch (err) {
-            showToast(err?.message || String(err), "error");
-          }
-        }
-      });
-    }
-  });
+  let touched = false;
+  if (link.to?.harness === ah && String(link.to?.sessionId || "") === String(aid)) {
+    upsertArr(incoming, link);
+    touched = true;
+  }
+  if (link.from?.harness === ah && String(link.from?.sessionId || "") === String(aid)) {
+    upsertArr(outgoing, link);
+    touched = true;
+  }
+  if (touched) {
+    state.chatDetail.links = { incoming, outgoing };
+    renderSessionLineageIfNeeded({ force: false });
+  }
+  return touched;
 }
 
-/* Cross-Harness Handoff & Relay Modal */
-function openHandoffModal() {
-  const s = state.activeSession;
-  if (!s) return;
-  openCrossHarnessSheet({
-    activeSession: s,
-    activeMessages: state.activeMessages,
-    adapters: state.adapters,
-    models: state.models,
-    apiFetch,
-    openModal,
-    closeModal,
-    showToast,
-    onInsertPrompt(text) {
-      const input = $("chatInput");
-      if (input && text) {
-        input.value = (input.value ? input.value + "\n\n" : "") + text;
-        autoGrowTextarea(input);
-        input.focus();
-      }
-    },
-    async onOpenSession(harness, sessionId) {
-      await selectSession(harness, sessionId);
-    },
-    async onLinksUpdated() {
-      try {
-        const linksRes = await apiFetch("/api/cross-harness/links");
-        if (Array.isArray(linksRes?.links)) {
-          state.links = linksRes.links;
-          renderChatLineage();
-        }
-      } catch {}
+async function refreshActiveSessionLinks(harness, id) {
+  try {
+    const res = await api(
+      "/api/cross-harness/links?harness=" + encodeURIComponent(harness) + "&sessionId=" + encodeURIComponent(id)
+    );
+    if (
+      !state.activeSession ||
+      state.activeSession.harness !== harness ||
+      String(state.activeSession.id) !== String(id) ||
+      !state.chatDetail
+    ) {
+      return;
     }
-  });
+    if (res?.links) {
+      state.chatDetail.links = res.links;
+      renderSessionLineageIfNeeded({ force: false });
+    }
+  } catch {}
 }
 
-/* Cmd/Ctrl+K Command Palette */
-function openCommandPalette() {
-  let query = "";
-  let activeIdx = 0;
-  let flatEntries = [];
+function renderCopilotDesktopLink(url) {
+  const link = $("btnOpenCopilotApp");
+  if (!link) return;
+  link.classList.toggle("hidden", !url);
+  if (url) link.setAttribute("href", url);
+  else link.removeAttribute("href");
+}
 
-  function buildItems() {
-    const q = query.trim().toLowerCase();
-    const actions = [
-      { section: t("palette.section.actions"), title: t("palette.action.assistant"), sub: "", run: () => switchView("assistant") },
-      { section: t("palette.section.actions"), title: t("palette.action.newChat"), sub: "", run: () => { state.activeSession = null; switchView("workspace"); } },
-      { section: t("palette.section.actions"), title: t("palette.action.discovery"), sub: "", run: () => switchView("discovery") },
-      { section: t("palette.section.actions"), title: t("palette.action.skills"), sub: "", run: () => switchView("skills") },
-      { section: t("palette.section.actions"), title: t("palette.action.memory"), sub: "", run: () => switchView("memory") },
-      { section: t("palette.section.actions"), title: t("palette.action.diff"), sub: "", run: () => diffDrawer.open(state.activeSession?.cwd || state.workspaces[0] || "") },
-      { section: t("palette.section.actions"), title: t("palette.action.qr"), sub: "", run: () => discoveryView.openQrModal() },
-      { section: t("palette.section.actions"), title: t("palette.action.rescan"), sub: "", run: () => { switchView("discovery"); discoveryView.rescan(true); } },
-      { section: t("palette.section.actions"), title: t("palette.action.rebuildMemory"), sub: "", run: () => { switchView("memory"); memoryView.rebuildMemory(); } },
-      { section: t("palette.section.actions"), title: t("palette.action.toggleTheme"), sub: "", run: () => applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light") },
-      { section: t("palette.section.actions"), title: t("palette.action.toggleLang"), sub: "", run: () => toggleLang() }
-    ];
+function getCopilotDesktopLink(harness, id, detail) {
+  if (harness !== "copilot" || detail.session?.id !== id || !COPILOT_NATIVE_UUID.test(id)) return null;
+  const url = "ghapp://sessions/" + id;
+  if (Object.hasOwn(detail, "desktopOpenUrl")) {
+    return detail.desktopOpenUrl === url ? url : null;
+  }
+  // During a web/bridge version mismatch, native JSONL user events retain their IDs.
+  // The SQLite transcript fallback uses turn-* IDs and live Hub messages use user-* IDs.
+  const hasNativeHistory = detail.messages?.some((message) =>
+    message.role === "user" && COPILOT_NATIVE_UUID.test(message.id)
+  );
+  return hasNativeHistory ? url : null;
+}
 
-    const sessionItems = state.sessions.slice(0, 20).map((s) => ({
-      section: t("palette.section.sessions"),
-      title: s.title || s.id,
-      sub: s.harness + (s.cwd ? " · " + shortenHomePath(s.cwd) : ""),
-      run: () => selectSession(s.harness, s.id)
-    }));
+const expandedUserClampIds =
+  typeof window !== "undefined"
+    ? (window.__hhExpandedUserClamps = window.__hhExpandedUserClamps || new Set())
+    : new Set();
 
-    const harnessItems = state.adapters.filter((a) => a.available).map((a) => ({
-      section: t("palette.section.harnesses"),
-      title: a.name || a.id,
-      sub: a.remote ? (a.nodeName || t("status.remote")) : t("status.local"),
-      run: () => {
-        state.selectedLaunchHarness = a.id;
-        state.activeSession = null;
-        switchView("workspace");
-        renderLaunchpad();
-      }
-    }));
+function hasEmptyCompletedReply(detail) {
+  if (detail.terminalTurnStatus !== "completed" || detail.activeTurnId) return false;
+  const messages = detail.messages || [];
+  const lastUserIndex = messages.findLastIndex((message) => message.role === "user");
+  if (lastUserIndex < 0) return false;
+  const endedAt = Number(detail.terminalTurnEndedAtMs || 0);
+  if (endedAt && Number(messages[lastUserIndex].createdAtMs || 0) > endedAt) return false;
+  return !messages.slice(lastUserIndex + 1).some((message) =>
+    (message.role === "assistant" &&
+      (Boolean(stripRawProtocolNoise(message.text).trim()) || message.images?.length > 0)) ||
+    (message.role === "system" && message.status === "error")
+  );
+}
 
-    const lang = getLang();
-    const quickItems = state.quickCommands.map((qc) => {
-      const label = pickLocalized(qc.labelI18n || qc.label, lang);
-      const prompt = pickLocalized(qc.promptI18n || qc.prompt, lang);
-      return {
-        section: t("palette.section.commands"),
-        title: label,
-        sub: prompt.slice(0, 80),
-        run: () => {
-          switchView("workspace");
-          const targetInput = state.activeSession ? $("chatInput") : $("lpPromptInput");
-          if (targetInput) {
-            targetInput.value = prompt;
-            if (state.activeSession) autoGrowTextarea(targetInput);
-            targetInput.focus();
-          }
-        }
-      };
-    });
+function renderActiveChat({ scrollToBottom = false } = {}) {
+  if (!state.activeSession || !state.chatDetail) return;
+  const { harness, id } = state.activeSession;
+  const s = state.chatDetail.session || {};
+  const meta = getHarnessMeta(harness);
+  renderCopilotDesktopLink(getCopilotDesktopLink(harness, id, state.chatDetail));
+  const badgeEl = $("chatHarnessBadge");
+  if (badgeEl) {
+    const shortText = meta.shortLabel || meta.label;
+    const badgeSig = harness + "|" + meta.label + "|" + shortText;
+    if (badgeEl.dataset.badgeSig !== badgeSig) {
+      badgeEl.dataset.badgeSig = badgeSig;
+      badgeEl.innerHTML =
+        '<span class="hb-full">' +
+        esc(meta.label) +
+        '</span><span class="hb-short">' +
+        esc(shortText) +
+        "</span>";
+    }
+  }
+  $("chatTitle").textContent = toPlainSummary(s.title || "新开会话", 80);
+  const pinBtn = $("btnChatPin");
+  if (pinBtn) {
+    pinBtn.classList.toggle("is-pinned", Boolean(s.pinned));
+    pinBtn.textContent = s.pinned ? "★" : "☆";
+    pinBtn.title = s.pinned ? "取消置顶当前会话" : "置顶当前会话";
+  }
+  const grpBtn = $("btnChatGroup");
+  if (grpBtn) {
+    grpBtn.classList.toggle("has-group", Boolean(s.groupName));
+    if (s.groupName) {
+      grpBtn.innerHTML =
+        '<i class="gm-dot sm" style="background:' +
+        esc(groupColorHex(s.groupColor)) +
+        '"></i><span>' +
+        esc(s.groupName) +
+        "</span>";
+    } else {
+      grpBtn.textContent = "📁 分组";
+    }
+  }
+  const whereInfo = s.projectName
+    ? s.projectName
+    : s.agentId
+    ? "Agent: " + s.agentId
+    : s.cwd && !s.cwd.startsWith("__")
+    ? s.cwd
+    : harness === "muse"
+    ? "muse.ai 云端空间"
+    : harness === "gemini"
+    ? "Gemini.app 桌面同步"
+    : "";
+  const syncLabel =
+    harness === "muse"
+      ? "✓ 已连接"
+      : harness === "gemini"
+      ? "✓ 桌面同步"
+      : harness === "claude"
+      ? "✓ CLI 直连"
+      : "✓ 已同步";
+  const fullSyncTitle =
+    harness === "copilot"
+      ? state.chatDetail.desktopLiveBridge
+        ? "✓ 已同步 · GitHub Copilot App 实时双端直连"
+        : state.chatDetail.desktopRegistered
+        ? "✓ 已同步 · GitHub Copilot 桌面 & CLI"
+        : "本机 · Copilot CLI 会话记录"
+      : syncLabel + " · " + meta.macApp;
+  const shortAppLabel =
+    harness === "codex"
+      ? "Codex 桌面"
+      : harness === "copilot"
+      ? state.chatDetail.desktopRegistered || state.chatDetail.desktopLiveBridge
+        ? "Copilot 桌面"
+        : "Copilot CLI"
+      : harness === "antigravity"
+      ? "Antigravity"
+      : harness === "openclaw"
+      ? "OpenClaw"
+      : harness === "claude"
+      ? "Claude Code"
+      : harness === "gemini"
+      ? "Gemini.app"
+      : "Muse";
+  const harnessModels = state.capabilities?.[harness]?.models || state.models?.[harness] || [];
+  const resolvedModelInfo = resolveSessionModelDisplay(
+    harness,
+    s.model,
+    s.reasoningEffort || s.thinking || "",
+    harnessModels
+  );
+  const agyPermLabel =
+    harness === "antigravity"
+      ? (s.agyPermission === "request_review"
+          ? "逐次审批"
+          : s.agyPermission === "default"
+          ? "沙箱默认"
+          : s.agyPermission === "auto"
+          ? "智能自动"
+          : "Turbo 全权")
+      : "";
+  const modelBadgeText = resolvedModelInfo.modelId
+    ? resolvedModelInfo.modelId + (resolvedModelInfo.effort ? " · " + resolvedModelInfo.effort : "")
+    : "";
+  const desktopSyncLabels = {
+    metadata_verified: "桌面元数据已读回，界面待确认",
+    syncing: "正在核对桌面记录",
+    pending: "桌面同步待处理",
+    skipped: "此次未同步桌面",
+    failed: "桌面同步失败",
+  };
+  const copilotDesktopLabel = state.chatDetail.desktopLiveBridge === true
+    ? "实时双端直连"
+    : state.chatDetail.desktopRegistered === true
+    ? "Copilot App 已同步"
+    : state.chatDetail.desktopRegistered === false && state.chatDetail.desktopOpenUrl
+      ? "可在 Copilot App 打开"
+      : "";
+  const desktopSyncLabel = harness === "claude" ? desktopSyncLabels[s.desktopSync?.status] || "" :
+    harness === "copilot" ? copilotDesktopLabel : "";
+  const receiptHtml =
+    '<span class="sync-ok" title="' +
+    esc(fullSyncTitle) +
+    '">' +
+    esc(syncLabel + " · " + shortAppLabel) +
+    "</span>" +
+    (modelBadgeText ? '<span class="chat-model-badge" title="当前会话原生模型（不主动修改则续聊自动保持）">' + esc(modelBadgeText) + "</span>" : "") +
+    (agyPermLabel ? '<span class="chat-model-badge" title="反重力权限预设">' + esc("权限: " + agyPermLabel) + "</span>" : "") +
+    (desktopSyncLabel ? "<span>" + esc(desktopSyncLabel) + "</span>" : "") +
+    (whereInfo ? '<span class="chat-where-info">' + esc(whereInfo) + "</span>" : "") +
+    '<span class="chat-id-chip" title="会话 ID: ' +
+    esc(String(id)) +
+    '">#' +
+    esc(String(id).slice(0, 8)) +
+    "</span>";
+  if (receiptHtml !== lastChatSyncReceiptSig) {
+    lastChatSyncReceiptSig = receiptHtml;
+    $("chatSyncReceipt").innerHTML = receiptHtml;
+  }
+  const mobileMetaEl = $("chatMobileMeta");
+  if (mobileMetaEl) {
+    const mobileSummary = [modelBadgeText, whereInfo, desktopSyncLabel].filter(Boolean).join(" · ") || meta.macApp;
+    const mobileMetaHtml =
+      '<span class="cmm-ok">✓</span>' +
+      (s.pinned ? '<span class="cmm-pin" title="已置顶">★</span>' : "") +
+      (s.groupName
+        ? '<span class="cmm-group"><i class="gm-dot sm" style="background:' +
+          esc(groupColorHex(s.groupColor)) +
+          '"></i>' +
+          esc(s.groupName) +
+          "</span>"
+        : "") +
+      '<span class="cmm-text">' +
+      esc(mobileSummary) +
+      "</span>";
+    if (mobileMetaHtml !== lastChatMobileMetaSig) {
+      lastChatMobileMetaSig = mobileMetaHtml;
+      mobileMetaEl.innerHTML = mobileMetaHtml;
+    }
+  }
+  renderChatControlsBar();
+  renderComposerPermissionNotice("followup");
+  followupImages?.update?.();
 
-    const all = [...actions, ...sessionItems, ...harnessItems, ...quickItems];
-    return q
-      ? all.filter((item) => (item.title + " " + item.sub).toLowerCase().includes(q))
-      : all;
+  const diffBtn = $("btnOpenDiff");
+  if (diffBtn) {
+    const activeCwd = getActiveSessionCwd();
+    diffBtn.classList.toggle("hidden", !activeCwd);
   }
 
-  openModal({
-    title: t("nav.commandPalette"),
-    bodyHtml:
-      '<div class="palette-wrap">' +
-        '<input class="field-input" type="search" id="paletteInput" autocomplete="off" placeholder="' + escapeHtml(t("palette.placeholder")) + '">' +
-        '<div class="palette-list" id="paletteList"></div>' +
-      "</div>",
-    onMount(root) {
-      const input = root.querySelector("#paletteInput");
-      const listEl = root.querySelector("#paletteList");
+  const museLinkBtn = $("btnOpenMuseLink");
+  const rawGeminiUrl = harness === "gemini" ? String(s.externalUrl || state.chatDetail.externalUrl || "").trim() : "";
+  const geminiUrl = /^https?:\/\//i.test(rawGeminiUrl) ? rawGeminiUrl : "";
+  const museUrl = geminiUrl ? "" : extractMuseUrl(state.chatDetail);
+  if (museLinkBtn) {
+    const extTarget = geminiUrl || museUrl;
+    museLinkBtn.classList.toggle("hidden", !extTarget);
+    museLinkBtn.classList.toggle("is-gemini", Boolean(geminiUrl));
+    if (geminiUrl) {
+      museLinkBtn.href = geminiUrl;
+      museLinkBtn.textContent = "🔗 在 Gemini 打开 ↗";
+    } else if (museUrl) {
+      museLinkBtn.href = museUrl;
+      museLinkBtn.textContent = museUrl === "https://muse.ai" ? "🔗 打开 Muse 空间 ↗" : "🔗 在 Muse 打开看板 ↗";
+    }
+  }
 
-      const draw = () => {
-        flatEntries = buildItems();
-        if (activeIdx >= flatEntries.length) activeIdx = 0;
-        if (!flatEntries.length) {
-          listEl.innerHTML = '<div class="panel-empty">' + escapeHtml(t("palette.empty")) + "</div>";
-          return;
+  const renderCtx = { cwd: s.cwd || "", harness };
+  renderSessionLineageIfNeeded({ force: false });
+  renderArtifactsDrawerIfNeeded({ force: false });
+
+  const liveKey = harness + ":" + id;
+  const live = state.liveStream.get(liveKey);
+  const activePending = getPendingInteractionsForSession(harness, id);
+  const isWaiting = activePending.length > 0 || s.status === "waiting_input" || Boolean(s.waitingInput);
+  const isRunning = live?.status === "running" || s.status === "running" || isWaiting;
+  $("chatHeader")?.classList.toggle("is-running", isRunning);
+  $("btnStopRun").classList.toggle("hidden", !isRunning);
+  $("btnStopRun").dataset.runId = live?.runId || state.chatDetail.liveRun?.runId || s.activeRunId || "";
+  const followupBtn = $("btnFollowupSend");
+  const queueBtn = $("btnFollowupQueue");
+  const steerBtn = $("btnFollowupSteer");
+  const queueSendInFlight = harness === "copilot" && Boolean(followupQueue?.isSending(liveKey));
+  const pendingImgCount = followupImages?.snapshot?.()?.entries?.length || 0;
+  const canQueueWhenRunning = isRunning && (harness === "codex" || harness === "copilot" || !isWaiting);
+  const directSteerTurn =
+    !queueSendInFlight &&
+    canDirectSteerFollowup(harness, id, { hasImages: pendingImgCount > 0, queueSendInFlight })
+      ? getFollowupSteeringTurn(harness, id)
+      : null;
+  if (queueBtn) {
+    const showQueueBtn = Boolean(directSteerTurn && followupQueue);
+    queueBtn.hidden = !showQueueBtn;
+    queueBtn.disabled = !showQueueBtn || Boolean(followupBtn?.disabled || followupSubmitInFlight);
+  }
+  if (steerBtn) {
+    steerBtn.hidden = true;
+    steerBtn.disabled = true;
+    steerBtn.title = harness === "copilot"
+      ? "把文字发到 Copilot 当前轮次"
+      : "沿用当前 Codex 轮次的模型和权限";
+  }
+  if (followupBtn && !followupBtn.disabled) {
+    const primaryQueues = !directSteerTurn && (queueSendInFlight || canQueueWhenRunning);
+    followupBtn.textContent = primaryQueues ? "排队 ↵" : "发送 ↵";
+    followupBtn.classList.toggle("is-steering", Boolean(directSteerTurn));
+    followupBtn.title = directSteerTurn
+      ? (harness === "copilot" ? "直接发送到 Copilot 当前运行轮次（回车发送）" : "直接发送到当前运行轮次（回车发送）")
+      : primaryQueues
+      ? "当前轮次执行中，发送后将加入排队队列"
+      : "发送消息（Enter）";
+  }
+
+  const strip = $("liveProgressStrip");
+  if (strip) {
+    strip.classList.toggle("hidden", !isRunning);
+    strip.classList.toggle("is-waiting", isWaiting);
+    if (isRunning) {
+      const startMs =
+        state.chatDetail.liveRun?.startedAtMs ||
+        live?.startedAtMs ||
+        s.startedAtMs ||
+        s.createdAtMs ||
+        s.updatedAtMs ||
+        Date.now();
+      state.activeRunStartedAtMs = startMs;
+      const stepHtml = s.stepCount ? '<span class="lp-steps">已推进 ' + esc(s.stepCount) + " 步</span>" : "";
+      const rawProg =
+        (isWaiting
+          ? "等待你回答问题：" + summarizeInteractionPrompt(activePending[0])
+          : s.progressText) ||
+        (live?.tools?.length
+          ? live.tools[live.tools.length - 1].title
+          : harness === "muse"
+          ? "Muse 正在联网研究与构建…"
+          : harness === "gemini"
+          ? "Gemini 正在联网思考与生成…"
+          : harness === "claude"
+          ? "Claude Code 正在执行…"
+          : "引擎正在持续推进…");
+      const progInfo = toPlainSummary(rawProg, 110);
+      const timeStr = fmtTime(s.updatedAtMs || Date.now());
+      const lpSig = [isWaiting ? "W" : "R", s.stepCount || 0, progInfo, timeStr].join("|");
+      if (lpSig !== lastLiveProgressSig || !strip.children.length) {
+        lastLiveProgressSig = lpSig;
+        strip.innerHTML =
+          '<span class="lp-dot"></span>' +
+          '<span class="lp-timer" id="liveProgressTimer">' +
+          esc(fmtElapsed(startMs)) +
+          "</span>" +
+          stepHtml +
+          '<span class="lp-text">' +
+          esc(progInfo) +
+          "</span><span>" +
+          esc(timeStr) +
+          "</span>";
+      }
+    } else {
+      state.activeRunStartedAtMs = 0;
+      lastLiveProgressSig = "";
+    }
+  }
+
+  const vp = $("messagesViewport");
+  const currentSessionKey = harness + ":" + id;
+  const prevSame = renderedChatState.sessionKey === currentSessionKey;
+  const wasNearBottom = !prevSame || (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 96);
+  const openStepIds = new Set();
+  for (const detEl of vp.querySelectorAll("details[data-fold-id][open]")) {
+    openStepIds.add(detEl.dataset.foldId);
+  }
+
+  const msgs = state.chatDetail.messages || [];
+  let lastUserIdxInMsgs = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user" && !msgs[i]?.systemContext) {
+      lastUserIdxInMsgs = i;
+      break;
+    }
+  }
+  const promotedAssistantIndices = new Set();
+  {
+    let turnHasPrimaryAssistant = false;
+    let lastCommentaryIdxInTurn = -1;
+    let turnStartIdx = 0;
+    const finalizeTurnCheck = (endExclusive) => {
+      const isActiveLatestTurn = isRunning && endExclusive === msgs.length && turnStartIdx >= lastUserIdxInMsgs;
+      if (!turnHasPrimaryAssistant && lastCommentaryIdxInTurn >= 0 && !isActiveLatestTurn) {
+        promotedAssistantIndices.add(lastCommentaryIdxInTurn);
+      }
+      turnHasPrimaryAssistant = false;
+      lastCommentaryIdxInTurn = -1;
+    };
+    for (let i = 0; i < msgs.length; i++) {
+      const item = msgs[i];
+      if (!item) continue;
+      if (item.role === "user" && !item.systemContext) {
+        if (i > 0) finalizeTurnCheck(i);
+        turnStartIdx = i;
+      } else if (item.role === "assistant") {
+        if (item.phase === "commentary" && !(Array.isArray(item.images) && item.images.length > 0)) {
+          lastCommentaryIdxInTurn = i;
+        } else if (stripRawProtocolNoise(item.text).trim() || (Array.isArray(item.images) && item.images.length > 0)) {
+          turnHasPrimaryAssistant = true;
         }
-        let lastSection = "";
-        listEl.innerHTML = flatEntries
-          .map((item, idx) => {
-            const heading = item.section !== lastSection
-              ? '<div class="palette-section-label">' + escapeHtml(item.section) + "</div>"
-              : "";
-            lastSection = item.section;
-            return (
-              heading +
-              '<button type="button" class="palette-item' + (idx === activeIdx ? " is-active" : "") + '" data-palette-idx="' + idx + '">' +
-                '<span class="palette-item-title">' + escapeHtml(item.title) + "</span>" +
-                (item.sub ? '<span class="palette-item-sub">' + escapeHtml(item.sub) + "</span>" : "") +
+      }
+    }
+    if (msgs.length > 0) finalizeTurnCheck(msgs.length);
+  }
+
+  const rawRows = msgs.map((m, idx) => {
+    let rowKey = String(m.id || (m.role + "-" + idx));
+    if (m.role === "user") {
+      const uTxt = String(m.text || "");
+      rowKey = "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24);
+      if (pendingOptimisticUser && pendingOptimisticUser.sessionKey === currentSessionKey && pendingOptimisticUser.text === uTxt) {
+        pendingOptimisticUser = null;
+      }
+    }
+    const imgSig = Array.isArray(m.images) && m.images.length ? m.images.map((im) => im?.url || "").join(",") : "";
+    if (m.role === "user") {
+      if (m.systemContext) {
+        const foldId = m.id || ("sysctx-" + idx);
+        const openAttr = openStepIds.has(foldId) ? " open" : "";
+        const preview = toPlainSummary(m.text, 78);
+        const buildSysFold = (attr) =>
+          '<div class="msg-row msg-row-step"><details class="msg-fold is-system-ctx" data-fold-id="' +
+          esc(foldId) +
+          '"' +
+          attr +
+          '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">系统上下文</span>' +
+          (preview ? '<span class="fold-title">' + esc(preview) + "</span>" : "") +
+          '</summary><div class="fold-body fold-body-md markdown-body">' +
+          renderMarkdown(stripRawProtocolNoise(m.text), renderCtx) +
+          "</div></details></div>";
+        return { key: rowKey, sig: buildSysFold(""), html: buildSysFold(openAttr), isStep: false };
+      }
+      const clampId = currentSessionKey + ":" + rowKey;
+      const isClampedExpanded = expandedUserClampIds.has(clampId);
+      const rawUserBody = renderUserMessageContent(m.text, m.images || [], renderCtx);
+      const userBody = buildClampedUserHtml(rawUserBody, m.text, clampId, isClampedExpanded);
+      const html = '<div class="msg-row user" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble">' + userBody + "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    if (m.role === "system" && m.status === "error") {
+      const html =
+        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble" style="border-color:rgba(239,68,68,.45);color:#f87171">' +
+        renderMarkdown(m.text, renderCtx) +
+        renderMessageImagesHtml(m.images || [], renderCtx) +
+        "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    if (m.role === "tool" && m.collapsible === false) {
+      const label = m.title ? esc(toPlainSummary(m.title, 96)) : "交互问答";
+      const html =
+        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble msg-qa-history"><div class="msg-qa-title">💬 ' +
+        label +
+        "</div>" +
+        renderMarkdown(stripRawProtocolNoise(m.text), renderCtx) +
+        renderMessageImagesHtml(m.images || [], renderCtx) +
+        "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    const isCommentaryStep =
+      m.role === "assistant" &&
+      m.phase === "commentary" &&
+      !promotedAssistantIndices.has(idx) &&
+      !(Array.isArray(m.images) && m.images.length > 0);
+    if (m.role === "reasoning" || m.role === "tool" || isCommentaryStep) {
+      const stepRole = isCommentaryStep ? "commentary" : m.role;
+      const foldKindCls =
+        stepRole === "reasoning"
+          ? "is-reasoning"
+          : stepRole === "commentary"
+          ? "is-commentary"
+          : "is-tool";
+      const icon =
+        stepRole === "reasoning"
+          ? '<span class="fold-dot is-reasoning" aria-hidden="true"></span><span class="fold-kind">思考摘要</span>'
+          : stepRole === "commentary"
+          ? '<span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">进展说明</span>'
+          : '<span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">工具执行</span>';
+      const foldId = m.id || stepRole + "-" + idx;
+      const openAttr = openStepIds.has(foldId) ? " open" : "";
+      const cleanedFoldText = stripRawProtocolNoise(m.text);
+      const hasToolImgs = Array.isArray(m.images) && m.images.length > 0;
+      const imgBadge = hasToolImgs ? '<span class="fold-badge">' + m.images.length + " 张图</span>" : "";
+      const summaryText = m.title
+        ? toPlainSummary(m.title, 76)
+        : stepRole === "commentary" || stepRole === "reasoning"
+        ? toPlainSummary(cleanedFoldText, 76)
+        : "";
+      const foldBodyHtml =
+        stepRole === "reasoning" || stepRole === "commentary"
+          ? '<div class="fold-body fold-body-md markdown-body">' +
+            renderMarkdown(cleanedFoldText, renderCtx) +
+            renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) +
+            "</div>"
+          : formatToolBodyHtml(cleanedFoldText, renderCtx);
+      const toolStripHtml =
+        stepRole === "tool" && hasToolImgs
+          ? '<div class="tool-media-strip">' + renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) + "</div>"
+          : "";
+      const buildFold = (attr) =>
+        '<div class="msg-row msg-row-step"><details class="msg-fold ' +
+        foldKindCls +
+        '" data-fold-id="' +
+        esc(foldId) +
+        '"' +
+        attr +
+        "><summary>" +
+        icon +
+        (summaryText ? '<span class="fold-title">' + esc(summaryText) + "</span>" : "") +
+        imgBadge +
+        "</summary>" +
+        foldBodyHtml +
+        "</details>" +
+        toolStripHtml +
+        "</div>";
+      return {
+        key: rowKey,
+        sig: buildFold(""),
+        html: buildFold(openAttr),
+        isStep: !hasToolImgs,
+        stepRole,
+        stepPreview: summaryText || toPlainSummary(cleanedFoldText, 64),
+      };
+    }
+    const rawTxt = String(m.text || "");
+    const txtLen = rawTxt.length;
+    const txtMid = txtLen > 96 ? rawTxt.slice(Math.floor(txtLen / 2) - 16, Math.floor(txtLen / 2) + 16) : "";
+    const cacheKey = [rowKey, m.role, m.status || "", renderCtx.harness, renderCtx.cwd, imgSig, txtLen, rawTxt.slice(0, 32), txtMid, rawTxt.slice(-48)].join("|");
+    let html = msgRenderCache.get(cacheKey);
+    if (html) {
+      msgRenderCache.delete(cacheKey);
+      msgRenderCache.set(cacheKey, html);
+    } else {
+      html = buildAssistantBubbleHtml(m.text, meta.label, fmtTime(m.createdAtMs), { images: m.images || [], rowKey, ...renderCtx });
+      if (msgRenderCache.size >= 600) {
+        const oldestKey = msgRenderCache.keys().next().value;
+        if (oldestKey !== undefined) msgRenderCache.delete(oldestKey);
+      }
+      msgRenderCache.set(cacheKey, html);
+    }
+    return { key: rowKey, sig: html, html, isStep: false };
+  });
+
+  // Group >= 2 consecutive collapsible commentary/reasoning/tool steps into a native execution timeline
+  const nextRows = [];
+  for (let i = 0; i < rawRows.length; i++) {
+    if (!rawRows[i].isStep) {
+      nextRows.push(rawRows[i]);
+      continue;
+    }
+    let j = i;
+    while (j < rawRows.length && rawRows[j].isStep) j++;
+    const count = j - i;
+    if (count < 2) {
+      for (let k = i; k < j; k++) nextRows.push(rawRows[k]);
+    } else {
+      const slice = rawRows.slice(i, j);
+      const cCount = slice.filter((r) => r.stepRole === "commentary").length;
+      const rCount = slice.filter((r) => r.stepRole === "reasoning").length;
+      const tCount = slice.length - cCount - rCount;
+      const breakdownParts = [];
+      if (cCount > 0) breakdownParts.push(cCount + " 进展");
+      if (tCount > 0) breakdownParts.push(tCount + " 工具");
+      if (rCount > 0) breakdownParts.push(rCount + " 思考");
+      let lastPreview = "";
+      for (let p = slice.length - 1; p >= 0; p--) {
+        if (slice[p].stepPreview) {
+          lastPreview = slice[p].stepPreview;
+          break;
+        }
+      }
+      const titleDesc =
+        breakdownParts.join(" / ") + (lastPreview ? " · " + lastPreview : "");
+      let anchorKey = "head";
+      for (let b = i - 1; b >= 0; b--) {
+        if (!rawRows[b].isStep) {
+          anchorKey = rawRows[b].key;
+          break;
+        }
+      }
+      const grpId = "grp-" + anchorKey;
+      const grpOpen = openStepIds.has(grpId) ? " open" : "";
+      const innerHtml = slice.map((r) => r.html).join("");
+      const buildGrp = (attr) =>
+        '<div class="msg-row msg-row-step"><details class="msg-fold msg-step-group" data-fold-id="' +
+        esc(grpId) +
+        '"' +
+        attr +
+        '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
+        count +
+        ' 步</span><span class="fold-title">' +
+        esc(titleDesc) +
+        '</span></summary><div class="fold-body msg-step-group-body">' +
+        innerHtml +
+        "</div></details></div>";
+      nextRows.push({ key: grpId, sig: buildGrp(""), html: buildGrp(grpOpen) });
+    }
+    i = j - 1;
+  }
+
+  if (live && live.status === "running") {
+    if (Array.isArray(live.commentaries) && live.commentaries.length > 0) {
+      const commItemsHtml = live.commentaries
+        .slice(-6)
+        .map(
+          (c, cIdx) =>
+            '<div class="live-comm-item markdown-body">' +
+            renderMarkdown(stripRawProtocolNoise(c.text), renderCtx) +
+            "</div>" +
+            (cIdx < Math.min(live.commentaries.length, 6) - 1 ? '<hr class="md-hr"/>' : "")
+        )
+        .join("");
+      const latestCommPreview = toPlainSummary(live.commentaries[live.commentaries.length - 1].text, 72);
+      const html =
+        '<div class="msg-row msg-row-step"><details class="msg-fold is-commentary"><summary><span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">阶段进展</span><span class="fold-badge">' +
+        live.commentaries.length +
+        '</span><span class="fold-title">' +
+        esc(latestCommPreview) +
+        '</span></summary><div class="fold-body fold-body-md">' +
+        commItemsHtml +
+        "</div></details></div>";
+      nextRows.push({ key: "__live_commentaries__", sig: html, html });
+    }
+    if (live.reasoning) {
+      const html =
+        '<div class="msg-row msg-row-step"><details class="msg-fold is-reasoning" open><summary><span class="fold-dot is-reasoning" aria-hidden="true"></span><span class="fold-kind">正在思考…</span></summary><div class="fold-body fold-body-md markdown-body">' +
+          renderMarkdown(stripRawProtocolNoise(live.reasoning), renderCtx) +
+          "</div></details></div>";
+      nextRows.push({ key: "__live_reasoning__", sig: html, html });
+    }
+    if (live.tools?.length) {
+      const latestTools = live.tools
+        .slice(-5)
+        .map((t) => "• " + esc(toPlainSummary(t.title, 90)))
+        .join("\n");
+      const lastToolTitle = toPlainSummary(live.tools[live.tools.length - 1].title, 68);
+      const html =
+        '<div class="msg-row msg-row-step"><details class="msg-fold is-tool"><summary><span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">正在调用工具</span><span class="fold-badge">' +
+          live.tools.length +
+          '</span><span class="fold-title">' +
+          esc(lastToolTitle) +
+          '</span></summary><div class="fold-body">' +
+          latestTools +
+          "</div></details></div>";
+      nextRows.push({ key: "__live_tools__", sig: html, html });
+    }
+    const activeStreamText = live.text || live.liveCommentary || "";
+    const lastDiskText = msgs.length && msgs[msgs.length - 1].role === "assistant" ? msgs[msgs.length - 1].text : "";
+    if (activeStreamText && activeStreamText !== lastDiskText) {
+      const roleTag = live.text ? meta.label + " · 实时输出" : meta.label + " · 进展播报";
+      const html = buildAssistantBubbleHtml(activeStreamText, roleTag, "", { ...renderCtx, rowKey: "__live_text__" });
+      nextRows.push({ key: "__live_text__", sig: html, html });
+    } else if (!live.reasoning && !(live.tools && live.tools.length) && !(live.commentaries && live.commentaries.length)) {
+      const waitCopy =
+        harness === "claude"
+          ? "正在连接 Claude Code 并等待模型首字输出…"
+          : harness === "gemini"
+          ? "正在与 Gemini 同步并等待回复…"
+          : harness === "muse"
+          ? "Muse 正在联网检索与思考…"
+          : "引擎正在执行并实时回传进展…";
+      const html =
+        '<div class="msg-row" data-msg-id="__live_waiting__"><div class="msg-bubble"><span style="color:var(--text-2)">⏳ ' +
+        esc(waitCopy) +
+        "</span></div></div>";
+      nextRows.push({ key: "__live_waiting__", sig: html, html });
+    }
+  } else if ((live && live.status === "error" && live.error && s.status !== "idle") || (s.status === "error" && s.errorText)) {
+    const errMsg = live?.error || s.errorText;
+    if (!msgs.some((m) => m.status === "error")) {
+      const html =
+        '<div class="msg-row"><div class="msg-bubble" style="border-color:rgba(239,68,68,.4);color:#f87171">执行出错：' +
+          esc(errMsg) +
+          "</div></div>";
+      nextRows.push({ key: "__live_error__", sig: html, html });
+    }
+  } else if (!isRunning && !isWaiting && s.status !== "error" && hasEmptyCompletedReply(state.chatDetail)) {
+    const noticeHtml =
+      '<div class="msg-row" data-msg-id="__empty_turn__"><div class="msg-empty-notice">' +
+      "本轮已结束，会话记录没有文本或图片回复。" +
+      "</div></div>";
+    nextRows.push({ key: "__empty_turn__", sig: noticeHtml, html: noticeHtml });
+  }
+
+  if (nextRows.length === 0) {
+    const emptyMsg =
+      isSessionRunning(s) || isWaiting
+        ? "已同步任务，等待输出…"
+        : "暂无本地消息记录，可在下方继续发送消息";
+    const emptyHtml = '<div class="msg-row"><div class="msg-bubble">' + esc(emptyMsg) + "</div></div>";
+    nextRows.push({ key: "__empty__", sig: emptyHtml, html: emptyHtml });
+  }
+
+  const prevRows = prevSame ? renderedChatState.rows : [];
+  const prevScrollTop = vp.scrollTop;
+
+  let commonPrefix = 0;
+  while (
+    commonPrefix < prevRows.length &&
+    commonPrefix < nextRows.length &&
+    prevRows[commonPrefix].key === nextRows[commonPrefix].key &&
+    prevRows[commonPrefix].sig === nextRows[commonPrefix].sig
+  ) {
+    commonPrefix++;
+  }
+
+  const changed = !prevSame || commonPrefix !== prevRows.length || nextRows.length !== prevRows.length;
+  if (changed) {
+    if (prevSame && commonPrefix > 0 && vp.children.length === prevRows.length) {
+      while (vp.children.length > commonPrefix) {
+        vp.lastElementChild.remove();
+      }
+      if (commonPrefix < nextRows.length) {
+        const tpl = document.createElement("template");
+        tpl.innerHTML = nextRows
+          .slice(commonPrefix)
+          .map((r) => r.html)
+          .join("");
+        vp.appendChild(tpl.content);
+      }
+    } else {
+      vp.innerHTML = nextRows.map((r) => r.html).join("");
+      if (prevSame && !scrollToBottom) {
+        vp.scrollTop = prevScrollTop;
+      }
+    }
+    renderedChatState.sessionKey = currentSessionKey;
+    renderedChatState.rows = nextRows;
+  }
+
+  if (scrollToBottom || (changed && wasNearBottom)) {
+    vp.scrollTop = vp.scrollHeight;
+    renderedChatState.hasUnseenUpdates = false;
+    updateJumpBottomButton({ markNew: false });
+  } else {
+    const hasNewContent = prevSame && changed && (nextRows.length > prevRows.length || commonPrefix < nextRows.length);
+    updateJumpBottomButton({ markNew: hasNewContent });
+  }
+  renderInteractionDock();
+  renderGlobalInteractionBanner();
+  if (changed) {
+    hydrateMermaidBlocks($("messagesViewport")).catch(() => {});
+    const jumpMsgs = msgs.map((m, idx) => {
+      if (m.role !== "user") return m;
+      const uTxt = String(m.text || "");
+      return { ...m, id: "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24) };
+    });
+    renderPromptJumpRail({ railEl: $("promptJumpRail"), viewportEl: vp, messages: jumpMsgs });
+    const extractedPlan = extractActivePlanItems(msgs);
+    const planItems = Array.isArray(extractedPlan) ? extractedPlan : extractedPlan?.items || [];
+    renderPlanProgressStrip({ containerEl: $("planProgressStrip"), items: planItems });
+  }
+  renderActiveFollowupQueue();
+}
+
+const msgRenderCache = new Map();
+let _rafChatId = 0;
+let _rafRailId = 0;
+let _railCoalesceTimer = null;
+
+function scheduleActiveChatRender() {
+  if (_rafChatId) return;
+  _rafChatId = requestAnimationFrame(() => {
+    _rafChatId = 0;
+    renderActiveChat();
+  });
+}
+
+function scheduleRailRender() {
+  if (_railCoalesceTimer || _rafRailId) return;
+  _railCoalesceTimer = setTimeout(() => {
+    _railCoalesceTimer = null;
+    _rafRailId = requestAnimationFrame(() => {
+      _rafRailId = 0;
+      renderSessionRail();
+    });
+  }, 100);
+}
+
+function sendSseFocus() {
+  if (!state.sseClientId) return;
+  const csrf = getCsrfToken();
+  fetch("/api/events/focus", {
+    method: "POST",
+    credentials: "same-origin",
+    keepalive: true,
+    headers: {
+      "Content-Type": "application/json",
+      ...(csrf ? { "X-Harness-CSRF": csrf } : {}),
+    },
+    body: JSON.stringify({
+      clientId: state.sseClientId,
+      harness: state.activeSession?.harness || "",
+      sessionId: state.activeSession?.id || "",
+    }),
+  }).catch(() => {});
+}
+
+function canConnectSSE() {
+  return state.authenticated && document.visibilityState === "visible";
+}
+
+function stopSSE() {
+  if (state.sseReconnectTimer) {
+    clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
+  const es = state.es;
+  state.es = null;
+  state.sseClientId = "";
+  es?.close();
+}
+
+function pauseSSE() {
+  stopSSE();
+  lastWakeProbeAt = 0;
+}
+
+function connectSSE() {
+  stopSSE();
+  if (!canConnectSSE()) return;
+  const qs = "?format=console" + (state.lastSseSeq > 0 ? "&afterSeq=" + encodeURIComponent(state.lastSseSeq) : "");
+  const es = new EventSource("/api/events" + qs);
+  state.es = es;
+  es.onopen = () => {
+    if (state.es !== es) return;
+    state.sseRetryAttempt = 0;
+    state.lastSseEventAt = Date.now();
+    setMacOffline(false);
+    $("sseStatusPill")?.classList.remove("offline");
+    if ($("sseStatusText")) $("sseStatusText").textContent = "实时在线";
+  };
+  es.onerror = () => {
+    if (state.es !== es) return;
+    $("sseStatusPill")?.classList.add("offline");
+    if ($("sseStatusText")) $("sseStatusText").textContent = "重连中…";
+    if (es.readyState === EventSource.CLOSED && canConnectSSE()) {
+      const delay = Math.min(12_000, 1500 * Math.pow(2, Math.min(state.sseRetryAttempt, 3)));
+      state.sseRetryAttempt += 1;
+      if (state.sseReconnectTimer) clearTimeout(state.sseReconnectTimer);
+      state.sseReconnectTimer = setTimeout(() => {
+        state.sseReconnectTimer = null;
+        if (state.authenticated && (!state.es || state.es.readyState === EventSource.CLOSED)) {
+          connectSSE();
+        }
+      }, delay);
+    }
+  };
+  es.onmessage = async (ev) => {
+    if (state.es !== es) return;
+    const now = Date.now();
+    state.lastSseEventAt = now;
+    let evt;
+    try {
+      evt = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    const isReconnect = state.lastSseSeq > 0;
+    if (evt.seq != null && Number.isFinite(Number(evt.seq)) && Number(evt.seq) > state.lastSseSeq) {
+      state.lastSseSeq = Number(evt.seq);
+    }
+    if (evt.type === "ping") {
+      return;
+    }
+    state.lastDataEventAt = now;
+    if (evt.type === "connected") {
+      state.sseClientId = evt.clientId || "";
+      setMacOffline(false);
+      sendSseFocus();
+      if (Array.isArray(evt.pendingInteractions)) {
+        applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq, { reset: evt.replayReset === true });
+        renderSessionRail();
+        renderGlobalInteractionBanner();
+        renderInteractionDock();
+        refreshActivityUi();
+      }
+      if (evt.replayReset) {
+        state.lastSseSeq = evt.seq != null && Number.isFinite(Number(evt.seq)) ? Number(evt.seq) : 0;
+        void refreshBootstrapSilent();
+        if (state.activeView === "assistant") {
+          void ensureAssistantLoaded({ force: true, probe: false });
+        }
+      }
+      if ((isReconnect || evt.replayReset) && state.activeSession?.harness && state.activeSession?.id) {
+        // The replay ring omits focus-scoped deltas and transcript snapshots.
+        void refreshActiveSessionInPlace(state.activeSession.harness, state.activeSession.id);
+      }
+      return;
+    }
+    if (evt.type === "interaction.requested") {
+      if (isCoveredInteractionEvent(evt.seq)) return;
+      const interaction = evt.interaction || evt;
+      const isNew = upsertPendingInteraction(interaction);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      refreshActivityUi();
+      if (
+        state.activeSession?.harness === interaction.harness &&
+        String(state.activeSession?.id) === String(interaction.sessionId) &&
+        state.chatDetail
+      ) {
+        renderActiveChat({ scrollToBottom: false });
+      } else {
+        renderInteractionDock();
+      }
+      if (isNew) {
+        const hLabel = getHarnessMeta(interaction.harness).shortLabel || interaction.harness;
+        toast("💬 " + hLabel + " 弹出问题，等待你回复");
+        attentionTracker?.maybeNotify?.({
+          title: hLabel + " 需要你的确认",
+          body: summarizeInteractionPrompt(interaction),
+          key: "iq:" + interaction.requestId,
+          onOpen: () => {
+            switchToView("launchpad", { syncHash: false });
+            openSession(interaction.harness, interaction.sessionId);
+          },
+        });
+      }
+      return;
+    }
+    if (evt.type === "interaction.resolved") {
+      if (isCoveredInteractionEvent(evt.seq)) return;
+      removePendingInteraction(evt.requestId, evt.harness || "", evt.sessionId || "");
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      refreshActivityUi();
+      if (
+        state.activeSession?.harness === evt.harness &&
+        String(state.activeSession?.id) === String(evt.sessionId) &&
+        state.chatDetail
+      ) {
+        renderActiveChat({ scrollToBottom: false });
+      } else {
+        renderInteractionDock();
+      }
+      return;
+    }
+    if (evt.type === "meta.updated" && Array.isArray(evt.groups)) {
+      state.groups = evt.groups;
+      renderSessionRail();
+      if (state.activeSession && state.chatDetail) renderActiveChat();
+      return;
+    }
+    if (evt.type === "handoff.created" || evt.type === "relay.updated") {
+      scheduleRailRender();
+      if (eventTouchesActiveSession(evt)) {
+        if (evt.link) upsertActiveSessionLink(evt.link);
+        refreshActiveSessionLinks(state.activeSession.harness, state.activeSession.id);
+      }
+      return;
+    }
+    if (String(evt.type || "").startsWith("assistant.")) {
+      handleAssistantSseEvent(evt);
+      return;
+    }
+    if (evt.type === "discovery.updated") {
+      if (evt.discovery) state.discovery = evt.discovery;
+      void refreshDiscoverySilent();
+      void refreshBootstrapSilent();
+      return;
+    }
+    if (evt.type === "sessions.sync" && Array.isArray(evt.sessions)) {
+      state.sessions = smartMergeSessions(evt.sessions);
+      pruneStaleLiveStreams(state.sessions);
+      if (Array.isArray(evt.pendingInteractions)) {
+        applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq ?? evt.seq);
+      } else if (evt.sessions.some((session) => session?.pendingInteractionCount > 0 &&
+          getPendingInteractionsForSession(session.harness, session.id).length < session.pendingInteractionCount)) {
+        void refreshPendingInteractions();
+      }
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      syncAssistantLiveSessions();
+      if (state.activeSession && state.chatDetail) {
+        const matched = evt.sessions.find(
+          (x) =>
+            x.harness === state.activeSession.harness &&
+            (x.id === state.activeSession.id ||
+              (x.harness === "openclaw" && state.chatDetail.session?.sessionKey && x.sessionKey === state.chatDetail.session.sessionKey))
+        );
+        if (matched) {
+          applyActiveSessionSummary(matched);
+        }
+      }
+      renderInteractionDock();
+      return;
+    }
+    if (!evt.harness || !evt.sessionId) return;
+    const key = evt.harness + ":" + evt.sessionId;
+
+    if (evt.type === "session.deleted") {
+      followupImages?.clearKey?.(key);
+      followupQueue?.clear?.(key);
+      pendingQueueCompletions.delete(key);
+      draftHistoryStore?.clearDraft?.(key);
+      state.liveStream.delete(key);
+      state.sessions = state.sessions.filter((s) => !(s.harness === evt.harness && s.id === evt.sessionId));
+      attentionTracker?.markRead?.(key);
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      refreshActivityUi();
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+        showHeroLaunchpad({ syncHash: true });
+      } else {
+        renderSessionRail();
+      }
+      renderGlobalInteractionBanner();
+      syncAssistantLiveSessions();
+      return;
+    }
+
+    const findSessionIdx = (h, sid, sessObj) =>
+      state.sessions.findIndex(
+        (x) =>
+          x.harness === h &&
+          (x.id === sid || (h === "openclaw" && sessObj?.sessionKey && x.sessionKey === sessObj.sessionKey))
+      );
+    const sortSessionsInPlace = () => {
+      state.sessions.sort((a, b) => {
+        const waitDiff = Number(isSessionWaitingInput(b)) - Number(isSessionWaitingInput(a));
+        if (waitDiff !== 0) return waitDiff;
+        const runDiff = Number(isSessionRunning(b)) - Number(isSessionRunning(a));
+        if (runDiff !== 0) return runDiff;
+        const timeDiff = (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+        if (timeDiff !== 0) return timeDiff;
+        return zhCollator ? zhCollator.compare(a.title || "", b.title || "") : 0;
+      });
+    };
+
+    if (evt.type === "run.desktop_sync" && evt.desktopSync) {
+      const session = state.sessions.find((row) => row.harness === evt.harness && row.id === evt.sessionId);
+      if (session) session.desktopSync = evt.desktopSync;
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId &&
+          state.chatDetail?.session) {
+        state.chatDetail.session.desktopSync = evt.desktopSync;
+        scheduleActiveChatRender();
+      }
+      return;
+    }
+    if (evt.type === "session.snapshot" && evt.session) {
+      const live = state.liveStream.get(key);
+      if ((evt.harness === "codex" || evt.harness === "copilot") && evt.session.status === "idle" && evt.terminalTurnId &&
+          live?.status === "running" && live.turnId && live.turnId !== evt.terminalTurnId) return;
+      const isActiveChat = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId && state.chatDetail;
+      const idx = findSessionIdx(evt.harness, evt.sessionId, evt.session);
+      if (idx >= 0) {
+        state.sessions[idx] = { ...state.sessions[idx], ...evt.session };
+      } else {
+        state.sessions.unshift(evt.session);
+      }
+      sortSessionsInPlace();
+      if (!isActiveChat && evt.session.status && !isActiveJobStatus(evt.session.status) && isActiveJobStatus(live?.status)) {
+        live.status = evt.session.status;
+      }
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      syncAssistantLiveSessions();
+      if (isActiveChat) {
+        applyActiveSessionSummary(evt.session, evt);
+      }
+      if (evt.harness === "codex" || evt.harness === "copilot") {
+        await reconcileNativeQueue(evt.harness, evt.sessionId, evt);
+      }
+      return;
+    }
+
+    if (evt.type === "session.transcript") {
+      if (!evt.session || !Array.isArray(evt.messages)) return;
+      const live = state.liveStream.get(key);
+      if ((evt.harness === "codex" || evt.harness === "copilot") && evt.session?.status === "idle" && evt.terminalTurnId &&
+          live?.status === "running" && live.turnId && live.turnId !== evt.terminalTurnId) return;
+      const idx = findSessionIdx(evt.harness, evt.sessionId, evt.session);
+      if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...evt.session };
+      if (evt.session.status && !isActiveJobStatus(evt.session.status)) {
+        state.liveStream.delete(key);
+      }
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      renderSessionRail();
+      renderGlobalInteractionBanner();
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+        activeTranscriptSeq += 1;
+        state.chatDetail = {
+          ...(state.chatDetail || {}),
+          session: { ...(state.chatDetail?.session || {}), ...(evt.session || {}) },
+          messages: evt.messages,
+          activeTurnId: evt.activeTurnId || null,
+          terminalTurnId: evt.terminalTurnId,
+          terminalTurnStatus: evt.terminalTurnStatus,
+          terminalTurnEndedAtMs: evt.terminalTurnEndedAtMs,
+          ...(Object.hasOwn(evt, "canSteer") ? { canSteer: evt.canSteer } : {}),
+          ...(Object.hasOwn(evt, "canInterrupt") ? { canInterrupt: evt.canInterrupt } : {}),
+          ...(Object.hasOwn(evt, "desktopRegistered") ? { desktopRegistered: evt.desktopRegistered } : {}),
+          ...(Object.hasOwn(evt, "desktopLiveBridge") ? { desktopLiveBridge: evt.desktopLiveBridge } : {}),
+          artifacts: evt.artifacts || state.chatDetail?.artifacts || [],
+          ...(evt.links ? { links: evt.links } : {}),
+        };
+        renderActiveChat();
+      }
+      await reconcileNativeQueue(evt.harness, evt.sessionId, evt);
+      return;
+    }
+
+    const cur = state.liveStream.get(key) || {
+      runId: evt.runId,
+      text: "",
+      reasoning: "",
+      tools: [],
+      status: "running",
+      startedAtMs: Date.now(),
+    };
+    const previousTurnId = cur.turnId;
+    const matchingRun = !evt.runId || !cur.runId || evt.runId === cur.runId;
+    const terminalTurnId = evt.turnId || (matchingRun ? previousTurnId : "");
+    if (evt.type === "run.completed" && evt.harness === "codex" && (
+      evt.retired || (cur.status === "running" && previousTurnId &&
+        ((!matchingRun && !terminalTurnId) || (terminalTurnId && previousTurnId !== terminalTurnId)))
+    )) return;
+    if (evt.runId && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
+    if (!cur.startedAtMs) cur.startedAtMs = Date.now();
+
+    if (evt.type === "run.started") {
+      cur.status = "running";
+      cur.turnId = evt.turnId || cur.turnId;
+      cur.commentaries = [];
+      cur.liveCommentary = "";
+      followupQueue?.bindPendingTurn(key, cur.turnId || evt.runId, { replace: true });
+      cur.startedAtMs = cur.startedAtMs || Date.now();
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId &&
+          state.chatDetail?.session?.id === evt.sessionId) {
+        state.chatDetail.session.status = "running";
+        if (evt.turnId || evt.runId) state.chatDetail.activeTurnId = evt.turnId || evt.runId;
+        if (Object.hasOwn(evt, "canSteer")) state.chatDetail.canSteer = evt.canSteer === true;
+      }
+    } else if (evt.type === "run.commentary") {
+      cur.status = "running";
+      if (!Array.isArray(cur.commentaries)) cur.commentaries = [];
+      const commTxt = String(evt.text || "").trim();
+      if (commTxt && (!cur.commentaries.length || cur.commentaries[cur.commentaries.length - 1].text !== commTxt)) {
+        cur.commentaries.push({ text: commTxt });
+      }
+      cur.text = "";
+      cur.liveCommentary = "";
+    } else if (evt.type === "run.delta") {
+      cur.status = "running";
+      const segId = evt.itemId || evt.messageId || "";
+      if (evt.phase === "commentary") {
+        cur.liveCommentary =
+          typeof evt.text === "string"
+            ? evt.text
+            : segId && cur.lastCommentarySegId && segId !== cur.lastCommentarySegId
+            ? evt.delta || ""
+            : (cur.liveCommentary || "") + (evt.delta || "");
+        if (segId) cur.lastCommentarySegId = segId;
+      } else {
+        if (cur.liveCommentary) {
+          if (!Array.isArray(cur.commentaries)) cur.commentaries = [];
+          const prevC = cur.liveCommentary.trim();
+          if (prevC && (!cur.commentaries.length || cur.commentaries[cur.commentaries.length - 1].text !== prevC)) {
+            cur.commentaries.push({ text: prevC });
+          }
+          cur.liveCommentary = "";
+        }
+        cur.text =
+          typeof evt.text === "string"
+            ? evt.text
+            : segId && cur.lastDeltaSegId && segId !== cur.lastDeltaSegId
+            ? evt.delta || ""
+            : cur.text + (evt.delta || "");
+        if (segId) cur.lastDeltaSegId = segId;
+      }
+    } else if (evt.type === "run.message") {
+      if (evt.phase === "commentary") {
+        if (!Array.isArray(cur.commentaries)) cur.commentaries = [];
+        const commTxt = String(evt.text || "").trim();
+        if (commTxt && (!cur.commentaries.length || cur.commentaries[cur.commentaries.length - 1].text !== commTxt)) {
+          cur.commentaries.push({ text: commTxt });
+        }
+        cur.liveCommentary = "";
+      } else {
+        cur.text = evt.text || cur.text;
+      }
+    } else if (evt.type === "run.reasoning" || evt.type === "run.reasoning_done") {
+      cur.reasoning = evt.text || cur.reasoning + (evt.delta || "");
+    } else if (evt.type === "run.tool") {
+      cur.tools.push({ title: evt.title || evt.name || "tool" });
+    } else if (evt.type === "run.completed") {
+      const isInterrupted = evt.interrupted === true || evt.aborted === true || evt.status === "interrupted";
+      const hasQueued = Boolean(followupQueue && (followupQueue.getQueue(key) || []).length > 0);
+      if (hasQueued) queueSettlingKeys.add(key);
+      cur.status = "idle";
+      cur.turnId = terminalTurnId || cur.turnId;
+      cur.error = "";
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId &&
+          state.chatDetail?.session?.id === evt.sessionId) {
+        state.chatDetail.canSteer = false;
+      }
+      state.liveStream.set(key, cur);
+      const idx = findSessionIdx(evt.harness, evt.sessionId, null);
+      if (idx >= 0 && state.sessions[idx].status === "running") {
+        state.sessions[idx] = { ...state.sessions[idx], status: "idle", updatedAtMs: Date.now() };
+      }
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      const settleTurnId =
+        evt.harness === "codex"
+          ? terminalTurnId
+          : terminalTurnId || evt.runId || (isInterrupted ? "interrupted:" + Date.now() : "");
+      if (isFollowupQueueSendLocked(key)) {
+        void settleFollowupQueue(evt.harness, evt.sessionId, settleTurnId, { interrupted: isInterrupted });
+      }
+      try {
+        await refreshBootstrapSilent();
+        if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+          await refreshActiveSessionInPlace(evt.harness, evt.sessionId, { skipNativeQueueReconcile: hasQueued });
+        }
+      } finally {
+        queueSettlingKeys.delete(key);
+      }
+      await settleFollowupQueue(evt.harness, evt.sessionId, settleTurnId, { interrupted: isInterrupted });
+      return;
+    } else if (evt.type === "run.error") {
+      if (cur.status === "idle" && evt.runId && cur.runId === evt.runId) {
+        return;
+      }
+      cur.status = "error";
+      cur.error = evt.error || "执行异常";
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId &&
+          state.chatDetail?.session?.id === evt.sessionId) {
+        state.chatDetail.canSteer = false;
+      }
+      state.liveStream.set(key, cur);
+      if (followupQueue && (followupQueue.getQueue(key) || []).length > 0) {
+        followupQueue.pauseOnError(key, cur.error);
+        if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+          renderActiveFollowupQueue();
+        }
+        toast("执行异常，已自动暂停后续排队消息：" + cur.error);
+      } else {
+        toast("执行异常：" + cur.error);
+      }
+      await refreshBootstrapSilent();
+    }
+
+    state.liveStream.set(key, cur);
+    scheduleRailRender();
+    if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+      scheduleActiveChatRender();
+    }
+  };
+}
+
+async function refreshDiscoverySilent({ fresh = false } = {}) {
+  try {
+    const snap = await api("/api/discovery" + (fresh ? "?fresh=1" : ""));
+    if (snap && typeof snap === "object") {
+      state.discovery = snap;
+      if (state.activeView === "runtime") renderLanNodesSection();
+    }
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+function renderLanNodesSection() {
+  const grid = $("lanNodesGrid");
+  if (!grid) return;
+  const disc = state.discovery || {};
+  const host = disc.host || state.overview?.host || {};
+  const lanUrls = Array.isArray(host.lanUrls) ? host.lanUrls : [];
+  const peers = Array.isArray(disc.lanPeers) ? disc.lanPeers : [];
+  const mdns = disc.mdns || {};
+  const cardsHtml = [];
+
+  const localUrlChips = lanUrls.length
+    ? '<div class="lan-node-actions">' +
+      lanUrls
+        .map(
+          (u) =>
+            '<button type="button" class="lan-url-chip" data-copy-lan-url="' +
+            esc(u) +
+            '" title="点击复制局域网访问地址">' +
+            esc(u) +
+            "</button>"
+        )
+        .join("") +
+      "</div>"
+    : '<div class="ps" style="margin-top:6px">仅本机回环访问（开启 --lan 后可暴露局域网地址）</div>';
+  const mdnsDesc = mdns.available
+    ? "mDNS 自动广播已启用"
+    : mdns.enabled === false
+    ? "mDNS 已关闭"
+    : "本机主控 Hub";
+  cardsHtml.push(
+    `<div class="probe-card">
+      <div class="pk"><span>本机节点 · ${esc(host.hostname || host.instanceName || "Local Hub")}</span><span class="status-pill ok">本机 (${esc(host.mode || "hub")})</span></div>
+      <div class="pv">${esc(host.platform || "local")}${host.arch ? " / " + esc(host.arch) : ""}</div>
+      <div class="ps">${esc(mdnsDesc)}</div>
+      ${localUrlChips}
+    </div>`
+  );
+
+  for (const peer of peers) {
+    const ok = peer.online !== false;
+    const harnessesText = Array.isArray(peer.harnesses) && peer.harnesses.length
+      ? "可用引擎: " + peer.harnesses.join(", ")
+      : "尚未上报可用引擎";
+    const sourceLabel = peer.source === "manual" ? "手动配对节点" : "局域网 mDNS 发现";
+    const endpoint = peer.url || (peer.host ? "http://" + peer.host + ":" + (peer.port || 18788) : "");
+    const actionsHtml =
+      '<div class="lan-node-actions">' +
+      (endpoint
+        ? '<button type="button" class="lan-url-chip" data-copy-lan-url="' + esc(endpoint) + '" title="复制节点地址">' + esc(endpoint) + "</button>"
+        : "") +
+      (peer.connected === false && peer.host
+        ? '<button type="button" class="btn-subtle" data-connect-host="' +
+          esc(peer.host) +
+          '" data-connect-port="' +
+          esc(String(peer.port || 18788)) +
+          '" data-connect-name="' +
+          esc(peer.name || "") +
+          '">连接节点</button>'
+        : '<button type="button" class="btn-subtle" data-disconnect-node="' +
+          esc(peer.nodeId) +
+          '">断开移除</button>') +
+      "</div>";
+    cardsHtml.push(
+      `<div class="probe-card">
+        <div class="pk"><span>${esc(peer.name || peer.nodeId || "远端节点")}</span><span class="status-pill ${ok ? "ok" : "error"}">${ok ? "在线" : "离线"}</span></div>
+        <div class="pv">${esc(peer.os || "remote")} · ${esc(sourceLabel)}</div>
+        <div class="ps">${esc(harnessesText)}</div>
+        ${actionsHtml}
+      </div>`
+    );
+  }
+
+  grid.innerHTML = cardsHtml.join("");
+
+  const qrPanel = $("lanQrPanel");
+  if (qrPanel) {
+    qrPanel.classList.toggle("hidden", !state.lanQrOpen || !state.lanQrData);
+    if (state.lanQrOpen && state.lanQrData) {
+      const urls = Array.isArray(state.lanQrData.urls) && state.lanQrData.urls.length
+        ? state.lanQrData.urls
+        : state.lanQrData.url
+        ? [state.lanQrData.url]
+        : [];
+      qrPanel.innerHTML =
+        (state.lanQrData.svg ? '<div class="lan-qr-svg">' + state.lanQrData.svg + "</div>" : "") +
+        '<div style="flex:1;min-width:200px">' +
+        '<div style="font-weight:600;margin-bottom:4px">局域网扫码直连</div>' +
+        '<div class="ps" style="margin-bottom:8px">同一局域网下的手机或平板扫码即可直接打开当前指挥台：</div>' +
+        '<div class="lan-node-actions">' +
+        urls
+          .map(
+            (u) =>
+              '<button type="button" class="lan-url-chip" data-copy-lan-url="' +
+              esc(u) +
+              '">' +
+              esc(u) +
               "</button>"
-            );
+          )
+          .join("") +
+        "</div></div>";
+    }
+  }
+}
+
+function renderRuntimeView() {
+  renderSubscriptionsSection();
+  const ov = state.overview || {};
+  const gw = ov.gateways || {};
+  const museProbe = gw.museEngine || gw.muse;
+  const geminiProbe = gw.geminiDesktop || gw.gemini;
+  const claudeProbe = gw.claudeWin || gw.claude;
+  const cards = [
+    {
+      title: "Codex App-Server",
+      item: gw.codexAppServer,
+      desc: gw.codexAppServer?.detail || gw.codexAppServer?.endpoint || "Codex CLI / App-Server",
+    },
+    {
+      title: "OpenClaw Gateway",
+      item: gw.openclawGateway,
+      desc: gw.openclawGateway?.detail || gw.openclawGateway?.endpoint || "http://127.0.0.1:18789 · 多通道网关",
+    },
+    {
+      title: "GitHub Copilot",
+      item: gw.copilotApi,
+      desc: gw.copilotApi?.detail || gw.copilotApi?.endpoint || "GitHub Copilot 桌面端 / CLI",
+    },
+    {
+      title: "反重力 Cascade Hub",
+      item: gw.antigravityHub,
+      desc: gw.antigravityHub?.httpPort ? "127.0.0.1:" + gw.antigravityHub.httpPort : (gw.antigravityHub?.detail || "Antigravity.app"),
+    },
+    {
+      title: "Muse 智能体空间",
+      item: museProbe,
+      desc: museProbe?.detail || museProbe?.url || "https://muse.ai · 云端深研与交互看板",
+    },
+    {
+      title: "Claude Code",
+      item: claudeProbe,
+      desc: claudeProbe?.detail || claudeProbe?.endpoint || "Claude Code CLI · 本机与远端直连",
+    },
+    {
+      title: "Gemini",
+      item: geminiProbe,
+      desc: geminiProbe?.statusText || geminiProbe?.detail || "Gemini.app / CLI · 实时同步",
+    },
+    { title: "BrowserOS neo", item: gw.browserosNeo, desc: gw.browserosNeo?.url || "专用浏览器 MCP" },
+  ];
+  $("gatewayCardsGrid").innerHTML = cards
+    .map((c) => {
+      const ok = c.item ? c.item.online !== false && c.item.ok !== false : false;
+      const valText = ok
+        ? c.item?.latencyMs != null
+          ? c.item.latencyMs + " ms"
+          : c.item?.mode || "运行正常"
+        : c.item
+        ? "离线"
+        : "待探测";
+      return `<div class="probe-card">
+        <div class="pk"><span>${esc(c.title)}</span><span class="status-pill ${ok ? "ok" : "error"}">${ok ? "在线" : "离线"}</span></div>
+        <div class="pv">${esc(valText)}</div>
+        <div class="ps">${esc(c.desc)}</div>
+      </div>`;
+    })
+    .join("");
+
+  const mac = ov.macResources || ov.resources || {};
+  const memUsedPct = mac.memory?.totalGiB ? Math.round((mac.memory.usedGiB / mac.memory.totalGiB) * 100) : 0;
+  const swapPct = mac.swap?.totalGiB ? Math.round((mac.swap.usedGiB / mac.swap.totalGiB) * 100) : 0;
+  const diskPct = mac.diskRoot?.usedPct || 0;
+  const cpuPct = Math.min(100, Math.round(((mac.loadAvg?.[0] || 0) / (mac.cpuCores || 8)) * 100));
+  $("macResourceStrip").innerHTML = `
+    <div class="res-item"><div class="rk">处理器负载 (${esc(mac.cpuModel || ov.host?.arch || "CPU")})</div><div class="rv">${(mac.loadAvg || []).map((n) => Number(n).toFixed(2)).join(" / ") || "-"}</div><div class="bar-track"><div class="bar-fill" style="width:${cpuPct}%"></div></div></div>
+    <div class="res-item"><div class="rk">物理内存</div><div class="rv">${mac.memory?.usedGiB ?? "-"} / ${mac.memory?.totalGiB ?? "-"} GiB</div><div class="bar-track"><div class="bar-fill" style="width:${memUsedPct}%"></div></div></div>
+    <div class="res-item"><div class="rk">Swap 交换区</div><div class="rv">${mac.swap?.usedGiB ?? "-"} / ${mac.swap?.totalGiB ?? "-"} GiB</div><div class="bar-track"><div class="bar-fill" style="width:${swapPct}%"></div></div></div>
+    <div class="res-item"><div class="rk">系统根卷可用空间</div><div class="rv">${mac.diskRoot?.freeGiB ?? "-"} GiB 可用</div><div class="bar-track"><div class="bar-fill" style="width:${diskPct}%"></div></div></div>`;
+
+  renderLanNodesSection();
+
+  const q = ($("cronSearchInput")?.value || "").trim().toLowerCase();
+  const crons = (ov.cronJobs || []).filter(
+    (j) => !q || String(j.name || "").toLowerCase().includes(q) || String(j.agentId || "").toLowerCase().includes(q)
+  );
+  $("cronTableWrap").innerHTML =
+    '<table class="data-table"><thead><tr><th>任务名称</th><th>Agent</th><th>计划周期</th><th>启用</th><th>最近状态</th><th>最近执行</th><th>耗时</th></tr></thead><tbody>' +
+    crons
+      .map((j) => {
+        const st = j.status || "ok";
+        const cls = st === "ok" ? "ok" : st === "running" ? "running" : "error";
+        const dur = j.durationMs ? (j.durationMs / 1000).toFixed(1) + "s" : "-";
+        return `<tr>
+          <td><strong>${esc(j.name)}</strong>${j.errorText ? '<div style="color:var(--err);font-size:11.5px;margin-top:3px">' + esc(toPlainSummary(j.errorText, 120)) + "</div>" : ""}</td>
+          <td>${esc(j.agentId || "-")}</td>
+          <td style="font-family:var(--font-mono);font-size:12px">${esc(j.schedule || "-")}</td>
+          <td>${j.enabled ? "✓" : "停用"}</td>
+          <td><span class="status-pill ${cls}">${esc(st)}</span></td>
+          <td>${esc(fmtTime(j.lastStartedAtMs))}</td>
+          <td>${esc(dur)}</td>
+        </tr>`;
+      })
+      .join("") +
+    "</tbody></table>";
+}
+
+async function ensureSkillsLoaded() {
+  if (!state.skillsData) {
+    state.skillsData = await api("/api/skills");
+  }
+  renderSkillsView();
+}
+
+function renderSkillsView() {
+  const data = state.skillsData;
+  if (!data) return;
+  const sum = data.summary || {};
+  $("skillsSummaryBar").innerHTML = `
+    <span class="stat-chip">总技能 <strong>${sum.total ?? data.skills?.length ?? 0}</strong></span>
+    <span class="stat-chip">完全一致 <strong>${sum.same ?? 0}</strong></span>
+    <span class="stat-chip">已分叉保护 <strong>${sum.diverged ?? 0}</strong></span>
+    <span class="stat-chip">Codex/通用 <strong>${sum.byHarness?.agents ?? 0}</strong></span>
+    <span class="stat-chip">OpenClaw <strong>${sum.byHarness?.openclaw ?? 0}</strong></span>
+    <span class="stat-chip">Copilot <strong>${sum.byHarness?.copilot ?? 0}</strong></span>
+    <span class="stat-chip">反重力 <strong>${sum.byHarness?.antigravity ?? 0}</strong></span>`;
+
+  const statusFilter = $("skillStatusFilter").value;
+  const q = ($("skillSearchInput").value || "").trim().toLowerCase();
+  const filtered = (data.skills || []).filter((s) => {
+    if (statusFilter !== "all" && s.status !== statusFilter) return false;
+    if (
+      q &&
+      !String(s.folder || "").toLowerCase().includes(q) &&
+      !String(s.description || "").toLowerCase().includes(q)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const targets = [
+    ["agents", "Codex/通用"],
+    ["openclaw", "OpenClaw"],
+    ["copilot", "Copilot"],
+    ["antigravity", "反重力"],
+  ];
+
+  $("skillsGrid").innerHTML = filtered
+    .map((s) => {
+      const isDiv = s.status === "diverged";
+      const matrixHtml = targets
+        .map(([k, lbl]) => '<span class="sk-dot ' + (s.presence?.[k]?.installed ? "on" : "") + '">' + lbl + "</span>")
+        .join("");
+      return `<div class="skill-card" data-skill-folder="${esc(s.folder)}">
+        <div class="sk-head">
+          <span class="sk-name">${esc(s.folder)}</span>
+          <span class="status-pill ${isDiv ? "error" : "ok"}">${isDiv ? "已分叉" : "一致"}</span>
+        </div>
+        <div class="sk-desc">${esc(s.description || "无描述")}</div>
+        <div class="sk-matrix">${matrixHtml}</div>
+      </div>`;
+    })
+    .join("");
+
+  const models = state.overview?.models || [];
+  $("modelsGrid").innerHTML = models
+    .map((m) => {
+      const mid = m.id || m.model;
+      const ctxText = m.context_window ? Math.round(m.context_window / 1024) + "K" : "支持";
+      const labelText = esc(m.displayName || m.family || "多端可用");
+      const quotaText =
+        m.harness === "antigravity" || m.quotaPct !== undefined
+          ? typeof m.quotaPct === "number"
+            ? " · 剩余配额 " + m.quotaPct + "%"
+            : " · 配额 暂无数据"
+          : "";
+      const scoreEntry =
+        (m.harness ? (state.modelScores?.modelsByHarness?.[m.harness] || []).find((x) => x?.id === mid) : null) ||
+        state.modelScores?.[mid] ||
+        null;
+      const rawScore = scoreEntry?.score ?? scoreEntry?.overall ?? m.overallScore;
+      const scoreNum = typeof rawScore === "number" && Number.isFinite(rawScore) ? Math.round(rawScore * 10) / 10 : null;
+      const scoreText =
+        scoreNum !== null
+          ? " · 能力评分 " + scoreNum + "/100" + (scoreEntry?.source === "configured" ? " (配置估分)" : "")
+          : scoreEntry?.source === "unrated"
+          ? " · 能力未评分"
+          : "";
+      return `<div class="model-card">
+        <div class="mn">${esc(mid)}</div>
+        <div class="mm">上下文 ${ctxText} · ${labelText}${quotaText}${scoreText}</div>
+      </div>`;
+    })
+    .join("");
+}
+
+async function openSkillModal(folder) {
+  if (skillModalAbortCtrl) {
+    try {
+      skillModalAbortCtrl.abort();
+    } catch {}
+  }
+  skillModalAbortCtrl = new AbortController();
+  const reqSeq = ++skillModalSeq;
+  $("skillModal").classList.remove("hidden");
+  $("skillModalTitle").textContent = folder;
+  $("skillModalSub").textContent = "加载中…";
+  $("skillModalActions").innerHTML = "";
+  $("skillModalBody").innerHTML = "";
+  try {
+    const d = await api("/api/skills/" + encodeURIComponent(folder), { signal: skillModalAbortCtrl.signal });
+    if (reqSeq !== skillModalSeq) return;
+    const sk = d.skill || {};
+    $("skillModalSub").textContent = sk.description || "";
+    if (sk.status === "diverged") {
+      $("skillModalActions").innerHTML =
+        '<span style="color:var(--warn)">⚠ 该技能存在跨端分叉版本，已按红线禁止自动覆盖合并；以下为差异对比：</span>';
+    } else {
+      const linkTargets = [
+        ["antigravity", "挂载到反重力"],
+        ["copilot", "挂载到 Copilot"],
+        ["agents", "挂载到 Codex/通用"],
+      ];
+      $("skillModalActions").innerHTML =
+        "<span>一键软链同步：</span>" +
+        linkTargets
+          .map(([root, label]) => {
+            const installed = sk.presence?.[root]?.installed;
+            return installed
+              ? '<span class="stat-chip">✓ ' + label.replace("挂载到", "已在 ") + "</span>"
+              : '<button type="button" class="btn-subtle" data-link-folder="' +
+                  esc(folder) +
+                  '" data-link-root="' +
+                  root +
+                  '">+ ' +
+                  label +
+                  "</button>";
           })
           .join("");
-      };
-
-      const execute = (idx) => {
-        const entry = flatEntries[idx];
-        if (!entry) return;
-        closeModal();
-        entry.run();
-      };
-
-      draw();
-      input?.focus();
-
-      input?.addEventListener("input", () => {
-        query = input.value;
-        activeIdx = 0;
-        draw();
-      });
-
-      input?.addEventListener("keydown", (e) => {
-        if (e.key === "ArrowDown") {
-          e.preventDefault();
-          if (flatEntries.length) {
-            activeIdx = (activeIdx + 1) % flatEntries.length;
-            draw();
-          }
-        } else if (e.key === "ArrowUp") {
-          e.preventDefault();
-          if (flatEntries.length) {
-            activeIdx = (activeIdx - 1 + flatEntries.length) % flatEntries.length;
-            draw();
-          }
-        } else if (e.key === "Enter" && flatEntries.length) {
-          e.preventDefault();
-          execute(activeIdx);
-        }
-      });
-
-      listEl?.addEventListener("click", (e) => {
-        const btn = e.target.closest("[data-palette-idx]");
-        if (!btn) return;
-        execute(Number(btn.getAttribute("data-palette-idx")));
-      });
     }
-  });
-}
 
-/* SSE Live Streaming with afterSeq Replay */
-function applyTerminalReply(evt) {
-  const reply = stripRawProtocolNoise(evt.reply);
-  const lastUserIndex = state.activeMessages.findLastIndex((message) => message.role === "user");
-  const messages = state.activeMessages.slice(lastUserIndex + 1).filter((message) => message.role === "assistant");
-  const identified = evt.assistantMessageId && messages.find((message) => message.id === evt.assistantMessageId);
-  const existing = identified || messages.findLast((message) => (
-    (evt.runId && message.runId === evt.runId) ||
-    (evt.turnId && message.turnId === evt.turnId)
-  ));
-  if (existing) {
-    if (reply) existing.text = reply;
-    if (existing.status === "running" || reply) existing.status = evt.type === "turn.error" ? "error" : "completed";
-  } else if (reply && !messages.some((message) => stripRawProtocolNoise(message.text) === reply)) {
-    state.activeMessages.push({
-      id: evt.assistantMessageId || "terminal_" + (evt.runId || evt.turnId || evt.seq || Date.now()),
-      role: "assistant",
-      text: reply,
-      status: "completed",
-      runId: evt.runId,
-      turnId: evt.turnId,
-      createdAtMs: evt.timestampMs || Date.now(),
-    });
-  }
-}
-
-function handleSsePayload(evt) {
-  if (!evt || typeof evt !== "object") return;
-  const type = evt.type || "";
-  const reconnect = state.lastEventSeq > 0;
-  const seq = Number(evt.seq);
-  if (seq > 0 && Number.isSafeInteger(seq)) {
-    if (type !== "hello" && seq <= state.lastEventSeq) return;
-    state.lastEventSeq = Math.max(state.lastEventSeq, seq);
-  }
-
-  if (type === "hello" || type === "connected") {
-    if (Array.isArray(evt.pendingInteractions) && typeof applyInteractionSnapshot === "function") {
-      applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq, { reset: evt.replayReset === true });
-      renderInteractionsBanner();
-      syncAttentionUi();
-      renderRail();
-      renderInteractionDock();
-      assistantView.syncLiveSessions();
-    }
-    if (evt.replayReset) {
-      state.lastEventSeq = Number(evt.seq) || 0;
-      scheduleBootstrapRefresh(0);
-      if (state.view === "assistant") void assistantView.activate({ force: true }).catch(() => {});
-    }
-    if ((reconnect || evt.replayReset) && state.activeSession && state.view === "workspace") {
-      // Unsequenced native updates are not replayed. Refresh without clearing chat.
-      scheduleFocusedRefresh({ reconcileRun: true });
-    }
-    if (evt.clientId && typeof sseClientId !== "undefined") {
-      sseClientId = String(evt.clientId);
-      reportFocus();
-    }
-    return;
-  }
-
-  if (type.startsWith("assistant.")) {
-    assistantView.handleSseEvent(evt);
-    return;
-  }
-
-  const isCurrentSession =
-    state.activeSession &&
-    evt.harness === state.activeSession.harness &&
-    evt.sessionId === state.activeSession.id;
-
-  if (type === "session.native.updated") {
-    if (isCurrentSession) scheduleFocusedRefresh();
-    return;
-  }
-
-  if (type === "turn.started") {
-    if (isCurrentSession && evt.runId && state.activeTerminalTurn?.runId === evt.runId) return;
-    upsertSessionSummary({
-      id: evt.sessionId,
-      harness: evt.harness,
-      status: "running",
-      activeTurnId: evt.turnId || undefined,
-      activeRunId: evt.runId || undefined,
-      progressText: evt.progressText || "",
-      model: evt.model || undefined,
-      updatedAtMs: evt.timestampMs || Date.now()
-    });
-    syncAttentionUi();
-    if (isCurrentSession) {
-      transcriptRevision += 1;
-      applySessionModelReadback(state.activeSession, evt);
-      state.activeSession.status = "running";
-      state.activeRunId = evt.runId || state.activeRunId;
-      state.activeTurnId = evt.turnId || state.activeTurnId;
-      state.activeCanInterrupt = evt.canInterrupt === true || Boolean(state.activeRunId);
-      state.activeTerminalTurn = null;
-      state.activeNativeTurnDetail = evt.externalTurn || (evt.harness === "copilot" && evt.canSteer === true)
-        ? {
-            session: { id: evt.sessionId, harness: evt.harness },
-            ...(evt.externalTurn ? { externalTurn: true } : {}),
-            canSteer: evt.canSteer === true,
-            canInterrupt: evt.canInterrupt === true || Boolean(state.activeRunId),
-            activeTurnId: evt.turnId || null,
-          }
-        : null;
-      renderChatHeader();
-      renderChatComposerState();
-    }
-    renderRail();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  const isCurrentRun = isCurrentSession && (!evt.runId || !state.activeRunId || evt.runId === state.activeRunId);
-  if (type === "message.created" && evt.message) {
-    if (isCurrentRun) {
-      transcriptRevision += 1;
-      const idx = state.activeMessages.findIndex((m) => m.id === evt.message.id);
-      const message = { ...evt.message, ...(evt.runId ? { runId: evt.runId } : {}) };
-      if (idx >= 0) {
-        state.activeMessages[idx] = { ...state.activeMessages[idx], ...message };
-      } else {
-        state.activeMessages.push(message);
-      }
-      renderChatMessages();
-    }
-    return;
-  }
-
-  if (type === "message.delta") {
-    if (isCurrentRun) {
-      transcriptRevision += 1;
-      const msgId = evt.messageId || evt.message?.id || "";
-      let target = msgId ? state.activeMessages.find((m) => m.id === msgId) : null;
-      if (!target) {
-        target = {
-          id: msgId || ("stream_" + Date.now()),
-          role: evt.role || "assistant",
-          text: "",
-          status: "running",
-          runId: evt.runId,
-          createdAtMs: Date.now()
-        };
-        state.activeMessages.push(target);
-      }
-      if (typeof evt.text === "string") {
-        target.text = evt.text;
-      } else if (typeof evt.delta === "string") {
-        target.text = String(target.text || "") + evt.delta;
-      }
-      if (evt.runId) target.runId = evt.runId;
-      renderChatMessages();
-    }
-    return;
-  }
-
-  if (type === "message.completed" && (evt.message || evt.messageId)) {
-    if (isCurrentRun) {
-      transcriptRevision += 1;
-      const msgId = evt.message?.id || evt.messageId;
-      const idx = state.activeMessages.findIndex((m) => m.id === msgId);
-      const message = { ...evt.message, ...(evt.runId ? { runId: evt.runId } : {}) };
-      if (idx >= 0) {
-        state.activeMessages[idx] = {
-          ...state.activeMessages[idx],
-          ...message,
-          status: evt.message?.status || "completed"
-        };
-      } else if (evt.message) {
-        state.activeMessages.push(message);
-      }
-      renderChatMessages();
-    }
-    return;
-  }
-
-  if (type === "turn.completed" || type === "turn.error" || type === "turn.interrupted") {
-    const nextStatus = type === "turn.error" || evt.status === "error" ? "error" : "idle";
-    const eventSessionKey = evt.harness && evt.sessionId ? sessionKeyOf(evt.harness, evt.sessionId) : "";
-    const prevSession = state.sessions.find((s) => s.harness === evt.harness && s.id === evt.sessionId);
-    const activeRunId = isCurrentSession ? state.activeRunId : prevSession?.activeRunId;
-    if (evt.runId && activeRunId && evt.runId !== activeRunId) return;
-    if (isCurrentSession && evt.runId && state.activeTerminalTurn?.runId === evt.runId) {
-      if (evt.reply) {
-        transcriptRevision += 1;
-        applyTerminalReply(evt);
-        renderChatMessages();
-      }
-      return;
-    }
-    upsertSessionSummary({
-      id: evt.sessionId,
-      harness: evt.harness,
-      status: nextStatus,
-      activeTurnId: null,
-      activeRunId: null,
-      progressText: "",
-      updatedAtMs: Date.now(),
-      unread: !isCurrentSession
-    });
-    attentionCtrl.onStatusTransition(
-      { ...(prevSession || { harness: evt.harness, id: evt.sessionId }), status: nextStatus },
-      prevSession?.status || "running",
-      nextStatus
-    );
-    syncAttentionUi();
-    if (isCurrentSession) {
-      transcriptRevision += 1;
-      applyTerminalReply(evt);
-      state.activeSession.status = nextStatus;
-      state.activeRunId = null;
-      state.activeTurnId = null;
-      state.activeCanInterrupt = false;
-      state.activeNativeTurnDetail = null;
-      state.activeTerminalTurn = {
-        id: evt.turnId,
-        runId: evt.runId,
-        status: type.slice("turn.".length),
-        endedAtMs: evt.timestampMs,
-        transcriptConfirmed: false,
-      };
-      renderChatHeader();
-      renderChatMessages();
-      renderChatComposerState();
-      if (type === "turn.completed") scheduleFocusedRefresh();
-    }
-    if (eventSessionKey) {
-      if (type === "turn.error") {
-        followupQueue.pauseOnError(evt.error || t("status.error"), eventSessionKey);
-      } else if (type === "turn.interrupted") {
-        if (!followupQueue.isSending(eventSessionKey)) {
-          followupQueue.pauseOnError(evt.error || t("orca.queue.pausedInterrupted"), eventSessionKey);
-        }
-      } else if (type === "turn.completed") {
-        void followupQueue.onTurnComplete({ sessionKey: eventSessionKey, runId: evt.runId });
-      }
-    }
-    renderRail();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  if ((type === "interaction.requested" || type === "interaction.created") && (evt.interaction || evt.requestId)) {
-    if (typeof isCoveredInteractionEvent === "function" && isCoveredInteractionEvent(evt.seq)) return;
-    const item = evt.interaction || evt;
-    upsertPendingInteraction(item);
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderInteractionDock();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  if (type === "interaction.resolved") {
-    if (typeof isCoveredInteractionEvent === "function" && isCoveredInteractionEvent(evt.seq)) return;
-    const reqId = evt.requestId || evt.interaction?.requestId;
-    removePendingInteraction(reqId, evt.harness || evt.interaction?.harness || "", evt.sessionId || evt.interaction?.sessionId || "");
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderInteractionDock();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  if (type === "sessions.sync" && Array.isArray(evt.sessions)) {
-    state.sessions = evt.sessions;
-    if (Array.isArray(evt.pendingInteractions)) {
-      applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq ?? evt.seq);
-    } else if (
-      evt.sessions.some(
-        (s) =>
-          Number(s?.pendingInteractionCount || 0) > 0 &&
-          getPendingInteractionsForSession(s.harness, s.id).length < Number(s.pendingInteractionCount || 0)
-      )
-    ) {
-      void refreshPendingInteractions();
-    } else {
-      for (const item of state.pendingInteractions || []) {
-        syncSessionWaitingMetadata(item.harness, item.sessionId);
-      }
-    }
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderInteractionDock();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  if (type === "discovery.updated" && evt.discovery) {
-    state.discovery = evt.discovery;
-    if (state.view === "discovery") discoveryView.render();
-    scheduleBootstrapRefresh(250);
-    return;
-  }
-
-  if (type === "session.updated") {
-    if (evt.session) {
-      upsertSessionSummary(evt.session);
-    } else if (evt.harness && evt.sessionId && evt.meta) {
-      upsertSessionSummary({
-        harness: evt.harness,
-        id: evt.sessionId,
-        ...(evt.meta.title ? { title: evt.meta.title } : {}),
-        ...(evt.meta.pinned !== undefined ? { pinned: Boolean(evt.meta.pinned) } : {}),
-        ...(evt.meta.groupId !== undefined ? { groupId: evt.meta.groupId } : {})
-      });
-    }
-    if (isCurrentSession && (evt.session || evt.meta?.title)) {
-      if (evt.session?.nativeSessionId) {
-        const { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand } = evt.session;
-        Object.assign(state.activeSession, { nativeSessionId, nativeClient, nativeResumeMode, nativeAttachId, nativeDesktopCommand });
-      }
-      if (evt.session) applySessionModelReadback(state.activeSession, evt.session);
-      if (evt.session?.title || evt.meta?.title) state.activeSession.title = evt.session?.title || evt.meta.title;
-      renderChatHeader();
-    }
-    if (isCurrentSession && !state.activeRunId && evt.session) {
-      scheduleFocusedRefresh();
-    }
-    renderRail();
-    assistantView.syncLiveSessions();
-    return;
-  }
-
-  if (type === "session.deleted" && evt.harness && evt.sessionId) {
-    const wasCurrent = cleanupDeletedSessionLocalState(evt.harness, evt.sessionId);
-    if (wasCurrent) {
-      renderWorkspaceStage();
-    }
-    renderRail();
-    return;
-  }
-
-  if (type === "memory.updated") {
-    if (state.view === "memory") memoryView.loadOverview();
-    skillsView.loadSkills({ silent: state.view !== "skills" });
-  }
-}
-
-function stopSse() {
-  clearTimeout(sseReconnectTimer);
-  clearTimeout(bootstrapRefreshTimer);
-  if (eventSource) {
-    try { eventSource.close(); } catch {}
-    eventSource = null;
-  }
-}
-
-function connectSse() {
-  stopSse();
-  if (typeof EventSource === "undefined") return;
-  state.sseStatus = "connecting";
-  renderSseStatus();
-
-  const url = "/api/events?afterSeq=" + encodeURIComponent(String(state.lastEventSeq || 0));
-  const es = new EventSource(url);
-  eventSource = es;
-
-  es.onopen = () => {
-    if (eventSource !== es) return;
-    sseBackoffMs = 1000;
-    state.sseStatus = "live";
-    renderSseStatus();
-  };
-
-  es.onmessage = (e) => {
-    if (eventSource !== es || !e.data) return;
-    try {
-      handleSsePayload(JSON.parse(e.data));
-    } catch {}
-  };
-
-  es.onerror = () => {
-    if (eventSource !== es) return;
-    state.sseStatus = navigator.onLine === false ? "offline" : "connecting";
-    renderSseStatus();
-    try { es.close(); } catch {}
-    eventSource = null;
-    clearTimeout(sseReconnectTimer);
-    sseReconnectTimer = setTimeout(() => {
-      sseBackoffMs = Math.min(15000, Math.round(sseBackoffMs * 1.6));
-      connectSse();
-    }, sseBackoffMs);
-  };
-}
-
-/* Auth Flow */
-function showAuthOverlay(visible) {
-  const overlay = $("authOverlay");
-  if (overlay) overlay.hidden = !visible;
-  if (visible) {
-    const input = $("authUsername");
-    if (input) input.focus();
-  }
-}
-
-async function bootApp() {
-  try {
-    const authStatus = await apiFetch("/api/auth/status");
-    if (authStatus?.defaultLang) {
-      applyDefaultLang(authStatus.defaultLang);
-      updateLangButton();
-    }
-    state.auth = { ...state.auth, ...authStatus };
-    const logoutBtn = $("btnLogout");
-    if (logoutBtn) logoutBtn.hidden = !state.auth.authRequired;
-
-    if (state.auth.authRequired && !state.auth.authenticated) {
-      showAuthOverlay(true);
-      return;
-    }
-    showAuthOverlay(false);
-    const boot = await apiFetch("/api/bootstrap");
-    const serverDefaultLang = boot?.defaultLang || boot?.config?.defaultLang;
-    if (serverDefaultLang) {
-      applyDefaultLang(serverDefaultLang);
-      updateLangButton();
-    }
-    applyBootstrap(boot);
-    connectSse();
-    if (window.location.hash && window.location.hash.length > 1) {
-      await applyHashRoute(window.location.hash);
-    }
-  } catch (err) {
-    showToast(err?.message || String(err), "error");
-  }
-}
-
-/* Event Wiring */
-function bindEvents() {
-  $("chatMetaChips")?.addEventListener("click", (event) => {
-    if (!event.target.closest("[data-native-session]")) return;
-    const session = state.activeSession;
-    if (!session?.nativeSessionId || !session.nativeClient) return;
-    const clients = { codex: "Codex", antigravity: "Antigravity", "claude-code": "Claude Code",
-      copilot: "GitHub Copilot CLI", openclaw: "OpenClaw", "gemini-cli": "Gemini CLI" };
-    const client = clients[session.nativeClient] || session.nativeClient;
-    const showId = (session.nativeClient === "openclaw" && session.sessionKey) || session.nativeSessionId;
-    const hasAttachCommand = session.nativeClient === "claude-code" && /^[a-f0-9]{8}$/i.test(session.nativeAttachId || "");
-    const isUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(showId);
-    const desktopCommand = isUuid && session.nativeClient === "claude-code" && session.nativeDesktopCommand
-      ? "claude --desktop --resume " + showId : "";
-    const copilotCommand = isUuid && session.nativeClient === "copilot" ? "copilot --resume=" + showId : "";
-    const copyValue = hasAttachCommand ? "claude attach " + session.nativeAttachId : desktopCommand || copilotCommand || showId;
-    openModal({
-      title: t("chat.nativeSession"),
-      subtitle: t(session.nativeResumeMode === "shared" ? "chat.nativeShared" : "chat.nativeAfterTurn", { client }),
-      bodyHtml: '<p><code class="inline-url">' + escapeHtml(copyValue) + "</code></p>" +
-        '<button type="button" class="btn btn-primary" data-copy-native-session>' +
-        escapeHtml(t(copyValue === showId ? "chat.copyNativeId" : "chat.copyAttachCommand")) + "</button>",
-      onMount(root) {
-        root.querySelector("[data-copy-native-session]")?.addEventListener("click", async () => {
-          const ok = await copyTextToClipboard(copyValue);
-          showToast(ok ? t("chat.copied") : t("chat.copyFailed"), ok ? "info" : "error");
-        });
-      }
-    });
-  });
-  // Topbar & navigation
-  $("btnToggleDrawer")?.addEventListener("click", () => {
-    if (state.view === "assistant") {
-      assistantView.toggleDrawer();
-      return;
-    }
-    setDrawerOpen(!state.drawerOpen);
-  });
-  $("btnCloseDrawer")?.addEventListener("click", () => setDrawerOpen(false));
-  $("railBackdrop")?.addEventListener("click", () => setDrawerOpen(false));
-  $("btnBrandHome")?.addEventListener("click", () => {
-    state.activeSession = null;
-    switchView("workspace");
-  });
-
-  for (const tabBtn of document.querySelectorAll("[data-view-tab]")) {
-    tabBtn.addEventListener("click", () => switchView(tabBtn.getAttribute("data-view-tab") || "workspace"));
-  }
-
-  $("btnTopbarQr")?.addEventListener("click", () => discoveryView.openQrModal());
-  $("btnCommandPalette")?.addEventListener("click", () => openCommandPalette());
-  $("btnInteractionsBanner")?.addEventListener("click", () => openGlobalInteractionsModal());
-  $("sseStatusPill")?.addEventListener("click", () => {
-    if (state.auth.authenticated) connectSse();
-  });
-  $("btnActivityPopover")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setActivityPopoverOpen(!state.activityPopoverOpen);
-  });
-  document.addEventListener("click", (e) => {
-    if (state.activityPopoverOpen && !e.target.closest("#activityBellWrap")) {
-      setActivityPopoverOpen(false);
-    }
-  });
-  $("btnLangToggle")?.addEventListener("click", () => toggleLang());
-  $("btnAuthLangToggle")?.addEventListener("click", () => toggleLang());
-  $("btnThemeToggle")?.addEventListener("click", () => {
-    applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light");
-  });
-
-  $("btnLogout")?.addEventListener("click", async () => {
-    try {
-      await apiFetch("/api/auth/logout", { method: "POST" });
-    } catch {}
-    stopSse();
-    clearSensitiveLocalState();
-    renderRail();
-    renderWorkspaceStage();
-    showAuthOverlay(true);
-    showToast(t("auth.loggedOut"));
-  });
-
-  // Auth form
-  $("authForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const form = e.target;
-    const errBox = $("authError");
-    const submitBtn = $("authSubmitBtn");
-    if (errBox) errBox.hidden = true;
-    if (submitBtn) {
-      submitBtn.disabled = true;
-      submitBtn.textContent = t("auth.signingIn");
-    }
-    try {
-      await apiFetch("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({
-          username: String(form.elements.username?.value || "").trim(),
-          password: String(form.elements.password?.value || "")
+    let bodyHtml = "";
+    if (d.diff) {
+      const diffLines = String(d.diff)
+        .split("\n")
+        .map((l) => {
+          if (l.startsWith("+") && !l.startsWith("+++")) return '<span class="diff-add">' + esc(l) + "</span>";
+          if (l.startsWith("-") && !l.startsWith("---")) return '<span class="diff-del">' + esc(l) + "</span>";
+          return esc(l) + "\n";
         })
-      });
-      form.reset();
-      showAuthOverlay(false);
-      await bootApp();
-    } catch (err) {
-      if (errBox) {
-        errBox.textContent = err?.message || t("auth.error");
-        errBox.hidden = false;
+        .join("");
+      bodyHtml += '<h4 style="margin-top:0">版本差异 (Unified Diff)</h4><pre class="diff-view">' + diffLines + "</pre>";
+    }
+    const firstCopy = d.copies?.[0];
+    if (firstCopy?.content) {
+      bodyHtml +=
+        "<h4>SKILL.md (" +
+        esc(firstCopy.root) +
+        ')</h4><div class="markdown-body">' +
+        renderMarkdown(firstCopy.content) +
+        "</div>";
+    }
+    $("skillModalBody").innerHTML = bodyHtml || "无内容";
+    hydrateMermaidBlocks($("skillModalBody")).catch(() => {});
+  } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== skillModalSeq) return;
+    $("skillModalBody").textContent = "加载失败：" + err.message;
+  }
+}
+
+async function ensureKbLoaded() {
+  state.kbData = await ensureUnifiedKbLoaded();
+  enhanceSelects($("view-kb"));
+}
+
+let lastCapabilitiesSig = "";
+
+let lastServerActiveKeys = null;
+
+function pruneStaleLiveStreams(sessions = [], activeRuns = null) {
+  const activeSet = Array.isArray(activeRuns)
+    ? new Set(
+        activeRuns
+          .filter((r) => r && r.status === "running" && r.harness && r.sessionId)
+          .map((r) => r.harness + ":" + r.sessionId)
+      )
+    : null;
+  if (activeSet) lastServerActiveKeys = activeSet;
+  const sessMap = new Map();
+  for (const s of sessions || []) {
+    if (s?.harness && s?.id) sessMap.set(s.harness + ":" + s.id, s);
+  }
+  const now = Date.now();
+  const active = state.activeSession;
+  const activeKey = active ? active.harness + ":" + active.id : "";
+  let refreshActiveTranscript = false;
+  for (const [key, live] of Array.from(state.liveStream.entries())) {
+    if (!isActiveJobStatus(live?.status)) continue;
+    const recentlyStarted = live.localStartedAtMs && now - Number(live.localStartedAtMs) < 8000;
+    if (recentlyStarted) continue;
+    const sess = sessMap.get(key);
+    const serverSaysInactive =
+      (activeSet && !activeSet.has(key) && (!sess || !isActiveJobStatus(sess.status))) ||
+      (sess && !isActiveJobStatus(sess.status));
+    if (!serverSaysInactive) continue;
+    if (key === activeKey && state.chatDetail?.session) {
+      refreshActiveTranscript = true;
+    } else {
+      state.liveStream.delete(key);
+    }
+  }
+  if (!refreshActiveTranscript && active && isActiveJobStatus(state.chatDetail?.session?.status)) {
+    const curLive = state.liveStream.get(activeKey);
+    const recentlyStarted = curLive?.localStartedAtMs && now - Number(curLive.localStartedAtMs) < 8000;
+    const sess = sessMap.get(activeKey);
+    refreshActiveTranscript = !recentlyStarted && sess && !isActiveJobStatus(sess.status) && (!activeSet || !activeSet.has(activeKey));
+  }
+  if (refreshActiveTranscript) {
+    void refreshActiveSessionInPlace(active.harness, active.id);
+  }
+}
+
+function smartMergeSessions(incoming, activeKeys = null) {
+  const list = Array.isArray(incoming) ? incoming : [];
+  const prevByKey = new Map();
+  for (const s of state.sessions || []) {
+    if (s?.harness && s?.id) prevByKey.set(s.harness + ":" + s.id, s);
+  }
+  const pendingKeys = getPendingInteractionKeys({ includeSessionHints: false });
+  return list.map((item) => {
+    if (!item?.harness || !item?.id) return item;
+    const key = item.harness + ":" + item.id;
+    const prev = prevByKey.get(key);
+    const live = state.liveStream.get(key);
+    let merged = item;
+    const recentlyStarted = Boolean(live?.localStartedAtMs && Date.now() - Number(live.localStartedAtMs) < 8000);
+    const effActiveKeys = activeKeys || lastServerActiveKeys;
+    const serverConfirmsRunning = effActiveKeys ? effActiveKeys.has(key) : Boolean(live && live.status === "running");
+    if (
+      prev &&
+      (prev.updatedAtMs || 0) > (item.updatedAtMs || 0) &&
+      (prev.status === "running" || (prev.status === "waiting_input" && pendingKeys.has(key))) &&
+      (item.status === prev.status || serverConfirmsRunning || recentlyStarted)
+    ) {
+      merged = { ...item, status: prev.status, progressText: prev.progressText || item.progressText, stepCount: Math.max(Number(prev.stepCount || 0), Number(item.stepCount || 0)) };
+    }
+    if (pendingKeys.has(key)) {
+      merged = { ...merged, status: "waiting_input", waitingInput: true };
+    } else if (live?.status === "running" && merged.status === "idle" && Date.now() - (live.startedAtMs || 0) < 12_000) {
+      merged = { ...merged, status: "running" };
+    }
+    return merged;
+  });
+}
+
+async function probeHealthAndReconnect({ userInitiated = false } = {}) {
+  if (!canConnectSSE()) return;
+  const now = Date.now();
+  if (!userInitiated && now - lastWakeProbeAt < 1400) return;
+  lastWakeProbeAt = now;
+  const needsAssistantSnapshot = !state.es && !state.lastSseSeq;
+  state.sseRetryAttempt = 0;
+  if (state.sseReconnectTimer) {
+    clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
+  try {
+    const res = await fetch("/api/auth/status", { cache: "no-store", credentials: "same-origin", signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!canConnectSSE()) return;
+    const ct = String(res.headers.get("content-type") || "");
+    if ((res.status !== 200 && res.status !== 401) || !ct.includes("application/json")) {
+      setMacOffline(true, "统一桥接服务暂未响应，当前保留已加载内容，稍后自动重连。");
+      if (userInitiated) toast("桥接暂未响应 (" + res.status + ")，将持续重试");
+      return;
+    }
+    const stData = await res.json().catch(() => ({}));
+    if (stData?.csrfToken) setCsrfToken(stData.csrfToken);
+    if (typeof stData?.authRequired === "boolean") {
+      state.authRequired = stData.authRequired;
+      syncAuthControlsVisibility();
+    }
+    setMacOffline(false);
+    if (userInitiated || !state.es || state.es.readyState !== EventSource.OPEN || Date.now() - state.lastSseEventAt > 20_000) {
+      connectSSE();
+    }
+    await refreshBootstrapSilent();
+    if (state.activeSession) {
+      await refreshActiveSessionInPlace(state.activeSession.harness, state.activeSession.id);
+    } else if (needsAssistantSnapshot && state.activeView === "assistant") {
+      await ensureAssistantLoaded({ force: true, probe: false });
+    }
+    if (userInitiated) toast("已重新建立实时连接");
+  } catch {
+    clearTimeout(timer);
+    setMacOffline(true, "网络连接暂不可达或桥接服务正在重启，当前保留已加载内容。");
+    if (userInitiated) toast("网络暂不可达，请稍后再试");
+  }
+}
+
+function applyCurrentHashRoute() {
+  if (!state.authenticated) return;
+  const currentHash = window.location.hash || "";
+  if (lastWrittenHash && currentHash === lastWrittenHash) {
+    lastWrittenHash = "";
+    return;
+  }
+  lastWrittenHash = "";
+  let route = null;
+  try {
+    route = parseHashRoute(window.location.hash || "");
+  } catch {
+    return;
+  }
+  if (!route) return;
+  if (route.view === "session" && route.harness && route.sessionId) {
+    if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+    if (state.activeSession?.harness !== route.harness || state.activeSession?.id !== route.sessionId) {
+      openSession(route.harness, route.sessionId, { syncHash: false });
+    }
+    return;
+  }
+  if (route.view === "runtime" || route.view === "skills" || route.view === "kb") {
+    if (state.activeView !== route.view) switchToView(route.view, { syncHash: false });
+    return;
+  }
+  if (route.view === "assistant") {
+    if (state.activeView !== "assistant") switchToView("assistant", { syncHash: false });
+    const targetThreadId = route.threadId || route.id || "";
+    if (targetThreadId) {
+      if (targetThreadId !== getActiveAssistantThreadId()) {
+        openAssistantThread(targetThreadId, { syncHash: false });
       }
-    } finally {
-      if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.textContent = t("auth.submit");
+    } else {
+      ensureAssistantLoaded({ force: false, probe: true });
+    }
+    return;
+  }
+  if (route.view === "launchpad") {
+    if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+    if (state.activeSession) showHeroLaunchpad({ syncHash: false });
+  }
+}
+
+function applyBootstrap(data, { fromCache = false, interactionRevision = state.interactionRevision } = {}) {
+  if (!data) return;
+  if (typeof data.config?.authRequired === "boolean") {
+    state.authRequired = data.config.authRequired;
+    syncAuthControlsVisibility();
+  }
+  state.demo = Boolean(data.demo || data.config?.demo);
+  if (data.discovery) state.discovery = data.discovery;
+  if (Array.isArray(data.adapters)) state.adapters = data.adapters;
+  state.overview = data.overview || state.overview;
+  if (data.host && state.overview && !state.overview.host) {
+    state.overview.host = data.host;
+  }
+  const detectedMemoryDir =
+    data.memoryDir ||
+    data.overview?.memoryDir ||
+    data.memorySummary?.memoryDir ||
+    data.memorySummary?.kbRoot ||
+    "";
+  if (detectedMemoryDir) state.memoryDir = detectedMemoryDir;
+  updateSubscriptions(data.subscriptions ?? data.overview?.subscriptions);
+  if (!fromCache && interactionRevision === state.interactionRevision) {
+    applyInteractionSnapshot(data.pendingInteractions, data.pendingInteractionsSeq);
+  }
+  const bootActiveKeys = Array.isArray(data.activeRuns)
+    ? new Set(
+        data.activeRuns
+          .filter((r) => r && r.status === "running" && r.harness && r.sessionId)
+          .map((r) => r.harness + ":" + r.sessionId)
+      )
+    : null;
+  state.sessions = smartMergeSessions(data.sessions || [], bootActiveKeys);
+  pruneStaleLiveStreams(state.sessions, data.activeRuns || []);
+  syncAttentionAfterSessionsUpdate(state.sessions);
+  if (Array.isArray(data.groups)) state.groups = data.groups;
+  if (Array.isArray(data.groupColors) && data.groupColors.length) state.groupColors = data.groupColors;
+  if (Array.isArray(data.skillsSummary)) state.skillsSummary = data.skillsSummary;
+  state.capabilities = data.capabilities || state.capabilities;
+  state.models = data.models || state.models;
+  if (data.modelScores) state.modelScores = data.modelScores;
+  state.openclawAgents = data.openclawAgents || data.openClawAgents || [];
+  state.codexProjects = data.codexProjects || [];
+  state.workspaces = data.workspaces || [];
+  const defaultWsObj = (state.workspaces || []).find(
+    (w) => w && w.path && !String(w.path).startsWith("__") && (w.isDefault || w.kind === "folder" || w.kind === "project")
+  );
+  state.defaultWorkspace = data.defaultWorkspace || defaultWsObj?.path || state.defaultWorkspace || "";
+  syncDynamicHarnessUi();
+  launchImages?.update();
+  followupImages?.update();
+  composerAssist?.invalidateCaches();
+  renderProbeBadges();
+  const capSig = JSON.stringify({
+    h: state.selectedHarness,
+    caps: state.capabilities?.[state.selectedHarness] || null,
+    models: state.models?.[state.selectedHarness]?.length || 0,
+  });
+  const launchForm = $("launchForm");
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const typingInLaunch = Boolean(launchForm && activeEl && launchForm.contains(activeEl));
+  const capBar = $("capabilityBar");
+  if (!capBar?.children?.length || (capSig !== lastCapabilitiesSig && !typingInLaunch)) {
+    lastCapabilitiesSig = capSig;
+    renderCapabilityBar({ preserveSelection: Boolean(capBar?.children?.length) });
+    renderQuickStarters();
+  }
+  renderSessionRail();
+  renderGlobalInteractionBanner();
+  if (state.activeSession && state.chatDetail) {
+    renderInteractionDock();
+    renderChatControlsBar();
+    followupImages?.update?.();
+  }
+  if (state.activeView === "runtime") renderRuntimeView();
+}
+
+async function refreshBootstrapSilent() {
+  if (refreshBootstrapInFlight) return refreshBootstrapInFlight;
+  const interactionRevision = state.interactionRevision;
+  const task = (async () => {
+    try {
+      const data = await api("/api/bootstrap");
+      showAuth(false);
+      applyBootstrap(data, { interactionRevision });
+      ensureSubscriptionsLoaded({ silent: true });
+      try {
+        const { pendingInteractions, pendingInteractionsSeq, ...cached } = data;
+        const sessions = (cached.sessions || []).map((session) => session.status === "waiting_input" || session.waitingInput
+          ? { ...session, status: "idle", waitingInput: false, pendingInteractionCount: 0 }
+          : session);
+        localStorage.setItem(CACHE_KEY, JSON.stringify({ ...cached, sessions, subscriptions: state.subscriptions }));
+      } catch {}
+      if (!state.es || state.es.readyState === EventSource.CLOSED) connectSSE();
+    } catch (err) {
+      if (err.message !== "AUTH_REQUIRED") {
+        console.warn("Bootstrap warning:", err);
       }
     }
+  })();
+  refreshBootstrapInFlight = task;
+  try {
+    return await task;
+  } finally {
+    if (refreshBootstrapInFlight === task) refreshBootstrapInFlight = null;
+  }
+}
+
+function bindEvents() {
+  const savedTheme = localStorage.getItem(THEME_KEY) || "dark";
+  setTheme(savedTheme);
+
+  const safeStorage = typeof localStorage !== "undefined" ? localStorage : null;
+  attentionTracker = createAttentionTracker({ storage: safeStorage });
+  followupQueue = createFollowupQueueModel(safeStorage);
+  draftHistoryStore = createDraftAndHistoryStore({ storage: safeStorage });
+
+  const jumpMount = $("jumpPaletteMount");
+  if (jumpMount) {
+    jumpPalette = createJumpPalette({
+      mountEl: jumpMount,
+      getSessions: () => state.sessions || [],
+      getAttentionState: (s) => getSessionAttentionState(s),
+      getActiveKey: () => (state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : ""),
+      getPendingKeys: () => getPendingInteractionKeys(),
+      getQuickActions: () => {
+        const actions = [
+          { id: "view_assistant", label: "统一助手 (主 Agent 智能派活)", desc: "直接对话，按难度与配额自动选引擎/模型并验收结果", icon: "✦" },
+          { id: "cross_relay", label: "跨端提问其他引擎 (Ask & Return)", desc: "不离开当前对话，向其他引擎提问并带回结果", icon: "⇄" },
+          { id: "new_session", label: "发起新会话", desc: "回到七端启动工作台", icon: "+" },
+          { id: "view_runtime", label: "运行与订阅", desc: "查看七端在线状态、额度与 Cron", icon: "⚡" },
+          { id: "view_skills", label: "技能与模型", desc: "跨端技能矩阵与模型目录", icon: "◈" },
+          { id: "view_kb", label: "统一记忆 (SIM v2)", desc: "跨端演化问题、红线与复盘", icon: "🧠" },
+          { id: "quick_cmds", label: "快捷指令模板", desc: "管理并插入常用提示词", icon: "✦" },
+          { id: "toggle_theme", label: "切换深浅主题", desc: "Dark / Light 外观切换", icon: "◐" },
+        ];
+        if (state.activeSession) {
+          actions.unshift({ id: "cross_handoff", label: "跨端交接当前会话 (Hand off)", desc: "打包当前会话上下文，交接给其他引擎继续执行", icon: "↗" });
+        }
+        if (getActiveSessionCwd()) {
+          actions.unshift({ id: "open_diff", label: "查看当前项目 Git Diff", desc: "检查改动并添加行内 Diff 批注", icon: "±" });
+        }
+        return actions;
+      },
+      onSelectSession: (sess) => {
+        if (!sess?.harness || !sess?.id) return;
+        switchToView("launchpad", { syncHash: false });
+        openSession(sess.harness, sess.id);
+      },
+      onRunAction: (act) => {
+        const aid = typeof act === "string" ? act : act?.id;
+        if (aid === "new_session") {
+          switchToView("launchpad", { syncHash: false });
+          showHeroLaunchpad();
+          $("inputPrompt")?.focus();
+        } else if (aid === "view_assistant") switchToView("assistant");
+        else if (aid === "view_runtime") switchToView("runtime");
+        else if (aid === "view_skills") switchToView("skills");
+        else if (aid === "view_kb") switchToView("kb");
+        else if (aid === "quick_cmds") quickCommandsCtrl?.open?.();
+        else if (aid === "toggle_theme") $("btnThemeToggle")?.click();
+        else if (aid === "open_diff") $("btnOpenDiff")?.click();
+        else if (aid === "cross_handoff") crossHarnessCtrl?.open?.("handoff");
+        else if (aid === "cross_relay") crossHarnessCtrl?.open?.("relay");
+      },
+    });
+  }
+
+  const actMount = $("activityPopoverMount");
+  if (actMount) {
+    activityPopover = createActivityPopover({
+      mountEl: actMount,
+      triggerBtn: $("btnActivityPopover"),
+      badgeEl: $("activityBadge"),
+      getSessions: () => state.sessions || [],
+      getAttentionState: (s) => getSessionAttentionState(s),
+      getInteractions: () => state.pendingInteractions || [],
+      onOpenSession: (hOrSess, maybeId) => {
+        const h = typeof hOrSess === "object" ? hOrSess?.harness : hOrSess;
+        const sid = typeof hOrSess === "object" ? hOrSess?.id : maybeId;
+        if (!h || !sid) return;
+        switchToView("launchpad", { syncHash: false });
+        openSession(h, sid);
+      },
+      onQuickApprove: async (interaction, decision = "accept") => {
+        if (!interaction) return;
+        const payload = { decision };
+        if (interaction.details?.permissions) payload.permissions = interaction.details.permissions;
+        await submitInteractionResponse(interaction, payload, {
+          successMsg: decision === "decline" || decision === "cancel" ? "已拒绝操作" : "已快捷批准",
+        });
+        refreshActivityUi();
+      },
+      onMarkAllRead: () => {
+        attentionTracker?.markAllRead?.(getPendingInteractionKeys());
+        renderSessionRail();
+        refreshActivityUi();
+        toast("已将全部已完成会话标为已读");
+      },
+      onMarkUnread: (key) => {
+        if (!key) return;
+        attentionTracker?.markUnread?.(key);
+        renderSessionRail();
+        refreshActivityUi();
+      },
+    });
+  }
+
+  const qcMount = $("quickCmdModalMount");
+  if (qcMount) {
+    quickCommandsCtrl = createQuickCommandsController({
+      api,
+      mountEl: qcMount,
+      toast,
+      getCwd: () => getActiveSessionCwd() || ($("capCwd")?.value && !$("capCwd").value.startsWith("__") ? $("capCwd").value : ""),
+      getHarness: () => state.activeSession?.harness || state.selectedHarness || "codex",
+      onInsertPrompt: (promptText) => {
+        insertTextIntoActiveComposer(promptText);
+      },
+      onSendPrompt: async (promptText) => {
+        const clean = String(promptText || "").trim();
+        if (!clean) return;
+        if (state.activeSession && !$("chatStage")?.classList.contains("hidden")) {
+          const params = collectFollowupSubmissionParams(clean);
+          const s = state.chatDetail?.session || {};
+          const key = params.harness + ":" + params.id;
+          const busy =
+            (isSessionRunning(s) && (params.harness === "codex" || params.harness === "copilot" || !isSessionWaitingInput(s))) ||
+            followupSubmitInFlight ||
+            isFollowupQueueSendLocked(key) ||
+            queueSettlingKeys.has(key);
+          if (busy && followupQueue) {
+            enqueueFollowup(params);
+            renderActiveFollowupQueue();
+            toast("当前仍在执行，快捷指令已加入排队队列");
+          } else {
+            await sendFollowupPayload(params);
+          }
+        } else {
+          insertTextIntoActiveComposer(clean);
+          $("launchForm")?.requestSubmit?.();
+        }
+      },
+    });
+  }
+
+  const diffMount = $("diffDrawer");
+  if (diffMount) {
+    diffDrawer = createDiffDrawer({
+      mountEl: diffMount,
+      api,
+      toast,
+      onInsertAnnotations: (promptText) => {
+        if (!promptText) return;
+        diffDrawer?.close?.();
+        insertTextIntoActiveComposer(promptText);
+        toast("Diff 批注已填入输入框");
+      },
+      onSendAnnotations: async (promptText) => {
+        const clean = String(promptText || "").trim();
+        if (!clean || !state.activeSession) return;
+        diffDrawer?.close?.();
+        const params = collectFollowupSubmissionParams(clean);
+        const s = state.chatDetail?.session || {};
+        const key = params.harness + ":" + params.id;
+        const busy =
+          (isSessionRunning(s) && (params.harness === "codex" || params.harness === "copilot" || !isSessionWaitingInput(s))) ||
+          followupSubmitInFlight ||
+          isFollowupQueueSendLocked(key) ||
+          queueSettlingKeys.has(key);
+        if (busy && followupQueue) {
+          enqueueFollowup(params);
+          renderActiveFollowupQueue();
+          toast("Diff 批注已加入排队队列（本轮完成后自动发送）");
+        } else {
+          await sendFollowupPayload(params);
+        }
+      },
+    });
+  }
+
+  const chMount = $("handoffModalMount");
+  if (chMount) {
+    crossHarnessCtrl = createCrossHarnessController({
+      mountEl: chMount,
+      api,
+      toast,
+      getActiveSession: () => state.activeSession,
+      getActiveDetail: () => state.chatDetail,
+      getCapabilities: () => state.capabilities,
+      getModels: () => state.models,
+      getOpenClawAgents: () => state.openclawAgents,
+      getHarnessOnline: getHarnessOnlineMap,
+      onOpenSession: (h, id) => {
+        if (!h || !id) return;
+        if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+        openSession(h, id);
+      },
+      onInsertIntoComposer: (txt) => {
+        if (!txt) return;
+        if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
+        insertTextIntoActiveComposer(txt);
+      },
+    });
+  }
+
+  $("btnJumpPalette")?.addEventListener("click", () => jumpPalette?.toggle?.());
+  $("sseStatusPill")?.addEventListener("click", () => probeHealthAndReconnect({ userInitiated: true }));
+  $("btnMacReconnect")?.addEventListener("click", () => probeHealthAndReconnect({ userInitiated: true }));
+  $("btnLogout")?.addEventListener("click", async () => {
+    const btn = $("btnLogout");
+    if (btn) btn.disabled = true;
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {}
+    if (btn) btn.disabled = false;
+    showAuth(true);
+    toast("已安全退出登录");
+  });
+  $("btnOpenDiff")?.addEventListener("click", () => {
+    const cwd = getActiveSessionCwd();
+    if (!cwd) {
+      toast("当前会话未绑定本地 Git 工作目录");
+      return;
+    }
+    if (diffDrawer?.isOpen?.()) {
+      diffDrawer.close();
+    } else {
+      diffDrawer?.open?.(cwd, {
+        harness: state.activeSession?.harness || "",
+        sessionId: state.activeSession?.id || "",
+        title: state.chatDetail?.session?.title || "",
+      });
+    }
+  });
+  $("btnHandoff")?.addEventListener("click", () => {
+    if (crossHarnessCtrl?.isOpen?.()) {
+      crossHarnessCtrl.close();
+    } else {
+      crossHarnessCtrl?.open?.("handoff");
+    }
+  });
+  $("btnQuickCmds")?.addEventListener("click", () => {
+    if (quickCommandsCtrl?.toggle) quickCommandsCtrl.toggle();
+    else quickCommandsCtrl?.open?.();
   });
 
-  // Session rail controls
-  $("btnRefreshSessions")?.addEventListener("click", async () => {
-    try {
-      const boot = await apiFetch("/api/bootstrap");
-      applyBootstrap(boot, { preserveChatDom: true });
-    } catch (err) {
-      showToast(err?.message || String(err), "error");
+  $("btnThemeToggle").addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+    setTheme(next);
+  });
+
+  for (const tab of document.querySelectorAll(".nav-tab")) {
+    tab.addEventListener("click", () => {
+      switchToView(tab.dataset.view);
+    });
+  }
+
+  $("btnToggleDrawer").addEventListener("click", () => {
+    closeOptionPicker();
+    if (state.activeView === "assistant") {
+      toggleAssistantDrawer();
+      return;
+    }
+    $("sessionRail").classList.toggle("is-open");
+    $("drawerBackdrop").classList.toggle("is-open");
+  });
+
+  $("optionPickerBackdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("optionPickerBackdrop")) {
+      closeOptionPicker();
     }
   });
-  $("btnToggleFoldAll")?.addEventListener("click", () => {
-    state.railFoldAll = !state.railFoldAll;
-    const btn = $("btnToggleFoldAll");
-    if (btn) btn.setAttribute("aria-pressed", state.railFoldAll ? "true" : "false");
-    const railListEl = $("railSessionList");
-    if (railListEl) {
-      for (const sec of railListEl.querySelectorAll(".rail-section")) {
-        sec.classList.toggle("is-collapsed", state.railFoldAll);
-      }
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (activePickerSelect) {
+      closeOptionPicker();
+      return;
+    }
+    if (!$("skillModal")?.classList.contains("hidden")) {
+      $("skillModal")?.classList.add("hidden");
+      return;
+    }
+    if (crossHarnessCtrl?.isOpen?.()) {
+      crossHarnessCtrl.close();
     }
   });
-  $("btnNewSession")?.addEventListener("click", () => {
-    state.activeSession = null;
-    switchView("workspace");
-    if (window.innerWidth <= 1024) setDrawerOpen(false);
-    $("lpPromptInput")?.focus();
+  window.addEventListener("resize", () => {
+    if (activePickerSelect && window.innerWidth > 680) {
+      closeOptionPicker();
+    }
   });
+  enhanceSelects(document);
+  $("drawerBackdrop").addEventListener("click", () => {
+    $("sessionRail").classList.remove("is-open");
+    $("drawerBackdrop").classList.remove("is-open");
+  });
+
+  $("btnBrandHome").addEventListener("click", () => {
+    switchToView("launchpad", { syncHash: false });
+    showHeroLaunchpad();
+  });
+  $("btnBrandHome").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      switchToView("launchpad", { syncHash: false });
+      showHeroLaunchpad();
+    }
+  });
+  $("btnNewLaunch").addEventListener("click", () => {
+    showHeroLaunchpad();
+    $("sessionRail").classList.remove("is-open");
+    $("drawerBackdrop").classList.remove("is-open");
+    $("inputPrompt").focus();
+  });
+  $("btnBackLaunchpad").addEventListener("click", () => showHeroLaunchpad());
 
   $("railSearchInput")?.addEventListener("input", (e) => {
-    state.railSearch = e.target.value;
-    renderRail();
+    state.railSearch = e.target.value || "";
+    renderSessionRail();
   });
-
-  $("railHarnessPills")?.addEventListener("click", (e) => {
-    const pill = e.target.closest("[data-harness-filter]");
+  $("railFilterBar")?.addEventListener("click", (e) => {
+    const pill = e.target.closest("[data-rail-filter]");
     if (!pill) return;
-    state.railHarnessFilter = pill.getAttribute("data-harness-filter") || "all";
-    renderRail();
+    state.railFilter = pill.dataset.railFilter || "all";
+    renderSessionRail();
   });
 
-  $("railGroupMode")?.addEventListener("change", (e) => {
-    state.railGroupMode = e.target.value;
-    writeStorage(GROUP_MODE_KEY, state.railGroupMode);
-    renderRail();
-  });
-
-  $("btnManageGroups")?.addEventListener("click", () => openManageGroupsModal());
-
-  $("railSessionList")?.addEventListener("click", (e) => {
-    const secHead = e.target.closest(".rail-section-head");
-    if (secHead) {
-      secHead.closest(".rail-section")?.classList.toggle("is-collapsed");
-      return;
-    }
-    const itemEl = e.target.closest("[data-session-id]");
-    if (!itemEl) return;
-    const harness = itemEl.getAttribute("data-session-harness");
-    const sid = itemEl.getAttribute("data-session-id");
-    const actBtn = e.target.closest("[data-session-action]");
-    if (actBtn) {
-      const action = actBtn.getAttribute("data-session-action");
-      if (action === "pin") togglePinSession(harness, sid);
-      if (action === "rename") openRenameSessionModal(harness, sid);
-      if (action === "group") openAssignGroupModal(harness, sid);
-      if (action === "delete") openDeleteSessionConfirm(harness, sid);
-      return;
-    }
-    if (e.target.closest("[data-select-session]")) {
-      selectSession(harness, sid);
+  $("railGroupBar")?.addEventListener("click", (e) => {
+    const modeBtn = e.target.closest("[data-group-mode]");
+    if (modeBtn) {
+      state.railGroupBy = modeBtn.dataset.groupMode || "project";
+      saveRailPrefs({ groupBy: state.railGroupBy, collapsed: state.collapsedGroups });
+      renderSessionRail();
     }
   });
 
-  // Launchpad
-  $("btnLaunchpadOpenDiscovery")?.addEventListener("click", () => switchView("discovery"));
-  $("btnManageQuickCommands")?.addEventListener("click", () => openQuickCommandsModal());
-
-  $("launchpadAdapters")?.addEventListener("click", (e) => {
-    const card = e.target.closest("[data-select-adapter]");
-    if (!card || card.disabled) return;
-    state.selectedLaunchHarness = card.getAttribute("data-select-adapter") || "";
-    lpSlashOverrides = {};
-    renderLaunchpad();
-  });
-  $("lpModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(false));
-  $("chatModeSelect")?.addEventListener("change", () => clearComposerPolicyOverrides(true));
-  $("lpModelSelect")?.addEventListener("change", () => {
-    clearComposerThinkingOverride(false);
-    populateEffortSelect(false);
-  });
-  $("lpAgentSelect")?.addEventListener("change", () => {
-    if ($("lpModelSelect")?.value) return;
-    clearComposerThinkingOverride(false);
-    populateEffortSelect(false);
-  });
-  $("chatModelSelect")?.addEventListener("change", (event) => {
-    event.target.dataset.override = event.target.value;
-    clearComposerThinkingOverride(true);
-    populateEffortSelect(true);
-    renderChatComposerState();
-  });
-  $("lpEffortSelect")?.addEventListener("change", () => clearComposerThinkingOverride(false));
-  $("chatEffortSelect")?.addEventListener("change", () => {
-    clearComposerThinkingOverride(true);
-    renderChatComposerState();
+  $("btnManageGroups")?.addEventListener("click", () => {
+    closeOptionPicker();
+    openGroupManagerDialog({
+      groups: state.groups,
+      colors: state.groupColors,
+      anchorEl: $("btnManageGroups"),
+      api,
+      toast,
+      esc,
+      onUpdated: async (nextGroups) => {
+        state.groups = nextGroups || [];
+        await refreshBootstrapSilent();
+        renderSessionRail();
+      },
+    });
   });
 
-  $("lpStarters")?.addEventListener("click", (e) => {
-    const card = e.target.closest("[data-use-starter]");
+  $("btnToggleFoldAll")?.addEventListener("click", () => {
+    const sections = buildSessionGroups(state.sessions, {
+      groupBy: state.railGroupBy,
+      groups: state.groups,
+      isRunningFn: isSessionRunning,
+    }).filter((sec) => sec.kind !== "flat");
+    const allCollapsed = sections.length > 0 && sections.every((sec) => Boolean(state.collapsedGroups?.[sec.key]));
+    const next = { ...(state.collapsedGroups || {}) };
+    for (const sec of sections) {
+      next[sec.key] = !allCollapsed;
+    }
+    state.collapsedGroups = next;
+    saveRailPrefs({ groupBy: state.railGroupBy, collapsed: state.collapsedGroups });
+    renderSessionRail();
+  });
+
+  $("harnessSelector").addEventListener("click", (e) => {
+    const card = e.target.closest(".harness-card");
     if (!card) return;
-    const input = $("lpPromptInput");
-    if (input) {
-      input.value = card.getAttribute("data-use-starter") || "";
-      input.focus();
-    }
+    setSelectedHarness(card.dataset.harness, { userInitiated: true });
   });
 
-  $("lpQuickCommands")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-use-quick-cmd]");
-    if (!btn) return;
-    const input = $("lpPromptInput");
-    if (input) {
-      input.value = btn.getAttribute("data-use-quick-cmd") || "";
-      input.focus();
-    }
+  $("quickStarters").addEventListener("click", (e) => {
+    const chip = e.target.closest(".starter-chip");
+    if (!chip) return;
+    $("inputPrompt").value = chip.dataset.prompt || "";
+    renderComposerPermissionNotice("launchpad");
+    $("inputPrompt").focus();
   });
-
-  $("lpSlashBtn")?.addEventListener("click", () => lpAssist.insertTriggerChar("/"));
-  $("lpAtBtn")?.addEventListener("click", () => lpAssist.insertTriggerChar("@"));
-  $("lpSkillBtn")?.addEventListener("click", () => lpAssist.insertTriggerChar("$"));
-
-  lpPromptHistory.attach($("lpPromptInput"), { isSuspended: () => lpAssist.isOpen() });
-  chatPromptHistory.attach($("chatInput"), { isSuspended: () => chatAssist.isOpen() });
-
-  bindComposerEnter($("lpPromptInput"), $("launchpadForm"), { handleKeyDown: lpAssist.handleKeyDown });
 
   launchImages = mountComposerImages({
-    button: $("lpImageBtn"),
-    input: $("lpImageInput"),
-    previews: $("lpImagePreviews"),
-    textarea: $("lpPromptInput"),
-    dropTarget: $("launchpadForm"),
-    getKey: () => state.selectedLaunchHarness,
-    getSupport: () => getAdapter(state.selectedLaunchHarness)?.supportsImageInput === true,
-    notify: showToast
+    button: $("btnLaunchImage"),
+    input: $("launchImageInput"),
+    previews: $("launchImagePreviews"),
+    textarea: $("inputPrompt"),
+    dropTarget: $("launchForm"),
+    getKey: () => state.selectedHarness,
+    getSupport: () => state.capabilities?.[state.selectedHarness]?.supportsImageInput === true,
+    notify: toast,
   });
-  chatImages = mountComposerImages({
-    button: $("chatImageBtn"),
-    input: $("chatImageInput"),
-    previews: $("chatImagePreviews"),
-    textarea: $("chatInput"),
-    dropTarget: $("chatComposerForm"),
-    getKey: () => state.activeSession ? sessionKeyOf(state.activeSession) : "",
-    getSupport: () => state.activeCanReply && getAdapter(state.activeSession?.harness)?.supportsImageInput === true,
-    notify: showToast
+  followupImages = mountComposerImages({
+    button: $("btnFollowupImage"),
+    input: $("followupImageInput"),
+    previews: $("followupImagePreviews"),
+    textarea: $("followupInput"),
+    dropTarget: $("followupForm"),
+    getKey: () => state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "",
+    getSupport: () => {
+      if (!state.activeSession) return false;
+      if (state.chatDetail?.canReply === false || state.chatDetail?.session?.canReply === false || state.chatDetail?.session?.archived) {
+        return false;
+      }
+      return state.capabilities?.[state.activeSession.harness]?.supportsImageInput === true;
+    },
+    unsupportedMessage: () => {
+      if (state.chatDetail?.canReply === false || state.chatDetail?.session?.canReply === false || state.chatDetail?.session?.archived) {
+        return "当前会话为只读或已归档，暂不支持发送图片";
+      }
+      return "当前引擎暂不支持发送图片";
+    },
+    notify: toast,
   });
 
-  $("launchpadForm")?.addEventListener("submit", async (e) => {
+  $("launchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const promptEl = $("lpPromptInput");
-    const sendBtn = $("lpSendBtn");
-    const draft = promptEl.value;
-    const prompt = draft.trim();
+    const prompt = $("inputPrompt").value.trim();
     const pending = launchImages.snapshot();
-    const harness = state.selectedLaunchHarness;
-    if ((!prompt && !pending.entries.length) || !harness || sendBtn.disabled) return;
-    const cwd = String($("lpCwdInput")?.value || "").trim();
-    const controls = readLaunchTurnControls();
-    const titleEl = $("lpTitleInput");
-    const titleDraft = titleEl.value;
-    sendBtn.disabled = true;
+    if ((!prompt && !pending.entries.length) || $("btnLaunchSubmit").disabled) return;
+    const harness = state.selectedHarness;
+    const cwdSel = $("capCwd");
+    const chosenOpt = cwdSel?.selectedOptions?.[0];
+    const effectiveCwd = cwdSel
+      ? harness === "muse" && cwdSel.disabled
+        ? "__none__"
+        : cwdSel.value
+      : undefined;
+    const payload = {
+      title: $("inputTitle").value.trim() || undefined,
+      prompt,
+      cwd: effectiveCwd,
+      projectId: chosenOpt?.dataset?.projectId || undefined,
+      model: $("capModel")?.value || undefined,
+      reasoningEffort: !$("capEffort")?.disabled ? $("capEffort")?.value || undefined : undefined,
+      collaborationMode: $("capCollab")?.value || undefined,
+      sandbox: $("capSandbox")?.value || undefined,
+      agentId: $("capAgent")?.value || undefined,
+      thinking: !$("capThinking")?.disabled ? $("capThinking")?.value || undefined : undefined,
+      deliverChannel: $("capDeliver")?.value || undefined,
+      copilotMode: $("capCopilotMode")?.value || undefined,
+      agyMode: $("capAgyMode")?.value || undefined,
+      agyPermission: $("capAgyPermission")?.value || undefined,
+      museMode: $("capMuseMode")?.value || undefined,
+      claudeMode: $("capClaudeMode")?.value || undefined,
+      contextPreset: $("capMuseContext")?.value || undefined,
+    };
+    const inlinePermission = parseInlinePermissionOverride(harness, prompt);
+    if (inlinePermission) payload[getSessionPermissionControl(harness).field] = inlinePermission;
+    const btn = $("btnLaunchSubmit");
+    const topBtn = $("btnTopSend");
+    btn.disabled = true;
+    if (topBtn) topBtn.disabled = true;
     launchImages.setBusy(true);
     try {
-      const images = await launchImages.encode(pending);
-      const sent = await sendMessage({
-        harness,
-        cwd,
-        prompt,
-        ...controls,
-        title: titleDraft.trim(),
-        images
+      if (pending.entries.length) payload.images = await launchImages.encode(pending);
+      const res = await api("/api/sessions/" + harness + "/send", {
+        method: "POST",
+        body: JSON.stringify(payload),
       });
-      if (!sent) return;
-      lpSlashOverrides = {};
       launchImages.clear(pending);
-      if (prompt) lpPromptHistory.push(prompt);
-      if (promptEl.value === draft) promptEl.value = "";
-      if (titleEl.value === titleDraft) titleEl.value = "";
+      $("inputPrompt").value = "";
+      renderComposerPermissionNotice("launchpad");
+      $("inputTitle").value = "";
+      draftHistoryStore?.clearDraft?.("launchpad");
+      draftHistoryStore?.pushHistory?.(prompt);
+      state.liveStream.set(harness + ":" + res.sessionId, {
+        runId: res.runId,
+        turnId: res.turnId,
+        text: "",
+        reasoning: "",
+        tools: [],
+        status: "running",
+        startedAtMs: Date.now(),
+        localStartedAtMs: Date.now(),
+      });
+      toast(
+        harness === "muse"
+          ? "已启动 Muse 云端研究任务"
+          : String(harness).startsWith("remote:")
+          ? "已在远端节点启动 " + getHarnessMeta(harness).label + " 会话"
+          : "已启动 " + getHarnessMeta(harness).label + " 新会话"
+      );
+      await refreshBootstrapSilent();
+      if (res.sessionId) {
+        await openSession(harness, res.sessionId);
+      }
     } catch (err) {
-      showToast(t("chat.sendFailed", { error: err.message }), "error");
+      toast("启动失败：" + err.message);
     } finally {
-      sendBtn.disabled = false;
+      btn.disabled = false;
+      if (topBtn) topBtn.disabled = false;
       launchImages.setBusy(false);
     }
   });
 
-  // Chat Stage
-  $("btnBackLaunchpad")?.addEventListener("click", () => {
-    state.activeSession = null;
-    syncBrowserHash({ view: "workspace" });
-    renderRail();
-    renderWorkspaceStage();
+  const savedLaunchDraft = draftHistoryStore?.loadDraft?.("launchpad") || "";
+  if (savedLaunchDraft && $("inputPrompt") && !$("inputPrompt").value) {
+    $("inputPrompt").value = savedLaunchDraft;
+  }
+  $("inputPrompt")?.addEventListener("input", () => {
+    draftHistoryStore?.saveDraft?.("launchpad", $("inputPrompt").value || "");
+    renderComposerPermissionNotice("launchpad");
+  });
+  bindComposerEnter($("inputPrompt"), $("launchForm"), {
+    handleKeyDown: (event) => Boolean(composerAssist?.isOpen?.() && !event.metaKey && !event.ctrlKey),
   });
 
-  $("btnChatDetailsToggle")?.addEventListener("click", () => {
-    const header = $("chatHeader");
-    const btn = $("btnChatDetailsToggle");
-    if (!header || !btn) return;
-    const next = !header.classList.contains("is-expanded");
-    header.classList.toggle("is-expanded", next);
-    btn.setAttribute("aria-expanded", next ? "true" : "false");
-  });
-
-  $("btnChatHandoff")?.addEventListener("click", () => openHandoffModal());
-  $("btnChatDiff")?.addEventListener("click", () => {
-    diffDrawer.open(state.activeSession?.cwd || state.workspaces[0] || "");
-  });
-  $("btnChatCopyContext")?.addEventListener("click", async () => {
-    const ctx = buildExternalHandoffContext("Clipboard");
-    const ok = await copyTextToClipboard(ctx.text);
-    showToast(ok ? t("chat.contextCopied") : t("chat.copyFailed"), ok ? "info" : "error");
-  });
-  $("btnChatRename")?.addEventListener("click", () => {
-    if (state.activeSession) openRenameSessionModal(state.activeSession.harness, state.activeSession.id);
-  });
-  $("btnChatDelete")?.addEventListener("click", () => {
-    if (state.activeSession) openDeleteSessionConfirm(state.activeSession.harness, state.activeSession.id);
-  });
-
-  $("chatHeader")?.addEventListener("click", (e) => {
-    const proxy = e.target.closest("[data-proxy-click]");
-    if (!proxy) return;
-    const targetId = proxy.getAttribute("data-proxy-click");
-    if (targetId) $(targetId)?.click();
-  });
-
-  // Pending interaction dock response
-  bindInteractionDockEvents();
-
-  // Chat composer
-  $("chatSlashBtn")?.addEventListener("click", () => chatAssist.insertTriggerChar("/"));
-  $("chatAtBtn")?.addEventListener("click", () => chatAssist.insertTriggerChar("@"));
-  $("chatSkillBtn")?.addEventListener("click", () => chatAssist.insertTriggerChar("$"));
-  $("btnChatStop")?.addEventListener("click", () => interruptActiveRun());
-  $("btnScrollBottom")?.addEventListener("click", () => {
-    const el = $("chatMessages");
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    state.unseenScrollCount = 0;
-    updateScrollBottomButton();
-  });
-  $("chatMessages")?.addEventListener("scroll", () => updateScrollBottomButton(), { passive: true });
-
-  // Copy full assistant reply + Lightbox triggers inside chat/memory/skills/modal
-  document.addEventListener("click", async (e) => {
-    const copyReplyBtn = e.target.closest("[data-copy-msg-reply]");
-    if (copyReplyBtn) {
-      const mid = copyReplyBtn.getAttribute("data-copy-msg-reply") || "";
-      const msg = state.activeMessages.find((m) => String(m.id || "") === mid);
-      if (msg?.text) {
-        const ok = await copyTextToClipboard(msg.text);
-        showToast(ok ? t("chat.copied") : t("chat.copyFailed"), ok ? "info" : "error");
+  $("sessionList").addEventListener("click", async (e) => {
+    const foldHead = e.target.closest("[data-toggle-group]");
+    if (foldHead) {
+      const key = foldHead.dataset.toggleGroup;
+      state.collapsedGroups = {
+        ...(state.collapsedGroups || {}),
+        [key]: !state.collapsedGroups?.[key],
+      };
+      saveRailPrefs({ groupBy: state.railGroupBy, collapsed: state.collapsedGroups });
+      renderSessionRail();
+      return;
+    }
+    if (e.target.closest("#btnResetRailFilter")) {
+      state.railFilter = "all";
+      state.railSearch = "";
+      if ($("railSearchInput")) $("railSearchInput").value = "";
+      renderSessionRail();
+      return;
+    }
+    const unreadBtn = e.target.closest("[data-unread-id]");
+    if (unreadBtn) {
+      e.stopPropagation();
+      const key = unreadBtn.dataset.unreadHarness + ":" + unreadBtn.dataset.unreadId;
+      if (attentionTracker?.isUnread?.(key)) {
+        attentionTracker.markRead(key);
+        toast("已标为已读");
+      } else {
+        attentionTracker?.markUnread?.(key);
+        toast("已标为未读");
+      }
+      renderSessionRail();
+      refreshActivityUi();
+      return;
+    }
+    const pinBtn = e.target.closest("[data-pin-id]");
+    if (pinBtn) {
+      e.stopPropagation();
+      const h = pinBtn.dataset.pinHarness;
+      const id = pinBtn.dataset.pinId;
+      const sess = state.sessions.find((x) => x.harness === h && x.id === id);
+      const nextPinned = !sess?.pinned;
+      try {
+        const res = await api("/api/sessions/" + encodeURIComponent(h) + "/" + encodeURIComponent(id), {
+          method: "PATCH",
+          body: JSON.stringify({ pinned: nextPinned, sessionKey: sess?.sessionKey || "" }),
+        });
+        if (sess) sess.pinned = Boolean(res.pinned);
+        if (state.activeSession?.harness === h && state.activeSession?.id === id && state.chatDetail?.session) {
+          state.chatDetail.session.pinned = Boolean(res.pinned);
+          renderActiveChat();
+        }
+        renderSessionRail();
+        toast(res.pinned ? "已置顶该会话" : "已取消置顶");
+      } catch (err) {
+        toast("置顶操作失败：" + err.message);
       }
       return;
     }
-    if (e.target.closest("button") && !e.target.closest("[data-mermaid-zoom]")) return;
+    const grpBtn = e.target.closest("[data-grp-id]");
+    if (grpBtn) {
+      e.stopPropagation();
+      const h = grpBtn.dataset.grpHarness;
+      const id = grpBtn.dataset.grpId;
+      const sess = state.sessions.find((x) => x.harness === h && x.id === id);
+      if (!sess) return;
+      closeOptionPicker();
+      openSessionGroupDialog({
+        session: sess,
+        groups: state.groups,
+        colors: state.groupColors,
+        anchorEl: grpBtn,
+        api,
+        toast,
+        esc,
+        onUpdated: (res) => {
+          if (Array.isArray(res?.groups)) state.groups = res.groups;
+          sess.groupId = res?.groupId || "";
+          sess.groupName = res?.groupName || "";
+          sess.groupColor = res?.groupColor || "";
+          sess.groupIcon = res?.groupIcon || "";
+          if (state.activeSession?.harness === h && state.activeSession?.id === id && state.chatDetail?.session) {
+            Object.assign(state.chatDetail.session, {
+              groupId: sess.groupId,
+              groupName: sess.groupName,
+              groupColor: sess.groupColor,
+              groupIcon: sess.groupIcon,
+            });
+            renderActiveChat();
+          }
+          renderSessionRail();
+        },
+      });
+      return;
+    }
+    const delBtn = e.target.closest("[data-del-id]");
+    if (delBtn) {
+      e.stopPropagation();
+      const h = delBtn.dataset.delHarness;
+      const id = delBtn.dataset.delId;
+      const key = h + ":" + id;
+      if ((h === "muse" || h === "gemini") && delBtn.dataset.confirmDel !== "1") {
+        delBtn.dataset.confirmDel = "1";
+        delBtn.textContent = "确认?";
+        toast("再次点击确认删除该 " + (getHarnessMeta(h).shortLabel || h) + " 会话");
+        const oldTimer = delConfirmTimers.get(key);
+        if (oldTimer) clearTimeout(oldTimer);
+        delConfirmTimers.set(
+          key,
+          setTimeout(() => {
+            delConfirmTimers.delete(key);
+            if (delBtn.isConnected) {
+              delete delBtn.dataset.confirmDel;
+              delBtn.textContent = "✕";
+            }
+          }, 3500)
+        );
+        return;
+      }
+      const oldTimer = delConfirmTimers.get(key);
+      if (oldTimer) {
+        clearTimeout(oldTimer);
+        delConfirmTimers.delete(key);
+      }
+      delBtn.disabled = true;
+      try {
+        const result = await api("/api/sessions/" + encodeURIComponent(h) + "/" + encodeURIComponent(id), { method: "DELETE" });
+        followupImages?.clearKey?.(key);
+        followupQueue?.clear?.(key);
+        pendingQueueCompletions.delete(key);
+        draftHistoryStore?.clearDraft?.(key);
+        if (h === "muse" || h === "gemini") {
+          state.sessions = state.sessions.filter((s) => !(s.harness === h && s.id === id));
+        } else {
+          await refreshBootstrapSilent();
+        }
+        attentionTracker?.markRead?.(key);
+        refreshActivityUi();
+        toast(result.archived ? "已归档原生会话并移除 Hub 图片副本" : "已移除会话");
+        if (state.activeSession?.harness === h && state.activeSession?.id === id) showHeroLaunchpad();
+        else renderSessionRail();
+      } catch (err) {
+        toast("删除失败：" + err.message);
+        if (delBtn.isConnected) {
+          delBtn.disabled = false;
+          delete delBtn.dataset.confirmDel;
+          delBtn.textContent = "✕";
+        }
+      }
+      return;
+    }
+    const item = e.target.closest(".session-item");
+    if (item) {
+      openSession(item.dataset.harness, item.dataset.id);
+    }
+  });
+
+  $("sessionList")?.addEventListener("contextmenu", (e) => {
+    const item = e.target.closest(".session-item");
+    if (!item || !attentionTracker) return;
+    e.preventDefault();
+    const key = item.dataset.harness + ":" + item.dataset.id;
+    if (attentionTracker.isUnread?.(key)) {
+      attentionTracker.markRead(key);
+      toast("已标为已读");
+    } else {
+      attentionTracker.markUnread?.(key);
+      toast("已标为未读");
+    }
+    renderSessionRail();
+    refreshActivityUi();
+  });
+
+  $("sessionList")?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const item = e.target.closest(".session-item");
+    if (!item || e.target !== item) return;
+    e.preventDefault();
+    openSession(item.dataset.harness, item.dataset.id);
+  });
+
+  $("btnRefreshSessions")?.addEventListener("click", async () => {
+    const btn = $("btnRefreshSessions");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api("/api/sessions?limit=120&fresh=1");
+      if (Array.isArray(res.sessions)) {
+        state.sessions = smartMergeSessions(res.sessions);
+        syncAttentionAfterSessionsUpdate(state.sessions);
+        renderSessionRail();
+      }
+      toast("已同步七端最新会话 (" + state.sessions.length + ")");
+    } catch (err) {
+      toast("刷新失败：" + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("followupForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("btnFollowupSend");
+    const queueBtn = $("btnFollowupQueue");
+    const steerBtn = $("btnFollowupSteer");
+    if (!state.activeSession || btn.disabled || followupSubmitInFlight) return;
+    const input = $("followupInput");
+    const draft = input.value;
+    const prompt = draft.trim();
+    const pending = followupImages.snapshot();
+    if (!prompt && !pending.entries.length) return;
+    const { harness, id } = state.activeSession;
+    const s = state.chatDetail?.session || {};
+    const key = harness + ":" + id;
+    if (harness !== "copilot" && followupQueue?.isSending(key)) return;
+    const explicitSteer = e.submitter?.id === "btnFollowupSteer";
+    const queueExplicit = e.submitter?.id === "btnFollowupQueue";
+    const queueFirst = harness === "copilot" && e.submitter?.id === "btnFollowupQueueFirst";
+    const activeTurnId = getFollowupSteeringTurn(harness, id);
+    const queueSendLocked = isFollowupQueueSendLocked(key);
+    const settlingQueue = typeof queueSettlingKeys !== "undefined" && queueSettlingKeys.has(key);
+    const autoDirectSteer =
+      !explicitSteer &&
+      !queueExplicit &&
+      !queueFirst &&
+      !settlingQueue &&
+      Boolean(activeTurnId) &&
+      !(harness === "copilot" && pending.entries.length) &&
+      !queueSendLocked;
+    const steer = explicitSteer || autoDirectSteer;
+    if (explicitSteer && !activeTurnId) {
+      toast("可引导的轮次已变化，请刷新后重试");
+      return;
+    }
+    if (explicitSteer && harness === "copilot" && pending.entries.length) {
+      toast("Copilot 当前轮次支持文字引导，带图片的消息可以排队");
+      return;
+    }
+    if (explicitSteer && queueSendLocked) {
+      toast("正在发送队列消息，请稍后再引导");
+      return;
+    }
+    const params = steer ? { harness, id, prompt, expectedTurnId: activeTurnId } : collectFollowupSubmissionParams(prompt);
+    followupSubmitInFlight = true;
+    if (steer) followupSteeringKey = key;
+    btn.disabled = true;
+    if (queueBtn) queueBtn.disabled = true;
+    if (steerBtn) steerBtn.disabled = true;
+    followupImages.setBusy(true);
+    try {
+      if (pending.entries.length) params.images = await followupImages.encode(pending);
+      const latestSession =
+        state.activeSession?.harness === harness && state.activeSession.id === id
+          ? state.chatDetail?.session || s
+          : state.sessions.find((session) => session.harness === harness && session.id === id) || s;
+      const shouldQueue = isSessionRunning(latestSession) &&
+        (harness === "codex" || harness === "copilot" || !isSessionWaitingInput(latestSession));
+      if (!params.expectedTurnId && followupQueue &&
+          (queueExplicit || queueFirst || shouldQueue || settlingQueue || (harness === "copilot" && followupQueue.isSending(key)))) {
+        if (!enqueueFollowup(params, { first: queueFirst })) return;
+        if (state.activeSession?.harness === harness && state.activeSession.id === id) {
+          state.followupOverrides = {};
+          if (state.chatControlState?.sessionKey === key) state.chatControlState.dirty = {};
+          renderFollowupModeChips();
+        }
+        renderActiveFollowupQueue();
+        toast(queueFirst ? "已排到队首" : params.images?.length
+          ? "图片消息已排队，当前轮次结束后自动发送。请保留此页面。"
+          : queueExplicit
+          ? "已加入排队队列（当前轮次完成后自动发送）"
+          : "当前轮次仍在执行，已加入排队队列（完成后自动发送）");
+        if ((queueFirst || queueExplicit) && !shouldQueue && !settlingQueue && !followupQueue.isSending(key)) {
+          void dispatchNextQueuedFollowup(harness, id);
+        }
+      } else if (!(await sendFollowupPayload(params))) {
+        return;
+      }
+      followupImages.clear(pending);
+      if (state.activeSession?.harness === harness && state.activeSession.id === id && input.value === draft) {
+        input.value = "";
+        input.style.height = "";
+        draftHistoryStore?.clearDraft?.(key);
+      }
+    } catch (err) {
+      toast("发送失败：" + err.message);
+    } finally {
+      followupSubmitInFlight = false;
+      btn.disabled = false;
+      if (queueBtn) queueBtn.disabled = Boolean(queueBtn.hidden);
+      if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
+      followupImages.setBusy(false);
+      if (steer) {
+        followupSteeringKey = "";
+        await flushQueueCompletion(harness, id);
+      }
+      renderActiveChat();
+    }
+  });
+
+  let historyCursor = -1;
+  let historyDraftBackup = "";
+  $("followupInput").addEventListener("input", () => {
+    historyCursor = -1;
+    renderComposerPermissionNotice("followup");
+    if (state.activeSession) {
+      draftHistoryStore?.saveDraft?.(state.activeSession.harness + ":" + state.activeSession.id, $("followupInput").value || "");
+    }
+  });
+  bindComposerEnter($("followupInput"), $("followupForm"), {
+    handleKeyDown: (event) => Boolean(composerAssist?.isOpen?.() && !event.metaKey && !event.ctrlKey),
+    getSubmitter: () => $("btnFollowupSend"),
+  });
+  $("followupInput").addEventListener("keydown", (e) => {
+    if (!composerAssist?.isOpen?.() && (e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const ta = $("followupInput");
+      const histList = draftHistoryStore?.getHistory?.() || [];
+      if (!histList.length) return;
+      const atStart = ta.selectionStart === 0 && ta.selectionEnd === 0;
+      const isEmptyOrBrowsing = !ta.value || historyCursor >= 0;
+      if (e.key === "ArrowUp" && isEmptyOrBrowsing && atStart) {
+        e.preventDefault();
+        if (historyCursor < 0) historyDraftBackup = ta.value || "";
+        const nextIdx = Math.min(histList.length - 1, historyCursor + 1);
+        historyCursor = nextIdx;
+        ta.value = histList[histList.length - 1 - nextIdx] || "";
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+        renderComposerPermissionNotice("followup");
+      } else if (e.key === "ArrowDown" && historyCursor >= 0) {
+        e.preventDefault();
+        historyCursor -= 1;
+        ta.value = historyCursor < 0 ? historyDraftBackup : histList[histList.length - 1 - historyCursor] || "";
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+        renderComposerPermissionNotice("followup");
+      }
+    }
+  });
+
+  $("btnStopRun").addEventListener("click", async () => {
+    const btn = $("btnStopRun");
+    const runId = btn?.dataset?.runId || "";
+    const active = state.activeSession;
+    if (!runId && (!active?.harness || !active?.id)) {
+      toast("未找到正在执行的会话");
+      return;
+    }
+    btn.disabled = true;
+    try {
+      let res;
+      if (runId && !runId.startsWith("desktop-live:")) {
+        res = await api("/api/runs/" + encodeURIComponent(runId) + "/interrupt", { method: "POST" });
+        if (res.ok === false && active?.harness && active?.id) {
+          res = await api(
+            "/api/sessions/" + encodeURIComponent(active.harness) + "/" + encodeURIComponent(active.id) + "/interrupt",
+            {
+              method: "POST",
+              body: JSON.stringify({ turnId: state.chatDetail?.activeTurnId || "" }),
+            }
+          );
+        }
+      } else {
+        res = await api(
+          "/api/sessions/" + encodeURIComponent(active.harness) + "/" + encodeURIComponent(active.id) + "/interrupt",
+          {
+            method: "POST",
+            body: JSON.stringify({ turnId: state.chatDetail?.activeTurnId || "" }),
+          }
+        );
+      }
+      if (res.ok === false) {
+        toast("未能中断：" + (res.error || "引擎未响应"));
+      } else {
+        toast("已发送停止信号");
+      }
+    } catch (err) {
+      toast("停止失败：" + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("btnArtifactsToggle").addEventListener("click", () => {
+    const drawer = $("artifactsDrawer");
+    const willShow = drawer.classList.contains("hidden");
+    drawer.classList.toggle("hidden");
+    if (willShow) {
+      renderArtifactsDrawerIfNeeded({ force: true });
+    }
+  });
+
+  $("messagesViewport")?.addEventListener("scroll", () => updateJumpBottomButton({ markNew: false }), { passive: true });
+  $("btnJumpBottom")?.addEventListener("click", () => {
+    const vp = $("messagesViewport");
+    if (vp) {
+      vp.scrollTop = vp.scrollHeight;
+    }
+    renderedChatState.hasUnseenUpdates = false;
+    updateJumpBottomButton({ markNew: false });
+  });
+
+  const promptRenameTitle = async () => {
+    if (!state.activeSession || !state.chatDetail?.session) return;
+    const titleEl = $("chatTitle");
+    const lineEl = titleEl?.parentElement;
+    if (!titleEl || !lineEl || lineEl.querySelector(".chat-title-input")) return;
+    const curTitle = state.chatDetail.session.title || titleEl.textContent || "";
+    const { harness, id } = state.activeSession;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "chat-title-input";
+    input.value = curTitle;
+    input.maxLength = 120;
+    input.setAttribute("aria-label", "修改会话标题");
+    titleEl.classList.add("hidden");
+    $("chatHeader")?.classList.add("is-renaming-title");
+    titleEl.insertAdjacentElement("afterend", input);
+    input.focus();
+    input.select();
+    let settled = false;
+    const finish = async (save) => {
+      if (settled) return;
+      settled = true;
+      const next = input.value.trim();
+      input.remove();
+      titleEl.classList.remove("hidden");
+      $("chatHeader")?.classList.remove("is-renaming-title");
+      if (!save || !next || next === curTitle) return;
+      try {
+        const res = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id), {
+          method: "PATCH",
+          body: JSON.stringify({ title: next }),
+        });
+        if (state.activeSession?.harness === harness && state.activeSession?.id === id && state.chatDetail?.session) {
+          state.chatDetail.session.title = res.title;
+          if (res.desktopSync) state.chatDetail.session.desktopSync = res.desktopSync;
+        }
+        const idx = state.sessions.findIndex((s) => s.harness === harness && s.id === id);
+        if (idx >= 0) state.sessions[idx].title = res.title;
+        renderSessionRail();
+        renderActiveChat();
+        toast(res.desktopSync && res.desktopSync.status !== "metadata_verified"
+          ? "原生标题已更新；桌面同步请查看状态。" : "标题已更新");
+      } catch (err) {
+        toast("重命名失败：" + err.message);
+      }
+    };
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(true);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", () => finish(true));
+  };
+  $("btnEditTitle")?.addEventListener("click", promptRenameTitle);
+  $("btnChatHeaderToggle")?.addEventListener("click", () => {
+    const expanded = Boolean($("chatHeader")?.classList.contains("is-mobile-expanded"));
+    setChatHeaderExpanded(!expanded);
+  });
+  $("chatMobileMeta")?.addEventListener("click", () => {
+    if (window.innerWidth <= 680) setChatHeaderExpanded(true);
+  });
+  $("chatTitle")?.addEventListener("click", () => {
+    if (window.innerWidth <= 680 && !$("chatHeader")?.classList.contains("is-mobile-expanded")) {
+      setChatHeaderExpanded(true);
+      return;
+    }
+    promptRenameTitle();
+  });
+  $("chatHeader")?.querySelector(".chat-header-actions")?.addEventListener("click", (ev) => {
+    if (window.innerWidth > 680) return;
+    if (ev.target.closest("button:not(#btnStopRun), a")) {
+      setChatHeaderExpanded(false);
+    }
+  });
+
+  const toggleActiveSessionPin = async () => {
+    if (!state.activeSession || !state.chatDetail?.session) return;
+    const { harness, id } = state.activeSession;
+    const s = state.chatDetail.session;
+    const nextPinned = !s.pinned;
+    try {
+      const res = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id), {
+        method: "PATCH",
+        body: JSON.stringify({ pinned: nextPinned, sessionKey: s.sessionKey || "" }),
+      });
+      s.pinned = Boolean(res.pinned);
+      const item = state.sessions.find((x) => x.harness === harness && x.id === id);
+      if (item) item.pinned = s.pinned;
+      renderActiveChat();
+      renderSessionRail();
+      toast(s.pinned ? "已置顶当前会话" : "已取消置顶");
+    } catch (err) {
+      toast("置顶操作失败：" + err.message);
+    }
+  };
+  const openActiveSessionGroup = () => {
+    if (!state.activeSession || !state.chatDetail?.session) return;
+    const { harness, id } = state.activeSession;
+    const s = state.chatDetail.session;
+    closeOptionPicker();
+    openSessionGroupDialog({
+      session: s,
+      groups: state.groups,
+      colors: state.groupColors,
+      anchorEl: $("btnChatGroup"),
+      api,
+      toast,
+      esc,
+      onUpdated: (res) => {
+        if (Array.isArray(res?.groups)) state.groups = res.groups;
+        Object.assign(s, {
+          groupId: res?.groupId || "",
+          groupName: res?.groupName || "",
+          groupColor: res?.groupColor || "",
+          groupIcon: res?.groupIcon || "",
+        });
+        const item = state.sessions.find((x) => x.harness === harness && x.id === id);
+        if (item) {
+          Object.assign(item, {
+            groupId: s.groupId,
+            groupName: s.groupName,
+            groupColor: s.groupColor,
+            groupIcon: s.groupIcon,
+          });
+        }
+        renderActiveChat();
+        renderSessionRail();
+      },
+    });
+  };
+  $("btnChatPin")?.addEventListener("click", toggleActiveSessionPin);
+  $("btnChatGroup")?.addEventListener("click", openActiveSessionGroup);
+
+  $("followupModeChips")?.addEventListener("click", (e) => {
+    const clearBtn = e.target.closest("[data-clear-override]");
+    if (!clearBtn) return;
+    const key = clearBtn.dataset.clearOverride;
+    if (key && state.followupOverrides[key]) {
+      delete state.followupOverrides[key];
+      const activeHarness = state.activeSession?.harness || "";
+      const permCtrl = getSessionPermissionControl(activeHarness);
+      if (permCtrl && key === permCtrl.field) {
+        const basePerm = state.chatControlState.baselinePermission || permCtrl.options[0].id;
+        const permSel = $(permCtrl.chatId);
+        if (permSel) {
+          permSel.value = basePerm;
+          syncSelectTrigger(permSel);
+        }
+        state.chatControlState.dirty.permission = false;
+        updateChatControlHint();
+      }
+      renderFollowupModeChips();
+    }
+  });
+
+  // Smart "/" & "@" & "$" composer autocomplete
+  const OPTION_SELECT_MAP = {
+    collaborationMode: "capCollab",
+    sandbox: "capSandbox",
+    reasoningEffort: "capEffort",
+    copilotMode: "capCopilotMode",
+    agyMode: "capAgyMode",
+    agyPermission: "capAgyPermission",
+    thinking: "capThinking",
+    museMode: "capMuseMode",
+    claudeMode: "capClaudeMode",
+    contextPreset: "capMuseContext",
+  };
+
+  composerAssist = createComposerAssist({
+    api,
+    esc,
+    getContext: (role) => {
+      const memoryDir = state.memoryDir || state.overview?.memoryDir || "~/.harness-hub/memory";
+      if (role === "followup" && state.activeSession) {
+        const s = state.chatDetail?.session || {};
+        const h = state.activeSession.harness;
+        let cwd = s.cwd || "";
+        if (h === "openclaw") {
+          const ag = state.openclawAgents.find((a) => a.id === (s.agentId || "main"));
+          if (ag?.workspace) cwd = ag.workspace;
+        }
+        return {
+          harness: h,
+          harnessLabel: getHarnessMeta(h).label || h,
+          cwd,
+          memoryDir,
+          isChat: true,
+          isRunning: isSessionRunning(s),
+          skills: state.skillsSummary || [],
+          agents: state.openclawAgents || [],
+          workspaces: state.capabilities?.[h]?.workspaces || state.workspaces || [],
+          sessions: state.sessions || [],
+        };
+      }
+      const h = state.selectedHarness;
+      let cwd = $("capCwd")?.value || "";
+      if (h === "openclaw") {
+        const agId = $("capAgent")?.value || "main";
+        const ag = state.openclawAgents.find((a) => a.id === agId);
+        cwd = ag?.workspace || "~/.openclaw/workspace";
+      }
+      return {
+        harness: h,
+        harnessLabel: getHarnessMeta(h).label || h,
+        cwd,
+        memoryDir,
+        isChat: false,
+        isRunning: false,
+        skills: state.skillsSummary || [],
+        agents: state.openclawAgents || [],
+        workspaces: state.capabilities?.[h]?.workspaces || state.workspaces || [],
+        sessions: state.sessions || [],
+      };
+    },
+    onApplyOption: (role, action, item) => {
+      if (role === "launchpad") {
+        const selId = OPTION_SELECT_MAP[action.key];
+        const sel = selId ? $(selId) : null;
+        if (sel && !sel.disabled) {
+          const hasOpt = Array.from(sel.options).some((o) => o.value === action.value);
+          if (hasOpt) {
+            sel.value = action.value;
+            sel.dispatchEvent(new Event("change", { bubbles: true }));
+            syncSelectTrigger(sel);
+            toast("已切换：" + (item.label || action.chipLabel || action.value));
+            return;
+          }
+        }
+        toast("当前模型/配置不支持：" + (item.label || action.value));
+      } else {
+        state.followupOverrides[action.key] = {
+          value: action.value,
+          label: action.chipLabel || item.label || action.value,
+        };
+        const activeHarness = state.activeSession?.harness || "";
+        const permCtrl = getSessionPermissionControl(activeHarness);
+        if (permCtrl && action.key === permCtrl.field) {
+          const normalizedPerm = parseSessionPermissionValue(permCtrl, action.value);
+          if (normalizedPerm) {
+            state.followupOverrides[action.key].value = normalizedPerm;
+            const permSel = $(permCtrl.chatId);
+            if (permSel) {
+              permSel.value = normalizedPerm;
+              syncSelectTrigger(permSel);
+            }
+            state.chatControlState.dirty.permission =
+              normalizedPerm !== (state.chatControlState.baselinePermission || permCtrl.options[0].id);
+            updateChatControlHint();
+          }
+        }
+        renderFollowupModeChips();
+        toast("本次续聊已启用：" + (action.chipLabel || item.label || action.value));
+      }
+    },
+    onOpenPicker: (role, targetId) => {
+      if (role !== "launchpad") return;
+      const sel = $(targetId);
+      const trig = sel?.nextElementSibling;
+      if (sel && trig && !sel.disabled) {
+        openOptionPicker(sel, trig);
+      }
+    },
+    onUiAction: (role, name) => {
+      if (name === "group_session") openActiveSessionGroup();
+      else if (name === "toggle_pin") toggleActiveSessionPin();
+      else if (name === "rename_session") promptRenameTitle();
+      else if (name === "stop_run") $("btnStopRun")?.click();
+      else if (name === "new_session") {
+        showHeroLaunchpad();
+        $("inputPrompt")?.focus();
+      }
+    },
+  });
+  composerAssist.attach($("inputPrompt"), "launchpad");
+  composerAssist.attach($("followupInput"), "followup");
+
+  document.body.addEventListener("mousedown", (e) => {
+    const trigBtn = e.target.closest("[data-trigger-char]");
+    if (!trigBtn) return;
+    e.preventDefault();
+  });
+  document.body.addEventListener("click", (e) => {
+    const trigBtn = e.target.closest("[data-trigger-char]");
+    if (!trigBtn) return;
+    e.preventDefault();
+    const ch = trigBtn.dataset.triggerChar;
+    const role = trigBtn.dataset.triggerRole || "launchpad";
+    const ta = role === "followup" ? $("followupInput") : $("inputPrompt");
+    composerAssist?.triggerInsert(ta, role, ch);
+  });
+
+  // Cmd/Ctrl + K or J opens Jump Palette; Cmd/Ctrl/Alt + 1..6 jumps to Top-6 attention sessions
+  document.addEventListener("keydown", (e) => {
+    if (!state.authenticated) return;
+    const keyLower = String(e.key || "").toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && (keyLower === "k" || keyLower === "j")) {
+      e.preventDefault();
+      if (jumpPalette) {
+        jumpPalette.toggle();
+      } else {
+        if (window.innerWidth <= 1080) {
+          $("sessionRail")?.classList.add("is-open");
+          $("drawerBackdrop")?.classList.add("is-open");
+        }
+        $("railSearchInput")?.focus();
+        $("railSearchInput")?.select();
+      }
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey || e.altKey) && !e.shiftKey && /^[1-6]$/.test(e.key) && !jumpPalette?.isOpen?.()) {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      const topSix = rankSessionsByAttention(state.sessions || [], {
+        unreadMap: getUnreadMap(),
+        pendingInteractionKeys: getPendingInteractionKeys(),
+        activeKey: state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "",
+        limit: 6,
+      });
+      const target = topSix[Number(e.key) - 1];
+      if (target?.harness && target?.id) {
+        e.preventDefault();
+        switchToView("launchpad", { syncHash: false });
+        openSession(target.harness, target.id);
+      }
+    }
+  });
+
+  const syncActiveIfVisible = async () => {
+    if (document.visibilityState !== "visible" || !state.authenticated) return;
+    if (!state.es || state.es.readyState === EventSource.CLOSED) {
+      connectSSE();
+    }
+    await refreshBootstrapSilent();
+    if (state.activeSession) {
+      const { harness, id } = state.activeSession;
+      await refreshActiveSessionInPlace(harness, id);
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") probeHealthAndReconnect();
+    else pauseSSE();
+  });
+  window.addEventListener("pagehide", pauseSSE);
+  window.addEventListener("beforeunload", pauseSSE);
+  window.addEventListener("pageshow", () => probeHealthAndReconnect());
+  window.addEventListener("online", () => probeHealthAndReconnect());
+  window.addEventListener("focus", () => probeHealthAndReconnect());
+  window.addEventListener("hashchange", applyCurrentHashRoute);
+  window.addEventListener("popstate", applyCurrentHashRoute);
+
+  setInterval(() => {
+    if (state.activeRunStartedAtMs > 0) {
+      const timerEl = $("liveProgressTimer");
+      if (timerEl) timerEl.textContent = fmtElapsed(state.activeRunStartedAtMs);
+    }
+  }, 1000);
+
+  setInterval(() => {
+    if (document.visibilityState !== "visible" || !state.authenticated) return;
+    if (document.documentElement.classList.contains("kbd-open")) return;
+    const anyRunning = state.sessions.some(isSessionRunning);
+    if (Date.now() - state.lastSseEventAt > 45_000) {
+      probeHealthAndReconnect();
+    } else if (anyRunning && Date.now() - (state.lastDataEventAt || state.lastSseEventAt) > 6500) {
+      syncActiveIfVisible();
+    }
+  }, 6000);
+
+  setInterval(() => {
+    if (document.visibilityState === "visible" && state.authenticated &&
+        (state.activeView === "runtime" || (state.activeView === "launchpad" && !state.activeSession))) {
+      ensureSubscriptionsLoaded({ silent: true });
+    }
+  }, SUBSCRIPTIONS_REFRESH_INTERVAL_MS);
+
+  document.body.addEventListener("click", async (e) => {
+    const mmdToggle = e.target.closest("[data-mermaid-toggle]");
+    if (mmdToggle) {
+      e.preventDefault();
+      const block = mmdToggle.closest(".md-mermaid-block");
+      if (block) {
+        const stage = block.querySelector(".mermaid-stage");
+        const srcEl = block.querySelector(".mermaid-src");
+        const showSrc = block.dataset.mermaidShowSrc !== "1";
+        block.dataset.mermaidShowSrc = showSrc ? "1" : "0";
+        stage?.classList.toggle("hidden", showSrc);
+        srcEl?.classList.toggle("hidden", !showSrc);
+        mmdToggle.textContent = showSrc ? "图表" : "源码";
+      }
+      return;
+    }
     const mmdZoom = e.target.closest("[data-mermaid-zoom]");
     if (mmdZoom) {
       e.preventDefault();
-      openMermaidLightbox(mmdZoom.closest(".md-mermaid-block"));
+      const block = mmdZoom.closest(".md-mermaid-block");
+      const svg = block?.querySelector(".mermaid-stage svg");
+      if (svg) openMediaLightboxFromSvg(svg, "Mermaid 图表");
       return;
     }
-    const imgTrig = e.target.closest("[data-lightbox-src]");
-    if (imgTrig && !imgTrig.classList.contains("is-error")) {
+    const retryBtn = e.target.closest("[data-img-retry]");
+    if (retryBtn) {
       e.preventDefault();
-      openImageLightbox(imgTrig);
-    }
-  });
-
-  // Media Lightbox controls
-  $("mlbCloseBtn")?.addEventListener("click", () => closeMediaLightbox());
-  $("mlbPrevBtn")?.addEventListener("click", () => stepMediaLightbox(-1));
-  $("mlbNextBtn")?.addEventListener("click", () => stepMediaLightbox(1));
-  $("mlbZoomBtn")?.addEventListener("click", () => {
-    lightboxState.zoomed = !lightboxState.zoomed;
-    renderLightbox();
-  });
-  $("mlbViewport")?.addEventListener("click", (e) => {
-    if (e.target === $("mlbViewport")) {
-      closeMediaLightbox();
+      e.stopPropagation();
+      const fig = retryBtn.closest(".md-figure, .msg-media-card, .md-inline-figure");
+      const img = fig?.querySelector("img");
+      if (fig && img) {
+        fig.classList.remove("is-error");
+        fig.querySelector(".md-img-fallback, .md-inline-img-err")?.classList.add("hidden");
+        img.classList.remove("hidden");
+        const baseSrc = fig.dataset.lightboxSrc || img.getAttribute("src") || "";
+        if (baseSrc && !baseSrc.startsWith("data:")) {
+          const sep = baseSrc.includes("?") ? "&" : "?";
+          img.src = baseSrc + sep + "_r=" + Date.now();
+        }
+      }
       return;
     }
-    if (e.target === $("mlbImg") || e.target.closest("#mlbSvgStage")) {
-      lightboxState.zoomed = !lightboxState.zoomed;
-      renderLightbox();
-    }
-  });
-  $("mlbCopyPathBtn")?.addEventListener("click", async (e) => {
-    const p = e.currentTarget.dataset.path || "";
-    if (!p) return;
-    const ok = await copyTextToClipboard(p);
-    showToast(ok ? t("chat.copied") : t("chat.copyFailed"), ok ? "info" : "error");
-  });
-  $("mlbDownloadSvgBtn")?.addEventListener("click", () => downloadActiveLightboxSvg());
-
-  window.addEventListener("hashchange", () => {
-    applyHashRoute(window.location.hash);
-  });
-
-  $("chatInput")?.addEventListener("input", (e) => {
-    autoGrowTextarea(e.target);
-    if (state.activeSession) {
-      saveDraft(state.activeSession.harness + ":" + state.activeSession.id, e.target.value);
-    }
-  });
-
-  bindComposerEnter($("chatInput"), $("chatComposerForm"), { handleKeyDown: chatAssist.handleKeyDown });
-
-  $("chatComposerForm")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const s = state.activeSession;
-    const input = $("chatInput");
-    if (!s || !input || !state.activeCanReply || chatSubmitInFlight) return;
-    const draft = input.value;
-    const prompt = draft.trim();
-    const pending = chatImages.snapshot();
-    if (!prompt && !pending.entries.length) return;
-    const key = sessionKeyOf(s);
-    const queueFirst = s.harness === "copilot" && e.submitter?.id === "btnChatQueueFirst";
-    const desktopSteer = s.harness === "copilot" && e.submitter?.id === "btnChatSteer";
-    const before = state.activeNativeTurnDetail;
-    const controls = readChatTurnControls(s);
-    const steerTurnId = (desktopSteer || s.harness !== "copilot") && !hasModelOrEffortOverride(controls)
-      ? activeSteeringTurn() : null;
-    if (desktopSteer && (!steerTurnId || pending.entries.length || followupQueue.isSending(key))) {
-      showToast(t(pending.entries.length ? "chat.steerTextOnly" : "chat.steerChanged"), "error");
+    const pathPill = e.target.closest("[data-copy-path]");
+    if (pathPill) {
+      e.stopPropagation();
+      const p = pathPill.dataset.copyPath;
+      if (p) {
+        await copyTextToClipboard(p);
+        toast("已复制本地路径：" + p);
+      }
       return;
     }
-    chatSubmitInFlight = true;
-    chatImages.setBusy(true);
-    renderChatComposerState();
-    try {
-      const images = await chatImages.encode(pending);
-      const stillActive = state.activeSession && sessionKeyOf(state.activeSession) === key;
-      const isRunning = stillActive ? Boolean(state.activeRunId) || state.activeSession.status === "running" :
-        state.sessions.some((session) => sessionKeyOf(session) === key && session.status === "running");
-      if (steerTurnId) {
-        await steerActiveTurn(s, steerTurnId, prompt, images);
-      } else if (isRunning || queueFirst || (s.harness === "copilot" && followupQueue.isSending(key))) {
-        const latest = stillActive ? state.activeNativeTurnDetail : null;
-        const native = latest?.externalTurn ? latest : before?.externalTurn ? before : null;
-        followupQueue.enqueue({ text: prompt, images, overrides: controls, ...(native ? {
-          waitForNative: true, afterTurnId: native.activeTurnId || null,
-        } : {}) }, null, key, { first: queueFirst });
-        showToast(t(queueFirst ? "chat.queuedFirstFeedback" : images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
-        if (native && latest) void followupQueue.reconcileNativeTurn(key, latest);
-        else if (!isRunning && !followupQueue.isSending(key)) void followupQueue.drainNext(key);
+    const clampBtn = e.target.closest("[data-toggle-user-clamp]");
+    if (clampBtn) {
+      e.preventDefault();
+      const clampId = clampBtn.getAttribute("data-toggle-user-clamp") || "";
+      const wrap = clampBtn.closest(".user-clamp-wrap");
+      const metaText = clampBtn.getAttribute("data-clamp-meta") || "长消息";
+      if (wrap) {
+        const nowClamped = wrap.classList.toggle("is-clamped");
+        if (nowClamped) {
+          expandedUserClampIds.delete(clampId);
+          clampBtn.textContent = "展开全文（" + metaText + "）▾";
+        } else {
+          if (clampId) expandedUserClampIds.add(clampId);
+          clampBtn.textContent = "收起长消息 ▴";
+        }
+      }
+      return;
+    }
+    const lbTrigger = e.target.closest("[data-lightbox-src]");
+    if (lbTrigger && !e.target.closest("a, button") && !lbTrigger.classList.contains("is-error")) {
+      e.preventDefault();
+      openMediaLightboxFromElement(lbTrigger);
+      return;
+    }
+    const copyBtn = e.target.closest("[data-copy], .code-copy-btn");
+    if (copyBtn) {
+      const origLabel = copyBtn.classList.contains("msg-copy-btn")
+        ? "复制全文"
+        : copyBtn.classList.contains("math-copy-btn")
+        ? "LaTeX"
+        : "复制";
+      let rawToCopy = "";
+      if (copyBtn.dataset.copy) {
+        try {
+          rawToCopy = decodeURIComponent(copyBtn.dataset.copy);
+        } catch {
+          rawToCopy = copyBtn.dataset.copy;
+        }
       } else {
-        const sent = await sendMessage({ harness: s.harness, sessionId: s.id, cwd: s.cwd || "", prompt, ...controls, images, keepFocus: true, deferDesktopBusy: true }).catch((error) => {
-          if (error.code !== "COPILOT_DESKTOP_BUSY") throw error;
-          followupQueue.enqueue({ text: prompt, images, overrides: controls, waitForNative: true, afterTurnId: error.activeTurnId }, null, key);
-          showToast(t(images.length ? "composer.imagesQueuedFeedback" : "chat.queuedFeedback"));
-          if (isActiveSession(s.harness, s.id)) scheduleFocusedRefresh();
-          return true;
-        });
-        if (!sent) return;
+        rawToCopy = copyBtn.closest(".code-block")?.querySelector("pre code, pre")?.textContent || "";
       }
-      chatImages.clear(pending);
-      chatSlashOverrides.delete(key);
-      if (prompt) chatPromptHistory.push(prompt);
-      if (state.activeSession && sessionKeyOf(state.activeSession) === key && input.value === draft) {
-        input.value = "";
-        autoGrowTextarea(input);
-        saveDraft(key, "");
+      if (!rawToCopy) return;
+      await copyTextToClipboard(rawToCopy);
+      copyBtn.textContent = "✓ 已复制";
+      if (copyBtn.classList.contains("msg-copy-btn")) {
+        toast("已复制完整回复");
+      } else if (copyBtn.classList.contains("math-copy-btn")) {
+        toast("已复制 LaTeX 公式");
+      } else {
+        toast("已复制代码块");
       }
-    } catch (err) {
-      showToast(t("chat.sendFailed", { error: err.message }), "error");
-    } finally {
-      chatSubmitInFlight = false;
-      chatImages.setBusy(false);
-      renderChatComposerState();
+      setTimeout(() => {
+        copyBtn.textContent = origLabel;
+      }, 1500);
     }
   });
 
-  // Modal close handlers
-  $("modalBackdrop")?.addEventListener("click", (e) => {
-    if (e.target === $("modalBackdrop") || e.target.closest("[data-close-modal]")) {
-      closeModal();
-    }
-  });
-
-  // Global keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+J, Lightbox arrows/Space, Escape)
-  window.addEventListener("keydown", (e) => {
-    if (lightboxState.open) {
+  document.body.addEventListener("keydown", async (e) => {
+    const lbEl = $("mediaLightbox");
+    if (lbEl && !lbEl.classList.contains("hidden")) {
       if (e.key === "Escape") {
         e.preventDefault();
         closeMediaLightbox();
@@ -4769,66 +8344,436 @@ function bindEvents() {
       }
       if (e.key === " ") {
         e.preventDefault();
-        lightboxState.zoomed = !lightboxState.zoomed;
-        renderLightbox();
+        toggleMediaLightboxZoom();
         return;
       }
     }
-    if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === "k" || e.key.toLowerCase() === "j")) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const pathPill = e.target.closest("[data-copy-path]");
+    if (pathPill) {
       e.preventDefault();
-      openCommandPalette();
+      const p = pathPill.dataset.copyPath;
+      if (p) {
+        await copyTextToClipboard(p);
+        toast("已复制本地路径：" + p);
+      }
       return;
     }
-    if (e.key === "Escape") {
-      if (state.activityPopoverOpen) {
-        setActivityPopoverOpen(false);
-      } else if (!$("modalBackdrop")?.hidden) {
-        closeModal();
-      } else if (diffDrawer.isOpen()) {
-        diffDrawer.close();
-      } else if (state.drawerOpen) {
-        setDrawerOpen(false);
+    const lbTrigger = e.target.closest("[data-lightbox-src]");
+    if (lbTrigger && !lbTrigger.classList.contains("is-error")) {
+      e.preventDefault();
+      openMediaLightboxFromElement(lbTrigger);
+    }
+  });
+
+  document.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (!img || img.tagName !== "IMG") return;
+      const fig = img.closest(".md-figure, .msg-media-card, .md-inline-figure");
+      if (!fig) return;
+      fig.classList.add("is-error");
+      img.classList.add("hidden");
+      fig.querySelector(".md-img-fallback, .md-inline-img-err")?.classList.remove("hidden");
+    },
+    true
+  );
+  bindMediaLightboxEvents();
+
+  $("btnRefreshSubs")?.addEventListener("click", async () => {
+    const res = await ensureSubscriptionsLoaded({ force: true, silent: false });
+    if (res) toast("各端订阅额度已更新");
+  });
+  $("btnRefreshOverview").addEventListener("click", async () => {
+    const btn = $("btnRefreshOverview");
+    if (btn) btn.disabled = true;
+    try {
+      state.overview = await api("/api/overview?fresh=1");
+      updateSubscriptions(state.overview?.subscriptions);
+      renderProbeBadges();
+      renderRuntimeView();
+      toast("运行状态与订阅额度已刷新");
+    } catch (err) {
+      if (err.message !== "AUTH_REQUIRED") toast("刷新状态失败：" + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+  $("cronSearchInput").addEventListener("input", renderRuntimeView);
+
+  $("btnShowLanQr")?.addEventListener("click", async () => {
+    if (state.lanQrOpen) {
+      state.lanQrOpen = false;
+      renderLanNodesSection();
+      return;
+    }
+    try {
+      state.lanQrData = await api("/api/discovery/qr");
+      state.lanQrOpen = true;
+      renderLanNodesSection();
+    } catch (err) {
+      toast("获取扫码地址失败：" + err.message);
+    }
+  });
+
+  $("btnRefreshDiscovery")?.addEventListener("click", async () => {
+    const btn = $("btnRefreshDiscovery");
+    if (btn) btn.disabled = true;
+    try {
+      const snap = await api("/api/discovery/refresh", { method: "POST", body: "{}" });
+      if (snap && typeof snap === "object") state.discovery = snap;
+      await refreshBootstrapSilent();
+      renderRuntimeView();
+      toast("局域网节点与远程连接已刷新");
+    } catch (err) {
+      toast("刷新发现失败：" + err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("lanConnectForm")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const urlInput = $("lanNodeUrl");
+    const nameInput = $("lanNodeName");
+    const tokenInput = $("lanNodeToken");
+    const submitBtn = $("btnConnectLanNode");
+    const rawUrl = (urlInput?.value || "").trim();
+    if (!rawUrl) return;
+    const payload = {
+      url: rawUrl,
+      name: (nameInput?.value || "").trim() || undefined,
+      token: (tokenInput?.value || "").trim() || undefined,
+    };
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      try {
+        await api("/api/discovery/nodes/manual", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        if (String(err.message || "").includes("404")) {
+          await api("/api/nodes", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+        } else {
+          throw err;
+        }
+      }
+      if (urlInput) urlInput.value = "";
+      if (nameInput) nameInput.value = "";
+      if (tokenInput) tokenInput.value = "";
+      await refreshDiscoverySilent({ fresh: true });
+      await refreshBootstrapSilent();
+      renderRuntimeView();
+      toast("已配对并连接远程节点");
+    } catch (err) {
+      toast("连接远程节点失败：" + err.message);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  $("lanNodesSection")?.addEventListener("click", async (e) => {
+    const copyChip = e.target.closest("[data-copy-lan-url]");
+    if (copyChip) {
+      const urlText = copyChip.dataset.copyLanUrl || "";
+      if (urlText) {
+        await copyTextToClipboard(urlText);
+        toast("已复制节点地址：" + urlText);
+      }
+      return;
+    }
+    const connectBtn = e.target.closest("[data-connect-host]");
+    if (connectBtn) {
+      connectBtn.disabled = true;
+      try {
+        await api("/api/discovery/nodes/connect", {
+          method: "POST",
+          body: JSON.stringify({
+            host: connectBtn.dataset.connectHost,
+            port: Number(connectBtn.dataset.connectPort) || 18788,
+            name: connectBtn.dataset.connectName || undefined,
+          }),
+        });
+        await refreshDiscoverySilent({ fresh: true });
+        await refreshBootstrapSilent();
+        renderRuntimeView();
+        toast("已连接发现的局域网节点");
+      } catch (err) {
+        toast("连接节点失败：" + err.message);
+        connectBtn.disabled = false;
+      }
+      return;
+    }
+    const disconnectBtn = e.target.closest("[data-disconnect-node]");
+    if (disconnectBtn) {
+      const nodeId = disconnectBtn.dataset.disconnectNode;
+      if (!nodeId) return;
+      disconnectBtn.disabled = true;
+      try {
+        try {
+          await api("/api/discovery/nodes/" + encodeURIComponent(nodeId), { method: "DELETE" });
+        } catch (err) {
+          if (String(err.message || "").includes("404")) {
+            await api("/api/nodes/" + encodeURIComponent(nodeId), { method: "DELETE" });
+          } else {
+            throw err;
+          }
+        }
+        await refreshDiscoverySilent({ fresh: true });
+        await refreshBootstrapSilent();
+        renderRuntimeView();
+        toast("已断开并移除远程节点");
+      } catch (err) {
+        toast("断开节点失败：" + err.message);
+        disconnectBtn.disabled = false;
       }
     }
   });
 
-  // Wake / visibility / online SSE recovery (critical for iOS Safari / PWA resume)
-  document.addEventListener("visibilitychange", () => {
-    reportFocus();
-    if (document.visibilityState === "visible" && state.auth.authenticated && !eventSource) {
-      connectSse();
+  $("skillStatusFilter").addEventListener("change", renderSkillsView);
+  $("skillSearchInput").addEventListener("input", renderSkillsView);
+  $("skillsGrid").addEventListener("click", (e) => {
+    const card = e.target.closest("[data-skill-folder]");
+    if (card) openSkillModal(card.dataset.skillFolder);
+  });
+  $("btnCloseSkillModal").addEventListener("click", () => $("skillModal").classList.add("hidden"));
+  $("skillModal")?.addEventListener("click", (e) => {
+    if (e.target === $("skillModal")) $("skillModal").classList.add("hidden");
+  });
+  $("skillModalActions").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-link-folder]");
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      await api("/api/skills/" + encodeURIComponent(btn.dataset.linkFolder) + "/link", {
+        method: "POST",
+        body: JSON.stringify({ targetRoot: btn.dataset.linkRoot }),
+      });
+      toast("技能软链挂载成功");
+      state.skillsData = await api("/api/skills");
+      renderSkillsView();
+      await openSkillModal(btn.dataset.linkFolder);
+    } catch (err) {
+      toast("挂载被拦截：" + err.message);
+      btn.disabled = false;
     }
   });
-  window.addEventListener("online", () => {
-    if (state.auth.authenticated) connectSse();
-  });
 
-  // Live language re-render across all views
-  onLangChange(() => {
-    updateLangButton();
-    updateModeBadge();
-    updateNavHealthBadge();
-    renderSseStatus();
-    renderInteractionsBanner();
-    syncAttentionUi();
-    renderRail();
-    renderWorkspaceStage();
-    if (lightboxState.open) renderLightbox();
-    if (state.view === "discovery") discoveryView.render();
-    if (state.view === "skills") skillsView.render();
-    if (state.view === "memory") memoryView.render();
-    if (state.view === "assistant") assistantView.render();
-    if (diffDrawer.isOpen()) diffDrawer.render();
-    if (lpAssist.isOpen()) lpAssist.render();
-    if (chatAssist.isOpen()) chatAssist.render();
+  initMemoryConsole({ api, renderMarkdown, hydrateMermaidBlocks, toast, esc });
+  initUnifiedAssistant({
+    api,
+    renderMarkdown,
+    hydrateMermaidBlocks,
+    copyTextToClipboard,
+    toast,
+    openSession: (h, id) => openSession(h, id),
+    switchToView: (v, opts) => switchToView(v, opts),
+    syncHashRoute: syncAssistantHashRoute,
+    getCapabilities: () => state.capabilities || {},
+    getLiveSession: (harness, id) =>
+      (state.sessions || []).find((s) => s.harness === harness && String(s.id) === String(id)) || null,
+  });
+  bindInteractionEvents();
+
+  $("authForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("authError").textContent = "";
+    try {
+      await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: $("authUsername").value.trim(),
+          password: $("authPassword").value,
+        }),
+      });
+      $("authPassword").value = "";
+      showAuth(false);
+      await refreshBootstrapSilent();
+      applyCurrentHashRoute();
+    } catch (err) {
+      $("authError").textContent = err.message;
+    }
   });
 }
 
-/* Init */
-initTheme();
-applyI18nToDom(document);
-updateLangButton();
-initVisualViewportAdaptation();
-initEdgeSwipeDrawer();
-bindEvents();
-bootApp();
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.__harnessHubRenderMarkdown = renderMarkdown;
+  window.__harnessHubToPlainSummary = toPlainSummary;
+
+  (function boot() {
+    let blurCloseTimer = null;
+    let maxObservedViewportH = window.innerHeight || 0;
+
+    const isEditableTarget = (el) => {
+      if (!el) return false;
+      const tag = el.tagName;
+      if (tag === "TEXTAREA") return true;
+      if (tag === "INPUT") {
+        const t = String(el.type || "text").toLowerCase();
+        return !["checkbox", "radio", "button", "submit", "reset", "file", "hidden", "range", "color"].includes(t);
+      }
+      return false;
+    };
+
+    const syncTopbarActualHeight = () => {
+      const tb = document.querySelector(".topbar");
+      if (tb && tb.offsetHeight > 0) {
+        document.documentElement.style.setProperty("--topbar-actual-h", tb.offsetHeight + "px");
+      }
+    };
+
+    const ensureFocusedInputVisible = (el) => {
+      if (!el || window.innerWidth > 680) return;
+      if (el.id === "followupInput" || el.id === "astComposerInput") {
+        return;
+      }
+      const hero = $("heroStage");
+      if (hero && hero.contains(el)) {
+        const elRect = el.getBoundingClientRect();
+        const heroRect = hero.getBoundingClientRect();
+        if (elRect.bottom > heroRect.bottom - 12 || elRect.top < heroRect.top + 8) {
+          const targetTop = hero.scrollTop + (elRect.top - heroRect.top) - Math.max(12, (heroRect.height - elRect.height) / 3);
+          hero.scrollTop = Math.max(0, targetTop);
+        }
+      } else if (typeof el.scrollIntoView === "function") {
+        try {
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        } catch {}
+      }
+    };
+
+    const syncViewportHeight = () => {
+      const vv = window.visualViewport;
+      const h = vv ? vv.height : window.innerHeight;
+      const topOffset = vv && window.innerWidth <= 680 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+      const active = document.activeElement;
+      const editing = isEditableTarget(active) && !active.classList.contains("op-search");
+      if (!editing && h > maxObservedViewportH) {
+        maxObservedViewportH = h;
+      }
+      if (h > 100) {
+        document.documentElement.style.setProperty("--app-h", Math.round(h) + "px");
+      }
+      document.documentElement.style.setProperty("--vv-top", topOffset + "px");
+      if (window.innerWidth <= 680) {
+        const shrunk = maxObservedViewportH > 0 && maxObservedViewportH - h > 95;
+        const kbdActive = editing || shrunk;
+        document.documentElement.classList.toggle("kbd-open", kbdActive);
+        const inHero = Boolean(editing && $("launchForm")?.contains(active));
+        document.documentElement.classList.toggle("kbd-hero", kbdActive && inHero);
+      } else {
+        document.documentElement.classList.remove("kbd-open", "kbd-hero");
+        document.documentElement.style.setProperty("--vv-top", "0px");
+      }
+      syncTopbarActualHeight();
+      if (editing && window.innerWidth <= 680) {
+        requestAnimationFrame(() => ensureFocusedInputVisible(active));
+      }
+    };
+
+    document.addEventListener("focusin", (ev) => {
+      if (window.innerWidth > 680) return;
+      const target = ev.target;
+      if (!isEditableTarget(target) || target.classList.contains("op-search")) return;
+      if (blurCloseTimer) {
+        clearTimeout(blurCloseTimer);
+        blurCloseTimer = null;
+      }
+      if (!target.classList.contains("chat-title-input")) {
+        setChatHeaderExpanded(false);
+      }
+      document.documentElement.classList.add("kbd-open");
+      const inHero = Boolean($("launchForm")?.contains(target));
+      document.documentElement.classList.toggle("kbd-hero", inHero);
+      syncViewportHeight();
+      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 60);
+      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 240);
+      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 450);
+    });
+
+    document.addEventListener("focusout", () => {
+      if (window.innerWidth > 680) return;
+      if (blurCloseTimer) clearTimeout(blurCloseTimer);
+      blurCloseTimer = setTimeout(() => {
+        blurCloseTimer = null;
+        const active = document.activeElement;
+        if (isEditableTarget(active) && !active.classList.contains("op-search")) return;
+        document.documentElement.classList.remove("kbd-open", "kbd-hero");
+        document.documentElement.style.setProperty("--vv-top", "0px");
+        try { window.scrollTo(0, 0); } catch {}
+        syncViewportHeight();
+      }, 190);
+    });
+
+    const autoGrowTextarea = (ta, maxPx) => {
+      if (!ta) return;
+      const minPx = window.innerWidth <= 680 ? 28 : 44;
+      ta.style.height = "auto";
+      ta.style.height = Math.min(maxPx, Math.max(minPx, ta.scrollHeight)) + "px";
+    };
+    $("followupInput")?.addEventListener("input", (e) => {
+      autoGrowTextarea(e.target, window.innerWidth <= 680 ? 104 : 130);
+    });
+
+    syncViewportHeight();
+    window.addEventListener("resize", syncViewportHeight);
+    window.visualViewport?.addEventListener("resize", syncViewportHeight);
+    window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+
+    try {
+      for (const oldKey of LEGACY_CACHE_KEYS) localStorage.removeItem(oldKey);
+    } catch {}
+
+    bindEvents();
+    setSelectedHarness("codex");
+    (async () => {
+      try {
+        const stRes = await fetch("/api/auth/status", { credentials: "same-origin", cache: "no-store" });
+        const stData = await stRes.json().catch(() => ({}));
+        if (stData?.csrfToken) setCsrfToken(stData.csrfToken);
+        if (typeof stData?.authRequired === "boolean") {
+          state.authRequired = stData.authRequired;
+        }
+        syncAuthControlsVisibility();
+        if (stRes.status === 503 && stData?.macOffline) {
+          state.authenticated = true;
+          setMacOffline(true, stData.error || "统一桥接服务暂未响应，当前展示已缓存内容。");
+          try {
+            const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+            if (cached) applyBootstrap(cached, { fromCache: true });
+          } catch {}
+          return;
+        }
+        if (stRes.ok && (stData?.authenticated || stData?.authRequired === false)) {
+          state.authenticated = true;
+          showAuth(false);
+          try {
+            const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+            if (cached) applyBootstrap(cached, { fromCache: true });
+          } catch {}
+          await refreshBootstrapSilent();
+          applyCurrentHashRoute();
+        } else {
+          showAuth(true);
+        }
+      } catch {
+        setMacOffline(true, "暂无法连接桥接服务，请检查网络后重试。");
+        await refreshBootstrapSilent();
+      }
+    })();
+  })();
+}
+
+export {
+  renderMarkdown,
+  toPlainSummary,
+  stripRawProtocolNoise,
+  extractMuseUrl,
+  shouldApplySubscriptionSnapshot,
+  updateAntigravityModelOptions,
+};

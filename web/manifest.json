@@ -1,13 +1,11 @@
 {
-  "name": "Harness Hub",
+  "name": "Harness Hub · 多端统一工作台",
   "short_name": "Harness Hub",
-  "description": "Unified local & LAN AI coding harness studio with cross-harness memory and responsive web UI.",
+  "description": "秒开管理并启动本机、远端节点与云端上的 Codex、OpenClaw、GitHub Copilot、反重力、Muse、Claude Code 与 Gemini 会话",
   "start_url": "/",
-  "scope": "/",
   "display": "standalone",
-  "orientation": "any",
-  "background_color": "#0b0f17",
-  "theme_color": "#0b0f17",
+  "background_color": "#090B10",
+  "theme_color": "#090B10",
   "icons": [
     {
       "src": "/favicon.svg",

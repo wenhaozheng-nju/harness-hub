@@ -1,21 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#0B0E14"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" stroke="url(#g)" stroke-opacity="0.45" stroke-width="2"/>
+  <path d="M32 15L48 27L42 46L22 46L16 27Z" stroke="url(#g)" stroke-opacity="0.45" stroke-width="2" stroke-linejoin="round"/>
+  <circle cx="32" cy="32" r="4" fill="#F8FAFC" fill-opacity="0.18"/>
+  <circle cx="32" cy="15" r="6.2" fill="#6366F1"/>
+  <circle cx="48" cy="27" r="6.2" fill="#F97316"/>
+  <circle cx="42" cy="46" r="6.2" fill="#EC4899"/>
+  <circle cx="22" cy="46" r="6.2" fill="#A855F7"/>
+  <circle cx="16" cy="27" r="6.2" fill="#10B981"/>
   <defs>
-    <linearGradient id="hh-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#17223a"/>
-      <stop offset="100%" stop-color="#0b101b"/>
-    </linearGradient>
-    <linearGradient id="hh-accent" x1="14" y1="14" x2="50" y2="50" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#60a5fa"/>
-      <stop offset="55%" stop-color="#6366f1"/>
-      <stop offset="100%" stop-color="#2dd4bf"/>
+    <linearGradient id="g" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6366F1"/>
+      <stop offset="0.35" stop-color="#10B981"/>
+      <stop offset="0.7" stop-color="#EC4899"/>
+      <stop offset="1" stop-color="#F97316"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#hh-bg)" stroke="url(#hh-accent)" stroke-width="2.5"/>
-  <path d="M20 20L32 32M44 20L32 32M20 44L32 32M44 44L32 32" stroke="url(#hh-accent)" stroke-width="3.2" stroke-linecap="round"/>
-  <circle cx="32" cy="32" r="7" fill="#0b101b" stroke="url(#hh-accent)" stroke-width="3"/>
-  <circle cx="32" cy="32" r="2.8" fill="#60a5fa"/>
-  <circle cx="20" cy="20" r="4.5" fill="#60a5fa"/>
-  <circle cx="44" cy="20" r="4.5" fill="#818cf8"/>
-  <circle cx="20" cy="44" r="4.5" fill="#38bdf8"/>
-  <circle cx="44" cy="44" r="4.5" fill="#2dd4bf"/>
 </svg>

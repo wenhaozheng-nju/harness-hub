@@ -1,13 +1,52 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { createAntigravityDesktopCatalog } from "../server/lib/antigravity-desktop.mjs";
-import { createSkillsViewController } from "../web/skills-view.js";
-import { getLang, setLang } from "../web/i18n.js";
+import { consoleOverview } from "../server/lib/console-protocol.mjs";
+
+const appSource = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+const skillsFnStart = appSource.indexOf("function renderSkillsView()");
+const skillsFnEnd = appSource.indexOf("\nasync function openSkillModal(", skillsFnStart);
+
+function renderModelsGrid({ modelsByHarness, modelScores = null }) {
+  const overview = consoleOverview({
+    adapters: [],
+    models: modelsByHarness,
+    resources: null,
+    cron: null,
+    subscriptions: null,
+    activeRuns: [],
+  });
+  const els = {
+    skillsSummaryBar: { innerHTML: "" },
+    skillStatusFilter: { value: "all" },
+    skillSearchInput: { value: "" },
+    skillsGrid: { innerHTML: "" },
+    modelsGrid: { innerHTML: "" },
+  };
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  runInNewContext(appSource.slice(skillsFnStart, skillsFnEnd) + "\nrenderSkillsView();", {
+    state: {
+      skillsData: { summary: {}, skills: [] },
+      overview,
+      modelScores,
+    },
+    $: (id) => els[id],
+    esc,
+  });
+  return els.modelsGrid.innerHTML;
+}
 
 test("Antigravity desktop catalog uses effective quota and never returns local credentials", async (t) => {
   const daemonDir = await fs.mkdtemp(path.join(os.tmpdir(), "harness-hub-antigravity-"));
@@ -64,16 +103,10 @@ test("Antigravity desktop catalog uses effective quota and never returns local c
   assert.ok(!JSON.stringify(models).includes("fixture-token"));
   assert.ok(!JSON.stringify(models).includes("fixture@example.invalid"));
 
-  const containerEl = { innerHTML: "", addEventListener() {} };
-  const view = createSkillsViewController({ containerEl, getModels: () => ({ antigravity: models }) });
-  setLang("en");
-  view.render();
-  assert.match(containerEl.innerHTML, /0% remaining/);
-  assert.match(containerEl.innerHTML, /Quota unavailable/);
-  assert.doesNotMatch(containerEl.innerHTML, /data-launch-model-harness="antigravity"/);
-  setLang("zh");
-  view.render();
-  assert.match(containerEl.innerHTML, /剩余配额 0%/);
+  const html = renderModelsGrid({ modelsByHarness: { antigravity: models } });
+  assert.match(html, /剩余配额 0%/);
+  assert.match(html, /配额 暂无数据/);
+  assert.doesNotMatch(html, /data-launch-model-harness="antigravity"/);
 
   quotaFailure = true;
   assert.equal((await listModels())[0].quotaPct, null);
@@ -86,44 +119,30 @@ test("Antigravity desktop catalog uses effective quota and never returns local c
 });
 
 test("the model catalog displays exact model capability estimates separately from quota", () => {
-  const containerEl = { innerHTML: "", addEventListener() {} };
-  const before = getLang();
   const modelId = "synthetic-model";
-  const view = createSkillsViewController({
-    containerEl,
-    getAdapters: () => [{ id: "sample", name: "Sample", available: true }],
-    getModels: () => ({ sample: [
-      { id: modelId },
-      { id: "synthetic-unrated" },
-      { id: "synthetic-unmatched" },
-    ] }),
-    getModelScores: () => ({ version: 1, modelsByHarness: {
+  const html = renderModelsGrid({
+    modelsByHarness: {
       sample: [
-        { id: modelId, score: 87.25, source: "configured", dimensions: { coding: 0, reasoning: 92, longContext: 88, speed: 74 } },
-        { id: "synthetic-unrated", score: null, source: "unrated" },
+        { id: modelId },
+        { id: "synthetic-unrated" },
+        { id: "synthetic-unmatched" },
       ],
-      elsewhere: [{ id: "synthetic-unmatched", score: 99, source: "heuristic" }],
-    } }),
+    },
+    modelScores: {
+      version: 1,
+      modelsByHarness: {
+        sample: [
+          { id: modelId, score: 87.25, source: "configured", dimensions: { coding: 0, reasoning: 92, longContext: 88, speed: 74 } },
+          { id: "synthetic-unrated", score: null, source: "unrated" },
+        ],
+        elsewhere: [{ id: "synthetic-unmatched", score: 99, source: "heuristic" }],
+      },
+    },
   });
 
-  try {
-    setLang("en");
-    view.render();
-    assert.match(containerEl.innerHTML, /Capability 87\.3\/100/);
-    assert.match(containerEl.innerHTML, /Configured estimate/);
-    assert.match(containerEl.innerHTML, /<dt>Coding<\/dt><dd>0<\/dd>/);
-    assert.match(containerEl.innerHTML, /<dt>Long context<\/dt><dd>88<\/dd>/);
-    assert.match(containerEl.innerHTML, /Capability unrated/);
-    assert.doesNotMatch(containerEl.innerHTML, /Capability 99\/100/);
-    assert.doesNotMatch(containerEl.innerHTML, /Capability 0\/100/);
-    assert.doesNotMatch(containerEl.innerHTML, /% remaining/);
-
-    setLang("zh");
-    view.render();
-    assert.match(containerEl.innerHTML, /能力评分 87\.3\/100/);
-    assert.match(containerEl.innerHTML, /配置估分/);
-    assert.match(containerEl.innerHTML, /能力未评分/);
-  } finally {
-    setLang(before);
-  }
+  assert.match(html, /能力评分 87\.3\/100 \(配置估分\)/);
+  assert.match(html, /能力未评分/);
+  assert.doesNotMatch(html, /能力评分 99\/100/);
+  assert.doesNotMatch(html, /能力评分 0\/100/);
+  assert.doesNotMatch(html, /剩余配额/);
 });

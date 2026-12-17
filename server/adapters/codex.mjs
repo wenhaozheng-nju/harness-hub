@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { watch } from "node:fs";
+import { readdirSync, statSync, watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -36,6 +36,8 @@ const MODEL_CATALOG_TTL_MS = 30_000;
 const MAX_JSONL_BYTES = 1_500_000;
 const MAX_SCANNED_FILES = 60;
 const MAX_SCANNED_THREADS = 200;
+const MAX_ROLLOUT_SUMMARY_CACHE = 1500;
+const MAX_HUB_FILE_CACHE = 500;
 const MAX_ZST_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const MAX_ZST_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
 const MAX_ZST_CACHE_ENTRIES = 4;
@@ -165,18 +167,28 @@ async function walkJsonlFiles(rootDir, out = [], depth = 0) {
   if (depth > 5 || out.length >= MAX_SCANNED_FILES * 2) return out;
   let entries;
   try {
-    entries = await fs.readdir(rootDir, { withFileTypes: true });
+    entries = readdirSync(rootDir, { withFileTypes: true });
   } catch {
     return out;
   }
+  entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
   for (const entry of entries) {
+    if (out.length >= MAX_SCANNED_FILES * 2) break;
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
       await walkJsonlFiles(full, out, depth + 1);
     } else if (entry.isFile() && /\.jsonl(?:\.zst)?$/i.test(entry.name)) {
       try {
-        const stat = await fs.stat(full);
-        out.push({ path: full, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.mtimeMs });
+        const stat = statSync(full, { bigint: true });
+        const mtimeMs = Number(stat.mtimeNs) / 1e6;
+        const birthtimeMs = Number(stat.birthtimeNs || stat.mtimeNs) / 1e6;
+        out.push({
+          path: full,
+          mtimeMs,
+          mtimeNs: stat.mtimeNs,
+          size: Number(stat.size),
+          birthtimeMs: birthtimeMs || mtimeMs
+        });
       } catch {
         // ignore disappearing files
       }
@@ -854,7 +866,8 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   const hubCreated = Number(hubSession.createdAtMs) || 0;
   const nativeCreated = Number(nativeSession.createdAtMs) || 0;
 
-  const nativeHasMoreMsgs = nativeMsgs.length > hubMsgs.length;
+  const nativeMsgCount = Number.isFinite(nativeRecord?.messageCount) ? nativeRecord.messageCount : nativeMsgs.length;
+  const nativeHasMoreMsgs = nativeMsgCount > hubMsgs.length;
   const nativeIsFresher = !isRunning && (nativeUpdated > hubUpdated || nativeHasMoreMsgs);
   const useNativeMessages = nativeIsFresher && nativeMsgs.length > 0;
 
@@ -913,7 +926,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
 
   return {
     record: mergedRecord,
-    syncedFromNative: Boolean(useNativeMessages || (nativeIsFresher && nativeUpdated > hubUpdated))
+    syncedFromNative: Boolean(useNativeMessages || (nativeIsFresher && (nativeUpdated > hubUpdated || nativeHasMoreMsgs)))
   };
 }
 
@@ -926,6 +939,33 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
   const compressedCache = new Map();
+  const rolloutSummaryCache = new Map();
+  const hubFileCache = new Map();
+  let sqliteThreadsCache = { sig: "", entries: [] };
+  let sqliteArchivedCache = { sig: "", archivedIds: new Set() };
+  let sqliteModulePromise = null;
+  const loadDatabaseSync = async () => {
+    if (!sqliteModulePromise) {
+      sqliteModulePromise = import("node:sqlite").then((m) => m.DatabaseSync);
+    }
+    return sqliteModulePromise;
+  };
+  const getSqliteSignature = (dbPath) => {
+    try {
+      const mainStat = statSync(dbPath, { bigint: true });
+      if (!mainStat.isFile()) return "";
+      let walSig = "0";
+      try {
+        const walStat = statSync(`${dbPath}-wal`, { bigint: true });
+        if (walStat.isFile()) {
+          walSig = `${walStat.size}:${walStat.mtimeNs}:${walStat.ctimeNs}`;
+        }
+      } catch {}
+      return `${dbPath}|${mainStat.size}:${mainStat.mtimeNs}:${mainStat.ctimeNs}|${walSig}`;
+    } catch {
+      return "";
+    }
+  };
   const rolloutWatches = new Map();
   const pendingRpcInteractions = new Map();
   const observerState = {
@@ -1186,15 +1226,30 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     let db = null;
     try {
       const dbPath = assertPathUnderRoots(path.join(codexHome, "state_5.sqlite"), [codexHome]);
-      await fs.access(dbPath);
-      const { DatabaseSync } = await import("node:sqlite");
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
-      if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
+      const sig = getSqliteSignature(dbPath);
+      if (!sig) return archivedIds;
+      if (sqliteArchivedCache.sig === sig) {
+        for (const id of ids) {
+          if (sqliteArchivedCache.archivedIds.has(id)) archivedIds.add(id);
+        }
         return archivedIds;
       }
-      const stmt = db.prepare("SELECT archived FROM threads WHERE id = ?");
+      const DatabaseSync = await loadDatabaseSync();
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
+      if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
+        sqliteArchivedCache = { sig, archivedIds: new Set() };
+        return archivedIds;
+      }
+      const allArchived = new Set(
+        db
+          .prepare("SELECT id FROM threads WHERE archived IS NOT NULL AND archived != 0")
+          .all()
+          .map((row) => String(row?.id || "").trim())
+          .filter(Boolean)
+      );
+      sqliteArchivedCache = { sig, archivedIds: allArchived };
       for (const id of ids) {
-        if (stmt.get(id)?.archived) archivedIds.add(id);
+        if (allArchived.has(id)) archivedIds.add(id);
       }
       return archivedIds;
     } catch {
@@ -1305,6 +1360,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     const cleanFile = safeSessionFilename(record.session.id);
     await fs.mkdir(hubStoreDir, { recursive: true, mode: 0o700 });
     const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), allowedRoots);
+    hubFileCache.delete(filePath);
     await writeFileAtomic(filePath, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   };
 
@@ -1312,16 +1368,29 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     const dbMap = new Map();
     const dbPath = path.join(codexHome, "state_5.sqlite");
     let confinedDbPath;
+    let sig = "";
     try {
       confinedDbPath = assertPathUnderRoots(dbPath, [codexHome]);
-      await fs.access(confinedDbPath);
+      sig = getSqliteSignature(confinedDbPath);
+      if (!sig) return dbMap;
     } catch {
+      return dbMap;
+    }
+
+    if (sqliteThreadsCache.sig === sig && lookupIds.every((id) => sqliteThreadsCache.byId?.has(id))) {
+      for (const [safeId, item] of sqliteThreadsCache.entries) {
+        dbMap.set(safeId, {
+          kind: "sqlite",
+          rolloutPath: item.rolloutPath,
+          data: { session: { ...item.session }, messages: [] }
+        });
+      }
       return dbMap;
     }
 
     let db = null;
     try {
-      const { DatabaseSync } = await import("node:sqlite");
+      const DatabaseSync = await loadDatabaseSync();
       db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 2000 });
       const tableInfo = db.prepare("PRAGMA table_info(threads)").all();
       if (!Array.isArray(tableInfo) || tableInfo.length === 0) {
@@ -1361,15 +1430,19 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
           : "rowid DESC";
 
       const sql = `SELECT ${selectCols.join(", ")} FROM threads ${whereClause} ORDER BY ${orderExpr} LIMIT ?`;
-      const rows = db.prepare(sql).all(MAX_SCANNED_THREADS);
+      const baseRows = db.prepare(sql).all(MAX_SCANNED_THREADS);
+      const rows = baseRows.slice();
       for (const lookupId of lookupIds) {
         if (rows.some((row) => row.id === lookupId)) continue;
         const row = db.prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ?`).get(lookupId);
         if (row) rows.push(row);
       }
       const now = Date.now();
+      const baseCacheEntries = [];
+      const baseById = new Set();
 
-      for (const row of rows) {
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
         const rawId = String(row?.id || "").trim();
         if (!rawId) continue;
         const safeId = rawId.replace(/[^A-Za-z0-9._:@-]/g, "_").slice(0, 160);
@@ -1396,13 +1469,20 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
           ...(row.is_pinned ? { pinned: true } : {}),
           ...(tokensUsed !== undefined ? { tokensUsed } : {})
         };
+        const rolloutPath = typeof row.rollout_path === "string" ? stripWinVerbatimPrefix(row.rollout_path.trim()) : "";
 
         dbMap.set(safeId, {
           kind: "sqlite",
-          rolloutPath: typeof row.rollout_path === "string" ? stripWinVerbatimPrefix(row.rollout_path.trim()) : "",
+          rolloutPath,
           data: { session, messages: [] }
         });
+        if (idx < baseRows.length) {
+          baseCacheEntries.push([safeId, { rolloutPath, session: { ...session } }]);
+          baseById.add(rawId);
+          baseById.add(safeId);
+        }
       }
+      sqliteThreadsCache = { sig, entries: baseCacheEntries, byId: baseById };
     } catch {
       // Graceful fallback if sqlite DB is unreadable or schema differs
     } finally {
@@ -1463,12 +1543,36 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     const seenNativeIds = new Set();
 
     try {
-      const files = await fs.readdir(hubStoreDir);
+      const files = readdirSync(hubStoreDir);
       for (const file of files) {
         if (!/\.json$/i.test(file)) continue;
         try {
           const full = assertPathUnderRoots(path.join(hubStoreDir, file), allowedRoots);
-          const parsed = JSON.parse(await fs.readFile(full, "utf8"));
+          const stat = statSync(full, { bigint: true });
+          const size = Number(stat.size);
+          let parsed = null;
+          const cachedHub = hubFileCache.get(full);
+          if (cachedHub && cachedHub.mtimeNs === stat.mtimeNs && cachedHub.size === size) {
+            parsed = {
+              ...cachedHub.parsed,
+              session: { ...cachedHub.parsed.session },
+              messages: Array.isArray(cachedHub.parsed.messages) ? cachedHub.parsed.messages.slice() : []
+            };
+          } else {
+            const rawParsed = JSON.parse(await fs.readFile(full, "utf8"));
+            if (rawParsed?.session?.id) {
+              hubFileCache.delete(full);
+              if (hubFileCache.size >= MAX_HUB_FILE_CACHE) {
+                hubFileCache.delete(hubFileCache.keys().next().value);
+              }
+              hubFileCache.set(full, { mtimeNs: stat.mtimeNs, size, parsed: rawParsed });
+              parsed = {
+                ...rawParsed,
+                session: { ...rawParsed.session },
+                messages: Array.isArray(rawParsed.messages) ? rawParsed.messages.slice() : []
+              };
+            }
+          }
           if (parsed?.session?.id) {
             const canonicalId = parsed.session.id;
             map.set(canonicalId, {
@@ -1478,6 +1582,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
               data: parsed,
               nativeSynced: false,
               rolloutHydrated: false,
+              rolloutPath: "",
               sqliteRolloutPath: ""
             });
             if (typeof parsed.cliSessionId === "string" && parsed.cliSessionId.trim()) {
@@ -1500,9 +1605,43 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     for (const fileInfo of files.slice(0, MAX_SCANNED_FILES)) {
       try {
         const confined = assertPathUnderRoots(fileInfo.path, allowedRoots);
-        const text = await readBoundedText(confined, compressedCache);
-        if (!text) continue;
-        const parsed = parseCodexRollout(text, fileInfo);
+        const cachedSummary = rolloutSummaryCache.get(confined);
+        let parsed = null;
+        let hydrated = false;
+        if (
+          cachedSummary &&
+          cachedSummary.mtimeMs === fileInfo.mtimeMs &&
+          cachedSummary.size === fileInfo.size &&
+          cachedSummary.mtimeNs === fileInfo.mtimeNs
+        ) {
+          rolloutSummaryCache.delete(confined);
+          rolloutSummaryCache.set(confined, cachedSummary);
+          parsed = {
+            session: { ...cachedSummary.summary.session },
+            messages: [],
+            messageCount: cachedSummary.summary.messageCount
+          };
+        } else {
+          const text = await readBoundedText(confined, compressedCache);
+          if (!text) continue;
+          const fullParsed = parseCodexRollout(text, fileInfo);
+          const summaryEntry = {
+            mtimeMs: fileInfo.mtimeMs,
+            mtimeNs: fileInfo.mtimeNs,
+            size: fileInfo.size,
+            summary: {
+              session: { ...fullParsed.session },
+              messageCount: fullParsed.messages.length
+            }
+          };
+          rolloutSummaryCache.delete(confined);
+          if (rolloutSummaryCache.size >= MAX_ROLLOUT_SUMMARY_CACHE) {
+            rolloutSummaryCache.delete(rolloutSummaryCache.keys().next().value);
+          }
+          rolloutSummaryCache.set(confined, summaryEntry);
+          parsed = fullParsed;
+          hydrated = true;
+        }
         const nativeId = parsed.session.id;
         if (seenNativeIds.has(nativeId)) continue;
         const dbMatch = dbThreads.get(nativeId);
@@ -1523,10 +1662,11 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
           });
           existing.data = merged.record;
           existing.nativeSynced = merged.syncedFromNative;
-          existing.rolloutHydrated = true;
+          existing.rolloutPath = confined;
+          existing.rolloutHydrated = hydrated;
           aliasToCanonical.set(nativeId, canonicalId);
         } else if (!map.has(nativeId)) {
-          map.set(nativeId, { kind: "rollout", filePath: confined, data: parsed });
+          map.set(nativeId, { kind: "rollout", filePath: confined, rolloutHydrated: hydrated, data: parsed });
         }
       } catch {
         // skip unreadable rollout
@@ -1583,15 +1723,31 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
 
   const hydrateEntryIfNeeded = async (found) => {
     if (!found) return null;
-    if (found.kind === "hub" && !found.rolloutHydrated && found.sqliteRolloutPath) {
-      const parsed = await readRolloutFromPath(found.sqliteRolloutPath, found.sqliteSession);
+    if (found.kind === "hub" && !found.rolloutHydrated && (found.rolloutPath || found.sqliteRolloutPath)) {
+      const parsed = await readRolloutFromPath(found.rolloutPath || found.sqliteRolloutPath, found.sqliteSession);
       if (parsed) {
+        if (found.data?.session?.tokensUsed !== undefined && parsed.session.tokensUsed === undefined) {
+          parsed.session.tokensUsed = found.data.session.tokensUsed;
+        }
+        if (found.data?.session?.pinned) parsed.session.pinned = true;
         const merged = mergeHubWithNative(found.rawHubData, parsed, {
           nativeId: parsed.session.id,
           isRunning: isHubRecordRunning(found.rawHubData)
         });
         found.data = merged.record;
         found.nativeSynced = merged.syncedFromNative;
+        found.rolloutHydrated = true;
+      }
+    } else if (found.kind === "rollout" && !found.rolloutHydrated && found.filePath) {
+      const prevTokensUsed = found.data?.session?.tokensUsed;
+      const prevPinned = found.data?.session?.pinned;
+      const parsed = await readRolloutFromPath(found.filePath, null);
+      if (parsed) {
+        if (prevTokensUsed !== undefined && parsed.session.tokensUsed === undefined) {
+          parsed.session.tokensUsed = prevTokensUsed;
+        }
+        if (prevPinned) parsed.session.pinned = true;
+        found.data = parsed;
         found.rolloutHydrated = true;
       }
     } else if (found.kind === "sqlite" && found.rolloutPath) {
@@ -2545,11 +2701,14 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     let removedLocal = false;
     try {
       const filePath = assertPathUnderRoots(path.join(hubStoreDir, `${cleanFile}.json`), [hubStoreDir]);
+      hubFileCache.delete(filePath);
       await fs.unlink(filePath);
       removedLocal = true;
     } catch {
       // Hub shadow file may not exist for App Server / native sessions
     }
+    sqliteThreadsCache = { sig: "", entries: [] };
+    sqliteArchivedCache = { sig: "", archivedIds: new Set() };
     if (appServer?.archiveThread) {
       try {
         await appServer.archiveThread(cleanId);

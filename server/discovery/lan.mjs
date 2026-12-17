@@ -70,6 +70,7 @@ function toPublicPeer(rec, now = Date.now()) {
     name: rec.name || rec.nodeId,
     host: rec.host,
     port: rec.port,
+    ...(rec.mode ? { mode: rec.mode } : {}),
     os: rec.os || "unknown",
     proto: Number(rec.proto) || 1,
     harnesses: Array.isArray(rec.harnesses) ? [...rec.harnesses] : [],
@@ -174,8 +175,9 @@ export function createLanRegistry(config = {}) {
       if (res.ok) {
         return { ok: true, data: await res.json() };
       }
-    } catch {
-      // Try /api/node/info fallback
+    } catch (err) {
+      // Network/TCP timeout or connection refused means baseUrl itself is unreachable; do not double-wait.
+      return { ok: false, error: err?.message || "Node unreachable" };
     }
     try {
       const res = await fetch(`${baseUrl}/api/node/info`, {
@@ -312,10 +314,55 @@ export function createLanRegistry(config = {}) {
     return { ok: Boolean(hadSaved || hadMdns) };
   };
 
+  const mdnsProbeInFlight = new Set();
+
+  const verifyMdnsPeerHttp = async (targetNodeId) => {
+    if (mdnsProbeInFlight.has(targetNodeId)) return;
+    const rec = mdnsPeers.get(targetNodeId);
+    if (!rec) return;
+    mdnsProbeInFlight.add(targetNodeId);
+    try {
+      const saved = savedNodes.get(targetNodeId);
+      const token = saved?.token || rec.token || getConfiguredNodeToken();
+      const res = await probeBeacon(rec.baseUrl, token, 1200);
+      const current = mdnsPeers.get(targetNodeId);
+      if (!current) return;
+      const wasOnline = Boolean(current.online);
+      current.lastProbeMs = Date.now();
+      if (res.ok && res.data) {
+        current.online = true;
+        current.httpVerified = true;
+        current.lastSeenMs = Date.now();
+        if (res.data.mode) current.mode = String(res.data.mode);
+        if (res.data.name) current.name = String(res.data.name);
+        if (res.data.os) current.os = String(res.data.os);
+        if (Array.isArray(res.data.harnesses)) current.harnesses = res.data.harnesses.map(String);
+        if (Array.isArray(res.data.apps)) current.apps = res.data.apps.map(String);
+        if (saved) {
+          saved.online = true;
+          saved.lastSeenMs = current.lastSeenMs;
+          if (current.mode) saved.mode = current.mode;
+        }
+      } else {
+        current.online = false;
+        current.httpVerified = false;
+        if (saved && saved.source === "mdns") saved.online = false;
+      }
+      if (wasOnline !== Boolean(current.online) && typeof config.onAsyncChange === "function") {
+        try { config.onAsyncChange(); } catch {}
+      }
+    } finally {
+      mdnsProbeInFlight.delete(targetNodeId);
+    }
+  };
+
   const upsertMdnsPeer = (peer) => {
     if (!peer || !peer.nodeId || peer.nodeId === nodeId) return false;
+    const now = Date.now();
     const baseUrl = formatBaseUrl("http", peer.host, peer.port);
     const prev = mdnsPeers.get(peer.nodeId);
+    const sameEndpoint = Boolean(prev && prev.host === peer.host && prev.port === peer.port);
+    const verifiedOnline = Boolean(sameEndpoint && prev?.httpVerified && prev?.online);
     const next = {
       nodeId: peer.nodeId,
       name: peer.name || peer.nodeId,
@@ -323,13 +370,16 @@ export function createLanRegistry(config = {}) {
       port: peer.port,
       scheme: "http",
       baseUrl,
+      mode: peer.mode || prev?.mode || undefined,
       os: peer.os || "unknown",
       proto: Number(peer.proto) || 1,
       harnesses: Array.isArray(peer.harnesses) ? [...peer.harnesses] : [],
       apps: Array.isArray(peer.apps) ? [...peer.apps] : [],
       connected: true,
-      online: true,
-      lastSeenMs: peer.lastSeenMs || Date.now(),
+      online: verifiedOnline,
+      httpVerified: verifiedOnline,
+      lastProbeMs: sameEndpoint ? (prev?.lastProbeMs || 0) : 0,
+      lastSeenMs: peer.lastSeenMs || now,
       source: "mdns"
     };
     mdnsPeers.set(peer.nodeId, next);
@@ -340,17 +390,25 @@ export function createLanRegistry(config = {}) {
       saved.host = next.host;
       saved.port = next.port;
       saved.baseUrl = formatBaseUrl(saved.scheme, next.host, next.port);
+      if (next.mode) saved.mode = next.mode;
       saved.os = next.os;
       saved.harnesses = next.harnesses;
       saved.apps = next.apps;
-      saved.online = true;
+      if (verifiedOnline) saved.online = true;
       saved.lastSeenMs = next.lastSeenMs;
+    }
+
+    // Verify HTTP reachability in background before marking mDNS peer online
+    if (!verifiedOnline && now - (next.lastProbeMs || 0) >= 15_000) {
+      void verifyMdnsPeerHttp(peer.nodeId);
     }
 
     return !prev
       || prev.host !== next.host
       || prev.port !== next.port
       || prev.name !== next.name
+      || prev.mode !== next.mode
+      || prev.online !== next.online
       || prev.harnesses.join(",") !== next.harnesses.join(",")
       || prev.apps.join(",") !== next.apps.join(",");
   };
@@ -359,6 +417,7 @@ export function createLanRegistry(config = {}) {
     const existing = mdnsPeers.get(targetNodeId);
     if (!existing) return false;
     existing.online = false;
+    existing.httpVerified = false;
     const saved = savedNodes.get(targetNodeId);
     if (saved) saved.online = false;
     return true;
@@ -366,22 +425,33 @@ export function createLanRegistry(config = {}) {
 
   const refreshNodesHealth = async () => {
     const allIds = new Set([...savedNodes.keys(), ...mdnsPeers.keys()]);
-    const now = Date.now();
     await Promise.all(
       Array.from(allIds).map(async (id) => {
-        const rec = savedNodes.get(id) || mdnsPeers.get(id);
+        const saved = savedNodes.get(id);
+        const mdnsRec = mdnsPeers.get(id);
+        const rec = saved || mdnsRec;
         if (!rec) return;
         const token = rec.token || getConfiguredNodeToken();
-        const res = await probeBeacon(rec.baseUrl, token, 1500);
+        const res = await probeBeacon(rec.baseUrl, token, 1200);
+        const probedAt = Date.now();
         if (res.ok && res.data) {
-          rec.online = true;
-          rec.lastSeenMs = Date.now();
-          if (res.data.name) rec.name = String(res.data.name);
-          if (res.data.os) rec.os = String(res.data.os);
-          if (Array.isArray(res.data.harnesses)) rec.harnesses = res.data.harnesses.map(String);
-          if (Array.isArray(res.data.apps)) rec.apps = res.data.apps.map(String);
-        } else if (rec.source === "manual" || now - (rec.lastSeenMs || 0) >= MDNS_STALE_MS) {
-          rec.online = false;
+          for (const target of [saved, mdnsRec].filter(Boolean)) {
+            target.online = true;
+            target.httpVerified = true;
+            target.lastProbeMs = probedAt;
+            target.lastSeenMs = probedAt;
+            if (res.data.mode) target.mode = String(res.data.mode);
+            if (res.data.name) target.name = String(res.data.name);
+            if (res.data.os) target.os = String(res.data.os);
+            if (Array.isArray(res.data.harnesses)) target.harnesses = res.data.harnesses.map(String);
+            if (Array.isArray(res.data.apps)) target.apps = res.data.apps.map(String);
+          }
+        } else {
+          for (const target of [saved, mdnsRec].filter(Boolean)) {
+            target.online = false;
+            target.httpVerified = false;
+            target.lastProbeMs = probedAt;
+          }
         }
       })
     );

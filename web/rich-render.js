@@ -1,22 +1,7 @@
-// Zero-CDN, XSS-safe GFM Markdown + KaTeX + Mermaid + Media renderer for Harness Hub.
-// Pure ESM: safe to import directly in Node.js tests and browser modules.
-
-import { formatRelativeTime, getLang, t } from "./i18n.js";
-import katexVendor from "./vendor/katex/katex.js";
-
-export { formatRelativeTime };
-
-const HTML_ESCAPE_MAP = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
+import katex from "./vendor/katex/katex.js";
 
 const MATH_CACHE_MAX = 600;
 const mathRenderCache = new Map();
-
 const MERMAID_SCRIPT_URL = "/vendor/mermaid/mermaid.min.js";
 const MERMAID_CACHE_MAX = 120;
 const mermaidSvgCache = new Map();
@@ -28,35 +13,23 @@ let mermaidRenderQueue = Promise.resolve();
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico)$/i;
 const WINDOWS_ABS_RE = /^[a-zA-Z]:[\\/]/;
 // Only allow raster base64 data URLs inline; SVG files are served via sandboxed /api/media/* routes.
-const SAFE_DATA_IMAGE_RE =
-  /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
-const ANGLE_LOCAL_PATH_RE =
-  /<((?:\/(?:Users|home|Volumes|opt|private|tmp|var|etc|usr|srv|mnt|Applications|Library)|~[\\/]|[A-Za-z]:[\\/])[^>\n]+)>/g;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
 const MATH_ENV_RE =
   /\\begin\{(equation\*?|align\*?|aligned|gather\*?|gathered|multline\*?|cases|dcases|rcases|split|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|Vmatrix|array|eqnarray\*?|flalign\*?|alignat\*?|subequations)\}[\s\S]*?\\end\{\1\}/g;
 
-function tr(key, fallbackEn, fallbackZh, lang) {
-  const activeLang = lang || getLang();
-  const translated = t(key, null, activeLang);
-  if (translated && translated !== key) return translated;
-  return activeLang === "zh" ? fallbackZh : fallbackEn;
-}
-
-function setElementHidden(el, shouldHide) {
-  if (!el) return;
-  const hidden = Boolean(shouldHide);
-  el.hidden = hidden;
-  el.classList?.toggle("hidden", hidden);
-}
-
-export function escapeHtml(input) {
-  return String(input ?? "").replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+export function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 export const escHtml = escapeHtml;
 
 export function shortenHomePath(rawPath) {
-  const value = String(rawPath || "").trim();
+  const value = String(rawPath ?? "").trim();
   if (!value) return "";
   return value
     .replace(/^\/(?:Users|home)\/[^/]+(?=(\/|$))/, "~")
@@ -71,7 +44,7 @@ export function sanitizeUrl(rawUrl, { allowImageData = false } = {}) {
   const compact = raw.replace(/[\u0000-\u0020]+/g, "");
   const lower = compact.toLowerCase();
 
-  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("file:")) {
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:") || lower.startsWith("file:") || compact.startsWith("//")) {
     return "";
   }
   if (lower.startsWith("data:")) {
@@ -96,17 +69,29 @@ export function sanitizeUrl(rawUrl, { allowImageData = false } = {}) {
 }
 
 export function stripRawProtocolNoise(raw) {
-  let s = String(raw ?? "").replace(/\r\n?/g, "\n");
+  let s = String(raw ?? "").replace(/\r\n/g, "\n");
   if (!s) return "";
   s = s.replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "");
   s = s.replace(/<skills_instructions>[\s\S]*?<\/skills_instructions>/gi, "");
+  s = s.replace(/<available_skills>[\s\S]*?<\/available_skills>/gi, "");
+  s = s.replace(/<skill-context>[\s\S]*?<\/skill-context>/gi, "");
   s = s.replace(/<skill(?:\s[^>]*)?>[\s\S]*?<\/skill>/gi, "");
   s = s.replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "");
+  s = s.replace(/<subagent_model_preferences>[\s\S]*?<\/subagent_model_preferences>/gi, "");
   s = s.replace(/<app-context>[\s\S]*?<\/app-context>/gi, "");
   s = s.replace(/<codex_apps_client_time_context>[\s\S]*?<\/codex_apps_client_time_context>/gi, "");
+  s = s.replace(/<system[-_]reminder>[\s\S]*?<\/system[-_]reminder>/gi, "");
+  s = s.replace(/<system_notification>[\s\S]*?<\/system_notification>/gi, "");
   s = s.replace(/<turn_aborted>[\s\S]*?<\/turn_aborted>/gi, "");
+  // Strip truncated/dangling system blocks at end of text
+  s = s.replace(/<(?:system[-_]reminder|system_notification|available_skills|skills_instructions|environment_context|subagent_model_preferences)>[\s\S]*$/gi, "");
+  s = s.replace(/<\/?prompt-data>/gi, "");
   s = s.replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi, "$1");
   s = s.replace(/<shellId:\s*\d+[^>]*>/gi, "");
+  s = s.replace(/\[([^\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)/gi, (_, lbl) => {
+    const cleanLbl = String(lbl || "").trim();
+    return cleanLbl ? "`" + cleanLbl + "`" : "";
+  });
   s = s.replace(/::code-comment\{[^\n]*\}/g, "");
   s = s.replace(/:::writing\{[^\n]*\}\n([\s\S]*?)\n:::/g, "$1");
   s = s.replace(/^\s*\[agent\.codex_apps_[^\n]*\n?/gm, "");
@@ -114,13 +99,13 @@ export function stripRawProtocolNoise(raw) {
 }
 
 export function isLocalFsPath(target) {
-  const val = String(target || "").trim();
-  if (!val || val.startsWith("//")) return false;
-  if (/^file:\/\//i.test(val)) return true;
-  if (WINDOWS_ABS_RE.test(val)) return true;
-  if (val.startsWith("~/") || val.startsWith("~\\")) return true;
-  if (val.startsWith("/")) {
-    if (/^\/(?:api|vendor|openclaw-native)(?:\/|$)/i.test(val)) return false;
+  const t = String(target || "").trim();
+  if (!t || t.startsWith("//")) return false;
+  if (/^file:\/\//i.test(t)) return true;
+  if (WINDOWS_ABS_RE.test(t)) return true;
+  if (t.startsWith("~/") || t.startsWith("~\\")) return true;
+  if (t.startsWith("/")) {
+    if (/^\/(?:api|openclaw-native)(?:\/|$)/.test(t)) return false;
     return true;
   }
   return false;
@@ -152,68 +137,60 @@ export function normalizeLocalTarget(rawTarget) {
       lineBadge = colonLine[2];
     }
   }
-  return {
-    copyPath: clean,
-    displayTarget: shortenHomePath(String(rawTarget || "").trim()) || String(rawTarget || "").trim(),
-    lineBadge,
-  };
+  return { copyPath: clean, displayTarget: String(rawTarget || "").trim(), lineBadge };
 }
 
 export function isImageFileTarget(rawTarget) {
-  const val = String(rawTarget || "").trim();
-  if (!val) return false;
-  if (SAFE_DATA_IMAGE_RE.test(val) || /^\/api\/media\//i.test(val)) return true;
-  const { copyPath } = normalizeLocalTarget(val);
+  const t = String(rawTarget || "").trim();
+  if (!t) return false;
+  const compact = t.replace(/[\u0000-\u0020]+/g, "");
+  if (SAFE_DATA_IMAGE_RE.test(compact) || /^\/api\/media\//i.test(t)) return true;
+  const { copyPath } = normalizeLocalTarget(t);
   const noQuery = copyPath.split(/[?#]/)[0];
   return IMAGE_EXT_RE.test(noQuery);
 }
 
 export function resolveImageUrl(rawTarget, ctx = {}) {
-  let val = String(rawTarget || "").trim();
-  if (!val) return null;
-  if (val.startsWith("<") && val.endsWith(">")) {
-    val = val.slice(1, -1).trim();
+  let t = String(rawTarget || "").trim();
+  if (!t) return null;
+  if (t.startsWith("<") && t.endsWith(">")) {
+    t = t.slice(1, -1).trim();
   }
-  if (!val) return null;
+  if (!t) return null;
 
-  const compact = val.replace(/[\u0000-\u0020]+/g, "");
+  const compact = t.replace(/[\u0000-\u0020]+/g, "");
   if (SAFE_DATA_IMAGE_RE.test(compact)) {
-    return { src: val, isLocal: false, sourcePath: "", isDataUrl: true };
+    return { src: t, isLocal: false, sourcePath: "", isDataUrl: true };
   }
-  if (/^\/api\/media\//i.test(val)) {
-    return { src: val, isLocal: false, sourcePath: "" };
+  if (/^\/api\/media\//i.test(t)) {
+    return { src: t, isLocal: false, sourcePath: "" };
   }
-  if (/^https?:\/\//i.test(val)) {
-    const safe = sanitizeUrl(val);
+  if (/^https?:\/\//i.test(t)) {
+    const safe = sanitizeUrl(t);
     if (!safe) return null;
     return { src: safe, isLocal: false, sourcePath: "" };
   }
-  if (
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(compact) &&
-    !/^file:\/\//i.test(compact) &&
-    !WINDOWS_ABS_RE.test(val)
-  ) {
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(compact) && !/^file:\/\//i.test(compact) && !WINDOWS_ABS_RE.test(t)) {
     return null;
   }
 
-  const { copyPath } = normalizeLocalTarget(val);
+  const { copyPath } = normalizeLocalTarget(t);
   const cleanNoQuery = copyPath.split(/[?#]/)[0];
   if (!IMAGE_EXT_RE.test(cleanNoQuery)) return null;
 
-  const isExplicitRel = /^\.\.?[\\/]/.test(cleanNoQuery);
-  const hasUsableCwd = Boolean(
-    ctx?.cwd && typeof ctx.cwd === "string" && !ctx.cwd.startsWith("__")
-  );
-  const isLocalLike = isLocalFsPath(val) || isExplicitRel || hasUsableCwd;
+  const isLocalLike =
+    isLocalFsPath(t) ||
+    /^\.\.?[\\/]/.test(cleanNoQuery) ||
+    Boolean(ctx.cwd && !String(ctx.cwd).startsWith("__"));
 
   if (!isLocalLike) return null;
 
   const qs = new URLSearchParams();
   qs.set("path", cleanNoQuery);
-  if (hasUsableCwd) {
+  if (ctx.cwd && typeof ctx.cwd === "string" && !ctx.cwd.startsWith("__")) {
     qs.set("cwd", ctx.cwd);
   }
-  if (ctx?.harness) {
+  if (ctx.harness) {
     qs.set("harness", String(ctx.harness));
   }
   return {
@@ -223,80 +200,39 @@ export function resolveImageUrl(rawTarget, ctx = {}) {
   };
 }
 
-function neutralizeEscapedHtmlAttrs(escapedText) {
-  return escapedText.replace(/&lt;(\/?[a-z][\s\S]*?)&gt;/gi, (match) =>
-    match.replace(/=/g, "&#61;")
-  );
-}
-
-function resolveKatexEngine(override) {
-  if (override === false || override === null) return null;
-  if (override && typeof override.renderToString === "function") return override;
-  if (typeof globalThis !== "undefined") {
-    if (Object.prototype.hasOwnProperty.call(globalThis, "katex")) {
-      const g = globalThis.katex;
-      return g && typeof g.renderToString === "function" ? g : null;
-    }
-  }
-  if (katexVendor && typeof katexVendor.renderToString === "function") {
-    return katexVendor;
-  }
-  return null;
-}
-
-export function renderKatex(tex, displayMode = false, opts = {}) {
+export function renderKatex(tex, displayMode = false) {
   const cleanTex = String(tex ?? "").trim();
   if (!cleanTex) return "";
-
-  const engine = resolveKatexEngine(opts?.katex);
-  const customEngine =
-    opts?.katex !== undefined ||
-    (typeof globalThis !== "undefined" && Object.prototype.hasOwnProperty.call(globalThis, "katex"));
   const key = (displayMode ? "D:" : "I:") + cleanTex;
-
-  if (!customEngine) {
-    const hit = mathRenderCache.get(key);
-    if (hit !== undefined) return hit;
-  }
+  const hit = mathRenderCache.get(key);
+  if (hit !== undefined) return hit;
 
   let html = "";
-  if (engine) {
-    try {
-      html = engine.renderToString(cleanTex, {
-        displayMode: Boolean(displayMode),
-        throwOnError: false,
-        strict: "ignore",
-        trust: false,
-        maxExpand: 1000,
-        errorColor: "#f87171",
-      });
-      // Defense-in-depth inside KaTeX MathML <annotation> literal source text
-      html = html.replace(
-        /(<annotation\b[^>]*>)([\s\S]*?)(<\/annotation>)/gi,
-        (_, open, body, close) => open + neutralizeEscapedHtmlAttrs(body) + close
-      );
-    } catch {
-      html = '<code class="md-math-fallback">' + neutralizeEscapedHtmlAttrs(escapeHtml(cleanTex)) + "</code>";
-    }
-  } else {
-    html = '<code class="md-math-fallback">' + neutralizeEscapedHtmlAttrs(escapeHtml(cleanTex)) + "</code>";
+  try {
+    html = katex.renderToString(cleanTex, {
+      displayMode: Boolean(displayMode),
+      throwOnError: false,
+      strict: "ignore",
+      trust: false,
+      maxExpand: 1000,
+      errorColor: "#f87171",
+    });
+  } catch {
+    html = '<code class="md-math-fallback">' + escHtml(cleanTex) + "</code>";
   }
 
-  if (!customEngine) {
-    if (mathRenderCache.size >= MATH_CACHE_MAX) {
-      mathRenderCache.clear();
-    }
-    mathRenderCache.set(key, html);
+  if (mathRenderCache.size >= MATH_CACHE_MAX) {
+    mathRenderCache.clear();
   }
+  mathRenderCache.set(key, html);
   return html;
 }
 
-function buildDisplayMathHtml(tex, { lang, katex } = {}) {
+function buildDisplayMathHtml(tex) {
   const cleanTex = String(tex ?? "").trim();
   if (!cleanTex) return "";
-  const rendered = renderKatex(cleanTex, true, { katex });
+  const rendered = renderKatex(cleanTex, true);
   const encoded = encodeURIComponent(cleanTex);
-  const copyTitle = escapeHtml(tr("chat.copyLatex", "Copy LaTeX source", "复制 LaTeX 源码", lang));
   return (
     '<div class="md-math-block">' +
     '<div class="md-math-scroll">' +
@@ -304,11 +240,7 @@ function buildDisplayMathHtml(tex, { lang, katex } = {}) {
     "</div>" +
     '<button type="button" class="math-copy-btn" data-copy="' +
     encoded +
-    '" data-copy-latex="1" title="' +
-    copyTitle +
-    '" aria-label="' +
-    copyTitle +
-    '">LaTeX</button>' +
+    '" title="复制 LaTeX 源码">LaTeX</button>' +
     "</div>"
   );
 }
@@ -316,12 +248,9 @@ function buildDisplayMathHtml(tex, { lang, katex } = {}) {
 function isLikelyInlineMath(inner, afterChar) {
   if (!inner || !inner.trim()) return false;
   if (inner.includes("\u0001T") || inner.includes("\u0000")) return false;
-  // Guard shell/identifier suffixes like $HOME/$USER or ${A}/${B}
-  if (/[A-Za-z0-9_{]/.test(afterChar || "")) return false;
-  // Guard shell variable path interpolation like ${HOME}/bin or $HOME/
-  if (/^\{?[A-Z_][A-Z0-9_]*\}?[/:\\]/.test(inner)) return false;
+  if (/[A-Za-z0-9_]/.test(afterChar || "")) return false;
   // Guard currency ranges like "$100 to $200" or "$5.2M and $8.1M"
-  if (/^\d[\d.,]*(?:\s*(?:[kKmMbBtT%]|USD|HKD|CNY|RMB|EUR|GBP|JPY))?\s+[a-zA-Z\u4e00-\u9fff]/.test(inner)) {
+  if (/^\d[\d.,]*(?:\s*(?:[kKmMbBtT%]|USD|HKD|CNY|RMB))?\s+[a-zA-Z\u4e00-\u9fff]/.test(inner)) {
     return false;
   }
   // Guard prose spanning two currency values e.g. "$50/mo, $100"
@@ -331,13 +260,13 @@ function isLikelyInlineMath(inner, afterChar) {
   return true;
 }
 
-function replaceInlineMathTokens(str, stash, { katex } = {}) {
+function replaceInlineMathTokens(str, stash) {
   if (!str || (!str.includes("$") && !str.includes("\\("))) return str;
 
   // 1. Explicit \(...\) inline math
   let s = str.replace(/(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g, (full, inner) => {
     if (!inner || !inner.trim() || inner.includes("\u0001T")) return full;
-    return stash('<span class="md-math-inline">' + renderKatex(inner, false, { katex }) + "</span>");
+    return stash('<span class="md-math-inline">' + renderKatex(inner, false) + "</span>");
   });
 
   if (!s.includes("$")) return s;
@@ -364,12 +293,6 @@ function replaceInlineMathTokens(str, stash, { katex } = {}) {
       i += 2;
       continue;
     }
-    // Guard identifier-attached $ like foo$bar$baz
-    if (i > 0 && /[A-Za-z0-9_]/.test(s[i - 1])) {
-      out += "$";
-      i += 1;
-      continue;
-    }
     // Opening $ cannot be followed by whitespace or newline
     const nextCh = s[i + 1] || "";
     if (!nextCh || /\s/.test(nextCh)) {
@@ -378,6 +301,7 @@ function replaceInlineMathTokens(str, stash, { katex } = {}) {
       continue;
     }
 
+    // Scan forward on the same line for matching closing $
     let j = i + 1;
     let foundClose = -1;
     while (j < n && s[j] !== "\n") {
@@ -395,6 +319,7 @@ function replaceInlineMathTokens(str, stash, { katex } = {}) {
             break;
           }
         }
+        // If this $ was preceded by space (e.g. "$100 and $200"), stop this opening $ attempt
         if (/\s/.test(prevCh)) break;
       }
       j += 1;
@@ -402,7 +327,7 @@ function replaceInlineMathTokens(str, stash, { katex } = {}) {
 
     if (foundClose > i + 1) {
       const inner = s.slice(i + 1, foundClose);
-      out += stash('<span class="md-math-inline">' + renderKatex(inner, false, { katex }) + "</span>");
+      out += stash('<span class="md-math-inline">' + renderKatex(inner, false) + "</span>");
       i = foundClose + 1;
     } else {
       out += "$";
@@ -412,43 +337,20 @@ function replaceInlineMathTokens(str, stash, { katex } = {}) {
   return out;
 }
 
-function buildImageFigureHtml({ alt = "", title = "", resolved, inline = false, lang } = {}) {
+function buildImageFigureHtml({ alt = "", title = "", resolved, inline = false }) {
   const displayAlt = String(alt || "").trim();
   const displayCaption = String(title || displayAlt || "").trim();
-  const defaultImgName = tr("chat.imageDefault", "Image", "图像", lang);
-  const inlineImgLabel = tr("chat.inlineImage", "Inline image", "内联图像", lang);
   const fallbackName =
     displayCaption ||
     (resolved.sourcePath ? resolved.sourcePath.split(/[\\/]/).pop() : "") ||
-    (resolved.isDataUrl ? inlineImgLabel : resolved.src);
-
-  const srcAttr = escapeHtml(resolved.src);
-  const altAttr = escapeHtml(displayAlt || fallbackName || defaultImgName);
-  const sourceAttr = resolved.sourcePath
-    ? ' data-lightbox-source="' + escapeHtml(resolved.sourcePath) + '"'
-    : "";
-  const retryLabel = escapeHtml(tr("chat.imageRetry", "Retry", "重试", lang));
-  const copyPathLabel = escapeHtml(tr("chat.copyPath", "Copy path", "复制路径", lang));
-  const openRawLabel = escapeHtml(tr("chat.openRawLink", "Open link ↗", "打开原链接 ↗", lang));
-  const loadFailedNote = escapeHtml(
-    tr("chat.imageLoadFailed", "Image could not be loaded or file was moved", "图像无法加载或文件已移动", lang)
-  );
-  const inlineFailedNote = escapeHtml(
-    tr("chat.imageLoadFailedShort", "failed to load", "加载失败", lang)
-  );
-
+    (resolved.isDataUrl ? "内联图像" : resolved.src);
+  const srcAttr = escHtml(resolved.src);
+  const altAttr = escHtml(displayAlt || fallbackName || "图像");
+  const sourceAttr = resolved.sourcePath ? ' data-lightbox-source="' + escHtml(resolved.sourcePath) + '"' : "";
   const copyBtnHtml = resolved.sourcePath
-    ? '<button type="button" class="md-img-fallback-btn" data-copy-path="' +
-      escapeHtml(resolved.sourcePath) +
-      '">' +
-      copyPathLabel +
-      "</button>"
+    ? '<button type="button" class="md-img-fallback-btn" data-copy-path="' + escHtml(resolved.sourcePath) + '">复制路径</button>'
     : !resolved.isDataUrl
-    ? '<a class="md-img-fallback-btn" href="' +
-      srcAttr +
-      '" target="_blank" rel="noopener noreferrer">' +
-      openRawLabel +
-      "</a>"
+    ? '<a class="md-img-fallback-btn" href="' + srcAttr + '" target="_blank" rel="noopener noreferrer">打开原链接 ↗</a>'
     : "";
 
   if (inline) {
@@ -464,12 +366,10 @@ function buildImageFigureHtml({ alt = "", title = "", resolved, inline = false, 
       srcAttr +
       '" alt="' +
       altAttr +
-      '" loading="lazy" decoding="async">' +
-      '<span class="md-inline-img-err hidden" hidden>🖼️ ' +
-      escapeHtml(fallbackName) +
-      " (" +
-      inlineFailedNote +
-      ")</span>" +
+      '" loading="lazy" decoding="async" />' +
+      '<span class="md-inline-img-err hidden">🖼️ ' +
+      escHtml(fallbackName) +
+      "（加载失败）</span>" +
       "</span>"
     );
   }
@@ -487,54 +387,40 @@ function buildImageFigureHtml({ alt = "", title = "", resolved, inline = false, 
     srcAttr +
     '" alt="' +
     altAttr +
-    '" loading="lazy" decoding="async">' +
-    '<div class="md-img-fallback hidden" hidden>' +
-    '<span class="md-img-fallback-icon" aria-hidden="true">🖼️</span>' +
+    '" loading="lazy" decoding="async" />' +
+    '<div class="md-img-fallback hidden">' +
+    '<span class="md-img-fallback-icon">🖼️</span>' +
     '<span class="md-img-fallback-name">' +
-    escapeHtml(fallbackName) +
+    escHtml(fallbackName) +
     "</span>" +
-    '<span class="md-img-fallback-note">' +
-    loadFailedNote +
-    "</span>" +
+    '<span class="md-img-fallback-note">图像无法加载或文件已移动</span>' +
     '<div class="md-img-fallback-actions">' +
-    '<button type="button" class="md-img-fallback-btn" data-img-retry="1">' +
-    retryLabel +
-    "</button>" +
+    '<button type="button" class="md-img-fallback-btn" data-img-retry="1">重试</button>' +
     copyBtnHtml +
     "</div>" +
     "</div>" +
     "</div>" +
     (displayCaption
-      ? '<figcaption class="md-figcaption">' + escapeHtml(displayCaption) + "</figcaption>"
+      ? '<figcaption class="md-figcaption">' + escHtml(displayCaption) + "</figcaption>"
       : "") +
     "</figure>"
   );
 }
 
-export function renderMessageImages(images, { compact = false, cwd = "", harness = "", lang } = {}) {
+export function renderMessageImagesHtml(images, { compact = false, cwd = "", harness = "" } = {}) {
   if (!Array.isArray(images) || images.length === 0) return "";
-  const defaultImgName = tr("chat.imageDefault", "Image", "图像", lang);
-  const retryLabel = escapeHtml(tr("chat.imageRetry", "Retry", "重试", lang));
-  const copyPathLabel = escapeHtml(tr("chat.copyPath", "Copy path", "复制路径", lang));
-  const loadFailedNote = escapeHtml(
-    tr("chat.imageLoadFailed", "Image could not be loaded or file was moved", "图像无法加载或文件已移动", lang)
-  );
   const cards = [];
-
   for (const img of images) {
     if (!img || typeof img !== "object") continue;
     const rawUrl = img.url || img.src || img.path || "";
     const resolved = resolveImageUrl(rawUrl, { cwd, harness });
     if (!resolved) continue;
     const sourcePath = img.sourcePath || resolved.sourcePath || "";
-    const alt = String(
-      img.alt || img.caption || (sourcePath ? sourcePath.split(/[\\/]/).pop() : "") || defaultImgName
-    ).trim();
+    const alt = String(img.alt || img.caption || (sourcePath ? sourcePath.split(/[\\/]/).pop() : "") || "图像").trim();
     const caption = String(img.caption || img.alt || "").trim();
-    const srcAttr = escapeHtml(resolved.src);
-    const altAttr = escapeHtml(alt);
-    const sourceAttr = sourcePath ? ' data-lightbox-source="' + escapeHtml(sourcePath) + '"' : "";
-
+    const srcAttr = escHtml(resolved.src);
+    const altAttr = escHtml(alt);
+    const sourceAttr = sourcePath ? ' data-lightbox-source="' + escHtml(sourcePath) + '"' : "";
     cards.push(
       '<figure class="msg-media-card' +
         (compact ? " is-compact" : "") +
@@ -550,43 +436,29 @@ export function renderMessageImages(images, { compact = false, cwd = "", harness
         srcAttr +
         '" alt="' +
         altAttr +
-        '" loading="lazy" decoding="async">' +
-        '<div class="md-img-fallback hidden" hidden>' +
-        '<span class="md-img-fallback-icon" aria-hidden="true">🖼️</span>' +
+        '" loading="lazy" decoding="async" />' +
+        '<div class="md-img-fallback hidden">' +
+        '<span class="md-img-fallback-icon">🖼️</span>' +
         '<span class="md-img-fallback-name">' +
-        escapeHtml(alt) +
-        "</span>" +
-        '<span class="md-img-fallback-note">' +
-        loadFailedNote +
+        escHtml(alt) +
         "</span>" +
         '<div class="md-img-fallback-actions">' +
-        '<button type="button" class="md-img-fallback-btn" data-img-retry="1">' +
-        retryLabel +
-        "</button>" +
+        '<button type="button" class="md-img-fallback-btn" data-img-retry="1">重试</button>' +
         (sourcePath
-          ? '<button type="button" class="md-img-fallback-btn" data-copy-path="' +
-            escapeHtml(sourcePath) +
-            '">' +
-            copyPathLabel +
-            "</button>"
+          ? '<button type="button" class="md-img-fallback-btn" data-copy-path="' + escHtml(sourcePath) + '">复制路径</button>'
           : "") +
         "</div>" +
         "</div>" +
         "</div>" +
-        (caption && !compact
-          ? '<figcaption class="msg-media-cap">' + escapeHtml(caption) + "</figcaption>"
-          : "") +
+        (caption && !compact ? '<figcaption class="msg-media-cap">' + escHtml(caption) + "</figcaption>" : "") +
         "</figure>"
     );
   }
-
   if (!cards.length) return "";
   const singleCls = cards.length === 1 && !compact ? " is-single" : "";
   const compactCls = compact ? " is-compact" : "";
   return '<div class="msg-media-grid' + singleCls + compactCls + '">' + cards.join("") + "</div>";
 }
-
-export const renderMessageImagesHtml = renderMessageImages;
 
 function isStandaloneMarkdownImageLine(trimmedLine) {
   if (!trimmedLine || !trimmedLine.startsWith("![")) return null;
@@ -603,8 +475,8 @@ function isStandaloneMarkdownImageLine(trimmedLine) {
   return null;
 }
 
-export function splitTableRowSafe(rowStr) {
-  const trimmed = String(rowStr || "").trim().replace(/^\|/, "").replace(/\|$/, "");
+function splitTableRowSafe(rowStr) {
+  const trimmed = rowStr.trim().replace(/^\|/, "").replace(/\|$/, "");
   const cells = [];
   let cur = "";
   let inCode = false;
@@ -662,80 +534,35 @@ export function splitTableRowSafe(rowStr) {
   return cells;
 }
 
-function buildMermaidBlockHtml(code, closed = true, lang) {
+function buildMermaidBlockHtml(code, closed = true) {
   const raw = String(code ?? "").replace(/\n$/, "");
   const encoded = encodeURIComponent(raw);
   const streamingAttr = closed ? "0" : "1";
-  const labelText = escapeHtml(tr("chat.mermaidTitle", "Mermaid Diagram", "Mermaid 图表", lang));
-  const statusText = escapeHtml(
-    closed
-      ? tr("chat.mermaidRendering", "Rendering Mermaid diagram…", "正在渲染 Mermaid 图表…", lang)
-      : tr("chat.mermaidStreaming", "Generating Mermaid diagram…", "正在生成 Mermaid 图表…", lang)
-  );
-  const zoomLabel = escapeHtml(tr("chat.mermaidZoom", "Zoom", "放大", lang));
-  const zoomTitle = escapeHtml(
-    tr("chat.mermaidZoomTitle", "Inspect diagram in lightbox", "全屏放大查看图表", lang)
-  );
-  const downloadLabel = escapeHtml(tr("chat.mermaidDownload", "SVG", "下载 SVG", lang));
-  const downloadTitle = escapeHtml(
-    tr("chat.mermaidDownloadTitle", "Download SVG diagram", "下载 SVG 图表", lang)
-  );
-  const toggleTitle = escapeHtml(
-    tr("chat.mermaidToggleTitle", "Toggle diagram / source", "切换图表 / 源码", lang)
-  );
-  const sourceLabel = escapeHtml(tr("chat.mermaidSource", "Source", "源码", lang));
-  const chartLabel = escapeHtml(tr("chat.mermaidChart", "Diagram", "图表", lang));
-  const copyLabel = escapeHtml(t("chat.copyCode", null, lang));
-
+  const statusText = closed ? "正在渲染 Mermaid 图表…" : "正在生成 Mermaid 图表…";
   return (
     '<div class="md-mermaid-block" data-mermaid-code="' +
     encoded +
     '" data-mermaid-streaming="' +
     streamingAttr +
-    '" data-mermaid-state="' +
-    (closed ? "pending" : "streaming") +
-    '" data-lightbox-type="mermaid" data-lightbox-alt="' +
-    labelText +
-    '" data-lightbox-download="mermaid-diagram.svg">' +
+    '">' +
     '<div class="mermaid-head">' +
-    '<span class="mermaid-label">' +
-    labelText +
-    "</span>" +
+    '<span class="mermaid-label">Mermaid 图表</span>' +
     '<div class="mermaid-actions">' +
-    '<button type="button" class="mermaid-btn hidden" hidden data-mermaid-zoom="1" data-lightbox-type="mermaid" data-lightbox-download="mermaid-diagram.svg" title="' +
-    zoomTitle +
-    '">' +
-    zoomLabel +
+    '<button type="button" class="mermaid-btn hidden" data-mermaid-zoom="1" title="全屏放大查看图表">放大</button>' +
+    '<button type="button" class="mermaid-btn" data-mermaid-toggle="1" title="切换图表 / 源码">' +
+    (closed ? "源码" : "图表") +
     "</button>" +
-    '<button type="button" class="mermaid-btn hidden" hidden data-mermaid-download="1" data-lightbox-download="mermaid-diagram.svg" title="' +
-    downloadTitle +
-    '">' +
-    downloadLabel +
-    "</button>" +
-    '<button type="button" class="mermaid-btn" data-mermaid-toggle="1" data-label-source="' +
-    sourceLabel +
-    '" data-label-chart="' +
-    chartLabel +
-    '" title="' +
-    toggleTitle +
-    '">' +
-    (closed ? sourceLabel : chartLabel) +
-    "</button>" +
-    '<button type="button" class="md-copy-btn code-copy" data-copy-code="1" data-copy="' +
+    '<button type="button" class="code-copy" data-copy="' +
     encoded +
-    '">' +
-    copyLabel +
-    "</button>" +
+    '">复制</button>' +
     "</div></div>" +
     '<div class="mermaid-stage"><div class="mermaid-status">' +
     statusText +
     "</div></div>" +
     '<pre class="mermaid-src' +
     (closed ? " hidden" : "") +
-    '"' +
-    (closed ? " hidden" : "") +
-    "><code>" +
-    escapeHtml(raw) +
+    '"><code>' +
+    escHtml(raw) +
     "</code></pre>" +
     "</div>"
   );
@@ -743,7 +570,7 @@ function buildMermaidBlockHtml(code, closed = true, lang) {
 
 function getActiveMermaidTheme() {
   if (typeof document === "undefined") return "dark";
-  return document.documentElement?.getAttribute("data-theme") === "light" ? "default" : "dark";
+  return document.documentElement.getAttribute("data-theme") === "light" ? "default" : "dark";
 }
 
 function ensureMermaidLoaded() {
@@ -758,34 +585,30 @@ function ensureMermaidLoaded() {
     const existing = document.querySelector('script[data-mermaid-vendor="1"]');
     if (existing) {
       existing.addEventListener("load", () => resolve(window.mermaid || null), { once: true });
-      existing.addEventListener(
-        "error",
-        () => {
-          mermaidLoadPromise = null;
-          reject(new Error("Failed to load Mermaid vendor script"));
-        },
-        { once: true }
-      );
+      existing.addEventListener("error", () => {
+        mermaidLoadPromise = null;
+        reject(new Error("Mermaid 引擎脚本加载失败"));
+      }, { once: true });
       return;
     }
-    const script = document.createElement("script");
-    script.src = MERMAID_SCRIPT_URL;
-    script.async = true;
-    script.dataset.mermaidVendor = "1";
-    script.onload = () => {
+    const s = document.createElement("script");
+    s.src = MERMAID_SCRIPT_URL;
+    s.async = true;
+    s.dataset.mermaidVendor = "1";
+    s.onload = () => {
       if (window.mermaid && typeof window.mermaid.render === "function") {
         resolve(window.mermaid);
       } else {
         mermaidLoadPromise = null;
-        reject(new Error("Mermaid global failed to initialize"));
+        reject(new Error("Mermaid 引擎未初始化"));
       }
     };
-    script.onerror = () => {
+    s.onerror = () => {
       mermaidLoadPromise = null;
-      script.remove();
-      reject(new Error("Failed to load Mermaid vendor script"));
+      s.remove();
+      reject(new Error("Mermaid 引擎脚本加载失败"));
     };
-    document.head.appendChild(script);
+    document.head.appendChild(s);
   });
   return mermaidLoadPromise;
 }
@@ -845,15 +668,14 @@ function applyRenderedSvgToBlock(blockEl, svgHtml, theme) {
   }
   blockEl.dataset.mermaidRenderedTheme = theme;
   blockEl.dataset.mermaidState = "rendered";
-  setElementHidden(blockEl.querySelector("[data-mermaid-zoom]"), false);
-  setElementHidden(blockEl.querySelector("[data-mermaid-download]"), false);
+  blockEl.querySelector("[data-mermaid-zoom]")?.classList.remove("hidden");
   if (blockEl.dataset.mermaidShowSrc !== "1") {
-    setElementHidden(stage, false);
-    setElementHidden(blockEl.querySelector(".mermaid-src"), true);
+    stage.classList.remove("hidden");
+    blockEl.querySelector(".mermaid-src")?.classList.add("hidden");
   }
 }
 
-export async function hydrateMermaidBlocks(rootEl, { forceTheme = false, lang } = {}) {
+export async function hydrateMermaidBlocks(rootEl, { forceTheme = false } = {}) {
   if (typeof document === "undefined") return;
   const scope = rootEl || document;
   const nodes = Array.from(scope.querySelectorAll(".md-mermaid-block"));
@@ -888,23 +710,13 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false, lang } 
   let mermaid;
   try {
     mermaid = await ensureMermaidLoaded();
-  } catch {
-    const loadErr = escapeHtml(
-      tr(
-        "chat.mermaidLoadError",
-        "Mermaid renderer failed to load; showing source instead.",
-        "Mermaid 渲染引擎加载失败，已显示源码。",
-        lang
-      )
-    );
+  } catch (err) {
     for (const { el } of pending) {
       const stage = el.querySelector(".mermaid-stage");
       if (stage) {
-        stage.innerHTML = '<div class="mermaid-error">' + loadErr + "</div>";
+        stage.innerHTML = '<div class="mermaid-error">Mermaid 渲染引擎加载失败，已显示源码</div>';
       }
-      setElementHidden(el.querySelector(".mermaid-src"), false);
-      setElementHidden(el.querySelector("[data-mermaid-zoom]"), true);
-      setElementHidden(el.querySelector("[data-mermaid-download]"), true);
+      el.querySelector(".mermaid-src")?.classList.remove("hidden");
       el.dataset.mermaidState = "error";
     }
     return;
@@ -922,7 +734,7 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false, lang } 
         return;
       }
       configureMermaid(mermaid, liveTheme);
-      const uid = "hh_mmd_" + ++mermaidRenderSeq + "_" + Date.now().toString(36);
+      const uid = "hh_mmd_" + (++mermaidRenderSeq) + "_" + Date.now().toString(36);
       try {
         const rendered = await mermaid.render(uid, item.code);
         const svg = typeof rendered === "string" ? rendered : rendered?.svg || "";
@@ -933,25 +745,20 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false, lang } 
           applyRenderedSvgToBlock(item.el, svg, liveTheme);
         }
       } catch (err) {
+        // Clean up any orphan error container Mermaid may append to document.body
         document.getElementById("d" + uid)?.remove();
         document.getElementById(uid)?.remove();
         if (item.el.isConnected) {
           const stage = item.el.querySelector(".mermaid-stage");
-          const msg = String(err?.message || err || "Syntax error").split("\n")[0].slice(0, 140);
-          const prefix = escapeHtml(
-            tr(
-              "chat.mermaidSyntaxError",
-              "Mermaid syntax could not be rendered (source preserved): ",
-              "Mermaid 语法暂无法渲染（已保留源码）：",
-              lang
-            )
-          );
+          const msg = String(err?.message || err || "语法解析失败").split("\n")[0].slice(0, 140);
           if (stage) {
-            stage.innerHTML = '<div class="mermaid-error">' + prefix + escapeHtml(msg) + "</div>";
+            stage.innerHTML =
+              '<div class="mermaid-error">Mermaid 语法暂无法渲染（已保留源码）：' +
+              escHtml(msg) +
+              "</div>";
           }
-          setElementHidden(item.el.querySelector(".mermaid-src"), false);
-          setElementHidden(item.el.querySelector("[data-mermaid-zoom]"), true);
-          setElementHidden(item.el.querySelector("[data-mermaid-download]"), true);
+          item.el.querySelector(".mermaid-src")?.classList.remove("hidden");
+          item.el.querySelector("[data-mermaid-zoom]")?.classList.add("hidden");
           item.el.dataset.mermaidState = "error";
         }
       }
@@ -960,203 +767,177 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false, lang } 
   await mermaidRenderQueue;
 }
 
-export function rehydrateMermaidForTheme(rootEl, opts = {}) {
-  return hydrateMermaidBlocks(
-    rootEl || (typeof document !== "undefined" ? document : null),
-    { ...opts, forceTheme: true }
-  );
+function formatCodeBlockInnerHtml(langLower, code) {
+  if (langLower === "diff" || langLower === "patch") {
+    return String(code ?? "")
+      .split("\n")
+      .map((line) => {
+        let cls = "diff-line";
+        if (line.startsWith("@@")) {
+          cls = "diff-line diff-line-hunk";
+        } else if (
+          line.startsWith("diff --git ") ||
+          line.startsWith("index ") ||
+          line.startsWith("--- ") ||
+          line.startsWith("+++ ")
+        ) {
+          cls = "diff-line diff-line-meta";
+        } else if (line.startsWith("+")) {
+          cls = "diff-line diff-line-add";
+        } else if (line.startsWith("-")) {
+          cls = "diff-line diff-line-del";
+        }
+        return '<span class="' + cls + '">' + escHtml(line) + "</span>";
+      })
+      .join("\n");
+  }
+  return escHtml(code);
 }
 
-function renderDiffLines(codeText) {
-  return String(codeText ?? "")
-    .split("\n")
-    .map((line) => {
-      const escaped = escapeHtml(line);
-      if (
-        line.startsWith("+++") ||
-        line.startsWith("---") ||
-        line.startsWith("diff --git ") ||
-        line.startsWith("index ")
-      ) {
-        return '<span class="md-diff-meta">' + escaped + "</span>";
-      }
-      if (line.startsWith("@@")) {
-        return '<span class="md-diff-hunk">' + escaped + "</span>";
-      }
-      if (line.startsWith("+")) {
-        return '<span class="md-diff-add">' + escaped + "</span>";
-      }
-      if (line.startsWith("-")) {
-        return '<span class="md-diff-del">' + escaped + "</span>";
-      }
-      return '<span class="md-diff-ctx">' + escaped + "</span>";
-    })
-    .join("\n");
-}
-
-function buildCodeBlockHtml(codeLang, rawCode, { closed = true, lang } = {}) {
-  const safeLang = String(codeLang || "").trim();
+function buildCodeBlockHtml(lang, code) {
+  const safeLang = String(lang || "code").trim() || "code";
   const langLower = safeLang.toLowerCase();
-  const isDiff = langLower === "diff" || langLower === "patch";
-  const codeBody = isDiff ? renderDiffLines(rawCode) : escapeHtml(rawCode);
-  const encoded = encodeURIComponent(rawCode);
-  const copyLabel = escapeHtml(t("chat.copyCode", null, lang));
-  const langBadge =
-    '<span class="md-code-lang">' + escapeHtml(safeLang || "text") + "</span>";
-  const streamingAttr = closed ? "" : ' data-code-streaming="1"';
-
+  const encoded = encodeURIComponent(code);
+  const innerHtml = formatCodeBlockInnerHtml(langLower, code);
   return (
-    '<div class="md-code-block" data-lang="' +
-    escapeHtml(langLower || "text") +
-    '"' +
-    streamingAttr +
-    ">" +
-    '<div class="md-code-head">' +
-    langBadge +
-    '<button type="button" class="md-copy-btn" data-copy-code="1" data-copy="' +
+    '<div class="code-block" data-lang="' +
+    escHtml(langLower) +
+    '"><div class="code-head"><span class="code-lang-badge">' +
+    escHtml(safeLang) +
+    '</span><button type="button" class="code-copy code-copy-btn" data-copy="' +
     encoded +
-    '">' +
-    copyLabel +
-    "</button>" +
-    "</div>" +
-    '<pre class="md-pre' +
-    (isDiff ? " is-diff" : "") +
-    '"><code>' +
-    codeBody +
-    "</code></pre>" +
-    "</div>"
+    '" aria-label="复制代码">复制</button></div><pre><code>' +
+    innerHtml +
+    "</code></pre></div>"
   );
 }
 
-function extractFencedBlocks(src, onBlock) {
-  const lines = src.split("\n");
+function maybePrettifyStandaloneJson(src) {
+  const trimmed = String(src || "").trim();
+  if (trimmed.length < 90 || trimmed.length > 180000) return src;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) return src;
+  if (trimmed.includes("\n```")) return src;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      return "```json\n" + JSON.stringify(parsed, null, 2) + "\n```";
+    }
+  } catch {
+    // Not pure JSON; render as regular Markdown
+  }
+  return src;
+}
+
+function expandTabsIndent(str) {
+  let count = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    if (ch === " ") count += 1;
+    else if (ch === "\t") count += 4 - (count % 4);
+    else break;
+  }
+  return count;
+}
+
+function stripLeadingIndent(line, maxSpaces) {
+  if (!maxSpaces || !line) return line;
+  let removed = 0;
+  let idx = 0;
+  while (idx < line.length && removed < maxSpaces) {
+    if (line[idx] === " ") {
+      removed += 1;
+      idx += 1;
+    } else if (line[idx] === "\t") {
+      const step = 4 - (removed % 4);
+      if (removed + step > maxSpaces) break;
+      removed += step;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(idx);
+}
+
+function extractFencedCodeBlocks(src, stashFn) {
+  const lines = String(src || "").split("\n");
   const out = [];
-  let i = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let fenceIndent = 0;
+  let fenceLang = "";
+  let buf = [];
 
-  while (i < lines.length) {
+  for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    const openMatch =
-      line.match(/^\s*(`{3,})[ \t]*([a-zA-Z0-9_+.-]*)[^`\n]*$/) ||
-      line.match(/^\s*(~{3,})[ \t]*([a-zA-Z0-9_+.-]*)[^\n]*$/);
-    if (!openMatch) {
-      out.push(line);
-      i += 1;
-      continue;
-    }
-
-    const fenceChar = openMatch[1][0];
-    const fenceLen = openMatch[1].length;
-    const rawLang = openMatch[2] || "";
-    const closeRe = new RegExp("^\\s*" + fenceChar + "{" + fenceLen + ",}[ \\t]*$");
-    const codeLines = [];
-    let closed = false;
-    i += 1;
-
-    while (i < lines.length) {
-      if (closeRe.test(lines[i])) {
-        closed = true;
-        i += 1;
-        break;
+    if (!inFence) {
+      const openMatch = line.match(/^([ \t]*)(`{3,}|~{3,})([^\n]*)$/);
+      if (openMatch) {
+        const marker = openMatch[2];
+        const info = openMatch[3] || "";
+        // Backtick info strings in CommonMark cannot contain backticks (prevents inline ````code```` collision)
+        if (marker[0] === "`" && info.includes("`")) {
+          out.push(line);
+          continue;
+        }
+        inFence = true;
+        fenceIndent = expandTabsIndent(openMatch[1]);
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        fenceLang = info.trim().split(/[\s{]+/)[0] || "";
+        buf = [];
+        continue;
       }
-      codeLines.push(lines[i]);
-      i += 1;
+      out.push(line);
+    } else {
+      const closeMatch = line.match(/^([ \t]*)(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[2][0] === fenceChar && closeMatch[2].length >= fenceLen) {
+        const code = buf.join("\n");
+        const token = stashFn("", fenceLang, code, true, fenceIndent);
+        out.push(token);
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+        fenceIndent = 0;
+        fenceLang = "";
+        buf = [];
+      } else {
+        buf.push(stripLeadingIndent(line, fenceIndent));
+      }
     }
-    out.push(onBlock(rawLang, codeLines.join("\n"), closed));
+  }
+
+  if (inFence) {
+    const code = buf.join("\n");
+    out.push(stashFn("", fenceLang, code, false, fenceIndent));
   }
 
   return out.join("\n");
 }
 
-function renderLocalFilePill({ rawLabel, labelHtml, target, ctx, lang }) {
-  const { copyPath, displayTarget, lineBadge } = normalizeLocalTarget(target);
-  const copyMiniLabel = escapeHtml(t("chat.copyCode", null, lang));
-  const copyPathTitle = escapeHtml(
-    tr("chat.copyLocalPath", "Copy local path", "复制本地路径", lang)
-  );
-  const previewTitle = escapeHtml(
-    tr("chat.previewImage", "Preview image", "点击预览图像", lang)
-  );
-
-  if (isImageFileTarget(copyPath)) {
-    const resolved = resolveImageUrl(copyPath, ctx);
-    if (resolved) {
-      return (
-        '<span class="file-link-pill is-image-link" role="button" tabindex="0" data-lightbox-src="' +
-        escapeHtml(resolved.src) +
-        '" data-lightbox-alt="' +
-        escapeHtml(String(rawLabel || copyPath)) +
-        '" data-lightbox-source="' +
-        escapeHtml(copyPath) +
-        '" title="' +
-        previewTitle +
-        ": " +
-        escapeHtml(displayTarget) +
-        '">' +
-        '<span class="fl-icon" aria-hidden="true">🖼️</span>' +
-        labelHtml +
-        '<button type="button" class="fl-copy-mini" data-copy-path="' +
-        escapeHtml(copyPath) +
-        '" title="' +
-        copyPathTitle +
-        '">' +
-        copyMiniLabel +
-        "</button></span>"
-      );
-    }
-  }
-
-  const showBadge =
-    lineBadge && !String(rawLabel || "").endsWith(lineBadge)
-      ? '<span class="fl-line">' + escapeHtml(lineBadge) + "</span>"
-      : "";
-
-  return (
-    '<span class="file-link-pill" role="button" tabindex="0" data-copy-path="' +
-    escapeHtml(copyPath) +
-    '" title="' +
-    copyPathTitle +
-    ": " +
-    escapeHtml(displayTarget) +
-    '">' +
-    '<span class="fl-icon" aria-hidden="true">📁</span>' +
-    labelHtml +
-    showBadge +
-    "</span>"
-  );
-}
-
-export function renderMarkdown(markdownText, ctx = {}) {
-  const { lang, katex } = ctx || {};
-  let src = stripRawProtocolNoise(markdownText);
+export function renderMarkdown(md, ctx = {}) {
+  let src = stripRawProtocolNoise(md);
   if (!src) return "";
+  src = maybePrettifyStandaloneJson(src);
 
   let frontmatterHtml = "";
   const fmMatch = src.match(/^---\n([a-zA-Z0-9_-]+:[ \t]*[\s\S]{1,1400}?)\n---(?:\n|$)/);
   if (fmMatch) {
     const fmLines = fmMatch[1].split("\n");
-    const validYaml = fmLines.every(
-      (l) => !l.trim() || /^\s+/.test(l) || /^[a-zA-Z0-9_-]+\s*:/.test(l)
-    );
+    const validYaml = fmLines.every((l) => !l.trim() || /^\s+/.test(l) || /^[a-zA-Z0-9_-]+\s*:/.test(l));
     if (validYaml) {
       const pairs = [];
       for (const l of fmLines) {
         const kv = l.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/);
-        if (
-          kv &&
-          !/^[>|]-?$/.test(kv[2].trim()) &&
-          (kv[1] === "name" || kv[1] === "version" || kv[1] === "title")
-        ) {
-          pairs.push(
-            "<span>" +
-              escapeHtml(kv[1]) +
-              ": <strong>" +
-              escapeHtml(kv[2].trim().replace(/^['"]|['"]$/g, "")) +
-              "</strong></span>"
-          );
+        if (kv && !/^[>|]-?$/.test(kv[2].trim()) && (kv[1] === "name" || kv[1] === "version")) {
+          pairs.push(`<span>${escHtml(kv[1])}: <strong>${escHtml(kv[2].replace(/^['"]|['"]$/g, ""))}</strong></span>`);
         }
       }
       if (pairs.length) {
-        frontmatterHtml = '<div class="md-frontmatter">' + pairs.join(" · ") + "</div>";
+        frontmatterHtml = `<div class="md-frontmatter">${pairs.join(" · ")}</div>`;
       }
       src = src.slice(fmMatch[0].length);
     }
@@ -1167,40 +948,69 @@ export function renderMarkdown(markdownText, ctx = {}) {
   const mermaidBlocks = [];
   const htmlBlocks = [];
 
-  const stashMathBlock = (tex) => {
-    const idx = mathBlocks.length;
-    mathBlocks.push(buildDisplayMathHtml(tex, { lang, katex }));
-    return "\n\u0000MATHBLOCK_" + idx + "\u0000\n";
+  const wrapBlockPlaceholder = (tokenCore, indentSpaces = 0) => {
+    if (indentSpaces >= 2) {
+      return " ".repeat(Math.min(indentSpaces, 16)) + tokenCore;
+    }
+    return "\n" + tokenCore + "\n";
   };
 
-  let withPlaceholders = extractFencedBlocks(src, (rawLang, rawCode, closed) => {
-    const fenceLang = String(rawLang || "").trim();
-    const langLower = fenceLang.toLowerCase();
+  const stashMathBlock = (tex, indentSpaces = 0) => {
+    const idx = mathBlocks.length;
+    mathBlocks.push(buildDisplayMathHtml(tex));
+    return wrapBlockPlaceholder("\u0000MATHBLOCK_" + idx + "\u0000", indentSpaces);
+  };
+
+  const stashCodeBlock = (_, rawLang, rawCode, closed = true, indentSpaces = 0) => {
+    const lang = String(rawLang || "").trim();
+    const langLower = lang.toLowerCase();
     const code = String(rawCode || "").replace(/\n$/, "");
     if (langLower === "mermaid" || langLower === "mmd") {
       const idx = mermaidBlocks.length;
-      mermaidBlocks.push(buildMermaidBlockHtml(code, closed, lang));
-      return "\n\u0000MERMAIDBLOCK_" + idx + "\u0000\n";
+      mermaidBlocks.push(buildMermaidBlockHtml(code, closed));
+      return wrapBlockPlaceholder("\u0000MERMAIDBLOCK_" + idx + "\u0000", indentSpaces);
     }
     if (
       langLower === "math" ||
       ((langLower === "latex" || langLower === "tex") &&
         !/\\(?:documentclass|usepackage|begin\{document\})/.test(code))
     ) {
-      return stashMathBlock(code);
+      return stashMathBlock(code, indentSpaces);
+    }
+    let displayCode = code;
+    if ((langLower === "json" || !langLower) && code.length >= 120 && !code.includes("\n")) {
+      const first = code.trim()[0];
+      const last = code.trim()[code.trim().length - 1];
+      if ((first === "{" && last === "}") || (first === "[" && last === "]")) {
+        try {
+          displayCode = JSON.stringify(JSON.parse(code.trim()), null, 2);
+        } catch {
+          // keep original single-line code
+        }
+      }
     }
     const idx = codeBlocks.length;
-    codeBlocks.push({ lang: fenceLang, code, closed });
-    return "\n\u0000CODEBLOCK_" + idx + "\u0000\n";
-  });
+    codeBlocks.push({ lang: lang || "code", code: displayCode });
+    return wrapBlockPlaceholder("\u0000CODEBLOCK_" + idx + "\u0000", indentSpaces);
+  };
 
-  // Protect inline code spans briefly so $$ inside inline `code` is never grabbed as display math.
+  let withPlaceholders = extractFencedCodeBlocks(src, stashCodeBlock);
+
+  withPlaceholders = withPlaceholders
+    .replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "")
+    .replace(/<shellId:\s*\d+[^>]*>/gi, "");
+
+  // Extract block/display math BEFORE block & inline Markdown parsing so underscores/asterisks/newlines stay intact.
+  // First protect inline code spans briefly so $$ or ## inside inline `code` is never altered.
   const preInlineCode = [];
   withPlaceholders = withPlaceholders.replace(/``([^\n]+?)``|`([^`\n]+?)`/g, (m) => {
     const id = "\u0002IC_" + preInlineCode.length + "\u0002";
     preInlineCode.push(m);
     return id;
   });
+
+  // Recover headings collapsed onto the end of a sentence by DOM innerText / flattened streams
+  withPlaceholders = withPlaceholders.replace(/([。！？.!?:：；;）)])[ \t]+(#{1,6}[ \t]+\S)/g, "$1\n\n$2");
 
   // 1) $$ ... $$ display math
   withPlaceholders = withPlaceholders.replace(/(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$/g, (full, tex) => {
@@ -1210,24 +1020,18 @@ export function renderMarkdown(markdownText, ctx = {}) {
   });
 
   // 2) \[ ... \] display math (guard escaped markdown checkbox/link like \[x\] or \[foo\](url))
-  withPlaceholders = withPlaceholders.replace(
-    /(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\](?!\()/g,
-    (full, tex) => {
-      const trimmed = String(tex || "").trim();
-      if (!trimmed || /^[xX ]$/.test(trimmed)) return full;
-      if (!/[\\^_{}=+\-/*<>|()]/.test(trimmed) && !trimmed.includes("\n")) return full;
-      return stashMathBlock(trimmed);
-    }
-  );
+  withPlaceholders = withPlaceholders.replace(/(?<!\\)\\\[([\s\S]+?)(?<!\\)\\\](?!\()/g, (full, tex) => {
+    const trimmed = String(tex || "").trim();
+    if (!trimmed || /^[xX ]$/.test(trimmed)) return full;
+    if (!/[\\^_{}=+-/*<>|()]/.test(trimmed) && !trimmed.includes("\n")) return full;
+    return stashMathBlock(trimmed);
+  });
 
-  // 3) Standalone \begin{equation|align|cases|matrix|...}...\end{...}
+  // 3) Standalone \begin{align/equation/cases/...}...\end{...}
   withPlaceholders = withPlaceholders.replace(MATH_ENV_RE, (full) => stashMathBlock(full));
 
   if (preInlineCode.length) {
-    withPlaceholders = withPlaceholders.replace(
-      /\u0002IC_(\d+)\u0002/g,
-      (_, idx) => preInlineCode[Number(idx)] ?? ""
-    );
+    withPlaceholders = withPlaceholders.replace(/\u0002IC_(\d+)\u0002/g, (_, idx) => preInlineCode[Number(idx)] ?? "");
   }
 
   function fmtInline(rawTxt, opts = {}) {
@@ -1241,31 +1045,24 @@ export function renderMarkdown(markdownText, ctx = {}) {
     let s = String(rawTxt ?? "");
     if (!s) return "";
 
-    s = s.replace(/``([^\n]+?)``|`([^`\n]+?)`/g, (_, c2, c1) =>
-      stash("<code>" + neutralizeEscapedHtmlAttrs(escapeHtml(c2 ?? c1)) + "</code>")
-    );
-    s = s.replace(/<code\s*>([\s\S]*?)<\/code>/gi, (_, inner) =>
-      stash("<code>" + neutralizeEscapedHtmlAttrs(escapeHtml(inner)) + "</code>")
-    );
+    s = s.replace(/``([^\n]+?)``|`([^`\n]+?)`/g, (_, c2, c1) => stash("<code>" + escHtml(c2 ?? c1) + "</code>"));
+    s = s.replace(/<code\s*>([\s\S]*?)<\/code>/gi, (_, inner) => stash("<code>" + escHtml(inner) + "</code>"));
 
     if (!opts.insideLink) {
-      // Markdown images ![alt](target "title") BEFORE standard links
+      // Markdown images ![alt](target "title") BEFORE standard links!
       const renderInlineImage = (rawAlt, rawTarget, rawTitle = "") => {
         const resolved = resolveImageUrl(rawTarget, ctx);
         if (!resolved) {
-          return rawAlt ? stash("<span>" + escapeHtml(rawAlt) + "</span>") : "";
+          return stash("<code>" + escHtml("![" + rawAlt + "](" + rawTarget + ")") + "</code>");
         }
-        return stash(
-          buildImageFigureHtml({ alt: rawAlt, title: rawTitle, resolved, inline: true, lang })
-        );
+        return stash(buildImageFigureHtml({ alt: rawAlt, title: rawTitle, resolved, inline: true }));
       };
 
-      s = s.replace(
-        /!\[([^\]]*)\]\(\s*<([^>\n]+)>\s*(?:"([^"]*)"\s*)?\)/g,
-        (_, alt, tgt, ttl) => renderInlineImage(alt, tgt, ttl || "")
+      s = s.replace(/!\[([^\]]*)\]\(\s*<([^>\n]+)>\s*(?:"([^"]*)"\s*)?\)/g, (_, alt, tgt, ttl) =>
+        renderInlineImage(alt, tgt, ttl || "")
       );
       s = s.replace(
-        /!\[([^\]]*)\]\(\s*([^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\s*(?:"([^"]*)"\s*)?\)/g,
+        /!\[([^\]]*)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"([^"]*)"\s*)?\)/g,
         (_, alt, tgt, ttl) => renderInlineImage(alt, tgt, ttl || "")
       );
 
@@ -1273,87 +1070,82 @@ export function renderMarkdown(markdownText, ctx = {}) {
         const target = String(rawTarget || "").trim();
         const labelHtml = fmtInline(rawLabel, { insideLink: true, tokens: inlineTokens });
         if (isLocalFsPath(target)) {
-          return stash(renderLocalFilePill({ rawLabel, labelHtml, target, ctx, lang }));
+          const { copyPath, displayTarget, lineBadge } = normalizeLocalTarget(target);
+          if (isImageFileTarget(copyPath)) {
+            const resolved = resolveImageUrl(copyPath, ctx);
+            if (resolved) {
+              return stash(
+                `<span class="file-link-pill is-image-link" role="button" tabindex="0" data-lightbox-src="${escHtml(resolved.src)}" data-lightbox-alt="${escHtml(String(rawLabel || copyPath))}" data-lightbox-source="${escHtml(copyPath)}" title="点击预览图像: ${escHtml(displayTarget)}"><span class="fl-icon">🖼️</span>${labelHtml}<button type="button" class="fl-copy-mini" data-copy-path="${escHtml(copyPath)}" title="复制本地路径">复制</button></span>`
+              );
+            }
+          }
+          const showBadge =
+            lineBadge && !String(rawLabel || "").endsWith(lineBadge)
+              ? `<span class="fl-line">${escHtml(lineBadge)}</span>`
+              : "";
+          return stash(
+            `<span class="file-link-pill" role="button" tabindex="0" data-copy-path="${escHtml(copyPath)}" title="点击复制本地路径: ${escHtml(displayTarget)}"><span class="fl-icon">📁</span>${labelHtml}${showBadge}</span>`
+          );
         }
-        const safe = sanitizeUrl(target);
-        if (!safe) {
-          return stash(labelHtml);
+        if (/^(?:https?:\/\/|mailto:)/i.test(target)) {
+          const safeHref = sanitizeUrl(target);
+          if (safeHref) {
+            return stash(`<a href="${escHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
+          }
         }
-        const isExternal = /^https?:\/\//i.test(safe);
-        const attrs = isExternal ? ' target="_blank" rel="noopener noreferrer"' : "";
-        return stash('<a href="' + escapeHtml(safe) + '"' + attrs + ">" + labelHtml + "</a>");
+        return stash(labelHtml + " (<code>" + escHtml(target) + "</code>)");
       };
 
-      s = s.replace(/\[([^\]]+)\]\(\s*<([^>\n]+)>\s*(?:"[^"]*"\s*)?\)/g, (_, lbl, tgt) =>
-        renderLink(lbl, tgt)
-      );
+      s = s.replace(/\[([^\]]+)\]\(\s*<([^>\n]+)>\s*(?:"[^"]*"\s*)?\)/g, (_, lbl, tgt) => renderLink(lbl, tgt));
       s = s.replace(
-        /\[([^\]]+)\]\(\s*([^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\s*(?:"[^"]*"\s*)?\)/g,
+        /\[([^\]]+)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"[^"]*"\s*)?\)/g,
         (_, lbl, tgt) => renderLink(lbl, tgt)
       );
 
       s = s.replace(/<(https?:\/\/[^>\s]+)>/gi, (_, url) => {
-        const safe = sanitizeUrl(url);
-        if (!safe) return escapeHtml(url);
-        return stash(
-          '<a href="' +
-            escapeHtml(safe) +
-            '" target="_blank" rel="noopener noreferrer">' +
-            escapeHtml(safe) +
-            "</a>"
-        );
+        const safeHref = sanitizeUrl(url);
+        if (!safeHref) return stash("<code>" + escHtml(url) + "</code>");
+        return stash(`<a href="${escHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escHtml(safeHref)}</a>`);
       });
-
-      s = s.replace(ANGLE_LOCAL_PATH_RE, (_, localPath) => {
-        const { copyPath } = normalizeLocalTarget(localPath);
+      s = s.replace(/<((?:\/(?:Users|home|Volumes|opt|private|tmp|var|etc|Applications|Library)|~[\\/]|[A-Za-z]:[\\/])[^>\n]+)>/g, (_, p) => {
+        const { copyPath, displayTarget } = normalizeLocalTarget(p);
         const segs = copyPath.split(/[\\/]/).filter(Boolean);
         const shortLabel = segs[segs.length - 1] || copyPath;
+        if (isImageFileTarget(copyPath)) {
+          const resolved = resolveImageUrl(copyPath, ctx);
+          if (resolved) {
+            return stash(
+              `<span class="file-link-pill is-image-link" role="button" tabindex="0" data-lightbox-src="${escHtml(resolved.src)}" data-lightbox-alt="${escHtml(shortLabel)}" data-lightbox-source="${escHtml(copyPath)}" title="点击预览图像: ${escHtml(displayTarget)}"><span class="fl-icon">🖼️</span>${escHtml(shortLabel)}<button type="button" class="fl-copy-mini" data-copy-path="${escHtml(copyPath)}" title="复制本地路径">复制</button></span>`
+            );
+          }
+        }
         return stash(
-          renderLocalFilePill({
-            rawLabel: shortLabel,
-            labelHtml: escapeHtml(shortLabel),
-            target: localPath,
-            ctx,
-            lang,
-          })
+          `<span class="file-link-pill" role="button" tabindex="0" data-copy-path="${escHtml(copyPath)}" title="点击复制本地路径: ${escHtml(displayTarget)}"><span class="fl-icon">📁</span>${escHtml(shortLabel)}</span>`
         );
       });
     }
 
-    // Inline math BEFORE HTML escaping & emphasis regexes so *, _, <, > inside formulas stay intact
-    s = replaceInlineMathTokens(s, stash, { katex });
+    // Inline math BEFORE HTML escaping & emphasis regexes so *, _, <, > inside formulas are untouched!
+    s = replaceInlineMathTokens(s, stash);
 
-    s = s.replace(/<br\s*\/?>/gi, () => stash("<br>"));
+    s = s.replace(/<br\s*\/?>/gi, () => stash("<br/>"));
 
-    // Allow strictly bare safe inline tags with NO attributes
     for (let pass = 0; pass < 3; pass += 1) {
       const prev = s;
       s = s.replace(
         /<(b|strong|i|em|kbd|sub|sup|del|s|mark)\s*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi,
         (_, rawTag, inner) => {
           const tag = rawTag.toLowerCase();
-          return stash(
-            "<" +
-              tag +
-              ">" +
-              fmtInline(inner, { insideLink: opts.insideLink, tokens: inlineTokens }) +
-              "</" +
-              tag +
-              ">"
-          );
+          return stash(`<${tag}>${fmtInline(inner, { insideLink: opts.insideLink, tokens: inlineTokens })}</${tag}>`);
         }
       );
       if (s === prev) break;
     }
 
-    s = escapeHtml(s);
-    // Defense-in-depth: neutralize "=" inside escaped HTML-like tags so payloads like
-    // <img src=x onerror=alert(1)> never emit "on...=" patterns while still rendering literally.
-    s = neutralizeEscapedHtmlAttrs(s);
+    s = escHtml(s);
 
     s = s.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
     s = s.replace(/\*\*([^\n*]+?)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/(^|[^\w])__([^\n_]+?)__(?!\w)/g, "$1<strong>$2</strong>");
     s = s.replace(/~~([^\n~]+?)~~/g, "<del>$1</del>");
     s = s.replace(/(^|[^*\w])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
 
@@ -1362,55 +1154,117 @@ export function renderMarkdown(markdownText, ctx = {}) {
         const trailMatch = rawUrl.match(/^(.*?)([.,;:!?。，；：！？]+)$/);
         const cleanUrl = trailMatch ? trailMatch[1] : rawUrl;
         const trail = trailMatch ? trailMatch[2] : "";
-        const safe = sanitizeUrl(cleanUrl.replace(/&amp;/g, "&"));
-        if (!safe) return full;
-        return (
-          pre +
-          stash(
-            '<a href="' +
-              escapeHtml(safe) +
-              '" target="_blank" rel="noopener noreferrer">' +
-              cleanUrl +
-              "</a>"
-          ) +
-          trail
-        );
+        return pre + stash(`<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>`) + trail;
       });
     }
 
     if (!opts.tokens) {
-      for (let pass = 0; pass < 5 && s.includes("\u0001T"); pass += 1) {
+      for (let i = 0; i < 5 && s.includes("\u0001T"); i += 1) {
         s = s.replace(/\u0001T(\d+)\u0001/g, (_, idx) => inlineTokens[Number(idx)] ?? "");
       }
     }
     return s;
   }
 
+  function resolvePlaceholderHtml(trimmedStr) {
+    const cbMatch = trimmedStr.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
+    if (cbMatch) {
+      const b = codeBlocks[Number(cbMatch[1])];
+      return b ? buildCodeBlockHtml(b.lang, b.code) : "";
+    }
+    const mbMatch = trimmedStr.match(/^\u0000MATHBLOCK_(\d+)\u0000$/);
+    if (mbMatch) return mathBlocks[Number(mbMatch[1])] || "";
+    const mmMatch = trimmedStr.match(/^\u0000MERMAIDBLOCK_(\d+)\u0000$/);
+    if (mmMatch) return mermaidBlocks[Number(mmMatch[1])] || "";
+    const hbMatch = trimmedStr.match(/^\u0000HTMLBLOCK_(\d+)\u0000$/);
+    if (hbMatch) return htmlBlocks[Number(hbMatch[1])] || "";
+    return null;
+  }
+
+  function matchListItem(rawLine) {
+    const taskMatch = rawLine.match(/^([ \t]*)([-*+])([ \t]+)\[([ xX])\]([ \t]+)(.*)$/);
+    if (taskMatch) {
+      const indent = expandTabsIndent(taskMatch[1]);
+      return {
+        type: "task",
+        indent,
+        contentIndent: indent + 1 + taskMatch[3].length + 3 + taskMatch[5].length,
+        checked: taskMatch[4].toLowerCase() === "x",
+        content: taskMatch[6],
+      };
+    }
+    const ulMatch = rawLine.match(/^([ \t]*)([-*+])([ \t]+)(.*)$/);
+    if (ulMatch) {
+      const indent = expandTabsIndent(ulMatch[1]);
+      return {
+        type: "ul",
+        indent,
+        contentIndent: indent + 1 + ulMatch[3].length,
+        content: ulMatch[4],
+      };
+    }
+    const olMatch = rawLine.match(/^([ \t]*)(\d+)[.)]([ \t]+)(.*)$/);
+    if (olMatch) {
+      const indent = expandTabsIndent(olMatch[1]);
+      return {
+        type: "ol",
+        indent,
+        start: olMatch[2],
+        contentIndent: indent + olMatch[2].length + 1 + olMatch[3].length,
+        content: olMatch[4],
+      };
+    }
+    return null;
+  }
+
   function renderBlocks(blockSrc) {
     const lines = String(blockSrc || "").split("\n");
     const out = [];
-    let listState = null;
+    const listStack = [];
+    let paraBuf = [];
     let tableBuf = [];
     let quoteBuf = [];
-    let paraBuf = [];
 
     const flushPara = () => {
       if (!paraBuf.length) return;
-      out.push('<p class="md-p">' + paraBuf.map((l) => fmtInline(l)).join("<br>") + "</p>");
+      out.push("<p>" + paraBuf.map((l) => fmtInline(l)).join("<br/>") + "</p>");
       paraBuf = [];
     };
 
+    const openListTag = (item) => {
+      if (item.type === "task") {
+        out.push('<ul class="md-task-list">');
+      } else if (item.type === "ol") {
+        const startAttr = item.start && item.start !== "1" ? ` start="${escHtml(item.start)}"` : "";
+        out.push(`<ol${startAttr}>`);
+      } else {
+        out.push("<ul>");
+      }
+      listStack.push({
+        type: item.type,
+        indent: item.indent,
+        contentIndent: Math.max(item.indent + 2, item.contentIndent),
+        liOpen: false,
+        hadBlank: false,
+      });
+    };
+
+    const closeTopList = () => {
+      const top = listStack.pop();
+      if (!top) return;
+      if (top.liOpen) out.push("</li>");
+      out.push(top.type === "ol" ? "</ol>" : "</ul>");
+    };
+
     const flushList = () => {
-      if (!listState) return;
-      out.push(listState === "ol" ? "</ol>" : "</ul>");
-      listState = null;
+      while (listStack.length > 0) closeTopList();
     };
 
     const flushQuote = () => {
       if (!quoteBuf.length) return;
       const innerMd = quoteBuf.join("\n");
       quoteBuf = [];
-      out.push('<blockquote class="md-quote">' + renderBlocks(innerMd) + "</blockquote>");
+      out.push(`<blockquote class="md-quote">${renderBlocks(innerMd)}</blockquote>`);
     };
 
     const isTableSep = (rowStr) => {
@@ -1430,90 +1284,58 @@ export function renderMarkdown(markdownText, ctx = {}) {
         });
         const rows = tableBuf.slice(2).map(splitTableRowSafe);
         const thHtml = headers
-          .map(
-            (h, idx) =>
-              '<th style="text-align:' + (aligns[idx] || "left") + '">' + fmtInline(h) + "</th>"
-          )
+          .map((h, i) => `<th style="text-align:${aligns[i] || "left"}">${fmtInline(h)}</th>`)
           .join("");
         const trHtml = rows
           .map(
             (r) =>
               "<tr>" +
               headers
-                .map(
-                  (_, idx) =>
-                    '<td style="text-align:' +
-                    (aligns[idx] || "left") +
-                    '">' +
-                    fmtInline(r[idx] ?? "") +
-                    "</td>"
-                )
+                .map((_, i) => `<td style="text-align:${aligns[i] || "left"}">${fmtInline(r[i] ?? "")}</td>`)
                 .join("") +
               "</tr>"
           )
           .join("");
-        out.push(
-          '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
-            thHtml +
-            "</tr></thead><tbody>" +
-            trHtml +
-            "</tbody></table></div>"
-        );
+        out.push(`<div class="md-table-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${trHtml}</tbody></table></div>`);
       } else {
-        for (const l of tableBuf) {
-          out.push('<p class="md-p">' + fmtInline(l) + "</p>");
-        }
+        out.push("<p>" + tableBuf.map((l) => fmtInline(l)).join("<br/>") + "</p>");
       }
       tableBuf = [];
+    };
+
+    const findNextNonEmptyLine = (fromIdx) => {
+      for (let k = fromIdx; k < lines.length; k += 1) {
+        const raw = lines[k].trimEnd();
+        if (raw.trim()) return raw;
+      }
+      return null;
     };
 
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i].trimEnd();
       const trimmed = line.trim();
+      const lineIndent = expandTabsIndent(line);
 
-      const cbMatch = trimmed.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
-      if (cbMatch) {
+      const placeholderHtml = resolvePlaceholderHtml(trimmed);
+      if (placeholderHtml !== null) {
         flushPara();
-        flushList();
         flushTable();
         flushQuote();
-        const b = codeBlocks[Number(cbMatch[1])];
-        if (b) out.push(buildCodeBlockHtml(b.lang, b.code, { closed: b.closed, lang }));
-        continue;
-      }
-
-      const mbMatch = trimmed.match(/^\u0000MATHBLOCK_(\d+)\u0000$/);
-      if (mbMatch) {
-        flushPara();
-        flushList();
-        flushTable();
-        flushQuote();
-        out.push(mathBlocks[Number(mbMatch[1])] || "");
-        continue;
-      }
-
-      const mmMatch = trimmed.match(/^\u0000MERMAIDBLOCK_(\d+)\u0000$/);
-      if (mmMatch) {
-        flushPara();
-        flushList();
-        flushTable();
-        flushQuote();
-        out.push(mermaidBlocks[Number(mmMatch[1])] || "");
-        continue;
-      }
-
-      const hbMatch = trimmed.match(/^\u0000HTMLBLOCK_(\d+)\u0000$/);
-      if (hbMatch) {
-        flushPara();
-        flushList();
-        flushTable();
-        flushQuote();
-        out.push(htmlBlocks[Number(hbMatch[1])] || "");
+        if (listStack.length > 0 && lineIndent >= listStack[0].contentIndent) {
+          while (listStack.length > 1 && lineIndent < listStack[listStack.length - 1].contentIndent) {
+            closeTopList();
+          }
+          out.push(placeholderHtml);
+          listStack[listStack.length - 1].hadBlank = false;
+        } else {
+          flushList();
+          out.push(placeholderHtml);
+        }
         continue;
       }
 
       const qMatch = line.match(/^\s*>\s?(.*)$/);
-      if (qMatch) {
+      if (qMatch && (listStack.length === 0 || lineIndent < listStack[0].contentIndent)) {
         flushPara();
         flushList();
         flushTable();
@@ -1537,26 +1359,32 @@ export function renderMarkdown(markdownText, ctx = {}) {
 
       if (!trimmed) {
         flushPara();
-        flushList();
+        if (listStack.length > 0) {
+          const nextNonEmpty = findNextNonEmptyLine(i + 1);
+          if (nextNonEmpty) {
+            const nextList = matchListItem(nextNonEmpty);
+            const nextIndent = expandTabsIndent(nextNonEmpty);
+            if (
+              (nextList && nextList.indent >= listStack[0].indent) ||
+              nextIndent >= listStack[0].contentIndent
+            ) {
+              listStack[listStack.length - 1].hadBlank = true;
+              continue;
+            }
+          }
+          flushList();
+        }
         continue;
       }
 
-      // Standalone markdown image line renders as a block <figure>
+      // Standalone markdown image line -> render cleanly as a block <figure> (no <figure> inside <p>)
       const soloImg = isStandaloneMarkdownImageLine(trimmed);
       if (soloImg) {
         const resolved = resolveImageUrl(soloImg.target, ctx);
         if (resolved) {
           flushPara();
           flushList();
-          out.push(
-            buildImageFigureHtml({
-              alt: soloImg.alt,
-              title: soloImg.title,
-              resolved,
-              inline: false,
-              lang,
-            })
-          );
+          out.push(buildImageFigureHtml({ alt: soloImg.alt, title: soloImg.title, resolved, inline: false }));
           continue;
         }
       }
@@ -1564,69 +1392,68 @@ export function renderMarkdown(markdownText, ctx = {}) {
       if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) {
         flushPara();
         flushList();
-        out.push('<hr class="md-hr">');
+        out.push('<hr class="md-hr"/>');
         continue;
       }
 
-      const hMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+      const hMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
       if (hMatch) {
         flushPara();
         flushList();
         const lvl = hMatch[1].length;
-        out.push("<h" + lvl + ' class="md-h' + lvl + '">' + fmtInline(hMatch[2]) + "</h" + lvl + ">");
+        out.push("<h" + lvl + ">" + fmtInline(hMatch[2]) + "</h" + lvl + ">");
         continue;
       }
 
-      const taskMatch = line.match(/^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/);
-      if (taskMatch) {
+      const listItem = matchListItem(line);
+      if (listItem) {
         flushPara();
-        if (listState !== "task") {
-          flushList();
-          out.push('<ul class="md-list md-task-list">');
-          listState = "task";
+        while (listStack.length > 0 && listItem.indent < listStack[listStack.length - 1].indent - 1) {
+          closeTopList();
         }
-        const checked = taskMatch[1].toLowerCase() === "x";
-        out.push(
-          '<li class="md-task-item task-li' +
-            (checked ? " is-done" : "") +
-            '"><span class="md-task-box' +
-            (checked ? " is-checked" : "") +
-            '" aria-hidden="true">' +
-            (checked ? "✓" : "") +
-            "</span><span>" +
-            fmtInline(taskMatch[2]) +
-            "</span></li>"
-        );
+        let top = listStack[listStack.length - 1];
+        if (!top || listItem.indent >= top.indent + 2) {
+          openListTag(listItem);
+          top = listStack[listStack.length - 1];
+        } else if (top.type !== listItem.type) {
+          closeTopList();
+          openListTag(listItem);
+          top = listStack[listStack.length - 1];
+        } else if (top.liOpen) {
+          out.push("</li>");
+          top.liOpen = false;
+        }
+
+        if (listItem.type === "task") {
+          out.push(
+            `<li class="task-li${listItem.checked ? " is-done" : ""}"><input type="checkbox" class="md-task-cb" disabled${listItem.checked ? " checked" : ""}/><span>${fmtInline(listItem.content)}</span>`
+          );
+        } else {
+          out.push("<li>" + fmtInline(listItem.content));
+        }
+        top.liOpen = true;
+        top.hadBlank = false;
         continue;
       }
 
-      const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
-      if (ulMatch) {
-        flushPara();
-        if (listState !== "ul") {
-          flushList();
-          out.push('<ul class="md-list">');
-          listState = "ul";
+      if (listStack.length > 0 && lineIndent >= listStack[0].contentIndent) {
+        while (listStack.length > 1 && lineIndent < listStack[listStack.length - 1].contentIndent) {
+          closeTopList();
         }
-        out.push("<li>" + fmtInline(ulMatch[1]) + "</li>");
-        continue;
-      }
-
-      const olMatch = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
-      if (olMatch) {
-        flushPara();
-        if (listState !== "ol") {
-          flushList();
-          const startAttr = olMatch[1] !== "1" ? ' start="' + escapeHtml(olMatch[1]) + '"' : "";
-          out.push('<ol class="md-list"' + startAttr + ">");
-          listState = "ol";
+        const top = listStack[listStack.length - 1];
+        if (top && top.liOpen) {
+          out.push(
+            top.hadBlank
+              ? '<div class="li-para">' + fmtInline(trimmed) + "</div>"
+              : "<br/>" + fmtInline(trimmed)
+          );
+          top.hadBlank = false;
+          continue;
         }
-        out.push("<li>" + fmtInline(olMatch[2]) + "</li>");
-        continue;
       }
 
       flushList();
-      paraBuf.push(line);
+      paraBuf.push(trimmed);
     }
 
     flushPara();
@@ -1636,7 +1463,6 @@ export function renderMarkdown(markdownText, ctx = {}) {
     return out.join("");
   }
 
-  // Safe <details><summary> blocks (only boolean open attribute allowed, up to 4 nested passes)
   for (let pass = 0; pass < 4; pass += 1) {
     const prev = withPlaceholders;
     withPlaceholders = withPlaceholders.replace(
@@ -1647,13 +1473,7 @@ export function renderMarkdown(markdownText, ctx = {}) {
         const sumHtml = fmtInline(sumRaw.trim());
         const bodyHtml = renderBlocks(bodyRaw.trim());
         htmlBlocks.push(
-          '<details class="md-details"' +
-            (isOpen ? " open" : "") +
-            "><summary>" +
-            sumHtml +
-            '</summary><div class="md-details-body">' +
-            bodyHtml +
-            "</div></details>"
+          `<details class="md-details"${isOpen ? " open" : ""}><summary>${sumHtml}</summary><div class="md-details-body">${bodyHtml}</div></details>`
         );
         return "\n\u0000HTMLBLOCK_" + hIdx + "\u0000\n";
       }
@@ -1661,31 +1481,69 @@ export function renderMarkdown(markdownText, ctx = {}) {
     if (withPlaceholders === prev) break;
   }
 
-  const bodyHtml = frontmatterHtml + renderBlocks(withPlaceholders);
-  if (!bodyHtml) return "";
-  return '<div class="md-body">' + bodyHtml + "</div>";
+  return frontmatterHtml + renderBlocks(withPlaceholders);
+}
+
+export function formatToolBodyHtml(rawText, ctx = {}) {
+  const cleaned = stripRawProtocolNoise(rawText);
+  if (!cleaned) return "";
+  if (
+    cleaned.includes("```") ||
+    /(?:^|\n)#{1,4}\s+\S/.test(cleaned) ||
+    /(?:^|\n)\*\*子代理结论\*\*/.test(cleaned)
+  ) {
+    return '<div class="fold-body fold-body-md markdown-body">' + renderMarkdown(cleaned, ctx) + "</div>";
+  }
+  const first = cleaned[0];
+  const last = cleaned[cleaned.length - 1];
+  if ((first === "{" && last === "}") || (first === "[" && last === "]")) {
+    try {
+      const pretty = JSON.stringify(JSON.parse(cleaned), null, 2);
+      return '<div class="fold-body">' + escHtml(pretty) + "</div>";
+    } catch {
+      // fall through
+    }
+  }
+  // Prettify inline "参数: {...}" JSON lines in tool logs
+  const formattedLines = cleaned.split("\n").map((line) => {
+    const paramMatch = line.match(/^(参数:\s*)(\{[\s\S]+\}|\[[\s\S]+\])$/);
+    if (paramMatch && paramMatch[2].length >= 80) {
+      try {
+        return paramMatch[1] + JSON.stringify(JSON.parse(paramMatch[2]), null, 2);
+      } catch {
+        return line;
+      }
+    }
+    return line;
+  });
+  return '<div class="fold-body">' + escHtml(formattedLines.join("\n")) + "</div>";
+}
+
+export function buildClampedUserHtml(bodyHtml, rawText, clampId, isExpanded = false) {
+  const cleaned = stripRawProtocolNoise(rawText);
+  if (!cleaned || !bodyHtml) return bodyHtml;
+  const lineCount = cleaned.split("\n").length;
+  const charCount = cleaned.length;
+  if (charCount <= 560 && lineCount <= 12) {
+    return bodyHtml;
+  }
+  const metaText = lineCount > 12 ? `${lineCount} 行 · ${charCount} 字` : `${charCount} 字`;
+  const btnLabel = isExpanded ? "收起长消息 ▴" : `展开全文（${metaText}）▾`;
+  return (
+    `<div class="user-clamp-wrap${isExpanded ? "" : " is-clamped"}" data-clamp-id="${escHtml(clampId)}">` +
+    `<div class="user-clamp-body">${bodyHtml}</div>` +
+    `<button type="button" class="user-clamp-btn" data-toggle-user-clamp="${escHtml(clampId)}" data-clamp-meta="${escHtml(metaText)}">${escHtml(btnLabel)}</button>` +
+    `</div>`
+  );
 }
 
 export function renderUserMessageContent(rawText, images = [], ctx = {}) {
   const cleaned = stripRawProtocolNoise(rawText);
   const parts = [];
   if (cleaned) {
-    const hasRichSyntax =
-      cleaned.includes("$") ||
-      cleaned.includes("\\(") ||
-      cleaned.includes("\\[") ||
-      cleaned.includes("\\begin{") ||
-      cleaned.includes("![") ||
-      cleaned.includes("```");
-    if (hasRichSyntax) {
-      parts.push('<div class="user-markdown-body">' + renderMarkdown(cleaned, ctx) + "</div>");
-    } else {
-      parts.push(
-        '<div class="user-plain-text">' + neutralizeEscapedHtmlAttrs(escapeHtml(cleaned)) + "</div>"
-      );
-    }
+    parts.push('<div class="markdown-body user-markdown-body">' + renderMarkdown(cleaned, ctx) + "</div>");
   }
-  const mediaHtml = renderMessageImages(images, ctx);
+  const mediaHtml = renderMessageImagesHtml(images, ctx);
   if (mediaHtml) {
     parts.push(mediaHtml);
   }
@@ -1697,26 +1555,19 @@ export function toPlainSummary(raw, maxLen = 140) {
   if (!s) return "";
   s = s.replace(/```[a-zA-Z0-9_+.-]*\n([\s\S]*?)```/g, " $1 ");
   s = s.replace(/<br\s*\/?>/gi, " · ");
-  s = s.replace(/!\[([^\]]*)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, (_, alt) =>
-    alt && alt.trim() ? "[Image: " + alt.trim() + "]" : "[Image]"
-  );
-  s = s.replace(/!\[([^\]]*)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, (_, alt) =>
-    alt && alt.trim() ? "[Image: " + alt.trim() + "]" : "[Image]"
-  );
+  s = s.replace(/!\[([^\]]*)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
+  s = s.replace(/!\[([^\]]*)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
   s = s.replace(/\[([^\]]+)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, "$1");
   s = s.replace(/\[([^\]]+)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, "$1");
-  s = s.replace(ANGLE_LOCAL_PATH_RE, (_, p) => {
-    const segs = p.split(/[\\/]/).filter(Boolean);
+  s = s.replace(/<(\/(?:Users|Volumes|opt|private|tmp|Applications|Library)\/[^>\n]+)>/g, (_, p) => {
+    const segs = p.split("/").filter(Boolean);
     return segs[segs.length - 1] || p;
   });
   s = s.replace(/\$\$([\s\S]+?)\$\$/g, " $1 ");
   s = s.replace(/\\\[([\s\S]+?)\\\]/g, " $1 ");
   s = s.replace(/\\\(([^\n]+?)\\\)/g, "$1");
   s = s.replace(/(^|[^\\$])\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?!\$|\d)/g, "$1$2");
-  s = s.replace(
-    /<\/?(?:b|strong|i|em|code|kbd|sub|sup|del|s|mark|details|summary|p|ul|ol|li|blockquote|hr)\s*\/?>/gi,
-    ""
-  );
+  s = s.replace(/<\/?(?:b|strong|i|em|code|kbd|sub|sup|del|s|mark|details|summary|p|ul|ol|li|blockquote|hr)\s*\/?>/gi, "");
   s = s.replace(/^#{1,6}\s+/gm, "");
   s = s.replace(/^\s*>\s?/gm, "");
   s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
@@ -1726,193 +1577,7 @@ export function toPlainSummary(raw, maxLen = 140) {
   return s.length > maxLen ? s.slice(0, maxLen) + "…" : s;
 }
 
-export async function copyTextToClipboard(text) {
-  const value = String(text ?? "");
-  if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-    try {
-      await navigator.clipboard.writeText(value);
-      return true;
-    } catch {}
-  }
-  if (typeof document !== "undefined") {
-    const previousFocus = document.activeElement;
-    const area = document.createElement("textarea");
-    try {
-      area.value = value;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.top = "0";
-      area.style.opacity = "0";
-      area.style.pointerEvents = "none";
-      document.body.appendChild(area);
-      area.focus({ preventScroll: true });
-      area.select();
-      area.setSelectionRange(0, value.length);
-      return Boolean(document.execCommand("copy"));
-    } catch {
-      return false;
-    } finally {
-      area.remove();
-      previousFocus?.focus?.({ preventScroll: true });
-    }
-  }
-  return false;
-}
+export const renderMarkdownRich = renderMarkdown;
+export const hydrateRichBlocks = hydrateMermaidBlocks;
+export function bindMediaLightbox() {}
 
-function downloadMermaidSvgFromBlock(block) {
-  if (typeof document === "undefined" || typeof Blob === "undefined" || typeof URL === "undefined") {
-    return;
-  }
-  const svg = block?.querySelector(".mermaid-stage svg");
-  if (!svg) return;
-  const serialized =
-    typeof XMLSerializer !== "undefined"
-      ? new XMLSerializer().serializeToString(svg)
-      : svg.outerHTML;
-  if (!serialized) return;
-  const blob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = block.dataset.lightboxDownload || "mermaid-diagram.svg";
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function flashCopyFeedback(btn, ok, originalLabel) {
-  if (!btn) return;
-  btn.textContent = ok ? t("chat.copied") : t("chat.copyFailed");
-  btn.classList.toggle("is-copied", ok);
-  setTimeout(() => {
-    btn.textContent = originalLabel;
-    btn.classList.remove("is-copied");
-  }, 1600);
-}
-
-export function bindCodeCopyHandlers(container) {
-  if (!container) return;
-
-  if (typeof document !== "undefined" && container.querySelector?.(".md-mermaid-block")) {
-    hydrateMermaidBlocks(container).catch(() => {});
-  }
-
-  if (container.dataset.copyBound === "1") return;
-  container.dataset.copyBound = "1";
-
-  // Image load-error fallback (capture phase because img error events do not bubble)
-  container.addEventListener(
-    "error",
-    (event) => {
-      const img = event.target;
-      if (!img || img.tagName !== "IMG") return;
-      const fig = img.closest(".md-figure, .msg-media-card, .md-inline-figure");
-      if (!fig) return;
-      fig.classList.add("is-error");
-      setElementHidden(img, true);
-      setElementHidden(fig.querySelector(".md-img-fallback, .md-inline-img-err"), false);
-    },
-    true
-  );
-
-  container.addEventListener("click", async (event) => {
-    if (event.defaultPrevented) return;
-
-    const mmdToggle = event.target.closest("[data-mermaid-toggle]");
-    if (mmdToggle) {
-      event.preventDefault();
-      event.stopPropagation();
-      const block = mmdToggle.closest(".md-mermaid-block");
-      if (!block) return;
-      const stage = block.querySelector(".mermaid-stage");
-      const srcEl = block.querySelector(".mermaid-src");
-      const showSrc = block.dataset.mermaidShowSrc !== "1";
-      block.dataset.mermaidShowSrc = showSrc ? "1" : "0";
-      setElementHidden(stage, showSrc);
-      setElementHidden(srcEl, !showSrc);
-      mmdToggle.textContent = showSrc
-        ? mmdToggle.dataset.labelChart || tr("chat.mermaidChart", "Diagram", "图表")
-        : mmdToggle.dataset.labelSource || tr("chat.mermaidSource", "Source", "源码");
-      return;
-    }
-
-    const mmdDownload = event.target.closest("[data-mermaid-download]");
-    if (mmdDownload) {
-      event.preventDefault();
-      event.stopPropagation();
-      const block = mmdDownload.closest(".md-mermaid-block");
-      downloadMermaidSvgFromBlock(block);
-      return;
-    }
-
-    const retryBtn = event.target.closest("[data-img-retry]");
-    if (retryBtn) {
-      event.preventDefault();
-      event.stopPropagation();
-      const fig = retryBtn.closest(".md-figure, .msg-media-card, .md-inline-figure");
-      const img = fig?.querySelector("img");
-      if (fig && img) {
-        fig.classList.remove("is-error");
-        setElementHidden(fig.querySelector(".md-img-fallback, .md-inline-img-err"), true);
-        setElementHidden(img, false);
-        const baseSrc = fig.dataset.lightboxSrc || img.getAttribute("src") || "";
-        if (baseSrc && !baseSrc.startsWith("data:")) {
-          const sep = baseSrc.includes("?") ? "&" : "?";
-          img.src = baseSrc + sep + "_r=" + Date.now();
-        }
-      }
-      return;
-    }
-
-    const copyPathEl = event.target.closest("[data-copy-path]");
-    if (copyPathEl) {
-      event.preventDefault();
-      event.stopPropagation();
-      const targetPath = copyPathEl.dataset.copyPath || "";
-      if (!targetPath) return;
-      const ok = await copyTextToClipboard(targetPath);
-      if (copyPathEl.tagName === "BUTTON") {
-        const orig = copyPathEl.textContent || t("chat.copyCode");
-        flashCopyFeedback(copyPathEl, ok, orig);
-      } else {
-        copyPathEl.classList.toggle("is-copied", ok);
-        setTimeout(() => copyPathEl.classList.remove("is-copied"), 1400);
-      }
-      return;
-    }
-
-    const copyBtn = event.target.closest("[data-copy-code], .math-copy-btn[data-copy]");
-    if (!copyBtn) return;
-    event.preventDefault();
-    event.stopPropagation();
-
-    let textToCopy = "";
-    if (copyBtn.dataset.copy) {
-      try {
-        textToCopy = decodeURIComponent(copyBtn.dataset.copy);
-      } catch {
-        textToCopy = copyBtn.dataset.copy;
-      }
-    } else {
-      const block = copyBtn.closest(".md-code-block, .md-mermaid-block");
-      const codeEl = block ? block.querySelector("pre code") : null;
-      textToCopy = codeEl ? codeEl.textContent || "" : "";
-    }
-    if (!textToCopy) return;
-
-    const ok = await copyTextToClipboard(textToCopy);
-    const original = copyBtn.classList.contains("math-copy-btn") ? "LaTeX" : t("chat.copyCode");
-    flashCopyFeedback(copyBtn, ok, original);
-  });
-
-  container.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" && event.key !== " ") return;
-    const pill = event.target.closest('.file-link-pill[role="button"][data-copy-path]');
-    if (!pill || event.target.closest("button")) return;
-    event.preventDefault();
-    pill.click();
-  });
-}
-
-export const bindRichMediaHandlers = bindCodeCopyHandlers;

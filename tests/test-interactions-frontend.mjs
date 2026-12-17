@@ -18,7 +18,9 @@ function setup() {
   const toasts = [];
   const classes = new Set(["hidden"]);
   const dock = {
-    hidden: true,
+    get hidden() {
+      return classes.has("hidden");
+    },
     innerHTML: "",
     classList: {
       add: (value) => classes.add(value),
@@ -33,15 +35,22 @@ function setup() {
   let pendingReadback = { interactions: [] };
   const session = { harness: "codex", id: "fixture/session", status: "running" };
   const state = {
-    view: "workspace",
+    authenticated: true,
+    activeView: "launchpad",
     sessions: [session],
     activeSession: session,
+    liveStream: new Map([["codex:fixture/session", { status: "running" }]]),
     pendingInteractions: [],
     interactionDrafts: new Map(),
     interactionSubmitting: new Set(),
     interactionRevision: 0,
     interactionSnapshotSeq: 0,
-    lastEventSeq: 10
+    lastSseSeq: 10,
+    es: null,
+    sseRetryAttempt: 0,
+    sseReconnectTimer: null,
+    sseClientId: "sse_test",
+    chatDetail: null,
   };
   let nextResponse = { ok: true };
   let esInstance = null;
@@ -56,46 +65,56 @@ function setup() {
       }
       close() {}
     },
-    eventSource: null,
-    sseReconnectTimer: null,
-    sseBackoffMs: 1000,
-    bootstrapRefreshTimer: null,
-    sseClientId: "sse_test",
-    lastInteractionDockSig: "",
-    pendingInteractionRefresh: null,
+    lastWakeProbeAt: 0,
+    attentionTracker: null,
+    followupImages: null,
+    followupQueue: null,
+    pendingQueueCompletions: new Map(),
+    draftHistoryStore: null,
+    queueSettlingKeys: new Set(),
+    zhCollator: null,
     clearTimeout() {},
     setTimeout() {},
     $: (id) => (id === "interactionDock" ? dock : null),
-    escapeHtml: (value) => String(value ?? "").replace(/[&"<>]/g, "_"),
+    esc: (value) => String(value ?? "").replace(/[&"<>]/g, "_"),
+    toPlainSummary: (value, max = 80) => String(value ?? "").slice(0, max),
     sanitizeUrl: (url) => (/^https?:\/\//i.test(String(url || "")) ? String(url) : ""),
     renderMarkdown: (md) => String(md || ""),
-    harnessDisplayName: (h) => String(h || ""),
-    t: (key, vars = {}) => (vars.field ? `${key}:${vars.field}` : key),
-    showToast: (msg, tone = "info") => toasts.push({ msg, tone }),
-    apiFetch: async (url, opts) => {
+    getHarnessMeta: (h) => ({ label: String(h || ""), shortLabel: String(h || "") }),
+    toast: (msg, tone = "info") => toasts.push({ msg, tone }),
+    api: async (url, opts) => {
       requests.push({ url, ...(opts?.body ? { body: JSON.parse(opts.body) } : {}) });
       if (url === "/api/interactions") return pendingReadback;
       return nextResponse;
     },
-    bindRichMediaHandlers() {},
-    renderSseStatus() {},
-    renderInteractionsBanner() {},
-    syncAttentionUi() {},
-    renderRail() {},
-    reportFocus() {},
-    scheduleBootstrapRefresh() {},
-    scheduleFocusedRefresh() {},
-    assistantView: { syncLiveSessions() {}, activate: async () => {} }
+    setMacOffline() {},
+    sendSseFocus() {},
+    renderSessionRail() {},
+    scheduleRailRender() {},
+    renderGlobalInteractionBanner() {},
+    refreshActivityUi() {},
+    smartMergeSessions: (list) => list,
+    pruneStaleLiveStreams() {},
+    syncAttentionAfterSessionsUpdate() {},
+    syncAssistantLiveSessions() {},
+    refreshBootstrapSilent: async () => {},
+    refreshActiveSessionInPlace: async () => {},
+    ensureAssistantLoaded: async () => {},
+    renderActiveChat() {},
+    scheduleActiveChatRender() {},
+    switchToView() {},
+    openSession() {},
   };
   const app = runInNewContext(
     [
-      appCode("function convertLegacyFieldsToSchema(", "\nfunction openGlobalInteractionsModal("),
-      appCode("function handleSsePayload(", "\n/* Auth Flow */"),
-      "bindInteractionDockEvents(); connectSse(); ({ getOrInitInteractionDraft, renderInteractionDock, reconcileSessionInteractions });"
+      appCode("function getPendingInteractionsForSession(", "\nconst ATT_LABELS = {"),
+      appCode("function canConnectSSE(", "\nasync function refreshDiscoverySilent("),
+      "bindInteractionEvents(); connectSSE(); ({ getOrInitInteractionDraft, renderInteractionDock, reconcileSessionInteractions });"
     ].join("\n"),
     context
   );
-  const emit = (type, fields) => esInstance.onmessage({ data: JSON.stringify({ type, ...fields }) });
+  const emit = (type, fields) =>
+    esInstance.onmessage({ data: JSON.stringify({ type: type === "hello" ? "connected" : type, ...fields }) });
   const click = (selector, dataset) =>
     handlers.click({
       target: {

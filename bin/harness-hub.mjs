@@ -262,6 +262,7 @@ async function cmdDiscover(flags) {
 
 async function cmdStart(flags) {
   const overrides = flagsToConfigOverrides(flags);
+  overrides.defaultAntigravity = true;
   const { createHubServer } = await import("../server/index.mjs");
   const hub = await createHubServer(overrides);
   const t = createCliTranslator(hub.config.lang);

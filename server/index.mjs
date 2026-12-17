@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
+import { consoleCatalog, consoleEvent, consoleKbOverview, consoleOverview, consoleRun, summarizeSkills } from "./lib/console-protocol.mjs";
 import { loadConfig } from "./config.mjs";
 import { createMuseSync } from "./adapters/muse.mjs";
 import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
@@ -38,6 +40,7 @@ import {
 } from "./lib/input-images.mjs";
 import { generateQr } from "./lib/qr.mjs";
 import { createQuickCommandsStore } from "./lib/quick-commands.mjs";
+import { createSubscriptionsCollector } from "./lib/subscriptions.mjs";
 import {
   collectHostResources,
   getHubHealthMetrics,
@@ -466,6 +469,39 @@ export async function createHubServer(opts = {}) {
     return await handle(body, decodedImages);
   }
 
+  const subscriptionsCollector = createSubscriptionsCollector({ config });
+
+  async function getSubscriptions(models, fresh = false, { nonBlocking = false } = {}) {
+    if (opts.getSubscriptions) return opts.getSubscriptions({ models, fresh });
+    if (config.demo || config.mode === "node") {
+      const available = (models.antigravity || []).filter((m) =>
+        Number.isFinite(m.quotaPct) && m.quotaPct >= 0 && m.quotaPct <= 100);
+      const modelQuotas = Object.fromEntries(available.map((m) => [m.id, m.quotaPct]));
+      const pct = available.length ? Math.min(...Object.values(modelQuotas)) : null;
+      const tone = pct == null ? "muted" : pct < 20 ? "critical" : pct < 50 ? "warn" : "ok";
+      const text = pct == null ? (config.lang === "zh" ? "暂无数据" : "Unavailable") : pct + "%";
+      return {
+        checkedAt: new Date().toISOString(),
+        summary: { antigravityMinPct: pct },
+        items: [{
+          id: "antigravity_google", accent: "antigravity", name: "Google Antigravity",
+          status: tone, statusLabel: text, modelQuotas,
+          bars: available.map((m) => ({ label: m.displayName || m.name || m.id, remainingPct: m.quotaPct })),
+        }],
+        harnessBadges: { antigravity: { pct, text, tone } },
+      };
+    }
+    return subscriptionsCollector.getCachedSnapshot({
+      config,
+      discovery,
+      adapters,
+      models,
+      fresh,
+      background: Boolean(nonBlocking && !closed && !opts.adapters),
+      ...getTelemetryHomes(),
+    });
+  }
+
   function getTelemetryHomes() {
     return {
       ...(opts.codexHome || config.codexHome ? { codexHome: opts.codexHome || config.codexHome } : {}),
@@ -473,6 +509,86 @@ export async function createHubServer(opts = {}) {
       ...(opts.openclawHome || config.openclawHome ? { openclawHome: opts.openclawHome || config.openclawHome } : {}),
       ...(opts.geminiHome || config.geminiHome ? { geminiHome: opts.geminiHome || config.geminiHome } : {}),
     };
+  }
+
+  const BOOTSTRAP_AUX_TTL_MS = 15_000;
+  const BOOTSTRAP_FAST_TTL_MS = 2_500;
+  let bootstrapAuxCache = null;
+  let bootstrapAuxPromise = null;
+  let bootstrapFastCache = null;
+  let bootstrapFastPromise = null;
+
+  function invalidateBootstrapAux() {
+    bootstrapAuxCache = null;
+    bootstrapFastCache = null;
+  }
+
+  function invalidateBootstrapFast() {
+    bootstrapFastCache = null;
+  }
+
+  async function getBootstrapFast() {
+    const now = Date.now();
+    if (bootstrapFastCache && now - bootstrapFastCache.at < BOOTSTRAP_FAST_TTL_MS) {
+      return bootstrapFastCache.value;
+    }
+    if (bootstrapFastPromise) return bootstrapFastPromise;
+    bootstrapFastPromise = Promise.all([
+      adapters.listModels(),
+      adapters.listSessions({ limit: 120 }),
+    ])
+      .then(([models, rawSessions]) => {
+        const value = { models, rawSessions };
+        bootstrapFastCache = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        bootstrapFastPromise = null;
+      });
+    return bootstrapFastPromise;
+  }
+
+  async function getBootstrapAux() {
+    const now = Date.now();
+    if (bootstrapAuxCache && now - bootstrapAuxCache.at < BOOTSTRAP_AUX_TTL_MS) {
+      return bootstrapAuxCache.value;
+    }
+    if (bootstrapAuxPromise) return bootstrapAuxPromise;
+    const telemetryHomes = getTelemetryHomes();
+    bootstrapAuxPromise = Promise.all([
+      memory.getOverview().catch(() => ({
+        memoryDir: config.memoryDir,
+        stats: { totalEntries: 0, problems: 0, guardrails: 0, unresolved: 0 },
+        freshness: {},
+      })),
+      collectHostResources().catch(() => null),
+      readOpenClawCronJobs(telemetryHomes).catch(() => null),
+      readHarnessConfigSummaries(telemetryHomes).catch(() => null),
+      memory.getSkillsMatrix?.().catch(() => null),
+      !config.demo
+        ? Promise.resolve(adapters.getAdapter?.("openclaw")?.listAgents?.()).catch(() => [])
+        : Promise.resolve([]),
+    ])
+      .then(([memOverview, resources, cron, harnessConfigs, skillsMatrix, rawOpenClawAgents]) => {
+        const value = {
+          memorySummary: {
+            memoryDir: memOverview.memoryDir || config.memoryDir,
+            stats: memOverview.stats || {},
+            freshness: memOverview.freshness || {},
+          },
+          resources,
+          cron,
+          harnessConfigs,
+          skillsSummary: summarizeSkills(skillsMatrix),
+          openClawAgents: Array.isArray(rawOpenClawAgents) ? rawOpenClawAgents : [],
+        };
+        bootstrapAuxCache = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        bootstrapAuxPromise = null;
+      });
+    return bootstrapAuxPromise;
   }
 
   function sanitizeMessagesForResponse(messages) {
@@ -610,7 +726,11 @@ export async function createHubServer(opts = {}) {
       const unseqBytes = Buffer.byteLength(unseqFrame);
       for (const [cid, client] of sseClients) {
         if (client.nodeScope && sourceHarness.startsWith("remote:")) continue;
-        writeSseFrame(cid, unseqFrame, unseqBytes);
+        if (client.consoleFormat) {
+          if (client.focus?.harness === sourceHarness && client.focus?.sessionId === unseqPayload.sessionId) {
+            refreshFocusedTranscript(cid, client.focus);
+          }
+        } else writeSseFrame(cid, unseqFrame, unseqBytes);
       }
       return;
     }
@@ -646,6 +766,7 @@ export async function createHubServer(opts = {}) {
     }
     const frame = "event: message\nid: " + seq + "\ndata: " + JSON.stringify(payload) + "\n\n";
     const bytes = Buffer.byteLength(frame);
+    let consoleFrame;
     const sourceHarness = String(payload.harness || payload.session?.harness || "");
     if (bytes <= MAX_REPLAY_EVENT_BYTES) {
       eventBuffer.push({ seq, sourceHarness, frame, bytes, key: getReplayDedupeKey(payload) });
@@ -660,14 +781,29 @@ export async function createHubServer(opts = {}) {
     }
     for (const [cid, client] of sseClients) {
       if (client.nodeScope && sourceHarness.startsWith("remote:")) continue;
-      writeSseFrame(cid, frame, bytes);
+      if (client.consoleFormat) {
+        consoleFrame ??= formatConsoleFrame(payload);
+        writeSseFrame(cid, consoleFrame);
+      } else writeSseFrame(cid, frame, bytes);
     }
     const evtType = String(payload.type || "");
+    if (
+      evtType.startsWith("turn.") ||
+      evtType.startsWith("session.") ||
+      evtType.startsWith("sessions.") ||
+      evtType.startsWith("discovery.")
+    ) {
+      invalidateBootstrapFast();
+    }
     if (evtType && !evtType.startsWith("assistant.") && unifiedAssistant) {
       try {
         unifiedAssistant.handleWorkerBroadcastEvent(payload);
       } catch {}
     }
+  }
+
+  function formatConsoleFrame(payload) {
+    return "event: message\nid: " + payload.seq + "\ndata: " + JSON.stringify(consoleEvent(payload)) + "\n\n";
   }
 
   function writeSseFrame(clientId, frame, bytes = Buffer.byteLength(frame)) {
@@ -744,8 +880,9 @@ export async function createHubServer(opts = {}) {
     const visibleInteractions = nodeScope
       ? interactions.list().filter((i) => !isRemoteHarness(i.harness))
       : interactions.list();
+    const consoleFormat = !nodeScope && url.searchParams.get("format") === "console";
     const helloPayload = {
-      type: "hello",
+      type: consoleFormat ? "connected" : "hello",
       seq: helloSeq,
       clientId,
       mode: config.mode,
@@ -754,24 +891,82 @@ export async function createHubServer(opts = {}) {
       pendingInteractionsSeq: eventSeq,
       ...(replayReset ? { replayReset: true } : {}),
     };
-    const heartbeat = setInterval(() => writeSseFrame(clientId, ": keepalive\n\n"), SSE_HEARTBEAT_MS);
+    const keepAlive = consoleFormat ? 'event: message\ndata: {"type":"ping"}\n\n' : ": keepalive\n\n";
+    const heartbeat = setInterval(() => writeSseFrame(clientId, keepAlive), SSE_HEARTBEAT_MS);
     heartbeat.unref?.();
-    sseClients.set(clientId, { res, nodeScope, focus: null, heartbeat });
+    sseClients.set(clientId, { res, nodeScope, consoleFormat, focus: null, heartbeat });
     res.once("close", () => cleanupSseClient(clientId));
 
     writeSseFrame(clientId, "event: message\nid: " + helloSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
     if (!replayReset) {
-      for (const item of replayFrames.reverse()) writeSseFrame(clientId, item.frame, item.bytes);
+      for (const item of replayFrames.reverse()) {
+        if (consoleFormat) writeSseFrame(clientId, formatConsoleFrame(JSON.parse(item.frame.split("\ndata: ")[1])));
+        else writeSseFrame(clientId, item.frame, item.bytes);
+      }
     }
   }
 
   function decorateSessionList(list) {
-    return sessionMeta.decorateSessions(list).map((s) => interactions.decorateSession(sanitizeSessionPreview(s)));
+    return (list || []).map(decorateSingleSession);
+  }
+
+  function activeConsoleRuns() {
+    return [...activeRuns.values()].map(consoleRun).filter(Boolean);
+  }
+
+  async function readSession(harness, sid, limit) {
+    const detail = await adapters.getSessionDetail(harness, sid, { limit });
+    repairPromptDerivedTitle(harness, sid, detail);
+    const resolvedSid = detail.session?.id || sid;
+    const state = getSessionRunState(harness, sid, detail);
+    const run = activeRuns.get(state.activeRunId);
+    return {
+      ok: true, ...detail, ...state,
+      session: decorateSingleSession(detail.session),
+      liveRun: run ? { ...consoleRun(run), assistantText: sanitizeMessageText(run.reply || "", { role: "assistant" }) } : null,
+      links: lineage.getSessionLinksGrouped(harness, resolvedSid),
+      messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, limit)),
+      pendingInteractions: interactions.list({ harness, sessionId: resolvedSid }),
+      pendingInteractionsSeq: eventSeq,
+    };
+  }
+
+  // Coalesce native file events and never deliver a stale read after a tab switches focus.
+  async function refreshFocusedTranscript(clientId, focus) {
+    if (focus.reading) {
+      focus.dirty = true;
+      return;
+    }
+    focus.reading = true;
+    const { harness, sessionId } = focus;
+    try {
+      do {
+        focus.dirty = false;
+        const detail = await readSession(harness, sessionId, 2000);
+        if (sseClients.get(clientId)?.focus !== focus) return;
+        const payload = { ...detail, type: "session.transcript", harness, sessionId };
+        const frame = "event: message\ndata: " + JSON.stringify(payload) + "\n\n";
+        if (Buffer.byteLength(frame) <= MAX_SSE_CLIENT_BYTES) writeSseFrame(clientId, frame);
+        else writeSseFrame(clientId, "event: message\ndata: " +
+          JSON.stringify({ type: "session.snapshot", harness, sessionId, session: detail.session }) + "\n\n");
+      } while (focus.dirty);
+    } catch {
+      // A session may disappear while it is being watched.
+    } finally {
+      focus.reading = false;
+    }
   }
 
   function decorateSingleSession(session) {
     if (!session) return session;
-    return interactions.decorateSession(sanitizeSessionPreview(sessionMeta.decorateSession(session)));
+    const run = [...activeRuns.values()].findLast((r) =>
+      r.harness === session.harness && r.sessionId === session.id && r.status === "running");
+    const decorated = sessionMeta.decorateSession(session);
+    return interactions.decorateSession(sanitizeSessionPreview({
+      ...decorated,
+      projectName: decorated.projectName || (decorated.cwd ? path.basename(decorated.cwd) : ""),
+      ...(run ? { status: "running", activeRunId: run.runId, activeTurnId: run.turnId || session.activeTurnId } : {}),
+    }));
   }
 
   function withSessionTitleUpdate(harness, sessionId, update) {
@@ -921,6 +1116,7 @@ export async function createHubServer(opts = {}) {
       }
       if (!upserted || (!upserted.created && !upserted.changed)) return;
       const item = upserted.item;
+      if (item.runId) relays.markWaitingInput(item.runId, { interaction: item, sessionId: item.sessionId });
       broadcastEvent({
         type: "interaction.requested",
         interaction: item,
@@ -1160,7 +1356,9 @@ export async function createHubServer(opts = {}) {
     const effectiveSandbox = !isCopilot && (dir.sandbox || body.sandbox);
     const effectiveClaudeMode = dir.claudeMode || body.claudeMode || undefined;
     const effectiveAgyPermission = dir.agyPermission || body.agyPermission || undefined;
-    const effectiveCopilotMode = !isCopilot && (dir.copilotMode || body.copilotMode);
+    const agentMode = dir.copilotMode || body.copilotMode;
+    const effectiveCopilotMode = isCopilot && ["fleet", "plan", "standard", "autopilot"].includes(agentMode)
+      ? agentMode : undefined;
     const effectiveCollaborationMode =
       dir.collaborationMode || body.collaborationMode || undefined;
     const effectiveMode = isCopilot
@@ -1188,14 +1386,15 @@ export async function createHubServer(opts = {}) {
     const cleanSessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : undefined;
     const providedTitle = typeof body.title === "string" ? body.title.trim().slice(0, 120) : "";
 
-    let effectiveCwd = body.cwd ? String(body.cwd).trim() : undefined;
+    let effectiveCwd = body.cwd && !(baseHarness === "muse" && body.cwd === "__none__")
+      ? String(body.cwd).trim() : undefined;
     if (!remoteTarget) {
       if (effectiveCwd && !(isCopilot && effectiveCwd === "__general__")) {
         effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
       } else if (!effectiveCwd && !cleanSessionId && fromAssistant) {
         effectiveCwd = path.join(config.dataDir, "assistant-workspace");
         fs.mkdirSync(effectiveCwd, { recursive: true, mode: 0o700 });
-      } else if (!effectiveCwd && !cleanSessionId && config.workspaces.length > 0) {
+      } else if (!effectiveCwd && !cleanSessionId && baseHarness !== "muse" && config.workspaces.length > 0) {
         effectiveCwd = config.workspaces[0];
       }
     }
@@ -1335,6 +1534,8 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: runRecord.sessionId,
           turnId: runRecord.turnId || null,
+          ...Object.fromEntries(["sessionKey", "projectName", "artifactUrl", "museUrl", "externalUrl", "museMode", "contextPreset"]
+            .map((key) => [key, evt[key] ?? evt.session?.[key]]).filter(([, value]) => typeof value === "string")),
           ...(typeof evt.canSteer === "boolean" ? { canSteer: evt.canSteer } : {}),
           ...(runRecord.model ? { model: runRecord.model } : {}),
           ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
@@ -1355,7 +1556,13 @@ export async function createHubServer(opts = {}) {
         ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
         ...(effectiveClaudeMode ? { claudeMode: effectiveClaudeMode } : {}),
         ...(effectiveAgyPermission ? { agyPermission: effectiveAgyPermission } : {}),
-        ...(effectiveCopilotMode ? { copilotMode: effectiveCopilotMode } : {}),
+        ...(effectiveCopilotMode && effectiveMode !== "read-only" ? {
+          copilotMode: effectiveCopilotMode, sandbox: effectiveMode || "sandbox",
+        } : {}),
+        ...(baseHarness === "openclaw" ? { sessionKey: body.sessionKey, deliverChannel: body.deliverChannel } : {}),
+        ...(baseHarness === "antigravity" ? { agyMode: dir.agyMode || body.agyMode } : {}),
+        ...(baseHarness === "muse" ? { museMode: body.museMode, contextPreset: body.contextPreset } : {}),
+        ...(body.projectId ? { projectId: body.projectId } : {}),
         ...(cleanHarness === "codex" && typeof body.networkAccess === "boolean" ? { networkAccess: body.networkAccess } : {}),
         ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
         ...(effectiveThinking ? { thinking: effectiveThinking } : {}),
@@ -1450,7 +1657,7 @@ export async function createHubServer(opts = {}) {
         }
       }).catch(() => {});
     }
-    return { started: { ...started, ...(sessionTitle ? { title: sessionTitle } : {}) }, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
+    return { started: { ...started, ...(expanded.cited.length ? { citedSessions: expanded.cited } : {}), ...(sessionTitle ? { title: sessionTitle } : {}) }, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
   }
 
   async function interruptActiveRunById(runId, reason) {
@@ -1511,6 +1718,7 @@ export async function createHubServer(opts = {}) {
       return {
         adapters: adaptersList,
         models,
+        subscriptions: await getSubscriptions(models),
         workspaces: config.workspaces,
         usageSummary,
         localUsageRollups,
@@ -1636,6 +1844,9 @@ export async function createHubServer(opts = {}) {
     }
   }
 
+  const STATIC_COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".svg"]);
+  const staticAssetCache = new Map();
+
   function serveStaticAsset(req, res, pathname) {
     if (pathname.includes("\0") || pathname.includes("\\")) {
       sendJson(res, 403, { ok: false, error: "Forbidden path" });
@@ -1686,18 +1897,59 @@ export async function createHubServer(opts = {}) {
     const ext = path.extname(resolved).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
     const isHtml = ext === ".html";
+    const isVendor = segments[0] === "vendor";
+    const cacheControl = isHtml
+      ? "no-store"
+      : isVendor
+      ? "public, max-age=86400, stale-while-revalidate=604800"
+      : "no-cache";
+    const mtimeKey = Math.trunc(stat.mtimeMs);
+    const etag = `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}"`;
+
     applySecurityHeaders(res, { isHtml });
 
-    const content = fs.readFileSync(resolved);
-    res.writeHead(200, {
+    if (!isHtml) {
+      const inm = String(req.headers["if-none-match"] || "");
+      if (inm && inm.split(",").some((part) => part.trim() === etag)) {
+        res.writeHead(304, {
+          ETag: etag,
+          "Cache-Control": cacheControl,
+          Vary: "Accept-Encoding",
+        });
+        res.end();
+        return;
+      }
+    }
+
+    let entry = staticAssetCache.get(resolved);
+    if (!entry || entry.mtimeKey !== mtimeKey || entry.size !== stat.size) {
+      const raw = fs.readFileSync(resolved);
+      const gzip =
+        STATIC_COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
+      entry = { mtimeKey, size: stat.size, raw, gzip };
+      if (staticAssetCache.size >= 96) {
+        const oldestKey = staticAssetCache.keys().next().value;
+        if (oldestKey) staticAssetCache.delete(oldestKey);
+      }
+      staticAssetCache.set(resolved, entry);
+    }
+
+    const acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+    const useGzip = Boolean(acceptsGzip && entry.gzip && entry.gzip.length < entry.raw.length);
+    const body = useGzip ? entry.gzip : entry.raw;
+    const headers = {
       "Content-Type": contentType,
-      "Content-Length": String(content.length),
-      "Cache-Control": isHtml ? "no-store" : "no-cache",
-    });
+      "Content-Length": String(body.length),
+      "Cache-Control": cacheControl,
+      ...(isHtml ? {} : { ETag: etag }),
+      ...(entry.gzip ? { Vary: "Accept-Encoding" } : {}),
+      ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
+    };
+    res.writeHead(200, headers);
     if (req.method === "HEAD") {
       res.end();
     } else {
-      res.end(content);
+      res.end(body);
     }
   }
 
@@ -1720,7 +1972,7 @@ export async function createHubServer(opts = {}) {
       }
 
       // 1. Public API routes
-      if (method === "GET" && pathname === "/healthz") {
+      if (method === "GET" && (pathname === "/healthz" || pathname === "/api/bridge-health")) {
         sendJson(res, 200, {
           ok: true,
           mode: config.mode,
@@ -1947,24 +2199,21 @@ export async function createHubServer(opts = {}) {
       }
 
       // 5. Authenticated Hub Routes
+      if (method !== "GET" && method !== "HEAD" && (pathname.startsWith("/api/sessions") || pathname.startsWith("/api/discovery"))) {
+        invalidateBootstrapFast();
+      }
+
       if (method === "GET" && pathname === "/api/bootstrap") {
-        const telemetryHomes = getTelemetryHomes();
-        const [discSnap, models, rawSessions, memOverview, resources, cron, harnessConfigs] = await Promise.all([
+        const [discSnap, fast, aux] = await Promise.all([
           discovery.discoverAll({ fresh: false }),
-          adapters.listModels(),
-          adapters.listSessions({ limit: 80 }),
-          memory.getOverview().catch(() => ({
-            memoryDir: config.memoryDir,
-            stats: { totalEntries: 0, problems: 0, guardrails: 0, unresolved: 0 },
-            freshness: {},
-          })),
-          collectHostResources().catch(() => null),
-          readOpenClawCronJobs(telemetryHomes).catch(() => null),
-          readHarnessConfigSummaries(telemetryHomes).catch(() => null),
+          getBootstrapFast(),
+          getBootstrapAux(),
         ]);
+        const { models, rawSessions } = fast;
+        const { memorySummary, resources, cron, harnessConfigs, skillsSummary } = aux;
         const adaptersList = adapters.listAdapters();
         const openClawAgents = !config.demo && adaptersList.some((adapter) => adapter.id === "openclaw" && adapter.available)
-          ? await adapters.getAdapter?.("openclaw")?.listAgents?.().catch(() => []) ?? []
+          ? aux.openClawAgents || []
           : [];
         const usageSummary = buildUsageSummary({
           rawSessions,
@@ -1972,11 +2221,19 @@ export async function createHubServer(opts = {}) {
           lanPeers: discSnap.lanPeers,
           adapters: adaptersList,
         });
+        const subscriptions = await getSubscriptions(models, false, { nonBlocking: true });
         sendJson(res, 200, {
+          subscriptions,
+          overview: consoleOverview({ adapters: adaptersList, models, resources, cron, subscriptions, activeRuns: activeConsoleRuns() }),
           host: {
             ...(discSnap.host || {}),
             lang: config.lang,
           },
+          ok: true,
+          ...consoleCatalog({ adapters: adaptersList, models, workspaces: config.workspaces, openclawAgents: openClawAgents }),
+          skillsSummary,
+          activeRuns: activeConsoleRuns(),
+          groupColors: GROUP_COLORS,
           defaultLang: config.explicitLang || config.lang,
           explicitLang: config.explicitLang,
           discovery: { ...discSnap, museSyncEnabled },
@@ -1991,11 +2248,7 @@ export async function createHubServer(opts = {}) {
           quickCommands: quickCommands.list(),
           pendingInteractions: interactions.list(),
           pendingInteractionsSeq: eventSeq,
-          memorySummary: {
-            memoryDir: memOverview.memoryDir || config.memoryDir,
-            stats: memOverview.stats || {},
-            freshness: memOverview.freshness || {},
-          },
+          memorySummary,
           usageSummary,
           resources,
           cron,
@@ -2015,19 +2268,28 @@ export async function createHubServer(opts = {}) {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/subscriptions") {
+        const snapshot = await getSubscriptions(await adapters.listModels(), url.searchParams.get("fresh") === "1");
+        sendJson(res, 200, { ok: true, ...snapshot });
+        return;
+      }
+
       // Runtime Telemetry & Diagnostics routes
       if (method === "GET" && pathname === "/api/overview") {
         const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
         const telemetryHomes = getTelemetryHomes();
-        const [discSnap, resources, cron, localUsageRollups, harnessConfigs] = await Promise.all([
+        const [discSnap, resources, cron, localUsageRollups, harnessConfigs, models] = await Promise.all([
           discovery.discoverAll({ fresh }),
           collectHostResources().catch(() => null),
           readOpenClawCronJobs(telemetryHomes).catch(() => null),
           readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
           readHarnessConfigSummaries(telemetryHomes).catch(() => null),
+          adapters.listModels?.() || {},
         ]);
         sendJson(res, 200, {
           ok: true,
+          ...consoleOverview({ adapters: adapters.listAdapters?.() || [], models, resources, cron,
+            subscriptions: await getSubscriptions(models, fresh), activeRuns: activeConsoleRuns() }),
           host: {
             ...(discSnap.host || {}),
             lang: config.lang,
@@ -2109,6 +2371,13 @@ export async function createHubServer(opts = {}) {
         const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
         const snapshot = await discovery.discoverAll({ fresh });
         sendJson(res, 200, { ...snapshot, museSyncEnabled });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/discovery/refresh") {
+        const snapshot = await discovery.discoverAll({ fresh: true });
+        broadcastEvent({ type: "discovery.updated" });
+        sendJson(res, 200, { ok: true, ...snapshot, museSyncEnabled });
         return;
       }
 
@@ -2224,47 +2493,34 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/sessions") {
         const harness = url.searchParams.get("harness") || "all";
         const search = url.searchParams.get("search") || "";
-        const limit = Number(url.searchParams.get("limit")) || 80;
-        const raw = await adapters.listSessions({ harness, search, limit });
-        sendJson(res, 200, { sessions: decorateSessionList(raw) });
+        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 120));
+        const cwd = url.searchParams.get("cwd") || "";
+        const fresh = url.searchParams.get("fresh") === "1";
+        const raw = await adapters.listSessions({ harness, search, cwd, fresh, limit: cwd ? 500 : limit });
+        const matched = cwd ? raw.filter((session) => session.cwd === cwd).slice(0, limit) : raw;
+        sendJson(res, 200, { ok: true, sessions: decorateSessionList(matched) });
         return;
       }
 
       const sendMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/send$/);
-      if (method === "POST" && sendMatch) {
-        const harness = safeDecodeSegment(sendMatch[1]);
-        const { started, images } = await withImageTurnBody(req, (body, decodedImages) =>
-          runAdapterTurn(harness, body, { decodedImages })
-        );
-        sendJson(res, 200, {
-          ok: true,
-          runId: started.runId,
-          sessionId: started.sessionId,
-          turnId: started.turnId,
-          harness: started.harness,
-          ...(typeof started.canSteer === "boolean" ? { canSteer: started.canSteer } : {}),
-          ...(started.model ? { model: started.model } : {}),
-          ...(started.reasoningEffort ? { reasoningEffort: started.reasoningEffort } : {}),
-          ...(started.title ? { title: started.title } : {}),
-          ...(images ? { images } : {}),
-        });
-        return;
-      }
-
       const steerMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)\/steer$/);
-      if (method === "POST" && steerMatch) {
-        const harness = safeHarnessId(safeDecodeSegment(steerMatch[1]));
-        const sessionId = safeSessionId(safeDecodeSegment(steerMatch[2]));
-        if (harness === "copilot") {
-          const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
-          if (!isJson || isRelayCli || !auth.verifySameOrigin(req).ok) {
-            throw makeHttpError("Copilot Desktop steering requires a same-origin JSON request", 403);
-          }
-        }
+      if (method === "POST" && (sendMatch || steerMatch)) {
+        const harness = safeHarnessId(safeDecodeSegment((sendMatch || steerMatch)[1]));
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
+          if (!steerMatch && body.expectedTurnId === undefined) {
+            const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
+            return { ok: true, ...started, ...(images ? { images } : {}) };
+          }
+          if (harness === "copilot") {
+            const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
+            if (!isJson || isRelayCli || !auth.verifySameOrigin(req).ok) {
+              throw makeHttpError("Copilot Desktop steering requires a same-origin JSON request", 403);
+            }
+          }
           const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
           const prompt = String(body.prompt || "").trim();
           assertTurnImageSupport(harness, decodedImages, isRemoteHarness(harness));
+          const sessionId = safeSessionId(steerMatch ? safeDecodeSegment(steerMatch[2]) : String(body.sessionId || ""));
           if (!prompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
           if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
           if (harness === "copilot" && decodedImages.length) {
@@ -2284,7 +2540,7 @@ export async function createHubServer(opts = {}) {
               text: prompt,
               createdAtMs: Date.now(),
             });
-            return { ok: true, ...steered, ...(upload ? { images: upload.display } : {}) };
+            return { ok: true, ...(sendMatch ? { harness } : {}), ...steered, ...(upload ? { images: upload.display } : {}) };
           } catch (error) {
             upload?.discard();
             throw error;
@@ -2323,17 +2579,7 @@ export async function createHubServer(opts = {}) {
 
         if (method === "GET") {
           const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 2000));
-          const detail = await adapters.getSessionDetail(harness, sid, { limit });
-          repairPromptDerivedTitle(harness, sid, detail);
-          const resolvedSid = detail.session?.id || sid;
-          sendJson(res, 200, {
-            ...detail,
-            ...getSessionRunState(harness, sid, detail),
-            session: decorateSingleSession(detail.session),
-            messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, Math.max(1, limit))),
-            pendingInteractions: interactions.list({ harness, sessionId: resolvedSid }),
-            pendingInteractionsSeq: eventSeq,
-          });
+          sendJson(res, 200, await readSession(harness, sid, limit));
           return;
         }
 
@@ -2351,7 +2597,7 @@ export async function createHubServer(opts = {}) {
             });
             const updatedMeta = native?.ok ? { ...meta, title: native.title || title } : meta;
             publishSessionTitle(harness, sid, updatedMeta);
-            return { ok: true, meta: updatedMeta, ...(native ? { nativeSynced: native.ok === true } : {}) };
+            return { ok: true, ...updatedMeta, meta: updatedMeta, ...(native?.desktopSync ? { desktopSync: native.desktopSync } : {}), ...(native ? { nativeSynced: native.ok === true } : {}) };
           });
           sendJson(res, 200, result);
           return;
@@ -2409,6 +2655,7 @@ export async function createHubServer(opts = {}) {
             client.stopWatching = harness && sessionId
               ? adapters.watchSession?.(harness, sessionId, () => {
                 if (sseClients.get(clientId)?.focus !== focus) return;
+                if (client.consoleFormat) return refreshFocusedTranscript(clientId, focus);
                 const payload = JSON.stringify({ type: "session.native.updated", harness, sessionId });
                 writeSseFrame(clientId, "event: message\ndata: " + payload + "\n\n");
               })
@@ -2455,13 +2702,14 @@ export async function createHubServer(opts = {}) {
 
       // Groups CRUD
       if (method === "GET" && pathname === "/api/groups") {
-        sendJson(res, 200, { groups: sessionMeta.listGroups(), colors: GROUP_COLORS });
+        sendJson(res, 200, { ok: true, groups: sessionMeta.listGroups(), colors: GROUP_COLORS });
         return;
       }
 
       if (method === "POST" && pathname === "/api/groups") {
         const body = await readJsonBody(req);
         const group = sessionMeta.createGroup(body);
+        broadcastEvent({ type: "meta.updated", groups: sessionMeta.listGroups() });
         sendJson(res, 200, { ok: true, group, groups: sessionMeta.listGroups() });
         return;
       }
@@ -2472,11 +2720,13 @@ export async function createHubServer(opts = {}) {
         if (method === "PATCH") {
           const body = await readJsonBody(req);
           const group = sessionMeta.updateGroup(gid, body);
+          broadcastEvent({ type: "meta.updated", groups: sessionMeta.listGroups() });
           sendJson(res, 200, { ok: true, group, groups: sessionMeta.listGroups() });
           return;
         }
         if (method === "DELETE") {
           const result = sessionMeta.deleteGroup(gid);
+          broadcastEvent({ type: "meta.updated", groups: sessionMeta.listGroups() });
           sendJson(res, 200, { ...result, groups: sessionMeta.listGroups() });
           return;
         }
@@ -2513,7 +2763,7 @@ export async function createHubServer(opts = {}) {
         return;
       }
 
-      if (method === "PATCH" && pathname === "/api/assistant/preferences") {
+      if ((method === "PATCH" || method === "POST") && pathname === "/api/assistant/preferences") {
         const body = await readJsonBody(req);
         const snapshot = unifiedAssistant.updatePreferences(body || {});
         sendJson(res, 200, { ok: true, ...snapshot });
@@ -2623,7 +2873,7 @@ export async function createHubServer(opts = {}) {
           200,
           getSlashCatalog({
             harness,
-            skills: skillsData.skills || [],
+            skills: summarizeSkills(skillsData),
             quickCommands: quickCommands.list({ harness }),
             isChat,
             isRunning,
@@ -2635,19 +2885,23 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/assist/mentions") {
         const q = url.searchParams.get("q") || "";
         const cwd = url.searchParams.get("cwd") || config.workspaces[0] || "";
-        const limit = Number(url.searchParams.get("limit")) || 25;
-        const [sessions, skillsData] = await Promise.all([
-          adapters.listSessions({ limit: 50 }).catch(() => []),
-          memory.getSkillsMatrix().catch(() => ({ skills: [] })),
+        const category = url.searchParams.get("category") || "all";
+        const harness = url.searchParams.get("harness") || "all";
+        const limit = Number(url.searchParams.get("limit")) || 28;
+        const need = (name) => category === "all" || category === name;
+        const [sessions, skillsData, kb, agents] = await Promise.all([
+          need("session") ? adapters.listSessions({ limit: 50 }).catch(() => []) : [],
+          need("skill") ? memory.getSkillsMatrix().catch(() => null) : null,
+          need("kb") || need("memory") ? memory.queryEntries?.({ q, limit: 80, includeNative: false }).catch(() => null) : null,
+          need("agent") && !config.demo ? adapters.getAdapter?.("openclaw")?.listAgents?.().catch(() => []) : [],
         ]);
         const result = await searchMentionsAsync({
-          q,
-          cwd,
+          q, cwd, category, harness, limit, agents,
           allowedRoots: config.allowedRoots,
           sessions: decorateSessionList(sessions),
-          skills: skillsData.skills || [],
+          skills: summarizeSkills(skillsData),
+          kbEntries: kb?.results || [],
           workspaces: config.workspaces,
-          limit,
         });
         sendJson(res, 200, result);
         return;
@@ -2704,17 +2958,17 @@ export async function createHubServer(opts = {}) {
         const limit = Number(url.searchParams.get("limit")) || 30;
         const links =
           harness && sessionId
-            ? lineage.getSessionLinks(safeHarnessId(harness), safeSessionId(sessionId))
+            ? lineage.getSessionLinksGrouped(safeHarnessId(harness), safeSessionId(sessionId))
             : lineage.getRecentLinks(limit);
-        sendJson(res, 200, { links });
+        sendJson(res, 200, { ok: true, links });
         return;
       }
 
       if (method === "POST" && pathname === "/api/cross-harness/handoff/preview") {
         const body = await readJsonBody(req);
-        const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
-        const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
-        const targetHarness = safeHarnessId(String(body.targetHarness || "demo"));
+        const sourceHarness = safeHarnessId(String(body.sourceHarness || body.fromHarness || ""));
+        const sourceSessionId = safeSessionId(String(body.sourceSessionId || body.fromSessionId || ""));
+        const targetHarness = safeHarnessId(String(body.targetHarness || body.toHarness || "demo"));
         const sourceIsRemote = isRemoteHarness(sourceHarness);
         const targetIsRemote = isRemoteHarness(targetHarness);
         const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
@@ -2735,7 +2989,7 @@ export async function createHubServer(opts = {}) {
           sourceDetail,
           targetHarness,
           mode: body.mode || "summary",
-          maxTurns: body.maxTurns || 6,
+          maxTurns: body.maxTurns || body.recentTurns || 6,
           includeDiff: Boolean(body.includeDiff),
           diffResult,
           note: body.note || "",
@@ -2747,9 +3001,9 @@ export async function createHubServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/cross-harness/handoff") {
         const body = await readJsonBody(req);
-        const sourceHarness = safeHarnessId(String(body.sourceHarness || ""));
-        const sourceSessionId = safeSessionId(String(body.sourceSessionId || ""));
-        const targetHarness = safeHarnessId(String(body.targetHarness || ""));
+        const sourceHarness = safeHarnessId(String(body.sourceHarness || body.fromHarness || ""));
+        const sourceSessionId = safeSessionId(String(body.sourceSessionId || body.fromSessionId || ""));
+        const targetHarness = safeHarnessId(String(body.targetHarness || body.toHarness || ""));
         const sourceIsRemote = isRemoteHarness(sourceHarness);
         const targetIsRemote = isRemoteHarness(targetHarness);
         const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
@@ -2784,7 +3038,7 @@ export async function createHubServer(opts = {}) {
           sourceDetail,
           targetHarness,
           mode: body.mode || "summary",
-          maxTurns: body.maxTurns || 6,
+          maxTurns: body.maxTurns || body.recentTurns || 6,
           includeDiff: Boolean(body.includeDiff),
           diffResult,
           note: body.note || "",
@@ -2805,6 +3059,11 @@ export async function createHubServer(opts = {}) {
           reasoningEffort: body.reasoningEffort || undefined,
           thinking: body.thinking || undefined,
           agentId: body.agentId || undefined,
+          sandbox: body.sandbox,
+          claudeMode: body.claudeMode,
+          agyPermission: body.agyPermission,
+          copilotMode: body.copilotMode,
+          museMode: body.museMode,
         });
         if (built.suggestedTitle && started.sessionId) {
           sessionMeta.setSessionOrg(targetHarness, started.sessionId, {
@@ -2826,6 +3085,7 @@ export async function createHubServer(opts = {}) {
           mode: body.mode || "summary",
           preview: String(body.note || built.suggestedTitle).slice(0, 200),
         });
+        broadcastEvent({ type: "handoff.created", harness: targetHarness, sessionId: started.sessionId, link });
         sendJson(res, 200, {
           ok: true,
           link,
@@ -2853,15 +3113,31 @@ export async function createHubServer(opts = {}) {
           return;
         }
         const targetHarness = safeHarnessId(String(body.toHarness));
+        let relayPrompt = String(body.prompt || "").trim();
+        if (!relayPrompt) throw makeHttpError("Relay prompt is required");
+        if (body.includeSourceContext && body.fromHarness && body.fromSessionId) {
+          const source = safeHarnessId(String(body.fromHarness));
+          const sid = safeSessionId(String(body.fromSessionId));
+          const detail = await adapters.getSessionDetail(source, sid, { limit: 60 });
+          const { snippet } = buildSessionSnippetDetail({
+            detail, harness: source, sessionId: sid, mode: body.mode || "summary", maxChars: 3200,
+          });
+          relayPrompt += "\n\n<referenced_sessions>\n" + snippet + "\n</referenced_sessions>";
+        }
         const { started, turnPromise } = await runAdapterTurn(targetHarness, {
           sessionId: body.toSessionId,
           cwd: body.cwd,
-          prompt: body.prompt,
+          prompt: relayPrompt,
           model: body.model || body.targetModel || undefined,
-          mode: body.targetMode || body.mode || undefined,
+          mode: body.targetMode || (["summary", "recent"].includes(body.mode) ? undefined : body.mode),
           reasoningEffort: body.reasoningEffort || undefined,
           thinking: body.thinking || undefined,
           agentId: body.agentId || undefined,
+          sandbox: body.sandbox,
+          claudeMode: body.claudeMode,
+          agyPermission: body.agyPermission,
+          copilotMode: body.copilotMode,
+          museMode: body.museMode,
           relayDepth: check.nextDepth,
           relayChain: check.nextChain,
         });
@@ -2877,7 +3153,7 @@ export async function createHubServer(opts = {}) {
         });
 
         if (body.fromHarness) {
-          lineage.addLink({
+          relay.link = lineage.addLink({
             kind: "relay",
             from: { harness: body.fromHarness, sessionId: body.fromSessionId || "" },
             to: { harness: targetHarness, sessionId: started.sessionId },
@@ -2886,19 +3162,25 @@ export async function createHubServer(opts = {}) {
           });
         }
 
+        const notifyRelay = () => broadcastEvent({
+          type: "relay.updated", harness: targetHarness, sessionId: relay.toSessionId,
+          status: relay.status, runId: relay.runId, link: relay.link,
+        });
+        const pending = interactions.list({ harness: targetHarness, sessionId: started.sessionId })
+          .find((item) => item.runId === started.runId);
+        if (pending) relays.markWaitingInput(relay.relayId, { interaction: pending });
+        notifyRelay();
         turnPromise.then(
           (result) => {
-            relays.update(relay.relayId, {
-              status: "completed",
-              toSessionId: result?.sessionId || started.sessionId,
+            relays.markCompleted(relay.relayId, {
+              sessionId: result?.sessionId || started.sessionId,
               reply: typeof result?.reply === "string" ? result.reply : "",
             });
+            notifyRelay();
           },
           (err) => {
-            relays.update(relay.relayId, {
-              status: "error",
-              error: err?.message || "Relay turn failed",
-            });
+            relays.markError(relay.relayId, { error: err?.message || "Relay turn failed" });
+            notifyRelay();
           }
         );
 
@@ -2913,7 +3195,7 @@ export async function createHubServer(opts = {}) {
             harness: targetHarness,
             depth: check.nextDepth,
             chain: check.nextChain,
-            status: finalRec?.status || "running",
+            ...relays.formatResponse(finalRec, { timedOut: finalRec?.status === "running" }),
             reply: finalRec?.reply || "",
             ...(finalRec?.error ? { error: finalRec.error } : {}),
           });
@@ -2947,28 +3229,35 @@ export async function createHubServer(opts = {}) {
           const timeoutMs = Math.max(100, Math.min(180_000, Number(url.searchParams.get("timeoutMs")) || 30_000));
           rec = (await relays.waitFor(rec.relayId || relayId, timeoutMs)) || rec;
         }
-        sendJson(res, 200, { ok: true, relay: rec });
+        sendJson(res, 200, { ...relays.formatResponse(rec, { timedOut: shouldWait && rec.status === "running" }), relay: rec });
         return;
       }
 
       // Unified Memory (SIM v2) & Skills Matrix routes
       if (method === "GET" && pathname === "/api/kb") {
         const includeNativeParam = url.searchParams.get("includeNative");
-        const overview = await memory.getOverview({
-          search: url.searchParams.get("search") || "",
-          domain: url.searchParams.get("domain") || "",
-          kind: url.searchParams.get("kind") || "",
-          harness: url.searchParams.get("harness") || "",
-          stateFilter: url.searchParams.get("stateFilter") || "",
-          includeNative:
-            includeNativeParam === null
-              ? true
-              : includeNativeParam !== "0" && includeNativeParam !== "false",
-          unresolvedOnly:
-            url.searchParams.get("unresolvedOnly") === "1" ||
-            url.searchParams.get("unresolvedOnly") === "true",
-        });
-        sendJson(res, 200, overview);
+        const kindParam = url.searchParams.get("kind") || "";
+        const [overview, extraGuardrailsRes] = await Promise.all([
+          memory.getOverview({
+            search: url.searchParams.get("search") || "",
+            domain: url.searchParams.get("domain") || "",
+            kind: kindParam,
+            harness: url.searchParams.get("harness") || "",
+            stateFilter: url.searchParams.get("stateFilter") || "",
+            includeNative:
+              includeNativeParam === null
+                ? true
+                : includeNativeParam !== "0" && includeNativeParam !== "false",
+            unresolvedOnly:
+              url.searchParams.get("unresolvedOnly") === "1" ||
+              url.searchParams.get("unresolvedOnly") === "true",
+          }),
+          kindParam && kindParam !== "guardrail" && typeof memory.queryEntries === "function"
+            ? memory.queryEntries({ kind: "guardrail", includeNative: false, limit: 200 }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const extraGuardrails = Array.isArray(extraGuardrailsRes?.entries) ? extraGuardrailsRes.entries : null;
+        sendJson(res, 200, consoleKbOverview(overview, extraGuardrails));
         return;
       }
 
@@ -3024,6 +3313,7 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && pathname === "/api/kb/attempts") {
         const body = await readJsonBody(req);
         const result = await memory.appendAttempt(body);
+        invalidateBootstrapAux();
         broadcastEvent({ type: "memory.updated", action: "attempt", entryId: result.entryId });
         sendJson(res, 200, result);
         return;
@@ -3034,6 +3324,7 @@ export async function createHubServer(opts = {}) {
         const attemptId = safeSessionId(safeDecodeSegment(kbVerifyMatch[1]));
         const body = await readJsonBody(req);
         const result = await memory.verifyAttempt(attemptId, body);
+        invalidateBootstrapAux();
         broadcastEvent({ type: "memory.updated", action: "verify", attemptId });
         sendJson(res, 200, result);
         return;
@@ -3042,6 +3333,7 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && pathname === "/api/kb/aliases") {
         const body = await readJsonBody(req);
         const result = await memory.addAlias(body.fromId, body.toId);
+        invalidateBootstrapAux();
         broadcastEvent({ type: "memory.updated", action: "alias" });
         sendJson(res, 200, result);
         return;
@@ -3049,6 +3341,7 @@ export async function createHubServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/kb/refresh") {
         const result = await memory.rebuild();
+        invalidateBootstrapAux();
         broadcastEvent({ type: "memory.updated", action: "refresh" });
         sendJson(res, 200, result);
         return;
@@ -3059,6 +3352,7 @@ export async function createHubServer(opts = {}) {
         const dryRun = body.dryRun === true || body.dryRun === "1" || body.dryRun === "true";
         const result = await memory.runReflection({ hours: body.hours, dryRun });
         if (!dryRun) {
+          invalidateBootstrapAux();
           broadcastEvent({ type: "memory.updated", action: "scan" });
         }
         sendJson(res, 200, result);
@@ -3091,6 +3385,7 @@ export async function createHubServer(opts = {}) {
           targetRoot: body.targetRoot,
           confirm: true,
         });
+        invalidateBootstrapAux();
         sendJson(res, result?.ok ? 200 : 400, result);
         return;
       }
@@ -3254,7 +3549,7 @@ export async function createHubServer(opts = {}) {
 export const startHubServer = createHubServer;
 
 if (isDirectModuleRun(import.meta.url)) {
-  const hub = await createHubServer();
+  const hub = await createHubServer({ defaultAntigravity: true });
   console.log("Harness Hub listening on " + hub.url + " (mode=" + hub.config.mode + ")");
   let shuttingDown = false;
   const shutdown = async () => {

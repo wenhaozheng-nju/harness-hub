@@ -14,8 +14,10 @@ import {
   createUnifiedAssistantManager,
   createUnifiedAssistantService,
 } from "../server/lib/unified-assistant.mjs";
-import { createAssistantViewController } from "../web/assistant-view.js";
-import { setLang } from "../web/i18n.js";
+import {
+  initUnifiedAssistant,
+  ensureAssistantLoaded,
+} from "../web/assistant-console.js";
 
 async function withFixtureDir(t, fn) {
   const dir = path.join(import.meta.dirname, ".assistant-status-fixture-" + randomUUID());
@@ -513,7 +515,7 @@ test("overlayLiveSessionStates isolates completed historical dispatches when a l
   });
 });
 
-test("assistant-view renders bilingual statuses, gates escalation banner, and counts only actionable threads in nav badge", async () => {
+test("assistant-console renders statuses, gates escalation banner, and counts only actionable threads in nav badge", async () => {
   const saved = new Map(
     ["document", "HTMLSelectElement", "requestAnimationFrame"].map((key) => [
       key,
@@ -521,35 +523,68 @@ test("assistant-view renders bilingual statuses, gates escalation banner, and co
     ])
   );
   const noop = () => {};
-  const makeNode = () => ({
-    dataset: {},
-    style: {},
-    value: "",
-    innerHTML: "",
-    textContent: "",
-    hidden: true,
-    classList: { toggle: noop },
-    addEventListener: noop,
-    setAttribute: noop,
-    replaceChildren: noop,
-    querySelector: () => null,
-    querySelectorAll: () => [],
+  const makeNode = () => {
+    const classes = new Set(["hidden"]);
+    return {
+      dataset: {},
+      style: {},
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      hidden: true,
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: noop,
+      setAttribute: noop,
+      replaceChildren: noop,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+  };
+  const ids = [
+    "view-assistant",
+    "navAssistantBadge",
+    "astDrawerBackdrop",
+    "astSidebar",
+    "astBtnMobileDrawer",
+    "astBtnNewThread",
+    "astQuotaPulse",
+    "astThreadCount",
+    "astThreadList",
+    "astHeaderTitle",
+    "astMasterHealth",
+    "astMasterModelSelect",
+    "astBtnAutoEscalate",
+    "astBtnRefresh",
+    "astViewport",
+    "astStream",
+    "astComposerForm",
+    "astImagePreviews",
+    "astImageInput",
+    "astBtnImage",
+    "astComposerInput",
+    "astBtnSend",
+    "astComposerHint",
+  ];
+  const nodes = new Map(ids.map((id) => [id, makeNode()]));
+  let mounted = false;
+  Object.defineProperty(nodes.get("view-assistant"), "innerHTML", {
+    get() { return this._html || ""; },
+    set(val) { this._html = val; mounted = true; },
   });
-  const nodes = new Map(
-    [
-      "astBtnImage",
-      "astImageInput",
-      "astImagePreviews",
-      "astComposerInput",
-      "astComposerForm",
-      "astStream",
-      "astThreadList",
-      "astMasterModelSelect",
-    ].map((id) => ["#" + id, makeNode()])
-  );
-  const navBadge = makeNode();
   globalThis.document = {
-    getElementById: (id) => (id === "navAssistantBadge" ? navBadge : null),
+    head: { appendChild: noop },
+    createElement: () => makeNode(),
+    getElementById: (id) => {
+      if (id === "view-assistant" || id === "navAssistantBadge") return nodes.get(id);
+      return mounted ? nodes.get(id) || null : null;
+    },
+    querySelector: () => ({}),
+    querySelectorAll: () => [],
     activeElement: null,
     getSelection: () => null,
     addEventListener: noop,
@@ -642,7 +677,8 @@ test("assistant-view renders bilingual statuses, gates escalation banner, and co
   };
 
   const threadsSummary = [
-    { id: "th-resolved", title: "Resolved Thread", status: "partial", updatedAtMs: 500 },
+    { id: "th-resolved", title: "Resolved Thread", status: "needs_review", updatedAtMs: 500 },
+    { id: "th-partial", title: "Partial Thread", status: "partial", updatedAtMs: 450 },
     { id: "th-stopped", title: "Stopped Thread", status: "interrupted", updatedAtMs: 400 },
     { id: "th-review", title: "Review Thread", status: "needs_review", updatedAtMs: 300 },
     { id: "th-failed", title: "Failed Thread", status: "failed", updatedAtMs: 200 },
@@ -653,75 +689,56 @@ test("assistant-view renders bilingual statuses, gates escalation banner, and co
   ];
 
   try {
-    setLang("en");
-    const ctrl = createAssistantViewController({
-      containerEl: {
-        querySelector: (sel) => nodes.get(sel) || null,
-        querySelectorAll: () => [],
-      },
-      apiFetch: async () => ({
+    initUnifiedAssistant({
+      api: async () => ({
         ok: true,
         threads: structuredClone(threadsSummary),
         activeThread: structuredClone(activeThread),
       }),
-      getAdapters: () => [{ id: "codex", name: "Codex", available: true }],
-      getModels: () => ({ codex: [{ id: "gpt-5-codex" }] }),
+      getCapabilities: () => ({ codex: { models: [{ id: "gpt-5-codex" }] } }),
       getLiveSession: () => null,
     });
 
-    await ctrl.activate();
+    await ensureAssistantLoaded({ force: true, probe: false });
 
-    // Only th-esc, th-native, and th-wait are actionable/active (not partial, interrupted, needs_review, failed, completed)
-    assert.equal(navBadge.hidden, false);
+    const navBadge = nodes.get("navAssistantBadge");
+    assert.equal(navBadge.classList.contains("hidden"), false);
     assert.equal(navBadge.textContent, "3");
 
-    const listEn = nodes.get("#astThreadList").innerHTML;
-    assert.match(listEn, /Partially completed/);
-    assert.match(listEn, /Stopped/);
-    assert.match(listEn, /Needs review/);
-    assert.match(listEn, /Failed/);
-    assert.match(listEn, /Completed/);
-    assert.match(listEn, /Needs escalation/);
-    assert.match(listEn, /Running in session/);
-    assert.match(listEn, /Waiting for input/);
-
-    const streamEn = nodes.get("#astStream").innerHTML;
-    const extractArticle = (turnId) => {
-      const marker = `<article class="ast-turn" data-turn-id="${turnId}">`;
-      const start = streamEn.indexOf(marker);
-      assert.ok(start >= 0, `expected article for ${turnId}`);
-      const end = streamEn.indexOf("</article>", start);
-      return streamEn.slice(start, end + "</article>".length);
-    };
-
-    const oldEscHtml = extractArticle("t-old-esc");
-    assert.match(oldEscHtml, /Recommended escalation:/);
-    assert.match(oldEscHtml, /data-ast-action="escalate-suggested"/);
-
-    for (const [turnId, expectedVerdict] of [
-      ["t-partial", /Partially completed/],
-      ["t-interrupted", /Stopped/],
-      ["t-review", /Needs review/],
-    ]) {
-      const articleHtml = extractArticle(turnId);
-      assert.match(articleHtml, expectedVerdict);
-      assert.doesNotMatch(articleHtml, /Recommended escalation:/);
-      assert.doesNotMatch(articleHtml, /data-ast-action="escalate-suggested"/);
-    }
-
-    setLang("zh");
-    ctrl.render();
-    const listZh = nodes.get("#astThreadList").innerHTML;
+    const listZh = nodes.get("astThreadList").innerHTML;
     assert.match(listZh, /部分完成/);
     assert.match(listZh, /已停止/);
     assert.match(listZh, /待复核/);
     assert.match(listZh, /未达成/);
     assert.match(listZh, /已完成/);
     assert.match(listZh, /建议升级/);
-    assert.match(listZh, /原会话运行中/);
+    assert.match(listZh, /原会话执行中/);
     assert.match(listZh, /待回复/);
+
+    const streamHtml = nodes.get("astStream").innerHTML;
+    const extractArticle = (turnId) => {
+      const marker = `<article class="ast-turn" data-turn-id="${turnId}">`;
+      const start = streamHtml.indexOf(marker);
+      assert.ok(start >= 0, `expected article for ${turnId}`);
+      const end = streamHtml.indexOf("</article>", start);
+      return streamHtml.slice(start, end + "</article>".length);
+    };
+
+    const oldEscHtml = extractArticle("t-old-esc");
+    assert.match(oldEscHtml, /建议升级方案：/);
+    assert.match(oldEscHtml, /data-ast-action="escalate-suggested"/);
+
+    for (const [turnId, expectedVerdict] of [
+      ["t-partial", /部分完成/],
+      ["t-interrupted", /已停止/],
+      ["t-review", /未能自动验收/],
+    ]) {
+      const articleHtml = extractArticle(turnId);
+      assert.match(articleHtml, expectedVerdict);
+      assert.doesNotMatch(articleHtml, /建议升级方案：/);
+      assert.doesNotMatch(articleHtml, /data-ast-action="escalate-suggested"/);
+    }
   } finally {
-    setLang("en");
     for (const [key, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];

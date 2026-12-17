@@ -13,7 +13,12 @@ import {
   createUnifiedAssistantManager,
 } from "../server/lib/unified-assistant.mjs";
 import { parseHashRoute, formatHashRoute } from "../web/orca-ux.js";
-import { createAssistantViewController } from "../web/assistant-view.js";
+import {
+  initUnifiedAssistant,
+  ensureAssistantLoaded,
+  openAssistantThread,
+  handleAssistantSseEvent,
+} from "../web/assistant-console.js";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
 const results = [];
@@ -484,31 +489,54 @@ await test("live isolated Hub HTTP API in --demo mode runs full Assistant lifecy
 });
 
 await test("orca-ux hash router supports #view=assistant, #view=assistant&thread=..., and #/assistant/...", () => {
-  assert.deepEqual(parseHashRoute("#view=assistant"), { view: "assistant", harness: "", sessionId: "" });
+  assert.deepEqual(parseHashRoute("#view=assistant"), { view: "assistant" });
   assert.deepEqual(parseHashRoute("#view=assistant&thread=ast_123"), {
     view: "assistant",
-    harness: "",
-    sessionId: "",
     threadId: "ast_123",
     id: "ast_123",
   });
   assert.deepEqual(parseHashRoute("#/assistant/ast_456"), {
     view: "assistant",
-    harness: "",
-    sessionId: "",
     threadId: "ast_456",
     id: "ast_456",
   });
-  assert.equal(formatHashRoute({ view: "assistant" }), "#view=assistant");
-  assert.equal(formatHashRoute({ view: "assistant", id: "ast_123" }), "#view=assistant&thread=ast_123");
+  assert.equal(formatHashRoute({ view: "assistant" }), "#/assistant");
+  assert.equal(formatHashRoute({ view: "assistant", id: "ast_123" }), "#/assistant/ast_123");
 });
 
 function mockAssistantView({ apiFetch, workerModels = [] }) {
   const saved = new Map(["document", "HTMLSelectElement", "requestAnimationFrame"].map((key) => [
     key, Object.getOwnPropertyDescriptor(globalThis, key),
   ]));
+  const noop = () => {};
+  const node = () => ({
+    dataset: {}, style: {}, value: "", innerHTML: "", textContent: "",
+    classList: { add: noop, remove: noop, toggle: noop, contains: () => false },
+    addEventListener(type, cb) { this[type] = cb; },
+    setAttribute: noop, replaceChildren: noop, querySelector: () => null, querySelectorAll: () => [],
+  });
+  const ids = [
+    "view-assistant", "navAssistantBadge", "astDrawerBackdrop", "astSidebar", "astBtnMobileDrawer",
+    "astBtnNewThread", "astQuotaPulse", "astThreadCount", "astThreadList", "astHeaderTitle",
+    "astMasterHealth", "astMasterModelSelect", "astBtnAutoEscalate", "astBtnRefresh", "astViewport",
+    "astStream", "astComposerForm", "astImagePreviews", "astImageInput", "astBtnImage",
+    "astComposerInput", "astBtnSend", "astComposerHint",
+  ];
+  const nodes = new Map(ids.map((name) => [name, node()]));
+  let mounted = false;
+  Object.defineProperty(nodes.get("view-assistant"), "innerHTML", {
+    get() { return this._html || ""; },
+    set(val) { this._html = val; mounted = true; },
+  });
   const focused = {
-    getElementById: () => null,
+    head: { appendChild: noop },
+    createElement: () => node(),
+    getElementById: (id) => {
+      if (id === "view-assistant" || id === "navAssistantBadge") return nodes.get(id);
+      return mounted ? nodes.get(id) || null : null;
+    },
+    querySelector: () => ({}),
+    querySelectorAll: () => [],
     activeElement: null,
     getSelection() { return this.selection; },
     addEventListener(type, cb) { this[type] = cb; },
@@ -517,30 +545,34 @@ function mockAssistantView({ apiFetch, workerModels = [] }) {
   globalThis.document = focused;
   globalThis.HTMLSelectElement = Select;
   globalThis.requestAnimationFrame = (callback) => setImmediate(callback);
-  const noop = () => {};
-  const node = () => ({
-    dataset: {}, style: {}, value: "", innerHTML: "", addEventListener(type, cb) { this[type] = cb; },
-    setAttribute: noop, replaceChildren: noop, querySelector: () => null, querySelectorAll: () => [],
-  });
-  const nodes = new Map(["astBtnImage", "astImageInput", "astImagePreviews", "astComposerInput", "astComposerForm",
-    "astStream", "astMasterModelSelect"].map((name) => ["#" + name, node()]));
-  const stream = nodes.get("#astStream");
+  const stream = nodes.get("astStream");
   stream.contains = (el) => el instanceof Select;
   const errors = [];
-  const view = createAssistantViewController({
-    containerEl: { querySelector: (id) => nodes.get(id), querySelectorAll: () => [] },
-    apiFetch,
-    showToast: (message, level) => { if (level === "error") errors.push(message); },
-    getModels: () => ({ codex: workerModels }),
-    getAdapters: () => fixtureAdapters(),
+  initUnifiedAssistant({
+    api: apiFetch,
+    toast: (message) => {
+      if (typeof message === "string" && (message.startsWith("操作失败：") || message.includes("失败："))) {
+        errors.push(message.replace(/^[^：]+：/, ""));
+      }
+    },
+    copyTextToClipboard: async (text) => {
+      await globalThis.navigator?.clipboard?.writeText?.(text);
+      return true;
+    },
+    getCapabilities: () => ({ codex: { models: workerModels } }),
   });
+  const view = {
+    activate: (opts) => ensureAssistantLoaded(opts),
+    openThread: (id) => openAssistantThread(id),
+    handleSseEvent: (evt) => handleAssistantSseEvent(evt),
+  };
   const restore = () => {
     for (const [key, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];
     }
   };
-  return { view, stream, master: nodes.get("#astMasterModelSelect"), Select, focused, errors, restore };
+  return { view, stream, master: nodes.get("astMasterModelSelect"), Select, focused, errors, restore };
 }
 
 await test("transcript keeps mouse and touch selections through live updates and refreshes when selection clears", async () => {
@@ -656,16 +688,16 @@ await test("custom retry keeps the full model list and focused picker through li
     const model = Object.assign(new app.Select(), { value: "worker-0", dataset: { overrideField: "model" } });
     const fields = {
       '[data-override-field="harness"]': { value: "codex" },
-      '[data-override-field="workspace"]': { value: "" },
+      '[data-override-field="project"]': { value: "" },
       '[data-override-field="model"]': model,
       '[data-override-field="effort"]': { value: "high" },
-      "[data-ast-action]": retry,
+      "[data-ast-action][data-turn-id]": retry,
     };
     const form = {
       querySelector: (selector) => fields[selector],
       contains: (el) => el === model,
     };
-    retry.closest = model.closest = () => form;
+    retry.closest = model.closest = (sel) => (sel === ".ast-override-form" ? form : null);
     app.focused.activeElement = model;
     const before = app.stream.innerHTML;
     const progress = (progressText) => app.view.handleSseEvent({

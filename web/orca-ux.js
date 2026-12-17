@@ -1,21 +1,46 @@
-// Workspace UX primitives & stateful controllers for Harness Hub.
+// Orca-inspired UX primitives & UI controllers for Harness Hub.
 // Pure helpers are 100% Node-importable without DOM globals.
-// Zero external dependencies; bilingual EN/ZH with graceful fallback strings.
 
-import { formatRelativeTime, getLang, t } from "./i18n.js";
-import { escapeHtml, shortenHomePath } from "./rich-render.js";
+import { shortenHomePath } from "./rich-render.js";
 
 export const UNREAD_STORAGE_KEY = "harness_hub_unread_v1";
-export const FOLLOWUP_QUEUE_STORAGE_KEY = "harness_hub_followup_queue_v1";
-export const PROMPT_HISTORY_STORAGE_KEY = "harness_hub_prompt_history_v1";
-
+const QUEUE_STORAGE_KEY = "harness_hub_followup_queue_v1";
+export const FOLLOWUP_QUEUE_STORAGE_KEY = QUEUE_STORAGE_KEY;
+const DRAFTS_STORAGE_KEY = "harness_hub_drafts_v1";
+const HISTORY_STORAGE_KEY = "harness_hub_prompt_history_v1";
+export const PROMPT_HISTORY_STORAGE_KEY = HISTORY_STORAGE_KEY;
+const MAX_DRAFTS = 80;
+const MAX_HISTORY = 50;
+const MAX_PLAN_ITEMS = 12;
 const NOTIFY_COOLDOWN_MS = 10_000;
-const MAX_PLAN_ITEMS = 16;
-const MAX_JUMP_TICKS = 24;
-const JUMP_FLASH_MS = 1200;
-const BACKTICK = String.fromCharCode(96);
 
-const KNOWN_VIEWS = new Set(["assistant", "workspace", "discovery", "skills", "memory", "launchpad"]);
+export const HARNESS_BADGE_META = {
+  codex: { label: "Codex", short: "Codex", colorVar: "var(--c-codex, #6366f1)" },
+  openclaw: { label: "OpenClaw", short: "Claw", colorVar: "var(--c-openclaw, #f97316)" },
+  copilot: { label: "GitHub Copilot", short: "Copilot", colorVar: "var(--c-copilot, #10b981)" },
+  antigravity: { label: "反重力", short: "反重力", colorVar: "var(--c-antigravity, #a855f7)" },
+  muse: { label: "Muse", short: "Muse", colorVar: "var(--c-muse, #ec4899)" },
+  claude: { label: "Claude Code", short: "Claude", colorVar: "var(--c-claude, #d97706)" },
+  gemini: { label: "Gemini", short: "Gemini", colorVar: "var(--c-gemini, #4285f4)" },
+  ollama: { label: "Ollama 本地模型", short: "Ollama", colorVar: "var(--c-ollama, #14b8a6)" },
+  demo: { label: "Demo 演示引擎", short: "Demo", colorVar: "var(--accent)" },
+};
+
+export const ATTENTION_META = {
+  "needs-you": { state: "needs-you", label: "等你确认", short: "待确认", glyph: "!", rank: 0 },
+  "done-unread": { state: "done-unread", label: "已完成未读", short: "未读", glyph: "●", rank: 1 },
+  working: { state: "working", label: "运行中", short: "运行中", glyph: "◐", rank: 2 },
+  error: { state: "error", label: "执行异常", short: "异常", glyph: "✕", rank: 3 },
+  idle: { state: "idle", label: "空闲", short: "空闲", glyph: "○", rank: 4 },
+};
+
+const ATTENTION_RANK = {
+  "needs-you": 0,
+  "done-unread": 1,
+  working: 2,
+  error: 3,
+  idle: 4,
+};
 
 const RUNNING_STATUSES = new Set(["running", "in_progress", "streaming", "starting"]);
 const WAITING_STATUSES = new Set([
@@ -24,170 +49,64 @@ const WAITING_STATUSES = new Set([
   "needs_input",
   "needs-you",
   "awaiting_approval",
-  "pending_interaction"
+  "pending_interaction",
 ]);
 const ERROR_STATUSES = new Set(["error", "failed", "errored"]);
 const CANCEL_STATUSES = new Set(["cancelled", "canceled", "aborted", "stopped", "interrupted"]);
+const KNOWN_VIEWS = new Set(["assistant", "launchpad", "runtime", "skills", "kb"]);
 
-const ATTENTION_RANK = {
-  "needs-you": 0,
-  "done-unread": 1,
-  working: 2,
-  error: 3,
-  idle: 4
-};
+function escHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
-const FALLBACK_I18N = {
-  en: {
-    "orca.attention.needsYou": "Needs You",
-    "orca.attention.doneUnread": "Done Unread",
-    "orca.attention.working": "Working",
-    "orca.attention.error": "Errored",
-    "orca.attention.idle": "Idle",
-    "orca.popover.title": "Activity & Notifications",
-    "orca.popover.markAllRead": "Mark all read",
-    "orca.popover.markAllReadHint": "Clears unread completions while preserving pending approvals.",
-    "orca.popover.empty": "All caught up. No pending approvals or unread updates.",
-    "orca.popover.inspectApproval": "Inspect & Respond",
-    "orca.popover.approvalNotice": "Open session to inspect full payload before approving.",
-    "orca.popover.open": "Open",
-    "orca.popover.viewProgress": "Progress",
-    "orca.popover.unnamedSession": "Session",
-    "orca.popover.pendingFallback": "Approval or input required",
-    "orca.popover.errorFallback": "Execution error",
-    "orca.notify.needsYouTitle": "Approval needed · {title}",
-    "orca.notify.doneTitle": "Completed · {title}",
-    "orca.notify.doneBody": "Session finished and is ready to review.",
-    "orca.queue.title": "Follow-up Queue ({count})",
-    "orca.queue.runningHint": "Follow-up Queue ({count}) · Auto-sends when turn finishes",
-    "orca.queue.paused": "Queue paused",
-    "orca.queue.pausedDefault": "Paused after previous turn error",
-    "orca.queue.pausedInterrupted": "Turn was interrupted; queue paused",
-    "orca.queue.sending": "Sending queued message...",
-    "orca.queue.resume": "Resume",
-    "orca.queue.sendNext": "Send Next",
-    "orca.queue.clear": "Clear",
-    "orca.queue.steer": "⚡ Steer",
-    "orca.queue.steerTitle": "Steer active run now",
-    "orca.queue.moveUp": "Move up",
-    "orca.queue.moveDown": "Move down",
-    "orca.queue.remove": "Remove",
-    "orca.plan.allDone": "All plan steps completed",
-    "orca.plan.toggleAria": "Toggle plan checklist",
-    "orca.progress.toolRunning": "Running tool",
-    "orca.progress.reasoning": "Reasoning",
-    "orca.progress.responding": "Writing response",
-    "orca.progress.thinking": "Thinking",
-    "orca.progress.starting": "Working",
-    "orca.progress.waitingDetail": "Waiting for response...",
-    "orca.jumpRail.aria": "Jump to user prompt",
-    "orca.jumpRail.turnAria": "Jump to prompt #{index}",
-    "orca.jumpRail.emptyPreview": "(Empty prompt)",
-    "orca.diff.header": "Please address the following code review annotations ({count} note(s) across {files} file(s)):",
-    "orca.diff.workspace": "Workspace",
-    "orca.diff.branch": "Branch",
-    "orca.diff.sideAdd": "+ added",
-    "orca.diff.sideDel": "- removed",
-    "orca.diff.sideCtx": "context",
-    "orca.diff.fileNote": "File note",
-    "orca.diff.unspecifiedFile": "(unspecified file)",
-    "orca.diff.commentLabel": "Note",
-    "orca.diff.footer": "Apply each requested change carefully and summarize your updates and verification."
-  },
-  zh: {
-    "orca.attention.needsYou": "待你确认",
-    "orca.attention.doneUnread": "已完成未读",
-    "orca.attention.working": "运行中",
-    "orca.attention.error": "执行异常",
-    "orca.attention.idle": "空闲",
-    "orca.popover.title": "活动与通知",
-    "orca.popover.markAllRead": "全部已读",
-    "orca.popover.markAllReadHint": "仅清除已完成未读项，保留全部待审批请求。",
-    "orca.popover.empty": "全部已处理完毕，暂无待确认或未读更新。",
-    "orca.popover.inspectApproval": "查看详情并审批",
-    "orca.popover.approvalNotice": "进入会话核对完整内容后再决定是否批准。",
-    "orca.popover.open": "打开",
-    "orca.popover.viewProgress": "进度",
-    "orca.popover.unnamedSession": "会话",
-    "orca.popover.pendingFallback": "需要你的审批或输入",
-    "orca.popover.errorFallback": "执行出现异常",
-    "orca.notify.needsYouTitle": "待你确认 · {title}",
-    "orca.notify.doneTitle": "已完成 · {title}",
-    "orca.notify.doneBody": "会话已运行完成，可返回查看结果。",
-    "orca.queue.title": "后续队列 ({count})",
-    "orca.queue.runningHint": "后续队列 ({count}) · 本轮结束后自动发送",
-    "orca.queue.paused": "队列已暂停",
-    "orca.queue.pausedDefault": "上一轮执行异常，已自动暂停队列",
-    "orca.queue.pausedInterrupted": "当前轮次已停止，队列已暂停",
-    "orca.queue.sending": "正在发送队列消息...",
-    "orca.queue.resume": "继续发送",
-    "orca.queue.sendNext": "发送下一条",
-    "orca.queue.clear": "清空",
-    "orca.queue.steer": "⚡ 插队",
-    "orca.queue.steerTitle": "立即插队引导当前运行",
-    "orca.queue.moveUp": "上移",
-    "orca.queue.moveDown": "下移",
-    "orca.queue.remove": "移除",
-    "orca.plan.allDone": "计划条目已全部完成",
-    "orca.plan.toggleAria": "展开或折叠计划清单",
-    "orca.progress.toolRunning": "正在执行工具",
-    "orca.progress.reasoning": "正在推理",
-    "orca.progress.responding": "正在生成回复",
-    "orca.progress.thinking": "正在思考",
-    "orca.progress.starting": "正在处理",
-    "orca.progress.waitingDetail": "等待响应中...",
-    "orca.jumpRail.aria": "快速跳转到用户提问",
-    "orca.jumpRail.turnAria": "跳转到第 {index} 条提问",
-    "orca.jumpRail.emptyPreview": "（空消息）",
-    "orca.diff.header": "请按以下 Diff 评审批注逐项修改代码（共 {count} 条，涉及 {files} 个文件）：",
-    "orca.diff.workspace": "工作区",
-    "orca.diff.branch": "分支",
-    "orca.diff.sideAdd": "+ 新增行",
-    "orca.diff.sideDel": "- 删除行",
-    "orca.diff.sideCtx": "上下文",
-    "orca.diff.fileNote": "文件批注",
-    "orca.diff.unspecifiedFile": "（未指定文件）",
-    "orca.diff.commentLabel": "修改说明",
-    "orca.diff.footer": "请逐条定位上述文件与行号完成修改，并在完成后说明每处变更与验证结果。"
+export function sessionKeyOf(sessionOrHarness, id) {
+  if (sessionOrHarness && typeof sessionOrHarness === "object") {
+    const h = String(sessionOrHarness.harness || "").trim();
+    const sid = String(sessionOrHarness.id || "").trim();
+    return h && sid ? h + ":" + sid : sid || h;
   }
-};
-
-function interpolate(template, vars) {
-  if (!vars || typeof vars !== "object") return template;
-  return String(template).replace(/\{(\w+)\}/g, (_, key) =>
-    Object.prototype.hasOwnProperty.call(vars, key) && vars[key] !== undefined && vars[key] !== null
-      ? String(vars[key])
-      : ""
-  );
+  const h = String(sessionOrHarness || "").trim();
+  const sid = String(id || "").trim();
+  return h && sid ? h + ":" + sid : sid || h;
 }
 
-function tr(key, vars = null, lang = getLang()) {
-  const activeLang = lang === "zh" ? "zh" : "en";
-  const fromHost = t(key, vars, activeLang);
-  if (fromHost !== key) return fromHost;
-  const fallbackTable = FALLBACK_I18N[activeLang] || FALLBACK_I18N.en;
-  const template = Object.prototype.hasOwnProperty.call(fallbackTable, key)
-    ? fallbackTable[key]
-    : (Object.prototype.hasOwnProperty.call(FALLBACK_I18N.en, key) ? FALLBACK_I18N.en[key] : key);
-  return interpolate(template, vars);
+function hasKeyInCollection(collection, key) {
+  if (!collection || !key) return false;
+  if (collection instanceof Set) return collection.has(key);
+  if (collection instanceof Map) return Boolean(collection.get(key));
+  if (Array.isArray(collection)) return collection.includes(key);
+  if (typeof collection === "object") return Boolean(collection[key]);
+  return false;
 }
 
-function createMemoryStorage() {
-  const map = new Map();
-  return {
-    getItem(key) {
-      return map.has(key) ? map.get(key) : null;
-    },
-    setItem(key, value) {
-      map.set(key, String(value));
-    },
-    removeItem(key) {
-      map.delete(key);
-    }
-  };
+function toKeySet(collection) {
+  const out = new Set();
+  if (!collection) return out;
+  if (collection instanceof Set) {
+    for (const k of collection) if (k) out.add(String(k));
+    return out;
+  }
+  if (collection instanceof Map) {
+    for (const [k, v] of collection.entries()) if (v && k) out.add(String(k));
+    return out;
+  }
+  if (Array.isArray(collection)) {
+    for (const k of collection) if (k) out.add(String(k));
+    return out;
+  }
+  if (typeof collection === "object") {
+    for (const [k, v] of Object.entries(collection)) if (v && k) out.add(String(k));
+  }
+  return out;
 }
 
-function resolveStorage(candidate) {
+function resolveStorage(arg) {
+  const candidate =
+    arg && typeof arg === "object" && "storage" in arg ? arg.storage : arg;
   if (
     candidate &&
     typeof candidate.getItem === "function" &&
@@ -200,7 +119,18 @@ function resolveStorage(candidate) {
       return globalThis.localStorage;
     }
   } catch {}
-  return createMemoryStorage();
+  const mem = new Map();
+  return {
+    getItem(k) {
+      return mem.has(k) ? mem.get(k) : null;
+    },
+    setItem(k, v) {
+      mem.set(k, String(v));
+    },
+    removeItem(k) {
+      mem.delete(k);
+    },
+  };
 }
 
 function safeJsonParse(raw, fallback) {
@@ -213,99 +143,63 @@ function safeJsonParse(raw, fallback) {
   }
 }
 
-export function sessionKeyOf(sessionOrHarness, id) {
-  if (sessionOrHarness && typeof sessionOrHarness === "object") {
-    const harness = String(sessionOrHarness.harness || "").trim();
-    const sid = String(sessionOrHarness.id ?? sessionOrHarness.sessionId ?? sessionOrHarness.threadId ?? "").trim();
-    return harness && sid ? harness + ":" + sid : sid || harness;
-  }
-  const harness = String(sessionOrHarness || "").trim();
-  const sid = String(id || "").trim();
-  return harness && sid ? harness + ":" + sid : sid || harness;
+function fmtRelativeTime(ms) {
+  const t = Number(ms) || 0;
+  if (!t) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (diffSec < 45) return "刚刚";
+  if (diffSec < 3600) return Math.floor(diffSec / 60) + "m 前";
+  if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h 前";
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, "0");
+  return pad(d.getMonth() + 1) + "-" + pad(d.getDate());
 }
 
-function extractPendingKeySet(pendingInteractions) {
-  const keys = new Set();
-  if (!pendingInteractions) return keys;
-  if (pendingInteractions instanceof Set) {
-    for (const item of pendingInteractions) {
-      if (typeof item === "string" && item.trim()) {
-        keys.add(item.trim());
-      } else if (item && typeof item === "object") {
-        const k = sessionKeyOf(item.harness, item.sessionId || item.threadId || item.id);
-        if (k) keys.add(k);
-      }
-    }
-    return keys;
+function getHarnessMeta(harness) {
+  const raw = String(harness || "codex").trim();
+  const h = raw.toLowerCase();
+  if (HARNESS_BADGE_META[h]) return HARNESS_BADGE_META[h];
+  if (h.startsWith("remote:")) {
+    const parts = raw.split(":");
+    const baseKey = String(parts[2] || "").toLowerCase();
+    const base = HARNESS_BADGE_META[baseKey];
+    const nodePart = parts[1] || "远端";
+    return {
+      label: (base ? base.label : parts[2] || raw) + " (" + nodePart + ")",
+      short: (base ? base.short : parts[2] || "远端") + "@远端",
+      colorVar: base ? base.colorVar : "var(--accent)",
+    };
   }
-  if (pendingInteractions instanceof Map) {
-    for (const [k, v] of pendingInteractions.entries()) {
-      if (v && k) keys.add(String(k));
-    }
-    return keys;
-  }
-  if (Array.isArray(pendingInteractions)) {
-    for (const item of pendingInteractions) {
-      if (typeof item === "string" && item.trim()) {
-        keys.add(item.trim());
-      } else if (item && typeof item === "object") {
-        const k = sessionKeyOf(item.harness, item.sessionId || item.threadId || item.id);
-        if (k) keys.add(k);
-      }
-    }
-    return keys;
-  }
-  if (typeof pendingInteractions === "object") {
-    for (const [k, v] of Object.entries(pendingInteractions)) {
-      if (v && k) keys.add(String(k));
-    }
-  }
-  return keys;
+  return { label: raw || "Unknown", short: raw || "?", colorVar: "var(--accent)" };
 }
 
-function hasKeyInCollection(collection, key) {
-  if (!collection || !key) return false;
-  if (collection instanceof Set) return collection.has(key);
-  if (collection instanceof Map) return Boolean(collection.get(key));
-  if (Array.isArray(collection)) return collection.includes(key);
-  if (typeof collection === "object") return Boolean(collection[key]);
-  return false;
-}
-
-function compactSingleLine(raw, maxLen = 120) {
-  const clean = String(raw ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return "";
-  return clean.length > maxLen ? clean.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…" : clean;
-}
-
-const INLINE_CODE_RE = new RegExp(BACKTICK + "([^" + BACKTICK + "]+)" + BACKTICK, "g");
-const JSON_FENCE_RE = new RegExp(BACKTICK + "{3}(?:json|plan)?[ \\t]*\\n([\\s\\S]*?)" + BACKTICK + "{3}", "gi");
-const FENCE_LINE_RE = new RegExp("^(?:" + BACKTICK + "{3}|~~~)");
-
-function cleanChecklistText(raw) {
-  return String(raw ?? "")
-    .replace(/~~([^~]+)~~/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(INLINE_CODE_RE, "$1")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 160);
+export function renderAttentionGlyphHtml(state, { compact = false } = {}) {
+  const meta = ATTENTION_META[state] || ATTENTION_META.idle;
+  return (
+    '<span class="att-glyph is-' +
+    escHtml(meta.state) +
+    (compact ? " is-compact" : "") +
+    '" title="' +
+    escHtml(meta.label) +
+    '" aria-label="' +
+    escHtml(meta.label) +
+    '"></span>'
+  );
 }
 
 // ============================================================================
-// 1. PURE HELPERS (100% Node-importable without DOM)
+// 1. PURE HELPERS (Node-importable without DOM)
 // ============================================================================
 
-export function computeSessionAttention(session, ctx = {}) {
+export function computeSessionAttentionState(session, ctx = {}) {
   if (!session || typeof session !== "object") return "idle";
   const key = sessionKeyOf(session);
-  const pendingSet = extractPendingKeySet(ctx?.pendingInteractions ?? ctx?.pendingInteractionKeys);
   const unreadMap = ctx?.unreadMap;
-  const status = String(session.status || "idle").trim().toLowerCase();
+  const pendingInteractionKeys = ctx?.pendingInteractionKeys;
+  const status = String(session.status || "idle").toLowerCase();
 
   if (
-    (key && pendingSet.has(key)) ||
+    hasKeyInCollection(pendingInteractionKeys, key) ||
     Number(session.pendingInteractionCount || 0) > 0 ||
     session.hasPendingInteraction === true ||
     session.waitingForInput === true ||
@@ -318,7 +212,7 @@ export function computeSessionAttention(session, ctx = {}) {
     return "working";
   }
 
-  if (key && hasKeyInCollection(unreadMap, key)) {
+  if (hasKeyInCollection(unreadMap, key)) {
     return "done-unread";
   }
 
@@ -333,14 +227,14 @@ export function rankSessionsByAttention(sessions, ctx = {}) {
   const list = Array.isArray(sessions) ? sessions : [];
   if (!list.length) return [];
 
-  const activeKey = String(ctx?.activeSessionKey || ctx?.activeKey || "");
-  const limit = ctx?.limit;
+  const activeKey = String(ctx?.activeKey || "");
+  const limit = ctx?.limit === undefined ? 6 : ctx.limit;
 
   const decorated = list.map((session, idx) => {
     const key = sessionKeyOf(session);
-    const attention = computeSessionAttention(session, ctx);
-    let rank = ATTENTION_RANK[attention] ?? 4;
-    if (activeKey && key === activeKey && attention === "idle") {
+    const att = computeSessionAttentionState(session, ctx);
+    let rank = ATTENTION_RANK[att] ?? 4;
+    if (activeKey && key === activeKey && att === "idle") {
       rank = 5;
     }
     return {
@@ -348,7 +242,7 @@ export function rankSessionsByAttention(sessions, ctx = {}) {
       rank,
       updatedAtMs: Number(session?.updatedAtMs || session?.createdAtMs || 0),
       pinned: session?.pinned ? 1 : 0,
-      idx
+      idx,
     };
   });
 
@@ -359,378 +253,45 @@ export function rankSessionsByAttention(sessions, ctx = {}) {
     return a.idx - b.idx;
   });
 
-  const sorted = decorated.map((entry) => entry.session);
+  const sorted = decorated.map((d) => d.session);
   if (typeof limit === "number" && Number.isFinite(limit) && limit >= 0) {
     return sorted.slice(0, limit);
   }
   return sorted;
 }
 
-function parseStructuredPlanArray(arr) {
-  if (!Array.isArray(arr) || !arr.length) return [];
-  const items = [];
-  for (const entry of arr) {
-    if (typeof entry === "string" && entry.trim()) {
-      items.push({ text: cleanChecklistText(entry), done: false });
-      continue;
-    }
-    if (!entry || typeof entry !== "object") continue;
-    const rawText = entry.step ?? entry.content ?? entry.text ?? entry.title ?? entry.task ?? entry.label ?? "";
-    const text = cleanChecklistText(rawText);
-    if (!text) continue;
-    const status = String(entry.status || "").toLowerCase();
-    const done =
-      entry.done === true ||
-      entry.completed === true ||
-      entry.checked === true ||
-      status === "completed" ||
-      status === "done" ||
-      status === "finished";
-    items.push({ text, done });
-  }
-  return items;
-}
-
-function isPlanHeadingLine(line) {
-  const trimmed = String(line || "")
-    .trim()
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^\*\*(.*)\*\*$/, "$1")
-    .replace(/:\s*$|：\s*$/, "")
-    .trim();
-  if (!trimmed || trimmed.length > 64) return false;
-  return /^(?:(?:implementation|action|execution|work|task|step[- ]by[- ]step|proposed|updated|current)\s+)?(?:plan|checklist|todo(?:\s*list)?|tasks?|steps?)$/i.test(trimmed) ||
-    /^(?:执行|实施|行动|工作|任务|当前)?(?:计划|清单|步骤|待办(?:事项)?)$/.test(trimmed);
-}
-
-function parseNumberedItemStatus(content) {
-  const raw = String(content || "").trim();
-  if (!raw) return null;
-
-  const checkboxMatch = raw.match(/^\[([ xX✓✔\-~])\]\s+(.+)$/);
-  if (checkboxMatch) {
-    const mark = checkboxMatch[1];
-    const done = mark === "x" || mark === "X" || mark === "✓" || mark === "✔";
-    const text = cleanChecklistText(checkboxMatch[2]);
-    return text ? { text, done, hasExplicitMarker: true } : null;
-  }
-
-  const doneEmojiMatch = raw.match(/^(?:✅|☑️|☑|✓|✔)\s*(.+)$/);
-  if (doneEmojiMatch) {
-    const text = cleanChecklistText(doneEmojiMatch[1]);
-    return text ? { text, done: true, hasExplicitMarker: true } : null;
-  }
-
-  const pendingEmojiMatch = raw.match(/^(?:⬜|☐|⏳|🔄|○|◐|▶️|▶)\s*(.+)$/);
-  if (pendingEmojiMatch) {
-    const text = cleanChecklistText(pendingEmojiMatch[1]);
-    return text ? { text, done: false, hasExplicitMarker: true } : null;
-  }
-
-  const strikeMatch = raw.match(/^~~(.+?)~~(?:\s*(?:[-—–]\s*.*|\(.*\)))?$/);
-  if (strikeMatch) {
-    const text = cleanChecklistText(strikeMatch[1]);
-    return text ? { text, done: true, hasExplicitMarker: true } : null;
-  }
-
-  const suffixTagMatch = raw.match(/^(.+?)\s*(?:\[(done|completed|pending|todo|in[\s_-]?progress)\]|\((done|completed|已完成|待处理|进行中)\))\s*$/i);
-  if (suffixTagMatch) {
-    const tag = String(suffixTagMatch[2] || suffixTagMatch[3] || "").toLowerCase();
-    const done = tag === "done" || tag === "completed" || tag === "已完成";
-    const text = cleanChecklistText(suffixTagMatch[1]);
-    return text ? { text, done, hasExplicitMarker: true } : null;
-  }
-
-  const text = cleanChecklistText(raw);
-  return text ? { text, done: false, hasExplicitMarker: false } : null;
-}
-
-function extractPlanItemsFromText(rawText) {
-  const src = String(rawText || "").replace(/\r\n?/g, "\n");
-  if (!src.trim()) return [];
-
-  // 1. Check JSON plan objects/fences first if explicitly structured
-  const jsonCandidates = [];
-  const trimmed = src.trim();
-  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    jsonCandidates.push(trimmed);
-  }
-  JSON_FENCE_RE.lastIndex = 0;
-  let fenceMatch;
-  while ((fenceMatch = JSON_FENCE_RE.exec(src)) !== null) {
-    if (fenceMatch[1] && fenceMatch[1].length < 24_000) {
-      jsonCandidates.push(fenceMatch[1].trim());
-    }
-  }
-  for (const candidate of jsonCandidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed?.plan || parsed?.todos || parsed?.steps || parsed?.items;
-      const items = parseStructuredPlanArray(arr);
-      if (items.length) return items;
-    } catch {}
-  }
-
-  const lines = src.split("\n");
-  let inFence = false;
-
-  // 2. Explicit markdown task list items (- [x], * [ ], 1. [x], 1) [ ]) outside code fences
-  const taskListItems = [];
-  for (const line of lines) {
-    const tLine = line.trim();
-    if (FENCE_LINE_RE.test(tLine)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
-    const match = line.match(/^\s*(?:[-*+]|\d+[.)])\s+\[([ xX✓✔\-~])\]\s+(.+)$/);
-    if (!match) continue;
-    const mark = match[1];
-    const done = mark === "x" || mark === "X" || mark === "✓" || mark === "✔";
-    const text = cleanChecklistText(match[2]);
-    if (text) taskListItems.push({ text, done });
-  }
-  if (taskListItems.length) return taskListItems;
-
-  // 3. Numbered plan checklists (under a plan/checklist heading OR with explicit status markers)
-  inFence = false;
-  let underPlanHeading = false;
-  let blankSinceHeading = 0;
-  let currentBlock = [];
-  let currentHasMarker = false;
-  let currentFromHeading = false;
-  const candidateBlocks = [];
-
-  const flushBlock = () => {
-    if (currentBlock.length >= 2 && (currentHasMarker || currentFromHeading)) {
-      candidateBlocks.push(currentBlock.map(({ text, done }) => ({ text, done })));
-    }
-    currentBlock = [];
-    currentHasMarker = false;
-    currentFromHeading = false;
-  };
-
-  for (const line of lines) {
-    const tLine = line.trim();
-    if (FENCE_LINE_RE.test(tLine)) {
-      flushBlock();
-      inFence = !inFence;
-      underPlanHeading = false;
-      continue;
-    }
-    if (inFence) continue;
-
-    if (!tLine) {
-      if (currentBlock.length) {
-        flushBlock();
-        underPlanHeading = false;
-      } else if (underPlanHeading) {
-        blankSinceHeading += 1;
-        if (blankSinceHeading > 1) underPlanHeading = false;
-      }
-      continue;
-    }
-
-    const numMatch = line.match(/^\s*\d+[.)]\s+(.+)$/);
-    if (numMatch) {
-      const parsed = parseNumberedItemStatus(numMatch[1]);
-      if (parsed) {
-        if (!currentBlock.length) {
-          currentFromHeading = underPlanHeading;
-        }
-        if (parsed.hasExplicitMarker) currentHasMarker = true;
-        currentBlock.push(parsed);
-        continue;
-      }
-    }
-
-    flushBlock();
-    if (isPlanHeadingLine(tLine)) {
-      underPlanHeading = true;
-      blankSinceHeading = 0;
-    } else {
-      underPlanHeading = false;
-    }
-  }
-  flushBlock();
-
-  if (candidateBlocks.length) {
-    return candidateBlocks[candidateBlocks.length - 1];
-  }
-  return [];
-}
-
-export function extractPlanProgress(messages) {
-  if (!Array.isArray(messages) || !messages.length) return null;
-
-  const startIdx = Math.max(0, messages.length - 25);
-  for (let i = messages.length - 1; i >= startIdx; i--) {
-    const msg = messages[i];
-    if (!msg || typeof msg !== "object") continue;
-    const role = String(msg.role || msg.type || "").trim().toLowerCase();
-    if (role === "user") continue;
-
-    let rawItems = [];
-    const structured = msg.plan || msg.todos || msg.steps || (msg.kind === "plan" ? msg.items : null);
-    if (Array.isArray(structured) && structured.length) {
-      rawItems = parseStructuredPlanArray(structured);
-    }
-    if (!rawItems.length) {
-      const combinedText = [msg.text, msg.content, msg.output, msg.summary]
-        .filter((part) => typeof part === "string" && part.trim())
-        .join("\n");
-      if (combinedText) {
-        rawItems = extractPlanItemsFromText(combinedText);
-      }
-    }
-
-    if (rawItems.length) {
-      const seen = new Set();
-      const items = [];
-      for (const item of rawItems) {
-        const key = item.text.toLowerCase();
-        if (seen.has(key)) continue;
-        seen.add(key);
-        items.push({ text: item.text, done: Boolean(item.done) });
-        if (items.length >= MAX_PLAN_ITEMS) break;
-      }
-      if (items.length) {
-        const done = items.filter((item) => item.done).length;
-        return {
-          total: items.length,
-          done,
-          items
-        };
-      }
-    }
-  }
-
-  return null;
-}
-
-const DECORATIVE_LINE_RE = new RegExp("^(?:" + BACKTICK + "{3}|~~~|---+|\\*\\*\\*+)$");
-
-function lastMeaningfulLine(rawText) {
-  const lines = String(rawText ?? "")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(/^\s*(?:[-*+>#]+|\d+[.)])\s*/, "").trim())
-    .filter((line) => line && !DECORATIVE_LINE_RE.test(line));
-  return lines.length ? lines[lines.length - 1] : "";
-}
-
-export function extractLiveProgress(messages, isRunning, lang = getLang()) {
-  if (!isRunning) return null;
-
-  const list = Array.isArray(messages) ? messages : [];
-  let turnStartIdx = 0;
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (String(list[i]?.role || "").toLowerCase() === "user") {
-      turnStartIdx = i + 1;
-      break;
-    }
-  }
-  const turnMsgs = list.slice(turnStartIdx).filter((m) => m && typeof m === "object");
-
-  for (let i = turnMsgs.length - 1; i >= 0; i--) {
-    const msg = turnMsgs[i];
-    const role = String(msg.role || msg.type || "").toLowerCase();
-    const status = String(msg.status || "").toLowerCase();
-
-    if (role === "tool" || msg.kind === "tool") {
-      const detail = compactSingleLine(msg.title || msg.name || msg.toolName || lastMeaningfulLine(msg.text || msg.output), 120);
-      if (status === "running" || i === turnMsgs.length - 1) {
-        return {
-          phase: "tool",
-          label: tr("orca.progress.toolRunning", null, lang),
-          detail: detail || tr("orca.progress.waitingDetail", null, lang)
-        };
-      }
-    }
-
-    if (role === "reasoning" || role === "thinking") {
-      const detail = compactSingleLine(msg.title || lastMeaningfulLine(msg.text || msg.content), 120);
-      if (status === "running" || i === turnMsgs.length - 1) {
-        return {
-          phase: "reasoning",
-          label: tr("orca.progress.reasoning", null, lang),
-          detail: detail || tr("orca.progress.waitingDetail", null, lang)
-        };
-      }
-    }
-
-    if (role === "assistant") {
-      const text = String(msg.text || msg.content || "").trim();
-      if (text) {
-        const plan = extractPlanProgress([msg]);
-        const nextStep = plan?.items?.find((item) => !item.done);
-        const detail = nextStep
-          ? compactSingleLine(nextStep.text, 120)
-          : compactSingleLine(lastMeaningfulLine(text), 120);
-        return {
-          phase: "responding",
-          label: tr("orca.progress.responding", null, lang),
-          detail: detail || tr("orca.progress.waitingDetail", null, lang)
-        };
-      }
-    }
-  }
-
-  const lastStep = turnMsgs[turnMsgs.length - 1];
-  if (lastStep) {
-    const detail = compactSingleLine(lastStep.title || lastMeaningfulLine(lastStep.text || lastStep.content), 120);
-    return {
-      phase: "thinking",
-      label: tr("orca.progress.thinking", null, lang),
-      detail: detail || tr("orca.progress.waitingDetail", null, lang)
-    };
-  }
-
-  return {
-    phase: "starting",
-    label: tr("orca.progress.starting", null, lang),
-    detail: tr("orca.progress.waitingDetail", null, lang)
-  };
-}
-
-function normalizeDiffSideLabel(side, lang) {
-  const s = String(side || "").trim().toLowerCase();
-  if (s === "add" || s === "+" || s === "new" || s === "right") return tr("orca.diff.sideAdd", null, lang);
-  if (s === "del" || s === "-" || s === "old" || s === "left") return tr("orca.diff.sideDel", null, lang);
-  if (s === "context" || s === "ctx") return tr("orca.diff.sideCtx", null, lang);
+function normalizeDiffSideLabel(side) {
+  const s = String(side || "").toLowerCase();
+  if (s === "add" || s === "+" || s === "new" || s === "right") return "+ 新增行";
+  if (s === "del" || s === "-" || s === "old" || s === "left") return "- 删除行";
+  if (s === "context" || s === "ctx" || s === " ") return "上下文";
   return "";
 }
 
-function formatInlineCodeSnippet(code) {
-  const clean = String(code ?? "").replace(/\r\n?/g, "\n").trim();
+function formatInlineSnippet(code) {
+  const clean = String(code ?? "").replace(/\r\n/g, "\n").trim();
   if (!clean) return "";
   const single = clean.replace(/\s+/g, " ").slice(0, 140);
-  const fence = single.includes(BACKTICK) ? BACKTICK + BACKTICK : BACKTICK;
-  return fence + (fence.length > 1 ? " " + single + " " : single) + fence;
+  const fence = single.includes("`") ? "``" : "`";
+  return fence + (fence === "``" ? " " + single + " " : single) + fence;
 }
 
-export function buildDiffAnnotationPrompt(opts = {}) {
-  const normalizedOpts = Array.isArray(opts) ? { annotations: opts } : (opts && typeof opts === "object" ? opts : {});
-  const { cwd = "", branch = "", annotations = [], lang = getLang() } = normalizedOpts;
-
+export function buildDiffAnnotationPrompt(opts = {}, extraOpts = null) {
+  const normalizedOpts = Array.isArray(opts)
+    ? { ...(extraOpts && typeof extraOpts === "object" ? extraOpts : {}), annotations: opts }
+    : opts && typeof opts === "object"
+    ? opts
+    : {};
+  const { cwd = "", branch = "", annotations = [] } = normalizedOpts;
   const valid = (Array.isArray(annotations) ? annotations : [])
-    .filter((item) => item && typeof item === "object" && String(item.comment ?? item.text ?? "").trim())
-    .map((item) => {
-      const rawLine = item.line;
-      const lineNum =
-        rawLine !== undefined && rawLine !== null && String(rawLine).trim() !== ""
-          ? Number(rawLine)
-          : null;
-      return {
-        file: String(item.file || tr("orca.diff.unspecifiedFile", null, lang)).trim(),
-        line: Number.isFinite(lineNum) ? lineNum : null,
-        side: String(item.side || "").trim(),
-        code: String(item.code || ""),
-        comment: String(item.comment ?? item.text ?? "").trim()
-      };
-    });
+    .filter((a) => a && typeof a === "object" && String(a.comment ?? a.text ?? a.note ?? "").trim())
+    .map((a) => ({
+      file: shortenHomePath(String(a.file || "(未指定文件)").trim()),
+      line: a.line !== undefined && a.line !== null && String(a.line).trim() !== "" ? Number(a.line) : null,
+      side: String(a.side || "").trim(),
+      code: String(a.code || ""),
+      comment: String(a.comment ?? a.text ?? a.note ?? "").trim(),
+    }));
 
   if (!valid.length) return "";
 
@@ -740,45 +301,48 @@ export function buildDiffAnnotationPrompt(opts = {}) {
     byFile.get(item.file).push(item);
   }
 
-  const lines = [
-    tr("orca.diff.header", { count: valid.length, files: byFile.size }, lang)
-  ];
-
+  const lines = [];
   const metaParts = [];
   const cleanCwd = shortenHomePath(String(cwd || "").trim());
-  const cleanBranch = String(branch || "").trim();
-  if (cleanCwd) metaParts.push(tr("orca.diff.workspace", null, lang) + " " + BACKTICK + cleanCwd + BACKTICK);
-  if (cleanBranch) metaParts.push(tr("orca.diff.branch", null, lang) + " " + BACKTICK + cleanBranch + BACKTICK);
+  if (cleanCwd) metaParts.push("工作区 `" + cleanCwd + "`");
+  if (branch) metaParts.push("分支 `" + String(branch).trim() + "`");
+
+  lines.push(
+    "请按以下 Diff 逐行批注修改代码（共 " +
+      valid.length +
+      " 处，涉及 " +
+      byFile.size +
+      " 个文件）："
+  );
   if (metaParts.length) {
     lines.push("> " + metaParts.join(" · "));
   }
   lines.push("");
 
-  const commentPrefix = tr("orca.diff.commentLabel", null, lang);
   for (const [file, items] of byFile.entries()) {
     const sorted = items.slice().sort((a, b) => {
-      const la = a.line !== null ? a.line : Number.MAX_SAFE_INTEGER;
-      const lb = b.line !== null ? b.line : Number.MAX_SAFE_INTEGER;
+      const la = Number.isFinite(a.line) ? a.line : Number.MAX_SAFE_INTEGER;
+      const lb = Number.isFinite(b.line) ? b.line : Number.MAX_SAFE_INTEGER;
       return la - lb;
     });
-    lines.push("### " + BACKTICK + file + BACKTICK);
+    lines.push("### `" + file + "`");
     for (const item of sorted) {
-      const sideLabel = normalizeDiffSideLabel(item.side, lang);
-      const anchor = item.line !== null
+      const sideLabel = normalizeDiffSideLabel(item.side);
+      const anchor = Number.isFinite(item.line)
         ? "**L" + item.line + "**" + (sideLabel ? " (" + sideLabel + ")" : "")
-        : "**" + tr("orca.diff.fileNote", null, lang) + "**" + (sideLabel ? " (" + sideLabel + ")" : "");
-      const snippet = formatInlineCodeSnippet(item.code);
+        : "**文件批注**" + (sideLabel ? " (" + sideLabel + ")" : "");
+      const snippet = formatInlineSnippet(item.code);
       if (snippet) {
         lines.push("- " + anchor + " " + snippet);
-        lines.push("  - " + commentPrefix + ": " + item.comment.replace(/\n+/g, "\n    "));
+        lines.push("  - 修改要求：" + item.comment.replace(/\n+/g, "\n    "));
       } else {
-        lines.push("- " + anchor + " — " + item.comment.replace(/\n+/g, "\n  "));
+        lines.push("- " + anchor + "：" + item.comment.replace(/\n+/g, "\n  "));
       }
     }
     lines.push("");
   }
 
-  lines.push(tr("orca.diff.footer", null, lang));
+  lines.push("请逐条定位上述文件与行号完成修改，并在完成后简要说明每处变更与验证结果。");
   return lines.join("\n").trim();
 }
 
@@ -790,14 +354,25 @@ function safeDecode(part) {
   }
 }
 
+const LEGACY_VIEW_ALIASES = {
+  workspace: "launchpad",
+  discovery: "runtime",
+  memory: "kb",
+};
+
+function normalizeRouteView(rawView) {
+  const low = String(rawView || "").trim().toLowerCase();
+  return LEGACY_VIEW_ALIASES[low] || low;
+}
+
 export function parseHashRoute(hash) {
   let raw = String(hash ?? "").trim();
   if (raw.startsWith("#")) raw = raw.slice(1);
   if (raw.startsWith("!")) raw = raw.slice(1);
   raw = raw.trim();
-  if (!raw) return { view: "workspace", harness: "", sessionId: "" };
+  if (!raw) return { view: "launchpad" };
 
-  // Primary format: #session=<harness>/<id> or #view=<view>
+  // Support legacy query-style hashes (#view=assistant&thread=..., #session=<h>/<id>, #view=workspace)
   if (raw.includes("=") && !raw.startsWith("/")) {
     const segments = raw.split("&");
     let view = "";
@@ -816,177 +391,665 @@ export function parseHashRoute(hash) {
           sessionId = safeDecode(v.slice(slashIdx + 1)).trim();
         }
       } else if (k === "view" && v) {
-        const decoded = safeDecode(v).trim().toLowerCase();
-        if (KNOWN_VIEWS.has(decoded)) view = decoded;
+        const mapped = normalizeRouteView(safeDecode(v));
+        if (KNOWN_VIEWS.has(mapped)) view = mapped;
       } else if (k === "thread" && v) {
         threadId = safeDecode(v).trim();
       }
     }
     if (harness && sessionId) {
-      return { view: view || "workspace", harness, sessionId };
+      return { view: "session", harness, id: sessionId, sessionId };
     }
     if (view === "assistant" && threadId) {
-      return { view: "assistant", harness: "", sessionId: "", threadId, id: threadId };
+      return { view: "assistant", id: threadId, threadId };
     }
     if (view) {
-      return { view, harness: "", sessionId: "" };
+      return { view };
     }
-    return { view: "workspace", harness: "", sessionId: "" };
+    return { view: "launchpad" };
   }
 
-  // Legacy slash format: #/session/<harness>/<id> or #/<view>
   const qIdx = raw.indexOf("?");
   if (qIdx >= 0) raw = raw.slice(0, qIdx);
-  const cleaned = raw.replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!cleaned) return { view: "workspace", harness: "", sessionId: "" };
-  const parts = cleaned.split("/");
+  raw = raw.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!raw) return { view: "launchpad" };
+
+  const parts = raw.split("/");
   const head = parts[0].toLowerCase();
-  if (head === "session" && parts.length >= 3) {
+  if ((head === "session" || head === "workspace") && parts.length >= 3) {
     const harness = safeDecode(parts[1]).trim();
-    const sessionId = safeDecode(parts.slice(2).join("/")).trim();
-    if (harness && sessionId) {
-      return { view: "workspace", harness, sessionId };
+    const id = safeDecode(parts.slice(2).join("/")).trim();
+    if (harness && id) {
+      return { view: "session", harness, id, sessionId: id };
     }
   }
   if (head === "assistant" && parts.length >= 2) {
-    const threadId = safeDecode(parts.slice(1).join("/")).trim();
-    if (threadId) {
-      return { view: "assistant", harness: "", sessionId: "", threadId, id: threadId };
+    const id = safeDecode(parts.slice(1).join("/")).trim();
+    if (id) {
+      return { view: "assistant", id, threadId: id };
     }
   }
-  if (KNOWN_VIEWS.has(head)) {
-    return { view: head, harness: "", sessionId: "" };
+  const mappedHead = normalizeRouteView(head);
+  if (KNOWN_VIEWS.has(mappedHead)) {
+    return { view: mappedHead };
   }
-  return { view: "workspace", harness: "", sessionId: "" };
+  return { view: "launchpad" };
 }
 
-export function formatHashRoute(route = {}) {
-  if (!route) return "#view=workspace";
+export function formatHashRoute(route) {
+  if (!route) return "#/launchpad";
   if (typeof route === "string") {
-    const clean = route.replace(/^#?(?:view=|\/)?/, "").trim().toLowerCase();
-    return "#view=" + encodeURIComponent(KNOWN_VIEWS.has(clean) ? clean : "workspace");
+    const clean = normalizeRouteView(route.replace(/^#?(?:view=|\/)?/, ""));
+    return KNOWN_VIEWS.has(clean) ? "#/" + clean : "#/launchpad";
   }
-  const view = String(route.view || "").trim().toLowerCase();
+  const rawView = String(route.view || "").trim().toLowerCase();
+  const view = normalizeRouteView(rawView);
   const harness = String(route.harness || "").trim();
   const sid = String(route.sessionId ?? route.id ?? "").trim();
-
-  if (harness && sid && (!view || view === "workspace" || view === "session")) {
-    return "#session=" + encodeURIComponent(harness) + "/" + encodeURIComponent(sid);
+  if ((rawView === "session" || view === "launchpad" || !rawView) && harness && sid) {
+    return (
+      "#/session/" +
+      encodeURIComponent(harness) +
+      "/" +
+      encodeURIComponent(sid)
+    );
   }
-  if (view === "assistant" && (route.threadId || route.id)) {
-    return "#view=assistant&thread=" + encodeURIComponent(String(route.threadId || route.id).trim());
+  if (view === "assistant" && (route.threadId || sid)) {
+    return "#/assistant/" + encodeURIComponent(String(route.threadId || sid).trim());
   }
   if (KNOWN_VIEWS.has(view)) {
-    return "#view=" + encodeURIComponent(view);
+    return "#/" + view;
   }
-  return "#view=workspace";
+  return "#/launchpad";
+}
+
+function parsePlanJsonItemsFromArray(arr) {
+  if (!Array.isArray(arr) || !arr.length) return [];
+  const out = [];
+  for (const entry of arr) {
+    if (typeof entry === "string" && entry.trim()) {
+      out.push({ text: entry.trim().slice(0, 140), done: false, inProgress: false });
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    const rawText = entry.step ?? entry.content ?? entry.text ?? entry.title ?? entry.task ?? entry.label ?? "";
+    const text = String(rawText).replace(/\s+/g, " ").trim().slice(0, 140);
+    if (!text) continue;
+    const st = String(entry.status || "").toLowerCase();
+    const done =
+      entry.done === true ||
+      entry.completed === true ||
+      entry.checked === true ||
+      st === "completed" ||
+      st === "done" ||
+      st === "finished";
+    const inProgress =
+      !done && (entry.inProgress === true || st === "in_progress" || st === "in-progress" || st === "running" || st === "active");
+    out.push({ text, done, inProgress });
+  }
+  return out;
+}
+
+function extractPlanItemsFromText(rawText) {
+  const src = String(rawText || "").replace(/\r\n/g, "\n");
+  if (!src.trim()) return [];
+
+  const jsonCandidates = [];
+  const trimmed = src.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    jsonCandidates.push(trimmed);
+  }
+  const fenceRe = /```(?:json|plan)?[ \t]*\n([\s\S]*?)```/gi;
+  let fm;
+  while ((fm = fenceRe.exec(src)) !== null) {
+    if (fm[1] && fm[1].length < 24_000) jsonCandidates.push(fm[1].trim());
+  }
+  if (!jsonCandidates.length && /"(?:plan|todos|steps)"\s*:\s*\[/.test(src)) {
+    const start = src.indexOf("{");
+    const end = src.lastIndexOf("}");
+    if (start >= 0 && end > start && end - start < 24_000) {
+      jsonCandidates.push(src.slice(start, end + 1));
+    }
+  }
+
+  for (const cand of jsonCandidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed?.plan || parsed?.todos || parsed?.steps || parsed?.items;
+      const items = parsePlanJsonItemsFromArray(arr);
+      if (items.length) return items;
+    } catch {}
+  }
+
+  const lines = src.split("\n");
+  let inFence = false;
+  const items = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (/^(?:```|~~~)/.test(t)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^\s*(?:[-*+]|\d+[.)])\s+\[([ xX✓✔\-~])\]\s+(.+)$/);
+    if (!m) continue;
+    const mark = m[1];
+    const done = mark === "x" || mark === "X" || mark === "✓" || mark === "✔";
+    const inProgress = mark === "~" || mark === "-";
+    const text = m[2]
+      .replace(/\*\*(.+?)\*\*/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    if (text) {
+      items.push({ text, done, inProgress });
+    }
+  }
+  return items;
+}
+
+export function extractActivePlanItems(messages) {
+  const empty = { items: [], doneCount: 0, totalCount: 0, completed: 0, total: 0, percent: 0 };
+  if (!Array.isArray(messages) || !messages.length) return empty;
+
+  const startIdx = Math.max(0, messages.length - 25);
+  for (let i = messages.length - 1; i >= startIdx; i--) {
+    const m = messages[i];
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || m.type || "").toLowerCase();
+    if (role === "user") continue;
+
+    let rawItems = [];
+    const structured = m.plan || m.todos || m.steps || (m.kind === "plan" ? m.items : null);
+    if (Array.isArray(structured) && structured.length) {
+      rawItems = parsePlanJsonItemsFromArray(structured);
+    }
+    if (!rawItems.length) {
+      const textParts = [m.text, m.content, m.output, m.summary, m.arguments, m.input]
+        .filter((v) => typeof v === "string" && v.trim())
+        .join("\n");
+      if (textParts) {
+        rawItems = extractPlanItemsFromText(textParts);
+      }
+    }
+
+    if (rawItems.length) {
+      const seen = new Set();
+      const deduped = [];
+      for (const it of rawItems) {
+        const key = it.text.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        deduped.push({
+          text: it.text,
+          done: Boolean(it.done),
+          ...(it.inProgress ? { inProgress: true } : {}),
+        });
+        if (deduped.length >= MAX_PLAN_ITEMS) break;
+      }
+      const doneCount = deduped.filter((it) => it.done).length;
+      const totalCount = deduped.length;
+      const percent = totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+      return {
+        items: deduped,
+        doneCount,
+        totalCount,
+        completed: doneCount,
+        total: totalCount,
+        percent,
+      };
+    }
+  }
+
+  return empty;
+}
+
+export function createFollowupQueueModel(storageArg) {
+  const storage = resolveStorage(storageArg);
+
+  function loadAll() {
+    const parsed = safeJsonParse(storage.getItem(QUEUE_STORAGE_KEY), {});
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  }
+
+  let store = loadAll();
+  const sending = new Set();
+  const completed = new Set();
+  for (const entry of Object.values(store)) {
+    if (!entry?.inFlightId) continue;
+    delete entry.inFlightId;
+    entry.paused = true;
+    entry.pauseReason = "上次发送结果未确认，请核对会话后移除已发送消息或手动继续";
+  }
+
+  function persist() {
+    try {
+      const persistable = {};
+      for (const [key, entry] of Object.entries(store)) {
+        const items = (Array.isArray(entry?.items) ? entry.items : []).filter((item) => !item?.payload?.images?.length);
+        if (items.length) persistable[key] = { ...entry, items };
+      }
+      storage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(persistable));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function ensureEntry(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    if (!k) return null;
+    if (!store[k] || typeof store[k] !== "object") {
+      store[k] = { items: [], paused: false, pauseReason: "" };
+    }
+    if (!Array.isArray(store[k].items)) store[k].items = [];
+    return store[k];
+  }
+
+  function cleanupIfEmpty(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    const entry = store[k];
+    if (entry && entry.items.length === 0 && !entry.paused) {
+      delete store[k];
+    }
+  }
+
+  function getQueue(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    const entry = k ? store[k] : null;
+    return entry && Array.isArray(entry.items) ? entry.items.map((it) => ({ ...it })) : [];
+  }
+
+  function isPaused(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    return Boolean(k && store[k]?.paused);
+  }
+
+  function getPauseReason(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    return String((k && store[k]?.pauseReason) || "");
+  }
+
+  function enqueue(sessionKey, itemOrText, overrides = null, { first = false } = {}) {
+    const entry = ensureEntry(sessionKey);
+    if (!entry) return null;
+    const isObj = Boolean(itemOrText && typeof itemOrText === "object");
+    const rawText =
+      typeof itemOrText === "string"
+        ? itemOrText
+        : itemOrText?.prompt ?? itemOrText?.text ?? "";
+    const text = String(rawText || "").trim();
+    if (!text && !itemOrText?.payload?.images?.length) return null;
+    const item = {
+      ...(isObj ? itemOrText : {}),
+      id:
+        (isObj && itemOrText?.id) ||
+        "fq_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7),
+      text,
+      prompt: text,
+      overrides:
+        isObj && itemOrText?.overrides !== undefined
+          ? itemOrText.overrides
+          : overrides || null,
+      createdAtMs:
+        (isObj && Number(itemOrText?.createdAtMs)) || Date.now(),
+    };
+    if (first) entry.items.unshift(item);
+    else entry.items.push(item);
+    persist();
+    return { ...item };
+  }
+
+  function remove(sessionKey, idOrIndex) {
+    if (sending.has(sessionKey)) return getQueue(sessionKey);
+    const entry = ensureEntry(sessionKey);
+    if (!entry) return [];
+    let idx = -1;
+    if (typeof idOrIndex === "number") {
+      idx = idOrIndex;
+    } else if (idOrIndex && typeof idOrIndex === "object" && idOrIndex.id) {
+      idx = entry.items.findIndex((it) => it.id === String(idOrIndex.id));
+    } else {
+      const targetId = String(idOrIndex || "");
+      idx = entry.items.findIndex((it) => it.id === targetId);
+    }
+    if (idx >= 0 && idx < entry.items.length) {
+      entry.items.splice(idx, 1);
+      if (entry.items.length === 0) {
+        entry.paused = false;
+        entry.pauseReason = "";
+      }
+      cleanupIfEmpty(sessionKey);
+      persist();
+    }
+    return getQueue(sessionKey);
+  }
+
+  function move(sessionKey, fromIdOrIndex, toIndexOrDir) {
+    if (sending.has(sessionKey)) return getQueue(sessionKey);
+    const entry = ensureEntry(sessionKey);
+    if (!entry || entry.items.length < 2) return getQueue(sessionKey);
+
+    let fromIdx = -1;
+    let toIdx = -1;
+    if (typeof fromIdOrIndex === "number") {
+      fromIdx = fromIdOrIndex;
+      if (toIndexOrDir === "up") toIdx = fromIdx - 1;
+      else if (toIndexOrDir === "down") toIdx = fromIdx + 1;
+      else toIdx = Number(toIndexOrDir);
+    } else {
+      const targetId = String(fromIdOrIndex || "");
+      fromIdx = entry.items.findIndex((it) => it.id === targetId);
+      if (fromIdx < 0) return getQueue(sessionKey);
+      if (toIndexOrDir === "up") toIdx = fromIdx - 1;
+      else if (toIndexOrDir === "down") toIdx = fromIdx + 1;
+      else if (typeof toIndexOrDir === "number") {
+        toIdx = toIndexOrDir < 0 ? fromIdx + toIndexOrDir : toIndexOrDir;
+      }
+    }
+
+    if (fromIdx < 0 || fromIdx >= entry.items.length || !Number.isFinite(toIdx)) {
+      return getQueue(sessionKey);
+    }
+    const clampedTo = Math.max(0, Math.min(entry.items.length - 1, Math.trunc(toIdx)));
+    if (clampedTo !== fromIdx) {
+      const [moved] = entry.items.splice(fromIdx, 1);
+      entry.items.splice(clampedTo, 0, moved);
+      persist();
+    }
+    return getQueue(sessionKey);
+  }
+
+  function shiftNext(sessionKey) {
+    const entry = ensureEntry(sessionKey);
+    if (!entry || entry.paused || entry.items.length === 0) return null;
+    const next = entry.items.shift();
+    cleanupIfEmpty(sessionKey);
+    persist();
+    return next ? { ...next } : null;
+  }
+
+  function peekNext(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    const first = k && store[k]?.items?.[0];
+    return first ? { ...first } : null;
+  }
+
+  function pauseOnError(sessionKey, reason = "") {
+    const entry = ensureEntry(sessionKey);
+    if (!entry) return false;
+    if (entry.items.length === 0) return false;
+    entry.paused = true;
+    entry.pauseReason = String(reason || "上一轮执行异常，已暂停队列").trim();
+    persist();
+    return true;
+  }
+
+  function resume(sessionKey) {
+    const entry = ensureEntry(sessionKey);
+    if (!entry || sending.has(sessionKey)) return getQueue(sessionKey);
+    entry.paused = false;
+    entry.pauseReason = "";
+    cleanupIfEmpty(sessionKey);
+    persist();
+    return getQueue(sessionKey);
+  }
+
+  function clear(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    if (!k || sending.has(k)) return;
+    delete store[k];
+    persist();
+  }
+
+  function clearImages() {
+    for (const [key, entry] of Object.entries(store)) {
+      if (!Array.isArray(entry?.items)) continue;
+      entry.items = entry.items.filter((item) => !item?.payload?.images?.length);
+      cleanupIfEmpty(key);
+    }
+    persist();
+  }
+
+  function getCount(sessionKey) {
+    const k = String(sessionKey || "").trim();
+    return (k && store[k]?.items?.length) || 0;
+  }
+
+  function bindPendingTurn(sessionKey, turnId, { replace = false, clearUnknown = false } = {}) {
+    if (!turnId && !clearUnknown) return;
+    const items = store[sessionKey]?.items || [];
+    let changed = false;
+    for (const item of items) {
+      if ((!item.afterTurnId || replace) && item.afterTurnId !== turnId) {
+        if (turnId) item.afterTurnId = turnId;
+        else delete item.afterTurnId;
+        changed = true;
+      }
+    }
+    if (changed) persist();
+  }
+
+  function recordCompletion(sessionKey, turnId) {
+    if (!turnId) return false;
+    const key = sessionKey + "\0" + turnId;
+    if (completed.has(key)) return false;
+    completed.add(key);
+    if (completed.size > 256) completed.delete(completed.values().next().value);
+    return true;
+  }
+
+  async function sendItem(sessionKey, id, callback, { onChange } = {}) {
+    const entry = store[sessionKey];
+    const item = entry?.items?.find((row) => row.id === id);
+    if (!item || entry.paused || sending.has(sessionKey)) return false;
+    sending.add(sessionKey);
+    entry.inFlightId = id;
+    if (!persist()) {
+      sending.delete(sessionKey);
+      delete entry.inFlightId;
+      pauseOnError(sessionKey, "无法保存发送状态，队列已暂停");
+      onChange?.();
+      return false;
+    }
+    let sent = false;
+    let deferred = false;
+    let error = "";
+    try {
+      onChange?.();
+      const result = await callback(item);
+      deferred = result === "deferred";
+      sent = !deferred && Boolean(result);
+    } catch (cause) {
+      error = String(cause?.message || "");
+    } finally {
+      sending.delete(sessionKey);
+      delete entry.inFlightId;
+    }
+    if (sent && entry.items.some((row) => row.id === id)) remove(sessionKey, id);
+    else if (sent || deferred) persist();
+    else pauseOnError(sessionKey, error || "发送失败，已保留队列消息");
+    onChange?.();
+    return sent;
+  }
+
+  return {
+    enqueue,
+    remove,
+    move,
+    shiftNext,
+    peekNext,
+    pauseOnError,
+    resume,
+    clear,
+    clearImages,
+    getQueue,
+    isPaused,
+    getPauseReason,
+    getCount,
+    bindPendingTurn,
+    recordCompletion,
+    sendItem,
+    isSending: (sessionKey) => sending.has(sessionKey),
+  };
 }
 
 // ============================================================================
-// 2. ATTENTION & NOTIFICATIONS CONTROLLER
+// 2. ATTENTION TRACKER & DRAFT/HISTORY STORE
 // ============================================================================
 
-const popoverHandlersMap = new WeakMap();
-
-export function createAttentionController({
-  getSessions,
-  getPendingInteractions,
-  getActiveSessionKey,
-  onJumpSession,
-  onOpenApprovals,
-  storage: storageArg,
-  baseTitle
-} = {}) {
-  const storage = resolveStorage(storageArg);
-  const loadedUnread = safeJsonParse(storage.getItem(UNREAD_STORAGE_KEY), {});
-  const unreadMap =
-    loadedUnread && typeof loadedUnread === "object" && !Array.isArray(loadedUnread)
-      ? { ...loadedUnread }
-      : {};
+export function createAttentionTracker(opts = {}) {
+  const storage = resolveStorage(opts);
+  const rawUnread = safeJsonParse(storage.getItem(UNREAD_STORAGE_KEY), {});
+  const unreadMap = rawUnread && typeof rawUnread === "object" && !Array.isArray(rawUnread) ? { ...rawUnread } : {};
   const prevStatusMap = new Map();
   const notifyCooldown = new Map();
 
-  function persistUnread() {
+  function persist() {
     try {
       storage.setItem(UNREAD_STORAGE_KEY, JSON.stringify(unreadMap));
     } catch {}
   }
 
-  function readSessions() {
-    const list = typeof getSessions === "function" ? getSessions() : [];
-    return Array.isArray(list) ? list : [];
-  }
-
-  function readPendingInteractions() {
-    const list = typeof getPendingInteractions === "function" ? getPendingInteractions() : [];
-    return Array.isArray(list) ? list : [];
-  }
-
-  function readActiveKey() {
-    return typeof getActiveSessionKey === "function" ? String(getActiveSessionKey() || "") : "";
-  }
-
-  function isPageVisibleNow(override) {
+  function isVisibleNow(override) {
     if (typeof override === "boolean") return override;
     if (typeof document === "undefined") return true;
     return document.visibilityState !== "hidden";
   }
 
-  function getAttention(session) {
-    return computeSessionAttention(session, {
-      pendingInteractions: readPendingInteractions(),
-      unreadMap
-    });
-  }
+  function onStatusTransition(sessionKey, prevStatus, nextStatus, { activeKey = "", isPageVisible } = {}) {
+    const key = String(sessionKey || "").trim();
+    if (!key) return false;
+    const prev = String(prevStatus || "").toLowerCase();
+    const next = String(nextStatus || "").toLowerCase();
 
-  function jumpToSessionAndApprovals(session, interaction) {
-    if (!session) return;
-    const harness = session.harness || interaction?.harness || "";
-    const sessionId = session.id || session.sessionId || interaction?.sessionId || "";
-    const jumpResult = typeof onJumpSession === "function"
-      ? onJumpSession(harness, sessionId, session)
-      : undefined;
+    prevStatusMap.set(key, next || "idle");
 
-    // Security invariant: always open full inspection approval dock; never blind-approve.
-    if (typeof onOpenApprovals === "function") {
-      if (jumpResult && typeof jumpResult.then === "function") {
-        jumpResult.then(
-          () => onOpenApprovals(session, interaction || null),
-          () => onOpenApprovals(session, interaction || null)
-        );
-      } else {
-        onOpenApprovals(session, interaction || null);
-      }
-    }
-  }
+    const wasRunning = RUNNING_STATUSES.has(prev);
+    const isNowIdle = next === "idle" || next === "completed" || next === "done";
+    const isBadEnd = ERROR_STATUSES.has(next) || CANCEL_STATUSES.has(next);
 
-  function maybeNotify({ title, body, key = "", session = null, interaction = null, isApproval = false } = {}) {
-    if (typeof window === "undefined" || typeof document === "undefined") return false;
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
-    if (document.visibilityState === "visible" && typeof document.hasFocus === "function" && document.hasFocus()) {
+    if (!wasRunning || !isNowIdle || isBadEnd) return false;
+    if (activeKey && key === activeKey && isVisibleNow(isPageVisible)) {
       return false;
     }
 
-    const dedupeKey = String(key || title || "harness-hub");
+    unreadMap[key] = Date.now();
+    persist();
+    return true;
+  }
+
+  function observeSessions(sessions, { activeKey = "", isPageVisible } = {}) {
+    const list = Array.isArray(sessions) ? sessions : [];
+    const newlyUnread = [];
+    const visible = isVisibleNow(isPageVisible);
+
+    for (const s of list) {
+      if (!s || typeof s !== "object") continue;
+      const key = sessionKeyOf(s);
+      if (!key) continue;
+      const nextStatus = String(s.status || "idle").toLowerCase();
+      const prevStatus = prevStatusMap.get(key);
+      if (prevStatus !== undefined) {
+        if (onStatusTransition(key, prevStatus, nextStatus, { activeKey, isPageVisible: visible })) {
+          newlyUnread.push(s);
+        }
+      } else {
+        prevStatusMap.set(key, nextStatus);
+      }
+    }
+    return newlyUnread;
+  }
+
+  function markRead(sessionKey) {
+    const key = String(sessionKey || "").trim();
+    if (!key || !unreadMap[key]) return false;
+    delete unreadMap[key];
+    persist();
+    return true;
+  }
+
+  function markUnread(sessionKey) {
+    const key = String(sessionKey || "").trim();
+    if (!key) return false;
+    unreadMap[key] = Date.now();
+    persist();
+    return true;
+  }
+
+  function markAllRead(pendingKeys) {
+    const pendingSet = toKeySet(pendingKeys);
+    let cleared = 0;
+    for (const key of Object.keys(unreadMap)) {
+      if (pendingSet.has(key)) continue;
+      delete unreadMap[key];
+      cleared++;
+    }
+    if (cleared > 0) persist();
+    return { cleared, remainingPending: pendingSet.size };
+  }
+
+  function isUnread(sessionKey) {
+    const key = String(sessionKey || "").trim();
+    return Boolean(key && unreadMap[key]);
+  }
+
+  function getUnreadMap() {
+    return { ...unreadMap };
+  }
+
+  function getUnreadCount() {
+    return Object.keys(unreadMap).length;
+  }
+
+  function updateDocumentTitle({ sessions = [], pendingInteractionKeys, baseTitle = "Harness Hub · 统一指挥台" } = {}) {
+    const pendingSet = toKeySet(pendingInteractionKeys);
+    const countedKeys = new Set();
+    for (const k of pendingSet) countedKeys.add(k);
+
+    for (const s of Array.isArray(sessions) ? sessions : []) {
+      const key = sessionKeyOf(s);
+      if (!key) continue;
+      const st = computeSessionAttentionState(s, { unreadMap, pendingInteractionKeys: pendingSet });
+      if (st === "needs-you" || st === "done-unread") {
+        countedKeys.add(key);
+      }
+    }
+    for (const k of Object.keys(unreadMap)) {
+      if (unreadMap[k]) countedKeys.add(k);
+    }
+
+    const total = countedKeys.size;
+    if (typeof document !== "undefined") {
+      document.title = total > 0 ? "(" + total + ") " + baseTitle : baseTitle;
+    }
+    return total;
+  }
+
+  function maybeNotify({ title, body, key = "", onOpen } = {}) {
+    if (typeof window === "undefined" || typeof document === "undefined") return false;
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+    if (document.visibilityState === "visible" && document.hasFocus?.()) return false;
+
+    const dedupeKey = String(key || title || "default");
+    const last = notifyCooldown.get(dedupeKey) || 0;
     const now = Date.now();
-    const lastSent = notifyCooldown.get(dedupeKey) || 0;
-    if (now - lastSent < NOTIFY_COOLDOWN_MS) return false;
+    if (now - last < NOTIFY_COOLDOWN_MS) return false;
     notifyCooldown.set(dedupeKey, now);
 
     try {
-      const notif = new Notification(String(title || t("app.name")), {
-        body: compactSingleLine(body || "", 180),
-        tag: dedupeKey
+      const n = new Notification(String(title || "Harness Hub"), {
+        body: String(body || "").slice(0, 180),
+        tag: dedupeKey,
       });
-      notif.onclick = () => {
+      n.onclick = () => {
         try {
-          if (typeof window.focus === "function") window.focus();
-          if (isApproval && session) {
-            jumpToSessionAndApprovals(session, interaction);
-          } else if (session && typeof onJumpSession === "function") {
-            onJumpSession(session.harness, session.id || session.sessionId, session);
-          }
-          notif.close();
+          window.focus?.();
+          onOpen?.(key);
+          n.close();
         } catch {}
       };
       return true;
@@ -995,158 +1058,671 @@ export function createAttentionController({
     }
   }
 
-  async function requestNotificationPermission() {
-    if (typeof Notification === "undefined" || typeof Notification.requestPermission !== "function") {
-      return "unsupported";
-    }
+  return {
+    observeSessions,
+    reconcileSessions: observeSessions,
+    updateFromSessions: observeSessions,
+    onStatusTransition,
+    recordTransition: onStatusTransition,
+    markRead,
+    markUnread,
+    markAllRead,
+    isUnread,
+    getUnreadMap,
+    getUnreadCount,
+    updateDocumentTitle,
+    maybeNotify,
+  };
+}
+
+export function createDraftAndHistoryStore(opts = {}) {
+  const storage = resolveStorage(opts);
+  const rawDrafts = safeJsonParse(storage.getItem(DRAFTS_STORAGE_KEY), {});
+  const drafts = rawDrafts && typeof rawDrafts === "object" && !Array.isArray(rawDrafts) ? { ...rawDrafts } : {};
+  const rawHist = safeJsonParse(storage.getItem(HISTORY_STORAGE_KEY), []);
+  let history = Array.isArray(rawHist) ? rawHist.filter((x) => typeof x === "string" && x.trim()).slice(-MAX_HISTORY) : [];
+
+  let cursor = -1;
+  let stashedDraft = "";
+
+  function persistDrafts() {
     try {
-      return await Notification.requestPermission();
-    } catch {
-      return "denied";
+      const entries = Object.entries(drafts);
+      if (entries.length > MAX_DRAFTS) {
+        entries.sort((a, b) => (Number(a[1]?.updatedAtMs) || 0) - (Number(b[1]?.updatedAtMs) || 0));
+        const removeCount = entries.length - MAX_DRAFTS;
+        for (let i = 0; i < removeCount; i++) {
+          delete drafts[entries[i][0]];
+        }
+      }
+      storage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(drafts));
+    } catch {}
+  }
+
+  function persistHistory() {
+    try {
+      storage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    } catch {}
+  }
+
+  function saveDraft(key, text) {
+    const k = String(key || "").trim();
+    if (!k) return;
+    const val = String(text ?? "");
+    if (!val.trim()) {
+      if (k in drafts) {
+        delete drafts[k];
+        persistDrafts();
+      }
+      return;
+    }
+    drafts[k] = { text: val, updatedAtMs: Date.now() };
+    persistDrafts();
+  }
+
+  function loadDraft(key) {
+    const k = String(key || "").trim();
+    if (!k) return "";
+    const entry = drafts[k];
+    if (typeof entry === "string") return entry;
+    return String(entry?.text || "");
+  }
+
+  function clearDraft(key) {
+    const k = String(key || "").trim();
+    if (!k || !(k in drafts)) return;
+    delete drafts[k];
+    persistDrafts();
+  }
+
+  function pushHistory(prompt) {
+    const clean = String(prompt || "").trim();
+    if (!clean) return history.slice();
+    history = history.filter((item) => item !== clean);
+    history.push(clean);
+    if (history.length > MAX_HISTORY) {
+      history = history.slice(history.length - MAX_HISTORY);
+    }
+    cursor = -1;
+    stashedDraft = "";
+    persistHistory();
+    return history.slice();
+  }
+
+  function getHistory() {
+    return history.slice();
+  }
+
+  function resetCursor() {
+    cursor = -1;
+    stashedDraft = "";
+  }
+
+  function recallPrev(currentValue = "") {
+    if (!history.length) return null;
+    if (cursor === -1) {
+      stashedDraft = String(currentValue ?? "");
+      cursor = history.length - 1;
+    } else if (cursor > 0) {
+      cursor -= 1;
+    }
+    return history[cursor] ?? null;
+  }
+
+  function recallNext() {
+    if (cursor === -1) return null;
+    if (cursor < history.length - 1) {
+      cursor += 1;
+      return history[cursor];
+    }
+    cursor = -1;
+    const restored = stashedDraft;
+    stashedDraft = "";
+    return restored;
+  }
+
+  function attachTextarea(textareaEl, { getKey, onChange } = {}) {
+    if (!textareaEl || typeof textareaEl.addEventListener !== "function") return () => {};
+    let saveTimer = null;
+
+    const onInput = () => {
+      resetCursor();
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        const key = typeof getKey === "function" ? getKey() : "";
+        if (key) saveDraft(key, textareaEl.value);
+      }, 150);
+    };
+
+    const onKeydown = (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (e.isComposing) return;
+
+      if (e.key === "ArrowUp") {
+        const val = textareaEl.value || "";
+        const atStart = textareaEl.selectionStart === 0 && textareaEl.selectionEnd === 0;
+        const canRecall = val === "" || (cursor !== -1 && (atStart || !val.includes("\n")));
+        if (!canRecall) return;
+        const prev = recallPrev(val);
+        if (prev !== null) {
+          e.preventDefault();
+          textareaEl.value = prev;
+          try {
+            textareaEl.setSelectionRange(prev.length, prev.length);
+          } catch {}
+          onChange?.(prev);
+        }
+        return;
+      }
+
+      if (e.key === "ArrowDown" && cursor !== -1) {
+        const val = textareaEl.value || "";
+        const atEnd =
+          textareaEl.selectionStart === val.length && textareaEl.selectionEnd === val.length;
+        if (!atEnd && val.includes("\n")) return;
+        const next = recallNext();
+        if (next !== null) {
+          e.preventDefault();
+          textareaEl.value = next;
+          try {
+            textareaEl.setSelectionRange(next.length, next.length);
+          } catch {}
+          onChange?.(next);
+        }
+      }
+    };
+
+    textareaEl.addEventListener("input", onInput);
+    textareaEl.addEventListener("keydown", onKeydown);
+    return () => {
+      clearTimeout(saveTimer);
+      textareaEl.removeEventListener("input", onInput);
+      textareaEl.removeEventListener("keydown", onKeydown);
+    };
+  }
+
+  return {
+    saveDraft,
+    loadDraft,
+    clearDraft,
+    pushHistory,
+    addHistory: pushHistory,
+    recordPrompt: pushHistory,
+    getHistory,
+    recallPrev,
+    recallNext,
+    resetCursor,
+    resetHistoryCursor: resetCursor,
+    attachTextarea,
+  };
+}
+
+// ============================================================================
+// 3. JUMP PALETTE (Cmd+K / Cmd+J · Anti-misclick Frozen Snapshot · Mobile Sheet)
+// ============================================================================
+
+function scoreFuzzyMatch(query, haystack) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return 1;
+  const h = String(haystack || "").toLowerCase();
+  if (!h) return 0;
+  if (h === q) return 200;
+  if (h.startsWith(q)) return 140;
+  const idx = h.indexOf(q);
+  if (idx >= 0) return 100 - Math.min(35, idx);
+
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1 && tokens.every((t) => h.includes(t))) {
+    return 80;
+  }
+
+  let qi = 0;
+  for (let i = 0; i < h.length && qi < q.length; i++) {
+    if (h[i] === q[qi]) qi++;
+  }
+  return qi === q.length ? 30 : 0;
+}
+
+export function createJumpPalette(opts = {}) {
+  const {
+    mountEl,
+    getSessions,
+    getAttentionState,
+    getActiveKey,
+    getPendingKeys,
+    getPendingInteractionKeys,
+    getQuickActions,
+    onSelectSession,
+    onRunAction,
+  } = opts;
+
+  let openState = false;
+  let frozenSessions = [];
+  let frozenRanked = [];
+  let frozenStateMap = new Map();
+  let frozenActions = [];
+  let query = "";
+  let selectedIdx = 0;
+  let visibleEntries = [];
+  let prevFocusedEl = null;
+
+  function resolveAttention(session, pendingSet) {
+    if (typeof getAttentionState === "function") {
+      try {
+        const res = getAttentionState(session);
+        if (res) return res;
+      } catch {}
+    }
+    return computeSessionAttentionState(session, { pendingInteractionKeys: pendingSet });
+  }
+
+  function takeSnapshot() {
+    const rawSessions = Array.isArray(getSessions?.()) ? getSessions() : [];
+    const pendingSet = toKeySet(getPendingKeys?.() ?? getPendingInteractionKeys?.());
+    const activeKey = String(getActiveKey?.() || "");
+
+    frozenStateMap = new Map();
+    const unreadShim = {};
+    for (const s of rawSessions) {
+      const k = sessionKeyOf(s);
+      const st = resolveAttention(s, pendingSet);
+      frozenStateMap.set(k, st);
+      if (st === "done-unread") unreadShim[k] = 1;
+    }
+
+    frozenSessions = rawSessions.slice();
+    frozenRanked = rankSessionsByAttention(frozenSessions, {
+      unreadMap: unreadShim,
+      pendingInteractionKeys: pendingSet,
+      activeKey,
+      limit: 6,
+    });
+    frozenActions = Array.isArray(getQuickActions?.()) ? getQuickActions().slice() : [];
+  }
+
+  function buildEntries() {
+    const q = query.trim();
+    const entries = [];
+
+    if (!q) {
+      frozenRanked.forEach((s, idx) => {
+        entries.push({
+          kind: "session",
+          session: s,
+          shortcut: idx < 6 ? String(idx + 1) : "",
+          attention: frozenStateMap.get(sessionKeyOf(s)) || "idle",
+        });
+      });
+      for (const act of frozenActions) {
+        if (!act) continue;
+        entries.push({ kind: "action", action: act });
+      }
+      return entries;
+    }
+
+    const matchedSessions = [];
+    for (const s of frozenSessions) {
+      const hm = getHarnessMeta(s.harness);
+      const hay = [
+        s.title,
+        s.projectName,
+        s.groupName,
+        s.cwd,
+        s.harness,
+        hm.label,
+        hm.short,
+        s.id,
+        s.agentId,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const score = scoreFuzzyMatch(q, hay);
+      if (score > 0) {
+        const att = frozenStateMap.get(sessionKeyOf(s)) || "idle";
+        const attBoost = (4 - (ATTENTION_RANK[att] ?? 4)) * 6;
+        matchedSessions.push({ session: s, attention: att, score: score + attBoost });
+      }
+    }
+    matchedSessions.sort(
+      (a, b) =>
+        b.score - a.score ||
+        (Number(b.session.updatedAtMs) || 0) - (Number(a.session.updatedAtMs) || 0)
+    );
+
+    for (const ms of matchedSessions.slice(0, 14)) {
+      entries.push({ kind: "session", session: ms.session, shortcut: "", attention: ms.attention });
+    }
+
+    for (const act of frozenActions) {
+      if (!act) continue;
+      const hay = [act.label, act.title, act.desc, act.description, act.subtitle, act.keywords, act.id]
+        .filter(Boolean)
+        .join(" ");
+      if (scoreFuzzyMatch(q, hay) > 0) {
+        entries.push({ kind: "action", action: act });
+      }
+    }
+
+    return entries;
+  }
+
+  function chooseEntry(entry) {
+    if (!entry) return;
+    close();
+    if (entry.kind === "session") {
+      onSelectSession?.(entry.session);
+    } else if (entry.kind === "action") {
+      if (typeof entry.action.run === "function") {
+        entry.action.run();
+      } else {
+        onRunAction?.(entry.action);
+      }
     }
   }
 
-  function onStatusTransition(sessionKey, prevStatus, nextStatus, { activeKey, isPageVisible, session } = {}) {
-    const key = String(sessionKey || "").trim();
-    if (!key) return false;
-    const prev = String(prevStatus || "").toLowerCase();
-    const next = String(nextStatus || "").toLowerCase();
-    prevStatusMap.set(key, next || "idle");
+  function renderList() {
+    if (!mountEl) return;
+    const listEl = mountEl.querySelector(".jp-list");
+    if (!listEl) return;
 
-    const wasRunning = RUNNING_STATUSES.has(prev);
-    const isNowComplete = next === "idle" || next === "completed" || next === "done";
-    const isFailedOrCancelled = ERROR_STATUSES.has(next) || CANCEL_STATUSES.has(next);
+    visibleEntries = buildEntries();
+    if (selectedIdx >= visibleEntries.length) selectedIdx = Math.max(0, visibleEntries.length - 1);
 
-    if (!wasRunning || !isNowComplete || isFailedOrCancelled) return false;
+    if (!visibleEntries.length) {
+      listEl.innerHTML = '<div class="jp-empty">未找到匹配的会话或快捷动作</div>';
+      return;
+    }
 
-    const currentActive = activeKey !== undefined ? String(activeKey || "") : readActiveKey();
-    if (currentActive && key === currentActive && isPageVisibleNow(isPageVisible)) {
+    const q = query.trim();
+    const parts = [];
+    let sessionHeaderDone = false;
+    let actionHeaderDone = false;
+
+    visibleEntries.forEach((entry, idx) => {
+      if (entry.kind === "session" && !sessionHeaderDone) {
+        sessionHeaderDone = true;
+        parts.push(
+          '<div class="jp-section-title">' +
+            (q ? "匹配会话" : "优先关注 · Top 6") +
+            (q ? "" : '<span class="orca-kbd-hint">按 1–6 / ⌘1–6 直达</span>') +
+            "</div>"
+        );
+      }
+      if (entry.kind === "action" && !actionHeaderDone) {
+        actionHeaderDone = true;
+        parts.push('<div class="jp-section-title">快捷操作</div>');
+      }
+
+      const isSel = idx === selectedIdx;
+      if (entry.kind === "session") {
+        const s = entry.session;
+        const hm = getHarnessMeta(s.harness);
+        const att = entry.attention || "idle";
+        const attMeta = ATTENTION_META[att] || ATTENTION_META.idle;
+        const subParts = [s.projectName || s.agentId || "", fmtRelativeTime(s.updatedAtMs)].filter(Boolean);
+        parts.push(
+          '<button type="button" class="jp-item' +
+            (isSel ? " is-selected" : "") +
+            '" data-jp-idx="' +
+            idx +
+            '" role="option" aria-selected="' +
+            (isSel ? "true" : "false") +
+            '">' +
+            renderAttentionGlyphHtml(att, { compact: true }) +
+            '<span class="orca-h-badge" data-harness="' +
+            escHtml(s.harness || "codex") +
+            '">' +
+            escHtml(hm.short) +
+            "</span>" +
+            '<span class="jp-item-main">' +
+            '<span class="jp-item-title">' +
+            escHtml(s.title || s.id || "未命名会话") +
+            "</span>" +
+            '<span class="jp-item-sub">' +
+            escHtml(subParts.join(" · ") || attMeta.label) +
+            "</span>" +
+            "</span>" +
+            (att !== "idle"
+              ? '<span class="jp-att-tag is-' + escHtml(att) + '">' + escHtml(attMeta.short) + "</span>"
+              : "") +
+            (entry.shortcut
+              ? '<kbd class="jp-kbd orca-kbd-hint">' + escHtml(entry.shortcut) + "</kbd>"
+              : "") +
+            "</button>"
+        );
+      } else {
+        const act = entry.action;
+        const label = act.label || act.title || act.id || "操作";
+        const desc = act.desc || act.description || act.subtitle || "";
+        parts.push(
+          '<button type="button" class="jp-item is-action' +
+            (isSel ? " is-selected" : "") +
+            '" data-jp-idx="' +
+            idx +
+            '" role="option" aria-selected="' +
+            (isSel ? "true" : "false") +
+            '">' +
+            '<span class="jp-action-icon">' +
+            escHtml(act.icon || "⚡") +
+            "</span>" +
+            '<span class="jp-item-main">' +
+            '<span class="jp-item-title">' +
+            escHtml(label) +
+            "</span>" +
+            (desc ? '<span class="jp-item-sub">' + escHtml(desc) + "</span>" : "") +
+            "</span>" +
+            (act.shortcut ? '<kbd class="jp-kbd orca-kbd-hint">' + escHtml(act.shortcut) + "</kbd>" : "") +
+            "</button>"
+        );
+      }
+    });
+
+    listEl.innerHTML = parts.join("");
+    const activeEl = listEl.querySelector(".jp-item.is-selected");
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function onKeydown(e) {
+    if (!openState) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (visibleEntries.length) {
+        selectedIdx = (selectedIdx + 1) % visibleEntries.length;
+        renderList();
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (visibleEntries.length) {
+        selectedIdx = (selectedIdx - 1 + visibleEntries.length) % visibleEntries.length;
+        renderList();
+      }
+      return;
+    }
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      chooseEntry(visibleEntries[selectedIdx]);
+      return;
+    }
+    if (!query.trim() && /^[1-6]$/.test(e.key)) {
+      const idx = Number(e.key) - 1;
+      const target = visibleEntries[idx];
+      if (target && target.kind === "session") {
+        e.preventDefault();
+        chooseEntry(target);
+      }
+    }
+  }
+
+  function open() {
+    if (typeof document === "undefined" || !mountEl) return;
+    if (openState) {
+      mountEl.querySelector(".jp-input")?.focus();
+      return;
+    }
+    prevFocusedEl = document.activeElement;
+    takeSnapshot();
+    query = "";
+    selectedIdx = 0;
+    openState = true;
+
+    mountEl.innerHTML =
+      '<div class="orca-modal-backdrop jp-backdrop" data-jp-backdrop="1">' +
+      '<div class="jp-dialog" role="dialog" aria-modal="true" aria-label="快速跳转会话与操作">' +
+      '<div class="jp-head">' +
+      '<span class="jp-search-ico" aria-hidden="true">⌕</span>' +
+      '<input type="search" class="jp-input" placeholder="快速跳转会话、引擎、项目或操作…" autocomplete="off" spellcheck="false" />' +
+      '<button type="button" class="orca-close-btn" data-jp-close="1" aria-label="关闭快速跳转">✕</button>' +
+      "</div>" +
+      '<div class="jp-list" role="listbox"></div>' +
+      '<div class="jp-foot">' +
+      '<span class="jp-freeze-hint">列表已冻结，避免新事件导致误点</span>' +
+      '<span class="orca-kbd-hint">↑↓ 选择 · ↵ 打开 · Esc 关闭</span>' +
+      "</div>" +
+      "</div>" +
+      "</div>";
+
+    const backdrop = mountEl.querySelector("[data-jp-backdrop]");
+    const input = mountEl.querySelector(".jp-input");
+    const listEl = mountEl.querySelector(".jp-list");
+
+    backdrop?.addEventListener("click", (e) => {
+      if (e.target === backdrop) close();
+    });
+    mountEl.querySelector("[data-jp-close]")?.addEventListener("click", close);
+    input?.addEventListener("input", () => {
+      query = input.value || "";
+      selectedIdx = 0;
+      renderList();
+    });
+    listEl?.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-jp-idx]");
+      if (!btn) return;
+      const idx = Number(btn.dataset.jpIdx);
+      chooseEntry(visibleEntries[idx]);
+    });
+
+    document.addEventListener("keydown", onKeydown, true);
+    renderList();
+    setTimeout(() => input?.focus(), 20);
+  }
+
+  function close() {
+    if (!openState) return;
+    openState = false;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("keydown", onKeydown, true);
+    }
+    if (mountEl) mountEl.innerHTML = "";
+    if (prevFocusedEl && typeof prevFocusedEl.focus === "function") {
+      try {
+        prevFocusedEl.focus();
+      } catch {}
+    }
+    prevFocusedEl = null;
+  }
+
+  function toggle() {
+    if (openState) close();
+    else open();
+  }
+
+  function selectByRank(oneBasedIndex) {
+    const idx = Number(oneBasedIndex) - 1;
+    if (!Number.isInteger(idx) || idx < 0) return false;
+    if (openState) {
+      const target = visibleEntries[idx];
+      if (target && target.kind === "session") {
+        chooseEntry(target);
+        return true;
+      }
       return false;
     }
-
-    unreadMap[key] = Date.now();
-    persistUnread();
-
-    if (session) {
-      maybeNotify({
-        title: tr("orca.notify.doneTitle", { title: session.title || session.id || tr("orca.popover.unnamedSession") }),
-        body: tr("orca.notify.doneBody"),
-        key: "done:" + key,
-        session,
-        isApproval: false
-      });
+    takeSnapshot();
+    const s = frozenRanked[idx];
+    if (s) {
+      onSelectSession?.(s);
+      return true;
     }
-    return true;
+    return false;
   }
 
-  function updateDocumentTitle() {
-    const sessions = readSessions();
-    const pendingInteractions = readPendingInteractions();
-    const pendingSet = extractPendingKeySet(pendingInteractions);
-    const badgeKeys = new Set();
+  return {
+    open,
+    close,
+    toggle,
+    isOpen: () => openState,
+    selectByRank,
+    destroy: close,
+  };
+}
 
-    for (const k of pendingSet) badgeKeys.add(k);
-    for (const s of sessions) {
-      const k = sessionKeyOf(s);
-      if (!k) continue;
-      const att = computeSessionAttention(s, { pendingInteractions, unreadMap });
-      if (att === "needs-you" || att === "done-unread") {
-        badgeKeys.add(k);
-      }
-    }
-    for (const [k, ts] of Object.entries(unreadMap)) {
-      if (ts) badgeKeys.add(k);
-    }
+// ============================================================================
+// 4. ACTIVITY POPOVER (Needs You + Quick Approve / Done Unread / Working)
+// ============================================================================
 
-    const total = badgeKeys.size;
-    const titleText = String(baseTitle || t("app.name") || "Harness Hub");
-    if (typeof document !== "undefined") {
-      document.title = total > 0 ? "(" + total + ") " + titleText : titleText;
-    }
-    return total;
+function findQuickApproveAction(interaction) {
+  if (!interaction || typeof interaction !== "object") return null;
+  const kind = String(interaction.kind || "").toLowerCase();
+  if (kind !== "approval" && kind !== "exit_plan_mode") return null;
+
+  const actions = Array.isArray(interaction.actions) ? interaction.actions : [];
+  if (!actions.length) {
+    return {
+      id: kind === "exit_plan_mode" ? "approve" : "accept",
+      label: kind === "exit_plan_mode" ? "批准计划" : "一键同意",
+    };
   }
+  const preferred =
+    actions.find((a) => /accept|approve|allow|confirm|yes|ok/i.test(String(a.id || ""))) ||
+    actions.find((a) => a.style === "primary") ||
+    actions[0];
+  if (!preferred || !preferred.id) return null;
+  return { id: preferred.id, label: preferred.label || "一键同意" };
+}
 
-  function observeSessions(sessionsOverride, { isPageVisible } = {}) {
-    const sessions = Array.isArray(sessionsOverride) ? sessionsOverride : readSessions();
-    const activeKey = readActiveKey();
-    const visible = isPageVisibleNow(isPageVisible);
-    const newlyUnread = [];
+export function createActivityPopover(opts = {}) {
+  const {
+    mountEl,
+    triggerBtn,
+    badgeEl,
+    getSessions,
+    getAttentionState,
+    getInteractions,
+    onOpenSession,
+    onQuickApprove,
+    onMarkAllRead,
+    onMarkUnread,
+  } = opts;
 
-    for (const s of sessions) {
-      if (!s || typeof s !== "object") continue;
-      const key = sessionKeyOf(s);
-      if (!key) continue;
-      const nextStatus = String(s.status || "idle").toLowerCase();
-      const prevStatus = prevStatusMap.get(key);
-      if (prevStatus !== undefined) {
-        if (onStatusTransition(key, prevStatus, nextStatus, { activeKey, isPageVisible: visible, session: s })) {
-          newlyUnread.push(s);
-        }
-        if (!WAITING_STATUSES.has(prevStatus) && WAITING_STATUSES.has(nextStatus)) {
-          maybeNotify({
-            title: tr("orca.notify.needsYouTitle", { title: s.title || s.id || tr("orca.popover.unnamedSession") }),
-            body: tr("orca.popover.approvalNotice"),
-            key: "needs:" + key,
-            session: s,
-            isApproval: true
-          });
-        }
-      } else {
-        prevStatusMap.set(key, nextStatus);
-      }
-    }
-
-    updateDocumentTitle();
-    return newlyUnread;
-  }
-
-  function markRead(sessionKey) {
-    const key = typeof sessionKey === "object" ? sessionKeyOf(sessionKey) : String(sessionKey || "").trim();
-    if (!key || !unreadMap[key]) return false;
-    delete unreadMap[key];
-    persistUnread();
-    updateDocumentTitle();
-    return true;
-  }
-
-  function markUnread(sessionKey) {
-    const key = typeof sessionKey === "object" ? sessionKeyOf(sessionKey) : String(sessionKey || "").trim();
-    if (!key) return false;
-    unreadMap[key] = Date.now();
-    persistUnread();
-    updateDocumentTitle();
-    return true;
-  }
-
-  function markAllRead() {
-    const pendingSet = extractPendingKeySet(readPendingInteractions());
-    let cleared = 0;
-    for (const key of Object.keys(unreadMap)) {
-      if (pendingSet.has(key)) continue;
-      delete unreadMap[key];
-      cleared += 1;
-    }
-    if (cleared > 0) persistUnread();
-    updateDocumentTitle();
-    return { cleared, remainingPending: pendingSet.size };
-  }
+  let openState = false;
+  let togglingTick = false;
+  let docClickArmed = false;
 
   function collectGroups() {
-    const sessions = readSessions();
-    const pendingInteractions = readPendingInteractions();
-    const sessionByKey = new Map();
+    const sessions = Array.isArray(getSessions?.()) ? getSessions() : [];
+    const interactions = Array.isArray(getInteractions?.()) ? getInteractions() : [];
+    const byKey = new Map();
     for (const s of sessions) {
-      const k = sessionKeyOf(s);
-      if (k) sessionByKey.set(k, s);
+      byKey.set(sessionKeyOf(s), s);
     }
 
-    const interactionsByKey = new Map();
-    for (const it of pendingInteractions) {
-      if (!it || typeof it !== "object") continue;
+    const interactionsBySession = new Map();
+    const pendingKeySet = new Set();
+    for (const it of interactions) {
+      if (!it) continue;
       const k = sessionKeyOf(it.harness, it.sessionId || it.threadId || it.id);
       if (!k) continue;
-      if (!interactionsByKey.has(k)) interactionsByKey.set(k, []);
-      interactionsByKey.get(k).push(it);
+      pendingKeySet.add(k);
+      if (!interactionsBySession.has(k)) interactionsBySession.set(k, []);
+      interactionsBySession.get(k).push(it);
     }
 
     const needsYou = [];
@@ -1155,297 +1731,1130 @@ export function createAttentionController({
     const errored = [];
     const seenNeeds = new Set();
 
-    for (const it of pendingInteractions) {
-      if (!it || typeof it !== "object") continue;
+    for (const it of interactions) {
+      if (!it) continue;
       const k = sessionKeyOf(it.harness, it.sessionId || it.threadId || it.id);
-      if (!k) continue;
-      const sess = sessionByKey.get(k) || {
-        harness: it.harness || "",
+      const sess = byKey.get(k) || {
+        harness: it.harness || "codex",
         id: it.sessionId || it.threadId || it.id || "",
-        title: it.sessionTitle || it.title || tr("orca.popover.unnamedSession"),
-        updatedAtMs: Number(it.createdAtMs) || Date.now()
+        title: it.sessionTitle || it.title || "待确认会话",
+        updatedAtMs: it.createdAtMs || Date.now(),
       };
       seenNeeds.add(k);
-      needsYou.push({ key: k, session: sess, interaction: it });
+      needsYou.push({ session: sess, interaction: it, key: k });
     }
 
     for (const s of sessions) {
       const k = sessionKeyOf(s);
-      if (!k) continue;
-      const att = computeSessionAttention(s, { pendingInteractions, unreadMap });
+      const att =
+        typeof getAttentionState === "function"
+          ? getAttentionState(s) || computeSessionAttentionState(s, { pendingInteractionKeys: pendingKeySet })
+          : computeSessionAttentionState(s, { pendingInteractionKeys: pendingKeySet });
+
       if (att === "needs-you") {
         if (!seenNeeds.has(k)) {
           seenNeeds.add(k);
-          needsYou.push({ key: k, session: s, interaction: interactionsByKey.get(k)?.[0] || null });
+          needsYou.push({ session: s, interaction: interactionsBySession.get(k)?.[0] || null, key: k });
         }
       } else if (att === "done-unread") {
-        doneUnread.push({ key: k, session: s });
+        doneUnread.push({ session: s, key: k });
       } else if (att === "working") {
-        working.push({ key: k, session: s });
+        working.push({ session: s, key: k });
       } else if (att === "error") {
-        errored.push({ key: k, session: s });
+        errored.push({ session: s, key: k });
       }
     }
 
-    const byRecent = (a, b) => (Number(b.session?.updatedAtMs) || 0) - (Number(a.session?.updatedAtMs) || 0);
-    doneUnread.sort(byRecent);
-    working.sort(byRecent);
-    errored.sort(byRecent);
+    const sortByTime = (a, b) => (Number(b.session?.updatedAtMs) || 0) - (Number(a.session?.updatedAtMs) || 0);
+    doneUnread.sort(sortByTime);
+    working.sort(sortByTime);
+    errored.sort(sortByTime);
 
-    return {
-      needsYou,
-      doneUnread,
-      working,
-      errored,
-      totalBadge: needsYou.length + doneUnread.length
-    };
+    return { needsYou, doneUnread, working, errored, pendingKeySet };
   }
 
-  function renderPopover(popoverEl, badgeEl) {
-    const groups = collectGroups();
-    updateDocumentTitle();
-
+  function updateBadge() {
+    const { needsYou, doneUnread, working } = collectGroups();
+    const total = needsYou.length + doneUnread.length;
     if (badgeEl) {
-      const total = groups.totalBadge;
-      badgeEl.textContent = total > 99 ? "99+" : (total > 0 ? String(total) : "");
-      badgeEl.hidden = total === 0;
-      if (badgeEl.classList) {
-        badgeEl.classList.toggle("has-urgent", groups.needsYou.length > 0);
-        badgeEl.classList.toggle("has-unread", groups.needsYou.length === 0 && groups.doneUnread.length > 0);
+      if (total > 0) {
+        badgeEl.textContent = total > 99 ? "99+" : String(total);
+        badgeEl.classList.remove("hidden");
+        badgeEl.classList.toggle("has-urgent", needsYou.length > 0);
+        badgeEl.classList.toggle("has-unread", needsYou.length === 0 && doneUnread.length > 0);
+      } else {
+        badgeEl.textContent = "";
+        badgeEl.classList.add("hidden");
+        badgeEl.classList.remove("has-urgent", "has-unread");
       }
     }
-
-    if (!popoverEl || typeof document === "undefined") {
-      return groups;
+    if (triggerBtn) {
+      triggerBtn.classList.toggle("has-needs-you", needsYou.length > 0);
+      triggerBtn.classList.toggle("has-working", working.length > 0 && needsYou.length === 0);
+      triggerBtn.setAttribute("aria-expanded", openState ? "true" : "false");
+      triggerBtn.title =
+        needsYou.length > 0
+          ? "活动收件箱：" + needsYou.length + " 项等你确认，" + doneUnread.length + " 项未读"
+          : doneUnread.length > 0
+          ? "活动收件箱：" + doneUnread.length + " 项已完成未读"
+          : working.length > 0
+          ? "活动收件箱：" + working.length + " 个会话运行中"
+          : "活动收件箱";
     }
+    return { needsYou: needsYou.length, doneUnread: doneUnread.length, working: working.length, total };
+  }
 
-    const lang = getLang();
+  function positionPopover(panelEl) {
+    if (!panelEl || typeof window === "undefined") return;
+    if (window.innerWidth <= 680) {
+      panelEl.style.left = "";
+      panelEl.style.right = "";
+      panelEl.style.top = "";
+      return;
+    }
+    if (triggerBtn && typeof triggerBtn.getBoundingClientRect === "function") {
+      const rect = triggerBtn.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const width = Math.min(392, vw - 24);
+      let left = rect.right - width;
+      if (left < 12) left = 12;
+      if (left + width > vw - 12) left = Math.max(12, vw - width - 12);
+      panelEl.style.left = Math.round(left) + "px";
+      panelEl.style.top = Math.round(rect.bottom + 8) + "px";
+      panelEl.style.right = "auto";
+    }
+  }
+
+  function renderContent() {
+    updateBadge();
+    if (!openState || !mountEl) return;
+
+    const { needsYou, doneUnread, working, errored, pendingKeySet } = collectGroups();
     const sections = [];
 
-    if (groups.needsYou.length) {
+    if (needsYou.length) {
       sections.push(
-        '<div class="orca-pop-group is-needs-you">' +
-          '<div class="orca-pop-group-head">' +
-            '<span>' + escapeHtml(tr("orca.attention.needsYou", null, lang)) + "</span>" +
-            '<span class="pill">' + groups.needsYou.length + "</span>" +
-          "</div>" +
-          groups.needsYou
+        '<div class="act-group">' +
+          '<div class="act-group-head is-needs-you"><span>⚡ 等你确认</span><span class="act-count">' +
+          needsYou.length +
+          "</span></div>" +
+          needsYou
             .map((entry, idx) => {
               const s = entry.session;
               const it = entry.interaction;
-              const summary = compactSingleLine(
-                it?.title || it?.prompt || it?.command || tr("orca.popover.pendingFallback", null, lang),
-                110
-              );
+              const hm = getHarnessMeta(s.harness);
+              const quick = findQuickApproveAction(it);
+              const summary = it?.title || it?.summary || it?.prompt || it?.command || "等待你的确认或输入";
               return (
-                '<div class="orca-pop-card is-needs-you">' +
-                  '<button type="button" class="orca-pop-card-btn" data-orca-act="needs" data-orca-idx="' + idx + '">' +
-                    '<div class="orca-pop-card-top">' +
-                      '<span class="status-dot is-waiting" aria-hidden="true"></span>' +
-                      '<span class="pill pill-accent">' + escapeHtml(s.harness || "") + "</span>" +
-                      '<span class="orca-pop-title">' + escapeHtml(s.title || s.id || tr("orca.popover.unnamedSession", null, lang)) + "</span>" +
-                    "</div>" +
-                    '<div class="orca-pop-sub">' + escapeHtml(summary) + "</div>" +
-                    '<div class="orca-pop-foot-row">' +
-                      '<span class="meta-muted">' + escapeHtml(tr("orca.popover.approvalNotice", null, lang)) + "</span>" +
-                      '<span class="btn btn-primary btn-xs">' + escapeHtml(tr("orca.popover.inspectApproval", null, lang)) + " →</span>" +
-                    "</div>" +
-                  "</button>" +
+                '<div class="act-card is-needs-you">' +
+                '<div class="act-card-top">' +
+                renderAttentionGlyphHtml("needs-you", { compact: true }) +
+                '<span class="orca-h-badge" data-harness="' +
+                escHtml(s.harness || "codex") +
+                '">' +
+                escHtml(hm.short) +
+                "</span>" +
+                '<span class="act-card-title">' +
+                escHtml(s.title || s.id || "会话") +
+                "</span>" +
+                "</div>" +
+                '<div class="act-card-summary">' +
+                escHtml(String(summary).slice(0, 120)) +
+                "</div>" +
+                '<div class="act-card-actions">' +
+                (quick && it?.requestId
+                  ? '<button type="button" class="act-btn act-btn-approve" data-act-approve="' +
+                    idx +
+                    '">✓ ' +
+                    escHtml(quick.label) +
+                    "</button>"
+                  : "") +
+                '<button type="button" class="act-btn act-btn-jump" data-act-open-needs="' +
+                idx +
+                '">去处理 →</button>' +
+                "</div>" +
                 "</div>"
               );
             })
             .join("") +
-        "</div>"
+          "</div>"
       );
     }
 
-    if (groups.doneUnread.length) {
+    if (doneUnread.length) {
       sections.push(
-        '<div class="orca-pop-group is-done-unread">' +
-          '<div class="orca-pop-group-head">' +
-            '<span>' + escapeHtml(tr("orca.attention.doneUnread", null, lang)) + "</span>" +
-            '<span class="pill">' + groups.doneUnread.length + "</span>" +
-          "</div>" +
-          groups.doneUnread
+        '<div class="act-group">' +
+          '<div class="act-group-head is-done-unread"><span>● 已完成未读</span><span class="act-count">' +
+          doneUnread.length +
+          "</span></div>" +
+          doneUnread
             .map((entry, idx) => {
               const s = entry.session;
-              const rel = formatRelativeTime(s.updatedAtMs, lang);
+              const hm = getHarnessMeta(s.harness);
               return (
-                '<button type="button" class="orca-pop-row" data-orca-act="unread" data-orca-idx="' + idx + '">' +
-                  '<span class="status-dot is-ready" aria-hidden="true"></span>' +
-                  '<span class="pill">' + escapeHtml(s.harness || "") + "</span>" +
-                  '<span class="orca-pop-row-main">' +
-                    '<span class="orca-pop-title">' + escapeHtml(s.title || s.id || tr("orca.popover.unnamedSession", null, lang)) + "</span>" +
-                    (rel ? '<span class="orca-pop-sub">' + escapeHtml(rel) + "</span>" : "") +
-                  "</span>" +
-                  '<span class="meta-muted">' + escapeHtml(tr("orca.popover.open", null, lang)) + "</span>" +
+                '<button type="button" class="act-row" data-act-open-unread="' +
+                idx +
+                '">' +
+                renderAttentionGlyphHtml("done-unread", { compact: true }) +
+                '<span class="orca-h-badge" data-harness="' +
+                escHtml(s.harness || "codex") +
+                '">' +
+                escHtml(hm.short) +
+                "</span>" +
+                '<span class="act-row-main">' +
+                '<span class="act-row-title">' +
+                escHtml(s.title || s.id || "会话") +
+                "</span>" +
+                '<span class="act-row-sub">' +
+                escHtml([s.projectName || "", fmtRelativeTime(s.updatedAtMs)].filter(Boolean).join(" · ")) +
+                "</span>" +
+                "</span>" +
+                '<span class="act-row-go">查看</span>' +
                 "</button>"
               );
             })
             .join("") +
-        "</div>"
+          "</div>"
       );
     }
 
-    if (groups.working.length) {
+    if (working.length) {
       sections.push(
-        '<div class="orca-pop-group is-working">' +
-          '<div class="orca-pop-group-head">' +
-            '<span>' + escapeHtml(tr("orca.attention.working", null, lang)) + "</span>" +
-            '<span class="pill">' + groups.working.length + "</span>" +
-          "</div>" +
-          groups.working
+        '<div class="act-group">' +
+          '<div class="act-group-head is-working"><span>◐ 运行中</span><span class="act-count">' +
+          working.length +
+          "</span></div>" +
+          working
             .map((entry, idx) => {
               const s = entry.session;
-              const rel = formatRelativeTime(s.updatedAtMs, lang);
+              const hm = getHarnessMeta(s.harness);
               return (
-                '<button type="button" class="orca-pop-row" data-orca-act="working" data-orca-idx="' + idx + '">' +
-                  '<span class="status-dot is-running" aria-hidden="true"></span>' +
-                  '<span class="pill">' + escapeHtml(s.harness || "") + "</span>" +
-                  '<span class="orca-pop-row-main">' +
-                    '<span class="orca-pop-title">' + escapeHtml(s.title || s.id || tr("orca.popover.unnamedSession", null, lang)) + "</span>" +
-                    (rel ? '<span class="orca-pop-sub">' + escapeHtml(rel) + "</span>" : "") +
-                  "</span>" +
-                  '<span class="meta-muted">' + escapeHtml(tr("orca.popover.viewProgress", null, lang)) + "</span>" +
+                '<button type="button" class="act-row" data-act-open-working="' +
+                idx +
+                '">' +
+                renderAttentionGlyphHtml("working", { compact: true }) +
+                '<span class="orca-h-badge" data-harness="' +
+                escHtml(s.harness || "codex") +
+                '">' +
+                escHtml(hm.short) +
+                "</span>" +
+                '<span class="act-row-main">' +
+                '<span class="act-row-title">' +
+                escHtml(s.title || s.id || "会话") +
+                "</span>" +
+                '<span class="act-row-sub">' +
+                escHtml([s.projectName || "", fmtRelativeTime(s.updatedAtMs)].filter(Boolean).join(" · ")) +
+                "</span>" +
+                "</span>" +
+                '<span class="act-row-go">进度</span>' +
                 "</button>"
               );
             })
             .join("") +
-        "</div>"
+          "</div>"
       );
     }
 
-    if (groups.errored.length) {
+    if (errored.length) {
       sections.push(
-        '<div class="orca-pop-group is-error">' +
-          '<div class="orca-pop-group-head">' +
-            '<span>' + escapeHtml(tr("orca.attention.error", null, lang)) + "</span>" +
-            '<span class="pill">' + groups.errored.length + "</span>" +
-          "</div>" +
-          groups.errored
-            .slice(0, 6)
+        '<div class="act-group">' +
+          '<div class="act-group-head is-error"><span>✕ 最近异常</span><span class="act-count">' +
+          errored.length +
+          "</span></div>" +
+          errored
+            .slice(0, 4)
             .map((entry, idx) => {
               const s = entry.session;
-              const errText = compactSingleLine(s.lastError || tr("orca.popover.errorFallback", null, lang), 80);
+              const hm = getHarnessMeta(s.harness);
               return (
-                '<button type="button" class="orca-pop-row" data-orca-act="error" data-orca-idx="' + idx + '">' +
-                  '<span class="status-dot is-error" aria-hidden="true"></span>' +
-                  '<span class="pill">' + escapeHtml(s.harness || "") + "</span>" +
-                  '<span class="orca-pop-row-main">' +
-                    '<span class="orca-pop-title">' + escapeHtml(s.title || s.id || tr("orca.popover.unnamedSession", null, lang)) + "</span>" +
-                    '<span class="orca-pop-sub">' + escapeHtml(errText) + "</span>" +
-                  "</span>" +
+                '<button type="button" class="act-row" data-act-open-error="' +
+                idx +
+                '">' +
+                renderAttentionGlyphHtml("error", { compact: true }) +
+                '<span class="orca-h-badge" data-harness="' +
+                escHtml(s.harness || "codex") +
+                '">' +
+                escHtml(hm.short) +
+                "</span>" +
+                '<span class="act-row-main">' +
+                '<span class="act-row-title">' +
+                escHtml(s.title || s.id || "会话") +
+                "</span>" +
+                '<span class="act-row-sub">' +
+                escHtml(String(s.lastError || "运行异常").slice(0, 60)) +
+                "</span>" +
+                "</span>" +
                 "</button>"
               );
             })
             .join("") +
-        "</div>"
+          "</div>"
       );
     }
 
     const bodyHtml = sections.length
       ? sections.join("")
-      : '<div class="orca-pop-empty meta-muted">' + escapeHtml(tr("orca.popover.empty", null, lang)) + "</div>";
+      : '<div class="act-empty">全部会话已处理完毕，暂无待确认或未读更新 ✓</div>';
 
-    popoverEl.innerHTML =
-      '<div class="orca-pop-panel" role="dialog" aria-label="' + escapeHtml(tr("orca.popover.title", null, lang)) + '">' +
-        '<div class="orca-pop-head">' +
-          '<strong>' + escapeHtml(tr("orca.popover.title", null, lang)) + "</strong>" +
-          '<div class="orca-pop-head-actions">' +
-            '<button type="button" class="btn btn-ghost btn-xs" data-orca-act="mark-all-read"' +
-              (groups.doneUnread.length === 0 ? " disabled" : "") +
-              ' title="' + escapeHtml(tr("orca.popover.markAllReadHint", null, lang)) + '">' +
-              escapeHtml(tr("orca.popover.markAllRead", null, lang)) +
-            "</button>" +
-          "</div>" +
-        "</div>" +
-        '<div class="orca-pop-body">' + bodyHtml + "</div>" +
-        (groups.needsYou.length > 0 && groups.doneUnread.length > 0
-          ? '<div class="orca-pop-foot meta-muted">' + escapeHtml(tr("orca.popover.markAllReadHint", null, lang)) + "</div>"
-          : "") +
+    mountEl.innerHTML =
+      '<div class="act-backdrop" data-act-backdrop="1"></div>' +
+      '<div class="act-popover" role="dialog" aria-modal="false" aria-label="活动与待办收件箱">' +
+      '<div class="act-head">' +
+      '<div class="act-head-title">活动收件箱</div>' +
+      '<div class="act-head-actions">' +
+      '<button type="button" class="act-mark-all-btn" data-act-mark-all="1"' +
+      (doneUnread.length === 0 ? " disabled" : "") +
+      ' title="仅清除已完成未读，不会清除等你确认项">全部已读</button>' +
+      '<button type="button" class="orca-close-btn" data-act-close="1" aria-label="关闭活动收件箱">✕</button>' +
+      "</div>" +
+      "</div>" +
+      '<div class="act-body">' +
+      bodyHtml +
+      "</div>" +
+      (needsYou.length > 0 && doneUnread.length > 0
+        ? '<div class="act-foot">「全部已读」仅清理未读通知，保留全部待你确认的审批/问答</div>'
+        : "") +
       "</div>";
 
-    const prevHandler = popoverHandlersMap.get(popoverEl);
-    if (prevHandler) {
-      popoverEl.removeEventListener("click", prevHandler);
-    }
+    const popoverEl = mountEl.querySelector(".act-popover");
+    positionPopover(popoverEl);
 
-    const onClick = (event) => {
-      const btn = event.target?.closest?.("[data-orca-act]");
-      if (!btn || btn.disabled) return;
-      const act = btn.getAttribute("data-orca-act");
-      if (act === "mark-all-read") {
-        markAllRead();
-        renderPopover(popoverEl, badgeEl);
-        return;
-      }
-      const idx = Number(btn.getAttribute("data-orca-idx"));
-      if (!Number.isInteger(idx) || idx < 0) return;
+    mountEl.querySelector("[data-act-backdrop]")?.addEventListener("click", close);
+    mountEl.querySelector("[data-act-close]")?.addEventListener("click", close);
+    mountEl.querySelector("[data-act-mark-all]")?.addEventListener("click", () => {
+      onMarkAllRead?.(pendingKeySet);
+      renderContent();
+    });
 
-      if (act === "needs") {
-        const entry = groups.needsYou[idx];
-        if (entry?.session) {
-          jumpToSessionAndApprovals(entry.session, entry.interaction);
+    mountEl.querySelectorAll("[data-act-approve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.actApprove);
+        const item = needsYou[idx];
+        if (!item?.interaction) return;
+        const quick = findQuickApproveAction(item.interaction);
+        btn.disabled = true;
+        btn.textContent = "提交中…";
+        try {
+          await onQuickApprove?.(item.interaction, quick?.id || "accept", item.session);
+          renderContent();
+        } catch {
+          btn.disabled = false;
+          btn.textContent = "✓ " + (quick?.label || "一键同意");
         }
-        return;
-      }
+      });
+    });
 
-      if (act === "unread") {
-        const entry = groups.doneUnread[idx];
-        if (entry?.session) {
-          markRead(entry.key);
-          onJumpSession?.(entry.session.harness, entry.session.id || entry.session.sessionId, entry.session);
-          renderPopover(popoverEl, badgeEl);
+    mountEl.querySelectorAll("[data-act-open-needs]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = needsYou[Number(btn.dataset.actOpenNeeds)];
+        if (item?.session) {
+          close();
+          onOpenSession?.(item.session);
         }
-        return;
-      }
+      });
+    });
 
-      if (act === "working") {
-        const entry = groups.working[idx];
-        if (entry?.session) {
-          onJumpSession?.(entry.session.harness, entry.session.id || entry.session.sessionId, entry.session);
+    mountEl.querySelectorAll("[data-act-open-unread]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = doneUnread[Number(btn.dataset.actOpenUnread)];
+        if (item?.session) {
+          close();
+          onOpenSession?.(item.session);
         }
-        return;
-      }
+      });
+    });
 
-      if (act === "error") {
-        const entry = groups.errored[idx];
-        if (entry?.session) {
-          onJumpSession?.(entry.session.harness, entry.session.id || entry.session.sessionId, entry.session);
+    mountEl.querySelectorAll("[data-act-open-working]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = working[Number(btn.dataset.actOpenWorking)];
+        if (item?.session) {
+          close();
+          onOpenSession?.(item.session);
         }
-      }
-    };
+      });
+    });
 
-    popoverHandlersMap.set(popoverEl, onClick);
-    popoverEl.addEventListener("click", onClick);
-    return groups;
+    mountEl.querySelectorAll("[data-act-open-error]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = errored[Number(btn.dataset.actOpenError)];
+        if (item?.session) {
+          close();
+          onOpenSession?.(item.session);
+        }
+      });
+    });
   }
 
+  function onDocClick(e) {
+    if (!openState || !docClickArmed) return;
+    if (mountEl?.contains(e.target)) return;
+    if (triggerBtn?.contains(e.target)) return;
+    close();
+  }
+
+  function onDocKey(e) {
+    if (!openState) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  function open() {
+    if (typeof document === "undefined" || !mountEl) return;
+    openState = true;
+    docClickArmed = false;
+    renderContent();
+    document.addEventListener("keydown", onDocKey);
+    document.addEventListener("click", onDocClick);
+    setTimeout(() => {
+      docClickArmed = true;
+    }, 0);
+  }
+
+  function close() {
+    if (!openState) return;
+    openState = false;
+    docClickArmed = false;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("keydown", onDocKey);
+      document.removeEventListener("click", onDocClick);
+    }
+    if (mountEl) mountEl.innerHTML = "";
+    updateBadge();
+  }
+
+  function toggle() {
+    if (togglingTick) return;
+    togglingTick = true;
+    setTimeout(() => {
+      togglingTick = false;
+    }, 0);
+    if (openState) close();
+    else open();
+  }
+
+  const onTriggerClick = () => toggle();
+  if (triggerBtn && typeof triggerBtn.addEventListener === "function") {
+    triggerBtn.addEventListener("click", onTriggerClick);
+  }
+
+  updateBadge();
+
   return {
-    getAttention,
-    observeSessions,
-    sync: observeSessions,
-    onStatusTransition,
-    markRead,
-    markUnread,
-    markAllRead,
-    isUnread: (key) => {
-      const k = typeof key === "object" ? sessionKeyOf(key) : String(key || "").trim();
-      return Boolean(k && unreadMap[k]);
+    open,
+    close,
+    toggle,
+    isOpen: () => openState,
+    refresh: () => {
+      updateBadge();
+      if (openState) renderContent();
     },
-    getUnreadMap: () => ({ ...unreadMap }),
-    getUnreadCount: () => Object.keys(unreadMap).length,
-    getSummary: collectGroups,
-    updateDocumentTitle,
-    maybeNotify,
-    requestNotificationPermission,
-    renderPopover
+    updateBadge,
+    markUnread: (session) => {
+      const key = typeof session === "string" ? session : sessionKeyOf(session);
+      onMarkUnread?.(key, session);
+      updateBadge();
+    },
+    destroy: () => {
+      close();
+      if (triggerBtn && typeof triggerBtn.removeEventListener === "function") {
+        triggerBtn.removeEventListener("click", onTriggerClick);
+      }
+    },
   };
 }
 
 // ============================================================================
-// 3. FOLLOW-UP QUEUE CONTROLLER (Per-Session Persistent Queue + Auto-Drain + Steer)
+// 5. FOLLOW-UP QUEUE BAR, PROMPT JUMP RAIL & PLAN PROGRESS STRIP
 // ============================================================================
+
+const queueHandlersMap = new WeakMap();
+
+export function renderFollowupQueueBar(opts = {}) {
+  const {
+    containerEl,
+    queue = [],
+    paused = false,
+    pauseReason = "",
+    isRunning = false,
+    canSteer = false,
+    steerWithImages = true,
+    steerTitle = "沿用当前 Codex 轮次的模型和权限",
+    sending = false,
+    onDelete,
+    onRemove,
+    onMoveUp,
+    onMoveDown,
+    onSteerNow,
+    onSteer,
+    onResume,
+    onClear,
+  } = opts;
+
+  if (!containerEl) return;
+  const list = Array.isArray(queue) ? queue : [];
+
+  if (!list.length) {
+    containerEl.classList.add("hidden");
+    containerEl.innerHTML = "";
+    return;
+  }
+
+  containerEl.classList.remove("hidden");
+
+  const statusHtml = paused
+    ? '<span class="fq-status is-paused">⏸ 队列已暂停' +
+      (pauseReason ? " · " + escHtml(String(pauseReason).slice(0, 56)) : "（上一轮异常）") +
+      "</span>"
+    : isRunning
+    ? '<span class="fq-status is-running">⏳ 待发队列 (' + list.length + ") · 当前轮次结束后自动发送</span>"
+    : '<span class="fq-status">📋 待发队列 (' + list.length + ")</span>";
+
+  const cardsHtml = list
+    .map((item, idx) => {
+      const prompt = typeof item === "string" ? item : item?.text || item?.prompt || "";
+      const imageCount = item?.payload?.images?.length || 0;
+      const text = imageCount ? [prompt, imageCount + " 张图片"].filter(Boolean).join(" · ") : prompt;
+      const id = typeof item === "object" && item?.id ? item.id : String(idx);
+      return (
+        '<div class="fq-item" data-fq-id="' +
+        escHtml(id) +
+        '" data-fq-idx="' +
+        idx +
+        '">' +
+        '<span class="fq-idx">#' +
+        (idx + 1) +
+        "</span>" +
+        '<span class="fq-text" title="' +
+        escHtml(text) +
+        '">' +
+        escHtml(text) +
+        "</span>" +
+        '<div class="fq-item-actions">' +
+        (canSteer && isRunning && !paused && !sending && (steerWithImages || (!imageCount && prompt))
+          ? '<button type="button" class="fq-btn fq-btn-steer" data-fq-action="steer" data-fq-idx="' +
+            idx +
+            '" title="' + escHtml(steerTitle) + '">引导当前轮次</button>'
+          : "") +
+        '<button type="button" class="fq-btn" data-fq-action="up" data-fq-idx="' +
+        idx +
+        '"' +
+        (idx === 0 ? " disabled" : "") +
+        ' aria-label="上移" title="上移">↑</button>' +
+        '<button type="button" class="fq-btn" data-fq-action="down" data-fq-idx="' +
+        idx +
+        '"' +
+        (idx === list.length - 1 ? " disabled" : "") +
+        ' aria-label="下移" title="下移">↓</button>' +
+        '<button type="button" class="fq-btn fq-btn-del" data-fq-action="del" data-fq-idx="' +
+        idx +
+        '" aria-label="移除" title="移除">✕</button>' +
+        "</div>" +
+        "</div>"
+      );
+    })
+    .join("");
+
+  containerEl.innerHTML =
+    '<div class="fq-wrap' +
+    (paused ? " is-paused" : "") +
+    '">' +
+    '<div class="fq-head">' +
+    statusHtml +
+    '<div class="fq-head-actions">' +
+    (paused || !isRunning
+      ? '<button type="button" class="fq-btn fq-btn-primary" data-fq-action="resume">' +
+        (paused ? "▶ 继续发送" : "▶ 立即发送") +
+        "</button>"
+      : "") +
+    '<button type="button" class="fq-btn" data-fq-action="clear">清空</button>' +
+    "</div>" +
+    "</div>" +
+    '<div class="fq-list">' +
+    cardsHtml +
+    "</div>" +
+    "</div>";
+
+  const prevHandler = queueHandlersMap.get(containerEl);
+  if (prevHandler) {
+    containerEl.removeEventListener("click", prevHandler);
+  }
+
+  const delCb = onDelete || onRemove;
+  const steerCb = onSteerNow || onSteer;
+
+  const onClick = (e) => {
+    const btn = e.target.closest("[data-fq-action]");
+    if (!btn || btn.disabled || sending) return;
+    const action = btn.dataset.fqAction;
+    const idx = Number(btn.dataset.fqIdx);
+    const item = Number.isInteger(idx) ? list[idx] : null;
+    if (action === "del") delCb?.(item?.id ?? idx, idx, item);
+    else if (action === "up") onMoveUp?.(idx, item);
+    else if (action === "down") onMoveDown?.(idx, item);
+    else if (action === "steer") steerCb?.(item ?? idx, idx);
+    else if (action === "resume") onResume?.();
+    else if (action === "clear") onClear?.();
+  };
+
+  queueHandlersMap.set(containerEl, onClick);
+  containerEl.addEventListener("click", onClick);
+}
+
+const railBindingsMap = new WeakMap();
+
+export function renderPromptJumpRail(opts = {}) {
+  const { railEl, viewportEl, messages = [] } = opts;
+  if (!railEl) return;
+
+  const userMsgs = [];
+  (Array.isArray(messages) ? messages : []).forEach((m, origIdx) => {
+    if (!m || typeof m !== "object") return;
+    if (String(m.role || "").toLowerCase() !== "user") return;
+    const text = String(m.text || m.content || "").replace(/\s+/g, " ").trim();
+    const msgId = String(m.id || m.msgId || m.messageId || "user-" + userMsgs.length);
+    userMsgs.push({
+      id: msgId,
+      userIdx: userMsgs.length,
+      origIdx,
+      preview: (text || "(图片或空消息)").slice(0, 72),
+    });
+  });
+
+  if (userMsgs.length < 4) {
+    railEl.classList.add("hidden");
+    railEl.innerHTML = "";
+    return;
+  }
+
+  const maxTicks = 24;
+  let sampled = userMsgs;
+  if (userMsgs.length > maxTicks) {
+    sampled = [];
+    const step = (userMsgs.length - 1) / (maxTicks - 1);
+    for (let i = 0; i < maxTicks; i++) {
+      sampled.push(userMsgs[Math.round(i * step)]);
+    }
+  }
+
+  railEl.classList.remove("hidden");
+  railEl.innerHTML =
+    '<div class="pjr-track" role="navigation" aria-label="对话提问快速跳转">' +
+    sampled
+      .map(
+        (u) =>
+          '<button type="button" class="pjr-tick" data-jump-msg-id="' +
+          escHtml(u.id) +
+          '" data-user-idx="' +
+          u.userIdx +
+          '" aria-label="跳转到第 ' +
+          (u.userIdx + 1) +
+          ' 条提问">' +
+          '<span class="pjr-bar"></span>' +
+          '<span class="pjr-tooltip">#' +
+          (u.userIdx + 1) +
+          " " +
+          escHtml(u.preview) +
+          "</span>" +
+          "</button>"
+      )
+      .join("") +
+    "</div>";
+
+  const prev = railBindingsMap.get(railEl);
+  if (prev) {
+    railEl.removeEventListener("click", prev.onClick);
+    if (prev.viewportEl && prev.onScroll) {
+      prev.viewportEl.removeEventListener("scroll", prev.onScroll);
+    }
+  }
+
+  const findTargetEl = (msgId, userIdx) => {
+    if (!viewportEl) return null;
+    if (msgId) {
+      const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(msgId) : msgId.replace(/"/g, '\\"');
+      const byAttr = viewportEl.querySelector('[data-msg-id="' + escaped + '"]');
+      if (byAttr) return byAttr;
+    }
+    const userRows = viewportEl.querySelectorAll(".msg-row.user");
+    return userRows[userIdx] || null;
+  };
+
+  const onClick = (e) => {
+    const btn = e.target.closest(".pjr-tick");
+    if (!btn) return;
+    const msgId = btn.dataset.jumpMsgId || "";
+    const userIdx = Number(btn.dataset.userIdx);
+    const target = findTargetEl(msgId, userIdx);
+    if (!target) return;
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.classList.remove("is-jump-flash");
+    void target.offsetWidth;
+    target.classList.add("is-jump-flash");
+    setTimeout(() => target.classList.remove("is-jump-flash"), 1200);
+    railEl.querySelectorAll(".pjr-tick").forEach((t) => t.classList.toggle("is-active", t === btn));
+  };
+
+  let scrollRaf = 0;
+  const onScroll = () => {
+    if (scrollRaf || !viewportEl) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      const vpRect = viewportEl.getBoundingClientRect();
+      const ticks = Array.from(railEl.querySelectorAll(".pjr-tick"));
+      let bestTick = ticks[0] || null;
+      let bestDist = Infinity;
+      for (const tick of ticks) {
+        const el = findTargetEl(tick.dataset.jumpMsgId || "", Number(tick.dataset.userIdx));
+        if (!el) continue;
+        const dist = Math.abs(el.getBoundingClientRect().top - vpRect.top - 24);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestTick = tick;
+        }
+      }
+      for (const tick of ticks) {
+        tick.classList.toggle("is-active", tick === bestTick);
+      }
+    });
+  };
+
+  railEl.addEventListener("click", onClick);
+  if (viewportEl) {
+    viewportEl.addEventListener("scroll", onScroll, { passive: true });
+  }
+  railBindingsMap.set(railEl, { onClick, onScroll, viewportEl });
+}
+
+const planHandlersMap = new WeakMap();
+
+export function renderPlanProgressStrip(opts = {}) {
+  const { containerEl, items } = opts;
+  if (!containerEl) return;
+
+  const list = Array.isArray(items)
+    ? items
+    : Array.isArray(items?.items)
+    ? items.items
+    : [];
+
+  if (!list.length) {
+    containerEl.classList.add("hidden");
+    containerEl.innerHTML = "";
+    return;
+  }
+
+  containerEl.classList.remove("hidden");
+  const doneCount = list.filter((it) => it && it.done).length;
+  const totalCount = list.length;
+  const pct = Math.round((doneCount / totalCount) * 100);
+  const expanded = containerEl.dataset.expanded === "1";
+  const nextPending = list.find((it) => it && !it.done);
+  const headline = nextPending
+    ? nextPending.text
+    : "计划条目已全部完成 ✓";
+
+  containerEl.innerHTML =
+    '<div class="pps-card' +
+    (expanded ? " is-open" : "") +
+    '">' +
+    '<button type="button" class="pps-summary" data-pps-toggle="1" aria-expanded="' +
+    (expanded ? "true" : "false") +
+    '">' +
+    '<span class="pps-icon">' +
+    (doneCount === totalCount ? "✓" : "▤") +
+    "</span>" +
+    '<span class="pps-count">' +
+    doneCount +
+    "/" +
+    totalCount +
+    "</span>" +
+    '<span class="pps-bar-track"><span class="pps-bar-fill" style="width:' +
+    pct +
+    '%"></span></span>' +
+    '<span class="pps-current">' +
+    escHtml(headline) +
+    "</span>" +
+    '<span class="pps-chevron">' +
+    (expanded ? "▴" : "▾") +
+    "</span>" +
+    "</button>" +
+    '<div class="pps-list' +
+    (expanded ? "" : " hidden") +
+    '">' +
+    list
+      .map(
+        (it) =>
+          '<div class="pps-item' +
+          (it.done ? " is-done" : it.inProgress ? " is-progress" : "") +
+          '">' +
+          '<span class="pps-mark">' +
+          (it.done ? "✓" : it.inProgress ? "◐" : "○") +
+          "</span>" +
+          '<span class="pps-item-text">' +
+          escHtml(it.text) +
+          "</span>" +
+          "</div>"
+      )
+      .join("") +
+    "</div>" +
+    "</div>";
+
+  const prevHandler = planHandlersMap.get(containerEl);
+  if (prevHandler) {
+    containerEl.removeEventListener("click", prevHandler);
+  }
+  const onClick = (e) => {
+    if (!e.target.closest("[data-pps-toggle]")) return;
+    const nextExp = containerEl.dataset.expanded !== "1";
+    containerEl.dataset.expanded = nextExp ? "1" : "0";
+    renderPlanProgressStrip(opts);
+  };
+  planHandlersMap.set(containerEl, onClick);
+  containerEl.addEventListener("click", onClick);
+}
+
+// ============================================================================
+// 6. QUICK COMMANDS CONTROLLER (/api/quick-commands · Modal / Mobile Sheet)
+// ============================================================================
+
+export function createQuickCommandsController(opts = {}) {
+  const {
+    api,
+    mountEl,
+    getCwd,
+    getHarness,
+    onInsertPrompt,
+    onSendPrompt,
+    toast,
+  } = opts;
+
+  let openState = false;
+  let commands = [];
+  let loading = false;
+  let errorMsg = "";
+  let scopeFilter = "all";
+  let searchText = "";
+  let showCreateForm = false;
+  let loadSeq = 0;
+  let abortCtrl = null;
+
+  function currentCwd() {
+    const raw = String(getCwd?.() || "").trim();
+    return raw && !raw.startsWith("__") ? raw : "";
+  }
+
+  function currentHarness() {
+    return String(getHarness?.() || "").trim();
+  }
+
+  async function fetchCommands() {
+    if (typeof api !== "function") return;
+    const reqId = ++loadSeq;
+    if (abortCtrl) {
+      try {
+        abortCtrl.abort();
+      } catch {}
+    }
+    abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    loading = true;
+    errorMsg = "";
+    if (openState) render();
+
+    const qs = new URLSearchParams();
+    const cwd = currentCwd();
+    const harness = currentHarness();
+    if (cwd) qs.set("cwd", cwd);
+    if (harness) qs.set("harness", harness);
+
+    try {
+      const res = await api(
+        "/api/quick-commands" + (qs.toString() ? "?" + qs.toString() : ""),
+        abortCtrl ? { signal: abortCtrl.signal } : {}
+      );
+      if (reqId !== loadSeq) return;
+      commands = Array.isArray(res?.commands) ? res.commands : [];
+      loading = false;
+      if (openState) render();
+    } catch (err) {
+      if (reqId !== loadSeq || err?.name === "AbortError") return;
+      loading = false;
+      errorMsg = err?.message || "加载快捷指令失败";
+      if (openState) render();
+    }
+  }
+
+  function filteredCommands() {
+    const q = searchText.trim().toLowerCase();
+    return commands.filter((c) => {
+      if (scopeFilter === "project" && c.scope !== "project") return false;
+      if (scopeFilter === "global" && c.scope !== "global") return false;
+      if (q) {
+        const hay = (c.label + " " + c.prompt + " " + (c.harness || "")).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function render() {
+    if (!openState || !mountEl) return;
+    const cwd = currentCwd();
+    const harness = currentHarness();
+    const hm = harness ? getHarnessMeta(harness) : null;
+    const list = filteredCommands();
+
+    const listHtml = loading
+      ? '<div class="qc-empty">正在加载快捷指令…</div>'
+      : errorMsg
+      ? '<div class="qc-empty is-err">' +
+        escHtml(errorMsg) +
+        ' <button type="button" class="qc-btn" data-qc-retry="1">重试</button></div>'
+      : list.length
+      ? list
+          .map((cmd) => {
+            const cmdHm = cmd.harness ? getHarnessMeta(cmd.harness) : null;
+            return (
+              '<div class="qc-card" data-qc-id="' +
+              escHtml(cmd.id) +
+              '">' +
+              '<div class="qc-card-head">' +
+              '<span class="qc-card-title">' +
+              escHtml(cmd.label) +
+              "</span>" +
+              '<div class="qc-card-tags">' +
+              '<span class="qc-pill' +
+              (cmd.scope === "project" ? " is-project" : "") +
+              '">' +
+              (cmd.scope === "project" ? "当前项目" : "全局") +
+              "</span>" +
+              (cmdHm
+                ? '<span class="orca-h-badge" data-harness="' +
+                  escHtml(cmd.harness) +
+                  '">' +
+                  escHtml(cmdHm.short) +
+                  "</span>"
+                : "") +
+              "</div>" +
+              "</div>" +
+              '<div class="qc-card-prompt">' +
+              escHtml(cmd.prompt) +
+              "</div>" +
+              '<div class="qc-card-actions">' +
+              '<button type="button" class="qc-btn" data-qc-insert="' +
+              escHtml(cmd.id) +
+              '">填入输入框</button>' +
+              '<button type="button" class="qc-btn qc-btn-primary" data-qc-send="' +
+              escHtml(cmd.id) +
+              '">立即发送</button>' +
+              '<button type="button" class="qc-btn qc-btn-danger" data-qc-del="' +
+              escHtml(cmd.id) +
+              '" aria-label="删除快捷指令">删除</button>' +
+              "</div>" +
+              "</div>"
+            );
+          })
+          .join("")
+      : '<div class="qc-empty">暂无匹配的快捷指令，可点击上方「+ 新建」添加常用提示词</div>';
+
+    mountEl.innerHTML =
+      '<div class="orca-modal-backdrop qc-backdrop" data-qc-backdrop="1">' +
+      '<div class="qc-dialog" role="dialog" aria-modal="true" aria-label="快捷指令模板">' +
+      '<div class="qc-head">' +
+      '<div class="qc-head-main">' +
+      "<h3>⚡ 快捷指令模板</h3>" +
+      (cwd ? '<span class="qc-cwd-hint" title="' + escHtml(cwd) + '">' + escHtml(cwd.split(/[\\/]/).pop() || cwd) + "</span>" : "") +
+      "</div>" +
+      '<div class="qc-head-actions">' +
+      '<button type="button" class="qc-btn qc-btn-primary" data-qc-toggle-create="1">' +
+      (showCreateForm ? "收起表单" : "+ 新建") +
+      "</button>" +
+      '<button type="button" class="orca-close-btn" data-qc-close="1" aria-label="关闭快捷指令">✕</button>' +
+      "</div>" +
+      "</div>" +
+      (showCreateForm
+        ? '<form class="qc-create-form" id="qcCreateForm">' +
+          '<input type="text" class="qc-input" id="qcNewLabel" maxlength="60" placeholder="指令名称（如：回归验收、检查日志）" required autocomplete="off" />' +
+          '<textarea class="qc-textarea" id="qcNewPrompt" rows="3" maxlength="4000" placeholder="输入可复用的完整提示词…" required></textarea>' +
+          '<div class="qc-form-row">' +
+          '<select class="qc-select" id="qcNewScope">' +
+          '<option value="global">作用域：全局通用</option>' +
+          (cwd ? '<option value="project">作用域：仅当前项目</option>' : "") +
+          "</select>" +
+          '<select class="qc-select" id="qcNewHarness">' +
+          '<option value="">引擎：全部适用</option>' +
+          (hm ? '<option value="' + escHtml(harness) + '">仅 ' + escHtml(hm.label) + "</option>" : "") +
+          "</select>" +
+          '<button type="submit" class="qc-btn qc-btn-primary">保存指令</button>' +
+          "</div>" +
+          "</form>"
+        : "") +
+      '<div class="qc-toolbar">' +
+      '<div class="qc-tabs" role="tablist">' +
+      '<button type="button" class="qc-tab' + (scopeFilter === "all" ? " is-active" : "") + '" data-qc-scope="all">全部</button>' +
+      '<button type="button" class="qc-tab' + (scopeFilter === "project" ? " is-active" : "") + '" data-qc-scope="project">当前项目</button>' +
+      '<button type="button" class="qc-tab' + (scopeFilter === "global" ? " is-active" : "") + '" data-qc-scope="global">全局</button>' +
+      "</div>" +
+      '<input type="search" class="qc-search" id="qcSearchInput" value="' +
+      escHtml(searchText) +
+      '" placeholder="搜索名称或内容…" autocomplete="off" />' +
+      "</div>" +
+      '<div class="qc-list">' +
+      listHtml +
+      "</div>" +
+      "</div>" +
+      "</div>";
+
+    const backdrop = mountEl.querySelector("[data-qc-backdrop]");
+    backdrop?.addEventListener("click", (e) => {
+      if (e.target === backdrop) close();
+    });
+    mountEl.querySelector("[data-qc-close]")?.addEventListener("click", close);
+    mountEl.querySelector("[data-qc-retry]")?.addEventListener("click", () => fetchCommands());
+    mountEl.querySelector("[data-qc-toggle-create]")?.addEventListener("click", () => {
+      showCreateForm = !showCreateForm;
+      render();
+      if (showCreateForm) mountEl.querySelector("#qcNewLabel")?.focus();
+    });
+
+    mountEl.querySelectorAll("[data-qc-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        scopeFilter = btn.dataset.qcScope || "all";
+        render();
+      });
+    });
+
+    const searchEl = mountEl.querySelector("#qcSearchInput");
+    searchEl?.addEventListener("input", () => {
+      searchText = searchEl.value || "";
+      const cursorPos = searchEl.selectionStart;
+      render();
+      const nextInput = mountEl.querySelector("#qcSearchInput");
+      if (nextInput) {
+        nextInput.focus();
+        try {
+          nextInput.setSelectionRange(cursorPos, cursorPos);
+        } catch {}
+      }
+    });
+
+    mountEl.querySelectorAll("[data-qc-insert]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = commands.find((c) => c.id === btn.dataset.qcInsert);
+        if (!cmd) return;
+        close();
+        onInsertPrompt?.(cmd.prompt, cmd);
+      });
+    });
+
+    mountEl.querySelectorAll("[data-qc-send]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = commands.find((c) => c.id === btn.dataset.qcSend);
+        if (!cmd) return;
+        close();
+        onSendPrompt?.(cmd.prompt, cmd);
+      });
+    });
+
+    mountEl.querySelectorAll("[data-qc-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.qcDel;
+        if (!id || typeof api !== "function") return;
+        btn.disabled = true;
+        try {
+          await api("/api/quick-commands/" + encodeURIComponent(id), { method: "DELETE" });
+          commands = commands.filter((c) => c.id !== id);
+          toast?.("已删除快捷指令");
+          render();
+        } catch (err) {
+          toast?.("删除失败：" + (err?.message || err));
+          btn.disabled = false;
+        }
+      });
+    });
+
+    mountEl.querySelector("#qcCreateForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (typeof api !== "function") return;
+      const label = String(mountEl.querySelector("#qcNewLabel")?.value || "").trim();
+      const prompt = String(mountEl.querySelector("#qcNewPrompt")?.value || "").trim();
+      const scope = mountEl.querySelector("#qcNewScope")?.value || "global";
+      const targetHarness = mountEl.querySelector("#qcNewHarness")?.value || "";
+      if (!label || !prompt) return;
+      const submitBtn = mountEl.querySelector('#qcCreateForm button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        await api("/api/quick-commands", {
+          method: "POST",
+          body: JSON.stringify({
+            label,
+            prompt,
+            scope,
+            cwd: scope === "project" ? cwd : "",
+            harness: targetHarness,
+          }),
+        });
+        showCreateForm = false;
+        toast?.("已保存快捷指令「" + label + "」");
+        await fetchCommands();
+      } catch (err) {
+        toast?.("保存失败：" + (err?.message || err));
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+  }
+
+  function onKeydown(e) {
+    if (!openState) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close();
+    }
+  }
+
+  function open() {
+    if (typeof document === "undefined" || !mountEl) return;
+    openState = true;
+    showCreateForm = false;
+    searchText = "";
+    render();
+    document.addEventListener("keydown", onKeydown);
+    fetchCommands();
+  }
+
+  function close() {
+    if (!openState) return;
+    openState = false;
+    if (abortCtrl) {
+      try {
+        abortCtrl.abort();
+      } catch {}
+      abortCtrl = null;
+    }
+    if (typeof document !== "undefined") {
+      document.removeEventListener("keydown", onKeydown);
+    }
+    if (mountEl) mountEl.innerHTML = "";
+  }
+
+  function toggle() {
+    if (openState) close();
+    else open();
+  }
+
+  return {
+    open,
+    close,
+    toggle,
+    isOpen: () => openState,
+    refresh: () => fetchCommands(),
+    destroy: close,
+  };
+}
+
+export const createJumpPaletteController = createJumpPalette;
+export const createActivityPopoverController = createActivityPopover;
 
 export function createFollowupQueueController({
   containerEl,
@@ -1455,7 +2864,7 @@ export function createFollowupQueueController({
   onSendNext,
   onSteerNow,
   onRender,
-  storage: storageArg
+  storage: storageArg,
 } = {}) {
   const storage = resolveStorage(storageArg);
   const loaded = safeJsonParse(storage.getItem(FOLLOWUP_QUEUE_STORAGE_KEY), {});
@@ -1465,7 +2874,7 @@ export function createFollowupQueueController({
     if (!entry?.inFlightId) continue;
     delete entry.inFlightId;
     entry.paused = true;
-    entry.pauseReason = tr("orca.queue.pausedUnconfirmed");
+    entry.pauseReason = "页面刷新时上一条追问尚未确认送达，已自动暂停队列";
   }
 
   function persist() {
@@ -1483,9 +2892,12 @@ export function createFollowupQueueController({
   }
 
   function resolveKey(overrideKey) {
-    const raw = overrideKey !== undefined && overrideKey !== null
-      ? overrideKey
-      : (typeof getSessionKey === "function" ? getSessionKey() : "");
+    const raw =
+      overrideKey !== undefined && overrideKey !== null
+        ? overrideKey
+        : typeof getSessionKey === "function"
+        ? getSessionKey()
+        : "";
     return String(raw || "").trim();
   }
 
@@ -1556,29 +2968,57 @@ export function createFollowupQueueController({
     const entry = ensureEntry(k);
     if (!entry) return null;
     const isObj = Boolean(itemOrText && typeof itemOrText === "object");
-    const rawText = typeof itemOrText === "string"
-      ? itemOrText
-      : (itemOrText?.text ?? itemOrText?.prompt ?? "");
+    const rawText =
+      typeof itemOrText === "string" ? itemOrText : itemOrText?.text ?? itemOrText?.prompt ?? "";
     const text = String(rawText || "").trim();
     if (!text && !itemOrText?.images?.length) return null;
 
     const item = {
       ...(isObj ? itemOrText : {}),
-      id: (isObj && itemOrText.id) || ("fq_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7)),
+      id:
+        (isObj && itemOrText.id) ||
+        "fq_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7),
       text,
       prompt: text,
-      overrides: isObj && itemOrText.overrides !== undefined ? itemOrText.overrides : (overrides || null),
-      createdAtMs: (isObj && Number(itemOrText.createdAtMs)) || Date.now()
+      overrides:
+        isObj && itemOrText.overrides !== undefined ? itemOrText.overrides : overrides || null,
+      createdAtMs: (isObj && Number(itemOrText.createdAtMs)) || Date.now(),
     };
     if (first) entry.items.unshift(item);
     else entry.items.push(item);
     if (!persist() && !item.images?.length) {
       entry.items.splice(entry.items.indexOf(item), 1);
       cleanupIfEmpty(k);
-      throw new Error(tr("orca.queue.saveFailed"));
+      throw new Error("保存追问队列失败");
     }
     render();
     return { ...item };
+  }
+
+  function shiftNext(keyOverride) {
+    const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return null;
+    const entry = store[k];
+    if (!entry || !entry.items?.length) return null;
+    const item = entry.items.shift();
+    if (entry.items.length === 0) {
+      entry.paused = false;
+      entry.pauseReason = "";
+    }
+    cleanupIfEmpty(k);
+    persist();
+    render();
+    return { ...item };
+  }
+
+  function takeAll(keyOverride) {
+    const k = resolveKey(keyOverride);
+    if (!k || drainingKeys.has(k)) return [];
+    const items = getQueue(k);
+    delete store[k];
+    persist();
+    render();
+    return items;
   }
 
   function remove(idOrIndex, keyOverride) {
@@ -1664,7 +3104,7 @@ export function createFollowupQueueController({
     const entry = ensureEntry(k);
     if (!entry || entry.items.length === 0) return false;
     entry.paused = true;
-    entry.pauseReason = String(reason || tr("orca.queue.pausedDefault")).trim();
+    entry.pauseReason = String(reason || "发送失败，已暂停自动续发").trim();
     persist();
     render();
     return true;
@@ -1676,9 +3116,10 @@ export function createFollowupQueueController({
     const entry = store[k];
     if (!entry || !entry.items.length) return null;
 
-    const idx = typeof idOrIndex === "number"
-      ? idOrIndex
-      : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
+    const idx =
+      typeof idOrIndex === "number"
+        ? idOrIndex
+        : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
     if (idx < 0 || idx >= entry.items.length) return null;
 
     const item = { ...entry.items[idx] };
@@ -1700,11 +3141,11 @@ export function createFollowupQueueController({
     let replayCompletion = false;
     let replayNativeCompletion;
     try {
-      if (!persist()) throw new Error(tr("orca.queue.saveFailed"));
+      if (!persist()) throw new Error("保存追问队列失败");
       render();
       const result = await callback(item, k);
       if (result === false) {
-        throw new Error(tr("orca.queue.pausedDefault"));
+        throw new Error("发送失败，已暂停自动续发");
       }
       if (store[k] === entry) {
         delete entry.inFlightId;
@@ -1724,7 +3165,8 @@ export function createFollowupQueueController({
         }
         cleanupIfEmpty(k);
         persist();
-        replayCompletion = (pending.completed && result?.nativeSteer === true) ||
+        replayCompletion =
+          (pending.completed && result?.nativeSteer === true) ||
           pending.completedRuns.has(result?.runId);
         if (result?.desktopTurnId === pending.nativeCompletion?.terminalTurnId) {
           replayNativeCompletion = pending.nativeCompletion;
@@ -1735,7 +3177,9 @@ export function createFollowupQueueController({
       if (store[k] === entry) {
         delete entry.inFlightId;
         entry.paused = entry.items.length > 0;
-        entry.pauseReason = entry.paused ? String(err?.message || tr("orca.queue.pausedDefault")).trim() : "";
+        entry.pauseReason = entry.paused
+          ? String(err?.message || "发送失败，已暂停自动续发").trim()
+          : "";
         cleanupIfEmpty(k);
         persist();
       }
@@ -1784,9 +3228,10 @@ export function createFollowupQueueController({
     const entry = store[k];
     if (!entry || !entry.items.length) return null;
 
-    const idx = typeof idOrIndex === "number"
-      ? idOrIndex
-      : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
+    const idx =
+      typeof idOrIndex === "number"
+        ? idOrIndex
+        : entry.items.findIndex((it) => it.id === String(idOrIndex?.id ?? idOrIndex ?? ""));
     if (idx < 0 || idx >= entry.items.length) return null;
 
     return sendItem(entry.items[idx].id, onSteerNow, k, { steer: true });
@@ -1799,7 +3244,7 @@ export function createFollowupQueueController({
     const k = resolveKey(sessionKey);
     if (!k) return null;
     if (error) {
-      pauseOnError(typeof error === "string" ? error : (error?.message || ""), k);
+      pauseOnError(typeof error === "string" ? error : error?.message || "", k);
       return null;
     }
     const pending = drainingKeys.get(k);
@@ -1836,122 +3281,60 @@ export function createFollowupQueueController({
     }
     const { terminalTurnId, terminalTurnStatus, terminalTurnEndedAtMs } = detail;
     const next = entry.items[0];
-    if (detail.session?.status !== "idle" || isRunningForKey(k) || entry.paused || !next.waitForNative ||
-        !terminalTurnId || !["completed", "interrupted"].includes(terminalTurnStatus) || entry.lastNativeTurnId === terminalTurnId ||
-        (next.afterTurnId ? next.afterTurnId !== terminalTurnId : !(terminalTurnEndedAtMs >= next.createdAtMs))) return;
+    if (
+      detail.session?.status !== "idle" ||
+      isRunningForKey(k) ||
+      entry.paused ||
+      !next.waitForNative ||
+      !terminalTurnId ||
+      !["completed", "interrupted"].includes(terminalTurnStatus) ||
+      entry.lastNativeTurnId === terminalTurnId ||
+      (next.afterTurnId ? next.afterTurnId !== terminalTurnId : !(terminalTurnEndedAtMs >= next.createdAtMs))
+    )
+      return;
     const pending = drainingKeys.get(k);
     if (pending) {
       if (pending.steer) pending.nativeCompletion = detail;
       return;
     }
     entry.lastNativeTurnId = terminalTurnId;
-    return onTurnComplete({ sessionKey: k, error: terminalTurnStatus === "interrupted" ? tr("orca.queue.pausedInterrupted") : "" });
-  }
-
-  const onContainerClick = (event) => {
-    const btn = event.target?.closest?.("[data-fq-action]");
-    if (!btn || btn.disabled) return;
-    if (drainingKeys.has(resolveKey())) return;
-    const action = btn.getAttribute("data-fq-action");
-    const idx = Number(btn.getAttribute("data-fq-idx"));
-    if (action === "up") move(idx, "up");
-    else if (action === "down") move(idx, "down");
-    else if (action === "remove") remove(idx);
-    else if (action === "steer") void steerNow(idx).catch(() => {});
-    else if (action === "resume") resume();
-    else if (action === "clear") clear();
-  };
-
-  if (containerEl && typeof containerEl.addEventListener === "function") {
-    containerEl.addEventListener("click", onContainerClick);
+    return onTurnComplete({
+      sessionKey: k,
+      error: terminalTurnStatus === "interrupted" ? "本轮被中断，已暂停后续排队消息" : "",
+    });
   }
 
   function render() {
-    if (!containerEl || typeof document === "undefined") return;
     const k = resolveKey();
     const list = getQueue(k);
     onRender?.({ key: k, count: list.length, sending: drainingKeys.has(k) });
-    if (!list.length) {
-      containerEl.hidden = true;
-      containerEl.innerHTML = "";
-      return;
-    }
-
-    const lang = getLang();
-    const paused = isPaused(k);
-    const pauseReason = getPauseReason(k);
-    const running = isRunningForKey(k);
-    const sending = drainingKeys.has(k);
-    const steerAllowed = running && !sending && canSteerForKey(k) && typeof onSteerNow === "function";
-
-    const statusText = sending
-      ? tr("orca.queue.sending", null, lang)
-      : paused
-      ? tr("orca.queue.paused", null, lang) + (pauseReason ? " · " + compactSingleLine(pauseReason, 72) : "")
-      : (running
-        ? tr("orca.queue.runningHint", { count: list.length }, lang)
-        : tr("orca.queue.title", { count: list.length }, lang));
-
-    containerEl.hidden = false;
-    containerEl.innerHTML =
-      '<div class="fq-wrap' + (paused ? " is-paused" : "") + (sending ? " is-sending" : "") + '">' +
-        '<div class="fq-head">' +
-          '<span class="fq-status' + (paused ? " is-paused" : (running || sending ? " is-running" : "")) + '">' +
-            escapeHtml(statusText) +
-          "</span>" +
-          '<div class="fq-head-actions">' +
-            (paused || !running
-              ? '<button type="button" class="btn btn-primary btn-xs" data-fq-action="resume"' + (sending ? " disabled" : "") + ">" +
-                  escapeHtml(paused ? tr("orca.queue.resume", null, lang) : tr("orca.queue.sendNext", null, lang)) +
-                "</button>"
-              : "") +
-            '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="clear"' + (sending ? " disabled" : "") + ">" +
-              escapeHtml(tr("orca.queue.clear", null, lang)) +
-            "</button>" +
-          "</div>" +
-        "</div>" +
-        '<div class="fq-list">' +
-          list
-            .map((item, idx) => {
-              const label = item.images?.length
-                ? [item.text, tr("composer.queuedImages", { count: item.images.length }, lang)].filter(Boolean).join(" · ")
-                : item.text;
-              return '<div class="fq-item" data-fq-id="' + escapeHtml(item.id) + '">' +
-                '<span class="fq-idx">#' + (idx + 1) + "</span>" +
-                '<span class="fq-text" title="' + escapeHtml(label) + '">' + escapeHtml(compactSingleLine(label, 160)) + "</span>" +
-                '<div class="fq-item-actions">' +
-                  (steerAllowed && canSteerForKey(k, item)
-                    ? '<button type="button" class="btn btn-secondary btn-xs fq-btn-steer" data-fq-action="steer" data-fq-idx="' + idx + '" title="' + escapeHtml(tr("orca.queue.steerTitle", null, lang)) + '">' +
-                        escapeHtml(tr("orca.queue.steer", null, lang)) +
-                      "</button>"
-                    : "") +
-                  '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="up" data-fq-idx="' + idx + '"' +
-                    (sending || idx === 0 ? " disabled" : "") +
-                    ' aria-label="' + escapeHtml(tr("orca.queue.moveUp", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.moveUp", null, lang)) + '">↑</button>' +
-                  '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="down" data-fq-idx="' + idx + '"' +
-                    (sending || idx === list.length - 1 ? " disabled" : "") +
-                    ' aria-label="' + escapeHtml(tr("orca.queue.moveDown", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.moveDown", null, lang)) + '">↓</button>' +
-                  '<button type="button" class="btn btn-ghost btn-xs" data-fq-action="remove" data-fq-idx="' + idx + '"' +
-                    (sending ? " disabled" : "") +
-                    ' aria-label="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '" title="' + escapeHtml(tr("orca.queue.remove", null, lang)) + '">✕</button>' +
-                "</div>" +
-              "</div>";
-            })
-            .join("") +
-        "</div>" +
-      "</div>";
-  }
-
-  function destroy() {
-    if (containerEl && typeof containerEl.removeEventListener === "function") {
-      containerEl.removeEventListener("click", onContainerClick);
-    }
+    if (!containerEl || typeof document === "undefined") return;
+    renderFollowupQueueBar({
+      containerEl,
+      queue: list,
+      paused: isPaused(k),
+      pauseReason: getPauseReason(k),
+      canSteer: isRunningForKey(k) && !drainingKeys.has(k) && canSteerForKey(k) && typeof onSteerNow === "function",
+      isRunning: isRunningForKey(k) || drainingKeys.has(k),
+      onMoveUp: (id) => move(id, "up"),
+      onMoveDown: (id) => move(id, "down"),
+      onRemove: (id) => remove(id),
+      onSteerNow: (id) => void steerNow(id).catch(() => {}),
+      onSendNext: () => resume(),
+      onResume: () => resume(),
+      onClear: () => clear(),
+    });
   }
 
   return {
     enqueue,
+    list: getQueue,
+    getQueue,
+    shiftNext,
+    takeAll,
     remove,
     move,
+    moveToFront: (idOrIndex, keyOverride) => move(idOrIndex, 0, keyOverride),
     moveUp: (idOrIndex, keyOverride) => move(idOrIndex, "up", keyOverride),
     moveDown: (idOrIndex, keyOverride) => move(idOrIndex, "down", keyOverride),
     clear,
@@ -1965,411 +3348,12 @@ export function createFollowupQueueController({
     completedBeforeAcknowledgement,
     reconcileNativeTurn,
     steerNow,
-    getQueue,
     getCount,
     isPaused,
     getPauseReason,
     render,
-    destroy
+    destroy() {
+      if (containerEl) containerEl.innerHTML = "";
+    },
   };
-}
-
-// ============================================================================
-// 4. PROMPT HISTORY CONTROLLER (ArrowUp/ArrowDown + Draft Stash Backup)
-// ============================================================================
-
-export function createPromptHistoryController({
-  storageKey = PROMPT_HISTORY_STORAGE_KEY,
-  maxItems = 50,
-  storage: storageArg
-} = {}) {
-  const storage = resolveStorage(storageArg);
-  const cap = Math.max(1, Number(maxItems) || 50);
-  const raw = safeJsonParse(storage.getItem(storageKey), []);
-  let history = Array.isArray(raw)
-    ? raw.filter((item) => typeof item === "string" && item.trim()).slice(-cap)
-    : [];
-
-  let cursor = -1;
-  let stashedDraft = "";
-
-  function persist() {
-    try {
-      storage.setItem(storageKey, JSON.stringify(history));
-    } catch {}
-  }
-
-  function push(prompt) {
-    const clean = String(prompt ?? "").trim();
-    if (!clean) return history.slice();
-    history = history.filter((item) => item !== clean);
-    history.push(clean);
-    if (history.length > cap) {
-      history = history.slice(history.length - cap);
-    }
-    cursor = -1;
-    stashedDraft = "";
-    persist();
-    return history.slice();
-  }
-
-  function reset() {
-    cursor = -1;
-    stashedDraft = "";
-  }
-
-  function clear() {
-    history = [];
-    reset();
-    persist();
-  }
-
-  function recallPrev(currentValue = "") {
-    if (!history.length) return null;
-    if (cursor === -1) {
-      stashedDraft = String(currentValue ?? "");
-      cursor = history.length - 1;
-    } else if (cursor > 0) {
-      cursor -= 1;
-    }
-    return history[cursor] ?? null;
-  }
-
-  function recallNext() {
-    if (cursor === -1) return null;
-    if (cursor < history.length - 1) {
-      cursor += 1;
-      return history[cursor];
-    }
-    cursor = -1;
-    const restored = stashedDraft;
-    stashedDraft = "";
-    return restored;
-  }
-
-  function attach(textareaEl, { onChange } = {}) {
-    if (!textareaEl || typeof textareaEl.addEventListener !== "function") {
-      return () => {};
-    }
-
-    const onInput = () => {
-      reset();
-    };
-
-    const onKeydown = (event) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-      if (event.isComposing) return;
-
-      if (event.key === "ArrowUp") {
-        const val = String(textareaEl.value || "");
-        const atStart = textareaEl.selectionStart === 0 && textareaEl.selectionEnd === 0;
-        const canRecall =
-          val === "" ||
-          atStart ||
-          (cursor !== -1 && !val.includes("\n"));
-        if (!canRecall) return;
-        const prev = recallPrev(val);
-        if (prev !== null) {
-          event.preventDefault();
-          textareaEl.value = prev;
-          try {
-            textareaEl.setSelectionRange(prev.length, prev.length);
-          } catch {}
-          onChange?.(prev);
-        }
-        return;
-      }
-
-      if (event.key === "ArrowDown" && cursor !== -1) {
-        const val = String(textareaEl.value || "");
-        const atEnd = textareaEl.selectionStart === val.length && textareaEl.selectionEnd === val.length;
-        if (!atEnd && val.includes("\n")) return;
-        const next = recallNext();
-        if (next !== null) {
-          event.preventDefault();
-          textareaEl.value = next;
-          try {
-            textareaEl.setSelectionRange(next.length, next.length);
-          } catch {}
-          onChange?.(next);
-        }
-      }
-    };
-
-    textareaEl.addEventListener("input", onInput);
-    textareaEl.addEventListener("keydown", onKeydown);
-    return () => {
-      textareaEl.removeEventListener("input", onInput);
-      textareaEl.removeEventListener("keydown", onKeydown);
-    };
-  }
-
-  return {
-    push,
-    record: push,
-    add: push,
-    getHistory: () => history.slice(),
-    recallPrev,
-    recallNext,
-    reset,
-    resetCursor: reset,
-    clear,
-    attach,
-    attachTextarea: attach
-  };
-}
-
-// ============================================================================
-// 5. PROMPT JUMP RAIL CONTROLLER (>= 4 User Turns, Smooth Scroll + Flash + Sync)
-// ============================================================================
-
-export function createPromptJumpRailController({ railEl, viewportEl } = {}) {
-  let scrollRaf = 0;
-  let flashTimer = null;
-  let bound = false;
-
-  function findTargetMessageEl(msgId, userIdx) {
-    if (!viewportEl || typeof viewportEl.querySelector !== "function") return null;
-    if (msgId) {
-      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(msgId)
-        : msgId.replace(/"/g, '\\"');
-      const byAttr = viewportEl.querySelector('[data-msg-id="' + escaped + '"]');
-      if (byAttr) return byAttr;
-    }
-    const rows = viewportEl.querySelectorAll(".msg-row.is-user, .msg-row.user");
-    return rows[userIdx] || null;
-  }
-
-  function syncActive() {
-    if (!railEl || !viewportEl || railEl.hidden) return;
-    const ticks = Array.from(railEl.querySelectorAll(".pjr-tick"));
-    if (!ticks.length) return;
-    const vpRect = viewportEl.getBoundingClientRect();
-    let bestTick = ticks[0];
-    let bestDist = Infinity;
-
-    for (const tick of ticks) {
-      const target = findTargetMessageEl(tick.getAttribute("data-jump-msg-id") || "", Number(tick.getAttribute("data-user-idx")));
-      if (!target || typeof target.getBoundingClientRect !== "function") continue;
-      const dist = Math.abs(target.getBoundingClientRect().top - vpRect.top - 24);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestTick = tick;
-      }
-    }
-
-    for (const tick of ticks) {
-      tick.classList.toggle("is-active", tick === bestTick);
-    }
-  }
-
-  const onRailClick = (event) => {
-    const btn = event.target?.closest?.(".pjr-tick");
-    if (!btn) return;
-    const msgId = btn.getAttribute("data-jump-msg-id") || "";
-    const userIdx = Number(btn.getAttribute("data-user-idx"));
-    const target = findTargetMessageEl(msgId, userIdx);
-    if (!target) return;
-
-    if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-    target.classList.remove("is-jump-flash");
-    void target.offsetWidth;
-    target.classList.add("is-jump-flash");
-    clearTimeout(flashTimer);
-    flashTimer = setTimeout(() => {
-      target.classList.remove("is-jump-flash");
-    }, JUMP_FLASH_MS);
-
-    for (const tick of railEl.querySelectorAll(".pjr-tick")) {
-      tick.classList.toggle("is-active", tick === btn);
-    }
-  };
-
-  const onViewportScroll = () => {
-    if (scrollRaf) return;
-    const schedule = typeof requestAnimationFrame === "function"
-      ? requestAnimationFrame
-      : (fn) => setTimeout(fn, 16);
-    scrollRaf = schedule(() => {
-      scrollRaf = 0;
-      syncActive();
-    });
-  };
-
-  function bindListeners() {
-    if (bound) return;
-    bound = true;
-    if (railEl && typeof railEl.addEventListener === "function") {
-      railEl.addEventListener("click", onRailClick);
-    }
-    if (viewportEl && typeof viewportEl.addEventListener === "function") {
-      viewportEl.addEventListener("scroll", onViewportScroll, { passive: true });
-    }
-  }
-
-  function unbindListeners() {
-    if (!bound) return;
-    bound = false;
-    if (railEl && typeof railEl.removeEventListener === "function") {
-      railEl.removeEventListener("click", onRailClick);
-    }
-    if (viewportEl && typeof viewportEl.removeEventListener === "function") {
-      viewportEl.removeEventListener("scroll", onViewportScroll);
-    }
-    if (scrollRaf && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(scrollRaf);
-      scrollRaf = 0;
-    }
-    clearTimeout(flashTimer);
-  }
-
-  function update(messages) {
-    if (!railEl || typeof document === "undefined") return;
-    const lang = getLang();
-    const userMsgs = [];
-    for (const msg of Array.isArray(messages) ? messages : []) {
-      if (!msg || typeof msg !== "object") continue;
-      if (String(msg.role || "").toLowerCase() !== "user") continue;
-      const preview = compactSingleLine(msg.text || msg.content || "", 72) || tr("orca.jumpRail.emptyPreview", null, lang);
-      userMsgs.push({
-        id: String(msg.id || msg.msgId || msg.messageId || ""),
-        userIdx: userMsgs.length,
-        preview
-      });
-    }
-
-    if (userMsgs.length < 4) {
-      railEl.hidden = true;
-      railEl.innerHTML = "";
-      unbindListeners();
-      return;
-    }
-
-    let sampled = userMsgs;
-    if (userMsgs.length > MAX_JUMP_TICKS) {
-      sampled = [];
-      const step = (userMsgs.length - 1) / (MAX_JUMP_TICKS - 1);
-      for (let i = 0; i < MAX_JUMP_TICKS; i++) {
-        sampled.push(userMsgs[Math.round(i * step)]);
-      }
-    }
-
-    railEl.hidden = false;
-    railEl.innerHTML =
-      '<div class="pjr-track" role="navigation" aria-label="' + escapeHtml(tr("orca.jumpRail.aria", null, lang)) + '">' +
-        sampled
-          .map((turn) => (
-            '<button type="button" class="pjr-tick" data-jump-msg-id="' + escapeHtml(turn.id) + '" data-user-idx="' + turn.userIdx + '" aria-label="' + escapeHtml(tr("orca.jumpRail.turnAria", { index: turn.userIdx + 1 }, lang)) + '">' +
-              '<span class="pjr-bar" aria-hidden="true"></span>' +
-              '<span class="pjr-tooltip">#' + (turn.userIdx + 1) + " " + escapeHtml(turn.preview) + "</span>" +
-            "</button>"
-          ))
-          .join("") +
-      "</div>";
-
-    bindListeners();
-    syncActive();
-  }
-
-  function destroy() {
-    unbindListeners();
-    if (railEl) {
-      railEl.hidden = true;
-      railEl.innerHTML = "";
-    }
-  }
-
-  return {
-    update,
-    render: update,
-    syncActive,
-    destroy
-  };
-}
-
-// ============================================================================
-// 6. PLAN PROGRESS STRIP & LIVE PROGRESS STRIP RENDERERS
-// ============================================================================
-
-const planStripHandlersMap = new WeakMap();
-
-export function renderPlanProgressStrip(stripEl, messages) {
-  if (!stripEl || typeof document === "undefined") return;
-  const plan = Array.isArray(messages)
-    ? extractPlanProgress(messages)
-    : (messages && Array.isArray(messages.items)
-      ? {
-          total: messages.items.length,
-          done: messages.items.filter((it) => it && it.done).length,
-          items: messages.items
-        }
-      : null);
-
-  if (!plan || !plan.items.length) {
-    stripEl.hidden = true;
-    stripEl.innerHTML = "";
-    return;
-  }
-
-  const lang = getLang();
-  const pct = plan.total > 0 ? Math.round((plan.done / plan.total) * 100) : 0;
-  const expanded = stripEl.dataset?.expanded === "1";
-  const nextPending = plan.items.find((item) => !item.done);
-  const headline = nextPending ? nextPending.text : tr("orca.plan.allDone", null, lang);
-
-  stripEl.hidden = false;
-  stripEl.innerHTML =
-    '<div class="pps-card' + (expanded ? " is-open" : "") + '">' +
-      '<button type="button" class="pps-summary" data-pps-toggle="1" aria-expanded="' + (expanded ? "true" : "false") + '" aria-label="' + escapeHtml(tr("orca.plan.toggleAria", null, lang)) + '">' +
-        '<span class="pps-icon" aria-hidden="true">' + (plan.done === plan.total ? "✓" : "▤") + "</span>" +
-        '<span class="pps-count">' + plan.done + "/" + plan.total + "</span>" +
-        '<span class="pps-bar-track" aria-hidden="true"><span class="pps-bar-fill" style="width:' + pct + '%"></span></span>' +
-        '<span class="pps-current">' + escapeHtml(headline) + "</span>" +
-        '<span class="pps-chevron" aria-hidden="true">' + (expanded ? "▴" : "▾") + "</span>" +
-      "</button>" +
-      '<div class="pps-list"' + (expanded ? "" : " hidden") + ">" +
-        plan.items
-          .map((item) => (
-            '<div class="pps-item' + (item.done ? " is-done" : "") + '">' +
-              '<span class="pps-mark" aria-hidden="true">' + (item.done ? "✓" : "○") + "</span>" +
-              '<span class="pps-item-text">' + escapeHtml(item.text) + "</span>" +
-            "</div>"
-          ))
-          .join("") +
-      "</div>" +
-    "</div>";
-
-  const prevHandler = planStripHandlersMap.get(stripEl);
-  if (prevHandler) {
-    stripEl.removeEventListener("click", prevHandler);
-  }
-  const onClick = (event) => {
-    if (!event.target?.closest?.("[data-pps-toggle]")) return;
-    const nextExpanded = stripEl.dataset.expanded !== "1";
-    stripEl.dataset.expanded = nextExpanded ? "1" : "0";
-    renderPlanProgressStrip(stripEl, messages);
-  };
-  planStripHandlersMap.set(stripEl, onClick);
-  stripEl.addEventListener("click", onClick);
-}
-
-export function renderLiveProgressStrip(stripEl, messages, isRunning) {
-  if (!stripEl || typeof document === "undefined") return;
-  const progress = extractLiveProgress(messages, isRunning);
-  if (!progress) {
-    stripEl.hidden = true;
-    stripEl.innerHTML = "";
-    return;
-  }
-
-  stripEl.hidden = false;
-  stripEl.innerHTML =
-    '<div class="lps-bar is-phase-' + escapeHtml(progress.phase) + '" role="status" aria-live="polite">' +
-      '<span class="status-dot is-running" aria-hidden="true"></span>' +
-      '<span class="lps-phase pill pill-accent">' + escapeHtml(progress.label) + "</span>" +
-      '<span class="lps-detail">' + escapeHtml(progress.detail) + "</span>" +
-    "</div>";
 }
