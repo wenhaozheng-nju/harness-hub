@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 
 import { createHubServer } from "../server/index.mjs";
 import {
   classifyModelTier,
   extractJsonObjectFromText,
+  parseRenderedJsonObject,
+  parseRoutingDecision,
   rankExistingSessions,
   validateAndNormalizeRoutingDecision,
   createUnifiedAssistantManager,
@@ -961,6 +964,118 @@ await test("direct replies use generated thread titles while explicit thread tit
   const manual = manager.createThread({ title: "Keep my title" });
   await manager.submitUserMessage(manual.id, { prompt: "Please explain the lunar calendar?", lang: "en" }).done;
   assert.equal(manual.title, "Keep my title");
+});
+
+await test("Gemini rendered JSON viewer output, localized code labels, prose example rejection, and empty-output failure guard work end to end", async () => {
+  const tmp = makeTempDir();
+  try {
+  const repoDir = path.join(tmp, "backend-api");
+  fs.mkdirSync(repoDir, { recursive: true });
+  const model = { id: "gemini-web", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "gemini-web" };
+
+  // 1. Rendered JSON routing + localized code-block label + rendered JSON acceptance
+  const renderedRoute =
+    '代码段\n\nJSON{action: "create_session"difficulty: "hard"requiredCapabilities: [0: "local_code"1: "tests"harness: "codex"projectCwd: ' +
+    JSON.stringify(repoDir) +
+    'model: "gpt-5-codex"reasoningEffort: "high"promptToWorker: "Fix parser bug and run tests"assistantReply: "Dispatched to Codex."outcomeCriteria: [0: "Tests pass"';
+  assert.ok(parseRenderedJsonObject(renderedRoute));
+  assert.equal(parseRoutingDecision(renderedRoute, [])?.action, "create_session");
+  assert.equal(
+    parseRoutingDecision('Here is an example route: {"action":"create_session","harness":"codex","promptToWorker":"do not run"}', []),
+    null,
+    "embedded example inside prose must not parse as a routing decision"
+  );
+
+  const emitter = new EventEmitter();
+  let mode = "rendered_success";
+  let launches = 0;
+  const manager = createUnifiedAssistantManager({
+    stateFile: path.join(tmp, "assistant.json"),
+    runLifecycleEmitter: emitter,
+    getRuntimeContext: async () => ({
+      adapters: fixtureAdapters(),
+      models: fixtureModels(),
+      workspaces: [repoDir],
+    }),
+    listSessions: async () => [],
+    discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+    callMasterLlm: async ({ messages }) => {
+      const sys = messages[0]?.content || "";
+      if (/Outcome Acceptance Reviewer|结果验收评审员/.test(sys)) {
+        if (mode === "empty_worker") {
+          return {
+            modelUsed: "gemini-web",
+            text: 'JSON{verdict: "passed"summary: "Mistaken pass on empty output"unmetGaps: []shouldEscalate: false',
+          };
+        }
+        return {
+          modelUsed: "gemini-web",
+          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []shouldEscalate: false',
+        };
+      }
+      if (mode === "prose_only") {
+        return {
+          modelUsed: "gemini-web",
+          text: 'I think we could use {"action":"create_session","harness":"codex","promptToWorker":"example"} later.',
+        };
+      }
+      return { modelUsed: "gemini-web", text: renderedRoute };
+    },
+    launchSessionTurn: async (harness) => {
+      launches += 1;
+      const runId = "oss-route-run-" + launches;
+      const now = Date.now();
+      return {
+        started: { runId, harness, sessionId: "oss-sess-" + launches },
+        runRecord: {
+          status: "completed",
+          startedAtMs: now,
+          completedAtMs: now + 5,
+          reply: mode === "empty_worker" ? "" : "Parser fixed and all unit tests passed.",
+        },
+      };
+    },
+  });
+
+  manager.updatePreferences({ masterModel: "gemini-web", autoFallbackMaster: false, autoEscalate: false });
+  const okTurn = manager.submitUserMessage("", {
+    prompt: "Fix the parser bug in backend-api",
+    dispatchMode: "auto",
+    lang: "en",
+  });
+  await okTurn.done;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(okTurn.turn.dispatches.length, 1);
+  assert.equal(okTurn.turn.dispatches[0].acceptance?.verdict, "passed");
+
+  // 2. Prose with embedded example fails closed when autoFallbackMaster is false (never direct_replied)
+  mode = "prose_only";
+  manager.updatePreferences({ autoFallbackMaster: false });
+  const proseTurn = manager.submitUserMessage("", {
+    prompt: "Please check how the system works",
+    dispatchMode: "auto",
+    lang: "en",
+  });
+  await proseTurn.done;
+  assert.equal(proseTurn.turn.status, "error");
+  assert.equal(proseTurn.turn.dispatches.length, 0);
+
+  // 3. Empty completed worker turn clamps erroneous passed verdict to failed and escalates across harness
+  mode = "empty_worker";
+  manager.updatePreferences({ autoEscalate: false });
+  const emptyTurn = manager.submitUserMessage("", {
+    prompt: "Fix the race condition in backend-api",
+    dispatchMode: "auto",
+    lang: "en",
+  });
+  await emptyTurn.done;
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(emptyTurn.turn.dispatches[0].emptyOutput, true);
+  assert.equal(emptyTurn.turn.dispatches[0].acceptance?.verdict, "failed");
+  assert.equal(emptyTurn.turn.dispatches[0].acceptance?.escalationPlan?.harness, "claude");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

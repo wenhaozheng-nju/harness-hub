@@ -654,6 +654,8 @@ export function createCodexAppServer({
     let turnTimer;
     let settleTurn;
     let reply = "";
+    let hadReasoningItem = false;
+    let hadToolItem = false;
     let requestSent = false;
     let responseConfirmed = false;
     let queuedBytes = 0;
@@ -697,6 +699,15 @@ export function createCodexAppServer({
         run.messages.set(current.id, current);
         emit({ type: "message.delta", messageId: current.id, role: "assistant", delta, text: current.text });
       } else if ((method === "item/started" || method === "item/completed") && params.item) {
+        const rawItemType = String(params.item?.type || "");
+        if (rawItemType === "reasoning" || rawItemType === "Reasoning") {
+          hadReasoningItem = true;
+        } else if (
+          rawItemType &&
+          !["agentMessage", "AgentMessage", "userMessage", "UserMessage"].includes(rawItemType)
+        ) {
+          hadToolItem = true;
+        }
         const message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
         if (!message) return;
         const previous = run.messages.get(message.id);
@@ -808,7 +819,7 @@ export function createCodexAppServer({
       emit({ type: "session.updated", session });
       for (const [method, params] of queued) onNotification(method, params);
       if (queuedTerminal) onNotification(...queuedTerminal);
-      const final = ["completed", "interrupted", "failed"].includes(result?.turn?.status)
+      let final = ["completed", "interrupted", "failed"].includes(result?.turn?.status)
         ? result.turn
         : await Promise.race([
             done,
@@ -817,6 +828,47 @@ export function createCodexAppServer({
               turnTimer = setTimeout(() => reject(httpError("Codex turn is still unverified in the App Server", 504)), MAX_TURN_MS);
             }),
           ]);
+      const readAssistantReply = (turnObj) =>
+        (turnObj?.items || []).map((item) => messageFromItem(item, Date.now()))
+          .filter((message) => message?.role === "assistant").at(-1)?.text ||
+        [...run.messages.values()].filter((message) => message.role === "assistant").at(-1)?.text || "";
+      const turnItems = Array.isArray(final?.items) ? final.items : [];
+      const hasFinalReasoning = hadReasoningItem || turnItems.some((item) => /^(?:reasoning|Reasoning)$/.test(String(item?.type || "")));
+      const hasFinalTools = hadToolItem || turnItems.some((item) => {
+        const t = String(item?.type || "");
+        return Boolean(t) && !["agentMessage", "AgentMessage", "userMessage", "UserMessage", "reasoning", "Reasoning"].includes(t);
+      });
+      if (final?.status === "completed" && !reply && !readAssistantReply(final) && hasFinalReasoning && !hasFinalTools && !run.detached) {
+        clearTimeout(turnTimer);
+        hadReasoningItem = false;
+        const retryDone = new Promise((resolve) => { settleTurn = resolve; });
+        const retryResult = await client.call("turn/start", {
+          threadId,
+          clientUserMessageId: crypto.randomUUID(),
+          input: codexInput(
+            "The previous turn stopped after reasoning without emitting a reply or tool call. Continue directly and provide the complete response.",
+            []
+          ),
+          cwd: workingDir,
+          approvalPolicy: "never",
+          sandboxPolicy,
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(effort ? { effort } : {}),
+          ...(collaboration ? { collaborationMode: collaboration } : {}),
+        }).catch(() => null);
+        if (retryResult?.turn?.id) {
+          run.turnId = safeSessionId(retryResult.turn.id);
+          final = ["completed", "interrupted", "failed"].includes(retryResult?.turn?.status)
+            ? retryResult.turn
+            : await Promise.race([
+                retryDone,
+                client.unexpectedClose.then((err) => { throw err; }),
+                new Promise((_, reject) => {
+                  turnTimer = setTimeout(() => reject(httpError("Codex turn is still unverified in the App Server", 504)), MAX_TURN_MS);
+                }),
+              ]);
+        }
+      }
       if (final?.status === "failed") {
         responseConfirmed = true;
         throw httpError(scrubSecrets(final.error?.message || "Codex turn failed"), 502);
@@ -825,9 +877,7 @@ export function createCodexAppServer({
         throw httpError("Codex App Server returned an unknown turn state", 502);
       }
       if (!reply) {
-        reply = (final.items || []).map((item) => messageFromItem(item, Date.now()))
-          .filter((message) => message?.role === "assistant").at(-1)?.text ||
-          [...run.messages.values()].filter((message) => message.role === "assistant").at(-1)?.text || "";
+        reply = readAssistantReply(final);
       }
       emit({ type: final.status === "interrupted" ? "turn.interrupted" : "turn.completed", reply });
       return { sessionId: threadId, turnId: run.turnId, reply };

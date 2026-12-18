@@ -957,3 +957,69 @@ test("Codex persistent observer discovers older thread/loaded/list session waiti
     result: { answers: { branch_choice: { answers: ["release"] } } },
   });
 });
+
+test("Codex App Server retries once on the same thread when a turn stops after reasoning with zero reply and zero tools", async () => {
+  let turnCount = 0;
+  const turnStarts = [];
+  const clients = new Set();
+  const service = createCodexAppServer({
+    config: { allowedRoots: [workspace] },
+    resolveNativeId: async (id) => id,
+    readArchived: async () => false,
+    connectClient: async (_cfg, listener = () => {}) => {
+      clients.add(listener);
+      return {
+        async call(method, params = {}) {
+          if (method === "thread/start") {
+            return {
+              thread: { id: "reasoning-retry-thread", cwd: workspace, status: { type: "idle" }, turns: [] },
+              model: "gemini-4-carbon",
+              reasoningEffort: "high",
+            };
+          }
+          if (method === "turn/start") {
+            turnStarts.push(params);
+            const currentIdx = ++turnCount;
+            const tid = "turn-r-" + currentIdx;
+            setTimeout(() => {
+              for (const fn of clients) {
+                fn("item/completed", {
+                  threadId: "reasoning-retry-thread",
+                  turnId: tid,
+                  item: { id: "rs-" + currentIdx, type: "reasoning", summary: [{ text: "thinking..." }] },
+                });
+                if (currentIdx === 2) {
+                  fn("item/completed", {
+                    threadId: "reasoning-retry-thread",
+                    turnId: tid,
+                    item: { id: "msg-2", type: "agentMessage", text: "Recovered answer on automatic continuation." },
+                  });
+                }
+                fn("turn/completed", {
+                  threadId: "reasoning-retry-thread",
+                  turn: { id: tid, status: "completed", items: [] },
+                });
+              }
+            }, 10);
+            return { turn: { id: tid, status: "inProgress", items: [] } };
+          }
+          throw new Error("Unexpected RPC " + method);
+        },
+        close: () => clients.delete(listener),
+        unexpectedClose: new Promise(() => {}),
+      };
+    },
+  });
+
+  const out = await service.startTurn({
+    runId: "run-reasoning-retry",
+    cwd: workspace,
+    prompt: "Investigate why dispatch stopped",
+    model: "gemini-4-carbon",
+    mode: "workspace-write",
+    reasoningEffort: "high",
+  });
+  assert.equal(turnStarts.length, 2, "must automatically issue exactly one continuation turn/start");
+  assert.equal(out.sessionId, "reasoning-retry-thread");
+  assert.equal(out.reply, "Recovered answer on automatic continuation.");
+});

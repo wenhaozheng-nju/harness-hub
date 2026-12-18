@@ -191,22 +191,173 @@ export function getHarnessProfile(harnessId, descriptor = null) {
   );
 }
 
+const LOCALIZED_CODE_LABEL_RE = /^(?:(?:代码段|代码片段|Code snippet|JSON)\s*\n)+/i;
+
+function stripLeadingJsonLabel(rawText) {
+  return String(rawText ?? "")
+    .trim()
+    .replace(LOCALIZED_CODE_LABEL_RE, "")
+    .replace(/^JSON\s*(?=\{)/i, "")
+    .trim();
+}
+
+export function parseRenderedJsonObject(rawText) {
+  const raw = String(rawText ?? "").trim().replace(LOCALIZED_CODE_LABEL_RE, "").trim();
+  const marker = /^(?:JSON\s*\{\s*|\{\s*(?=[a-zA-Z_]\w*\s*:(?:\s*(?:"|\[|\{|-?\d|(?:true|false|null)(?:\s*(?:[,}\]\n]|[a-zA-Z_]\w*\s*:|\d+\s*:|$))))))/.exec(raw);
+  if (!marker) return null;
+  const text = raw;
+  let cursor = marker[0].indexOf("{");
+
+  const wsAndComma = /\s*,?\s*/y;
+  const keyToken = /(?:([a-zA-Z_]\w*)|"((?:\\.|[^"\\])*)")\s*:\s*/y;
+  const indexToken = /(\d+)\s*:\s*/y;
+  const literalToken = /(?:(true|false|null)|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))(?=\s*(?:[,}\]]|[a-zA-Z_]\w*\s*:|"[^"\\]*"\s*:|\d+\s*:|$))/y;
+  const stringEndObject = /\s*(?:[,}\]]|(?:[a-zA-Z_]\w*|"[^"\\]*")\s*:\s*(?:"|\[|\{|-?\d|(?:true|false|null)(?=\s*(?:[,}\]]|[a-zA-Z_]\w*\s*:|\d+\s*:|$)))|$)/y;
+  const stringEndIndexedItem = /\s*(?:,\s*\d+\s*:|\d+\s*:\s*(?:"|\[|\{|-?\d|(?:true|false|null))|\]\s*(?:[,}\]]|(?:[a-zA-Z_]\w*|"[^"\\]*")\s*:|$)|(?:[a-zA-Z_]\w*|"[^"\\]*")\s*:\s*(?:"|\[|\{|-?\d|(?:true|false|null))|\}\s*$|$)/y;
+  const stringEndPlainItem = /\s*(?:,\s*(?:"|\[|\{|-?\d|(?:true|false|null)|\])|\])/y;
+
+  const read = (pattern) => {
+    pattern.lastIndex = cursor;
+    const match = pattern.exec(text);
+    if (match) cursor = pattern.lastIndex;
+    return match;
+  };
+
+  const unescapeRenderedString = (slice) =>
+    slice.replace(/\\(["\\/bfnrt]|u[0-9a-fA-F]{4})/g, (full, esc) => {
+      if (esc === '"') return '"';
+      if (esc === "\\") return "\\";
+      if (esc === "/") return "/";
+      if (esc === "b") return "\b";
+      if (esc === "f") return "\f";
+      if (esc === "n") return "\n";
+      if (esc === "r") return "\r";
+      if (esc === "t") return "\t";
+      if (esc.startsWith("u")) return String.fromCharCode(parseInt(esc.slice(1), 16));
+      return full;
+    });
+
+  const readString = (boundary) => {
+    if (text[cursor] !== '"') return null;
+    const start = ++cursor;
+    for (let i = cursor; i < text.length; i += 1) {
+      if (text[i] === "\\") {
+        i += 1;
+        continue;
+      }
+      if (text[i] === '"') {
+        boundary.lastIndex = i + 1;
+        if (!boundary.test(text)) continue;
+        cursor = i + 1;
+        return unescapeRenderedString(text.slice(start, i));
+      }
+    }
+    return null;
+  };
+
+  const readValue = (stringBoundary, depth) => {
+    if (depth > 8) return undefined;
+    read(/\s*/y);
+    if (cursor >= text.length) return undefined;
+    const ch = text[cursor];
+    if (ch === '"') {
+      const s = readString(stringBoundary);
+      return s === null ? undefined : s;
+    }
+    if (ch === "{") return readObject(depth + 1);
+    if (ch === "[") return readArray(depth + 1);
+    const lit = read(literalToken);
+    if (!lit) return undefined;
+    if (lit[1] === "true") return true;
+    if (lit[1] === "false") return false;
+    if (lit[1] === "null") return null;
+    const num = Number(lit[2]);
+    return Number.isFinite(num) ? num : undefined;
+  };
+
+  const readArray = (depth) => {
+    if (!read(/\[\s*/y)) return undefined;
+    if (text[cursor] === "]") {
+      cursor += 1;
+      return [];
+    }
+    const probeIdx = /0\s*:\s*/y;
+    probeIdx.lastIndex = cursor;
+    if (probeIdx.test(text)) {
+      const items = [];
+      let idxMatch;
+      while ((idxMatch = read(indexToken))) {
+        if (idxMatch[1] !== String(items.length)) return undefined;
+        const val = readValue(stringEndIndexedItem, depth);
+        if (val === undefined) return undefined;
+        items.push(val);
+        read(wsAndComma);
+      }
+      if (text[cursor] === "]") cursor += 1;
+      return items;
+    }
+    const items = [];
+    while (cursor < text.length && text[cursor] !== "]") {
+      const val = readValue(stringEndPlainItem, depth);
+      if (val === undefined) return undefined;
+      items.push(val);
+      read(wsAndComma);
+    }
+    if (text[cursor] === "]") cursor += 1;
+    else if (!items.length) return undefined;
+    return items;
+  };
+
+  const readObject = (depth) => {
+    if (!read(/\{\s*/y)) return undefined;
+    const obj = {};
+    let count = 0;
+    while (cursor < text.length && text[cursor] !== "}") {
+      const km = read(keyToken);
+      if (!km) return undefined;
+      const key = km[1] ?? unescapeRenderedString(km[2] ?? "");
+      if (!key || Object.hasOwn(obj, key)) return undefined;
+      const val = readValue(stringEndObject, depth);
+      if (val === undefined) return undefined;
+      obj[key] = val;
+      count += 1;
+      read(wsAndComma);
+    }
+    if (text[cursor] === "}") cursor += 1;
+    else if (count === 0) return undefined;
+    return obj;
+  };
+
+  const root = readObject(0);
+  if (!root || typeof root !== "object" || Array.isArray(root)) return null;
+  if (!/^[\]\}\s]*$/.test(text.slice(cursor))) return null;
+  return root;
+}
+
 export function extractJsonObjectFromText(rawText) {
   const text = String(rawText || "").trim();
   if (!text) return null;
+  const stripped = stripLeadingJsonLabel(text);
   try {
-    const parsed = JSON.parse(text);
+    const parsed = JSON.parse(stripped);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
   } catch {}
 
-  const fenceRegex = new RegExp("\\x60\\x60\\x60(?:json)?\\s*([\\s\\S]*?)\\x60\\x60\\x60", "gi");
+  const fenceRegex = /(?:^|\n)[ \t]*(?:(?:代码段|代码片段|Code snippet|JSON)\s*\n)?(`{3,}|~{3,})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*(?=\r?\n|$)/gi;
   let m;
   while ((m = fenceRegex.exec(text)) !== null) {
+    const inner = stripLeadingJsonLabel(m[2]);
     try {
-      const parsed = JSON.parse(m[1].trim());
+      const parsed = JSON.parse(inner);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-    } catch {}
+    } catch {
+      const rendered = parseRenderedJsonObject(inner);
+      if (rendered) return rendered;
+    }
   }
+
+  const renderedTop = parseRenderedJsonObject(text);
+  if (renderedTop) return renderedTop;
 
   const firstIdx = text.indexOf("{");
   if (firstIdx < 0) return null;
@@ -235,6 +386,58 @@ export function extractJsonObjectFromText(rawText) {
     }
   }
   return null;
+}
+
+const ROUTING_ACTIONS = new Set(["create_session", "continue_session", "direct_reply"]);
+const ROUTING_LIST_FIELDS = new Set(["requiredCapabilities", "outcomeCriteria"]);
+const ROUTING_TEXT_FIELDS = new Set([
+  "action", "difficulty", "harness", "projectCwd", "cwd", "projectId", "projectName", "agentId", "model",
+  "reasoningEffort", "mode", "permission", "targetSessionId", "targetSessionKey", "targetSessionTitle",
+  "contextMatchReason", "titleForNewSession", "promptToWorker", "rationale", "quotaRationale",
+  "assistantReply", "directAnswer",
+]);
+
+export function parseRoutingDecision(rawText, candidates) {
+  const text = String(rawText ?? "").trim();
+  if (!text) return null;
+  const fence = /^(?:(?:代码段|代码片段|Code snippet|JSON)\s*\n)*(`{3,}|~{3,})(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/i.exec(text);
+  const body = stripLeadingJsonLabel(fence?.[2] ?? text);
+  let decision;
+  let recovered = false;
+  try {
+    decision = JSON.parse(body);
+  } catch {
+    decision = parseRenderedJsonObject(fence?.[2] ?? text);
+    recovered = true;
+  }
+  if (!decision || typeof decision !== "object" || Array.isArray(decision) || !ROUTING_ACTIONS.has(decision.action)) {
+    return null;
+  }
+  for (const [key, value] of Object.entries(decision)) {
+    if (ROUTING_TEXT_FIELDS.has(key) && value != null && typeof value !== "string") return null;
+    if (ROUTING_LIST_FIELDS.has(key) &&
+        value != null &&
+        (!Array.isArray(value) || value.some((entry) => typeof entry !== "string"))) return null;
+  }
+  if (recovered && decision.action !== "direct_reply") {
+    if (!decision.harness?.trim() || !decision.promptToWorker?.trim()) return null;
+  }
+  if (decision.action === "continue_session") {
+    const targetId = decision.targetSessionId?.trim();
+    if (!targetId || (recovered && candidates &&
+        !candidates.some((candidate) => candidate.harness === decision.harness && candidate.sessionId === targetId))) return null;
+  }
+  if (decision.action === "direct_reply" && !(decision.assistantReply || decision.directAnswer)?.trim()) return null;
+  return decision;
+}
+
+function explicitlyRequestsDispatch(prompt) {
+  const text = String(prompt || "").trim();
+  const instruction = text.replace(/^(?:那你|你要|你得|请你?|帮我|给我|直接|你来|麻烦你?)\s*/, "");
+  if (/^(?:派活|派发|派给|新建会话|续接会话)(?:是什么|是什么意思|的含义|怎么用|了吗|成功了吗)/.test(instruction)) return false;
+  return /^(?:派活|派发|派给|(?:新建|续接|继续)[^。！？；，,.!?\n]{0,20}会话)/.test(instruction) ||
+    (instruction !== text && /^落地/.test(instruction)) ||
+    /^(?:please\s+)?(?:dispatch\b|delegate\b|send (?:this|it|the task) to\b|(?:start|create|continue|resume) (?:a|the|this) (?:new |existing )?(?:worker |native )?session\b)/i.test(text);
 }
 
 export function classifyModelTier(harness, modelId, modelScoring) {
@@ -792,7 +995,7 @@ export function validateAndNormalizeRoutingDecision({
   const adjustments = [];
   const profile = inferTaskProfile(prompt);
   const intent = inspectTaskIntent(prompt);
-  const d = rawDecision && typeof rawDecision === "object" ? rawDecision : {};
+  let d = rawDecision && typeof rawDecision === "object" ? rawDecision : {};
   let action = ["create_session", "continue_session", "direct_reply"].includes(d.action)
     ? d.action
     : "create_session";
@@ -819,6 +1022,15 @@ export function validateAndNormalizeRoutingDecision({
         lang,
         "Task requires local repository or shell execution; switched from direct reply to harness dispatch.",
         "任务涉及本地代码或终端执行，已从直接回答修正为派发到可执行引擎。"
+      )
+    );
+  } else if (action === "direct_reply" && explicitlyRequestsDispatch(prompt)) {
+    action = "create_session";
+    adjustments.push(
+      L(
+        lang,
+        "User explicitly requested task dispatch; switched from direct reply to worker session.",
+        "用户明确要求派发任务，已改为执行会话。"
       )
     );
   }
@@ -870,6 +1082,10 @@ export function validateAndNormalizeRoutingDecision({
           "请补充更具体的目标，我再为你派发会话。"
         ),
     };
+  }
+
+  if (d.action === "direct_reply") {
+    d = { action: "direct_reply", harness: d.harness || "" };
   }
 
   const offlineMode = intent.offline ? offlineWorkerMode(intent, d.mode) : "";
@@ -2524,13 +2740,20 @@ export function createUnifiedAssistantManager({
     const canUseNative = nativeReply && (dispatch.status === "completed" || !finalReply);
     if (canUseNative) finalReply = nativeReply;
     const previewOnly = !canUseNative && !streamedReply && dispatch.replyPreviewTruncated === true;
+    if (dispatch.status === "completed" && !finalReply.trim() && !previewOnly) {
+      dispatch.emptyOutput = true;
+    } else {
+      delete dispatch.emptyOutput;
+    }
     if (!previewOnly) updateReplyPreview(dispatch, finalReply, lang);
     dispatch.progressText =
       dispatch.status === "error"
         ? L(lang, "Error: ", "执行出错：") + (dispatch.errorText || "unknown")
         : dispatch.status === "interrupted"
         ? L(lang, "Stopped by user", "已手动停止")
-        : toPlainPreview(finalReply || L(lang, "Completed", "已完成"), 120);
+        : finalReply
+        ? toPlainPreview(finalReply, 120)
+        : L(lang, "Completed without reply output", "子会话未输出有效回复");
 
     rememberLinkedSession(th, {
       harness: dispatch.harness,
@@ -2596,6 +2819,8 @@ export function createUnifiedAssistantManager({
         adapter?.available !== false && adapterSupportsMode(adapter, "read-only")
       );
     }
+    const isEmptyCompleted =
+      dispatch.status === "completed" && !previewOnly && !String(workerReply || "").trim();
     const backup = buildDefaultEscalationBackup({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
@@ -2603,7 +2828,7 @@ export function createUnifiedAssistantManager({
       adapters: compatibleAdapters,
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
-      failureKind: dispatch.status === "error" ? "runtime_error" : "reasoning_gap",
+      failureKind: dispatch.status === "error" || isEmptyCompleted ? "runtime_error" : "reasoning_gap",
       lang,
     });
 
@@ -2696,21 +2921,31 @@ export function createUnifiedAssistantManager({
             timeoutMs: 60_000,
           });
           const parsed = extractJsonObjectFromText(llmRes.text);
-          const verdict = ["passed", "partial", "failed", "unverified"].includes(parsed?.verdict)
+          const rawVerdict = ["passed", "partial", "failed", "unverified"].includes(parsed?.verdict)
             ? parsed.verdict
             : typeof parsed?.action === "string" && parsed?.verdict === undefined && workerReply.trim().length > 0
             ? "passed"
             : null;
-          if (!verdict) {
+          if (!rawVerdict) {
             throw new Error("Master LLM acceptance response missing valid verdict");
           }
+          const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed" : rawVerdict;
           const wantsEscalation =
-            verdict === "failed"
+            isEmptyCompleted
+              ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
+              : verdict === "failed"
               ? parsed?.shouldEscalate !== false
               : verdict === "partial" && parsed?.shouldEscalate === true;
           const escalationPlan = wantsEscalation
             ? buildEscalationPlan(
-                safeTrim(parsed?.escalationReason, 240),
+                safeTrim(parsed?.escalationReason, 240) ||
+                  (isEmptyCompleted
+                    ? L(
+                        lang,
+                        "Previous worker turn produced no reply output; switch to a reliable backup engine/model.",
+                        "上一轮子会话空输出提前结束，切换更稳妥的引擎或旗舰模型接力解决"
+                      )
+                    : ""),
                 safeTrim(parsed?.handoffPrompt, 3000)
               )
             : null;
@@ -2745,21 +2980,47 @@ export function createUnifiedAssistantManager({
             escalationPlan,
           };
         } catch {
-          dispatch.acceptance = {
-            verdict: "unverified",
-            checkedAtMs: nowMs(),
-            verifierModel: "fallback",
-            summary: L(
-              lang,
-              "Master verifier unavailable; open the worker session to review output or click Re-verify later.",
-              "主模型验收暂不可用，请点开原会话复核输出，或稍后点击「重新验收」。"
-            ),
-            unmetGaps: [
-              L(lang, "Outcome not automatically verified", "验收未完成（主模型暂不可用）"),
-            ],
-            shouldEscalate: false,
-            escalationPlan: null,
-          };
+          if (isEmptyCompleted) {
+            const escalationPlan = buildEscalationPlan(
+              L(
+                lang,
+                "Previous worker turn produced no reply output; switch to a reliable backup engine/model.",
+                "上一轮子会话空输出提前结束，切换更稳妥的引擎或旗舰模型接力解决"
+              ),
+              ""
+            );
+            dispatch.acceptance = {
+              verdict: "failed",
+              checkedAtMs: nowMs(),
+              verifierModel: "deterministic",
+              summary: L(
+                lang,
+                "Worker turn finished without producing any assistant reply.",
+                "子会话结束时未产生任何有效正文输出，目标尚未完成。"
+              ),
+              unmetGaps: [
+                L(lang, "Worker exited without reply output", "子会话空输出结束（未返回有效回复正文）"),
+              ],
+              shouldEscalate: Boolean(escalationPlan),
+              escalationPlan,
+            };
+          } else {
+            dispatch.acceptance = {
+              verdict: "unverified",
+              checkedAtMs: nowMs(),
+              verifierModel: "fallback",
+              summary: L(
+                lang,
+                "Master verifier unavailable; open the worker session to review output or click Re-verify later.",
+                "主模型验收暂不可用，请点开原会话复核输出，或稍后点击「重新验收」。"
+              ),
+              unmetGaps: [
+                L(lang, "Outcome not automatically verified", "验收未完成（主模型暂不可用）"),
+              ],
+              shouldEscalate: false,
+              escalationPlan: null,
+            };
+          }
         }
       } else {
         const looksFailed =
@@ -3016,16 +3277,15 @@ export function createUnifiedAssistantManager({
         try {
           const llmRes = await callMasterLlm({ spec, messages, timeoutMs: 75_000 });
           turn.masterModelUsed = llmRes.modelUsed;
-          rawDecision = extractJsonObjectFromText(llmRes.text);
+          rawDecision = parseRoutingDecision(llmRes.text, enriched);
           if (!rawDecision) {
-            const prof = inferTaskProfile(turn.userPrompt);
-            if (!prof.needsCodeExecution && llmRes.text.length > 10) {
-              rawDecision = {
-                action: "direct_reply",
-                difficulty: "simple",
-                assistantReply: llmRes.text,
-              };
-            }
+            throw new Error(
+              L(
+                lang,
+                "Master router did not return a valid routing decision; task was not dispatched.",
+                "主调度模型未返回有效的路由决策，任务尚未派发。"
+              )
+            );
           }
         } catch (err) {
           if (!store.preferences.autoFallbackMaster) throw err;
@@ -3343,6 +3603,8 @@ export function createUnifiedAssistantManager({
       (!(intent.readOnly || intent.offline) || escalationAdapters.some((adapter) => adapter.id === suggestedPlan.harness))
         ? suggestedPlan
         : null;
+    const lastReplyEmpty =
+      lastDispatch?.status === "completed" && !String(lastDispatch?.replyPreview || "").trim();
     const fallback = buildDefaultEscalationBackup({
       currentHarness: lastDispatch?.harness || turn.routing?.harness || "demo",
       currentModel: lastDispatch?.model || turn.routing?.model || "",
@@ -3350,7 +3612,7 @@ export function createUnifiedAssistantManager({
       adapters: escalationAdapters,
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
-      failureKind: lastDispatch?.status === "error" ? "runtime_error" : "reasoning_gap",
+      failureKind: lastDispatch?.status === "error" || lastReplyEmpty ? "runtime_error" : "reasoning_gap",
       lang,
     });
 
