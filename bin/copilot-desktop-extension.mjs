@@ -14,17 +14,60 @@ const sessionId = session.sessionId.toLowerCase();
 const socketDirectory = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot"), ".hub-steer");
 const socketName = path.join(socketDirectory, sessionId + "." + process.pid + ".sock");
 const MAX_REQUEST_BYTES = 24 * 1024 * 1024;
+const MAX_EVENT_BYTES = 16 * 1024 * 1024;
 const VALID_AGENT_MODES = new Set(["interactive", "plan", "autopilot"]);
+const DROPPED_STREAM_EVENTS = new Set([
+  "tool.shell_output",
+  "session.binary_asset",
+  "model.messages_snapshot",
+  "session.usage_record",
+  "session.usage_info",
+  "skill.context_delivered_ref",
+]);
+const WAITING_REQUEST_EVENTS = new Map([
+  ["user_input.requested", "user_input"],
+  ["elicitation.requested", "elicitation"],
+  ["permission.requested", "permission"],
+  ["exit_plan_mode.requested", "exit_plan_mode"],
+  ["external_tool.requested", "external_tool"],
+  ["auto_mode_recovery_consent.requested", "auto_mode_recovery_consent"],
+  ["session_limits_exhausted.requested", "session_limits_exhausted"],
+]);
+const WAITING_COMPLETED_EVENTS = new Map([
+  ["user_input.completed", "user_input"],
+  ["human_response.recorded", "user_input"],
+  ["elicitation.completed", "elicitation"],
+  ["permission.completed", "permission"],
+  ["exit_plan_mode.completed", "exit_plan_mode"],
+  ["external_tool.completed", "external_tool"],
+  ["auto_mode_recovery_consent.completed", "auto_mode_recovery_consent"],
+  ["session_limits_exhausted.completed", "session_limits_exhausted"],
+]);
 let activeInteractionId = "";
+let abortedInteractionId = "";
 let currentModel = "";
 let currentReasoningEffort = "";
 let sending = false;
 const subscribers = new Set();
 let lastAssistantTurn = "";
 let lastAssistantWasFinal = false;
-let waitingInput = false;
+const activeSubagents = new Set();
+const activeRootTools = new Set();
+const pendingWaitingIds = new Set();
+
+function hasPendingWork() {
+  return activeSubagents.size > 0 || activeRootTools.size > 0 || pendingWaitingIds.size > 0;
+}
+
+function waitingKeyFor(prefix, data, event) {
+  const id = data?.requestId || data?.toolCallId || event?.id || "";
+  return id ? `${prefix}:${id}` : prefix;
+}
 
 function isFinalAssistantMessage(data) {
+  if (Number.isInteger(data.chunkCount) && Number.isInteger(data.chunkIndex) && data.chunkIndex < data.chunkCount - 1) {
+    return false;
+  }
   if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) return false;
   const phase = String(data.phase || "").toLowerCase();
   if (phase && !["final", "final_answer", "answer"].includes(phase)) return false;
@@ -38,18 +81,46 @@ function activeTurnId() {
   return activeInteractionId ? "desktop:" + activeInteractionId : "";
 }
 
-function broadcastSubscriberEvent(event) {
+function normalizeEventForBroadcast(event) {
+  const evtType = String(event?.type || "");
+  if (DROPPED_STREAM_EVENTS.has(evtType)) return null;
+  if (evtType === "hook.start" || evtType === "hook.end") {
+    const hookType = String(event?.data?.hookType || "");
+    if (hookType !== "agentStop") return null;
+    return {
+      ...event,
+      data: { hookType },
+    };
+  }
+  return event;
+}
+
+function broadcastSubscriberEvent(rawEvent) {
   if (!subscribers.size) return;
-  const line = JSON.stringify({
+  const event = normalizeEventForBroadcast(rawEvent);
+  if (!event) return;
+  let line = JSON.stringify({
     type: "session.event",
     sessionId,
     activeTurnId: activeTurnId() || null,
+    hasBackgroundWork: activeSubagents.size > 0,
     event,
   }) + "\n";
+  if (Buffer.byteLength(line, "utf8") > MAX_EVENT_BYTES) {
+    line = JSON.stringify({
+      type: "session.event_oversized",
+      sessionId,
+      activeTurnId: activeTurnId() || null,
+      hasBackgroundWork: activeSubagents.size > 0,
+      eventType: String(event.type || ""),
+      interactionId: event?.data?.interactionId || null,
+    }) + "\n";
+  }
   for (const subscriber of [...subscribers]) {
     try {
-      if (subscriber.destroyed || !subscriber.writable) {
+      if (subscriber.destroyed || !subscriber.writable || subscriber.writableLength > MAX_EVENT_BYTES) {
         subscribers.delete(subscriber);
+        if (!subscriber.destroyed) subscriber.destroy();
         continue;
       }
       subscriber.write(line);
@@ -62,27 +133,77 @@ function broadcastSubscriberEvent(event) {
 
 const stopListening = session.on((event) => {
   const data = event.data || {};
-  if (!event.agentId && !data.parentToolCallId) {
-    if (event.type === "user.message" && data.delivery !== "steering" && data.interactionId) {
-      activeInteractionId = data.interactionId;
-      lastAssistantWasFinal = false;
-      waitingInput = false;
-    } else if (event.type === "assistant.turn_start" && data.interactionId) {
-      activeInteractionId = data.interactionId;
-      lastAssistantWasFinal = false;
+  if (event.type === "subagent.started") {
+    const subKey = data.agentId || event.agentId || data.toolCallId || "";
+    if (subKey) activeSubagents.add(String(subKey));
+  } else if (event.type === "subagent.completed" || event.type === "subagent.failed") {
+    for (const candidate of [data.agentId, event.agentId, data.toolCallId]) {
+      if (candidate) activeSubagents.delete(String(candidate));
+    }
+  } else if (!event.agentId && !data.parentToolCallId && !String(data.source || "").startsWith("agent-")) {
+    const interactionId = data.interactionId || (event.type === "user.message" ? event.id : "");
+    if (event.type === "user.message") {
+      abortedInteractionId = "";
+      if (data.delivery === "steering" || data.delivery === "queued") {
+        if (!activeInteractionId && interactionId) activeInteractionId = interactionId;
+        lastAssistantWasFinal = false;
+      } else if (interactionId) {
+        activeInteractionId = interactionId;
+        lastAssistantWasFinal = false;
+        pendingWaitingIds.clear();
+        activeRootTools.clear();
+      }
+    } else if (event.type === "assistant.turn_start") {
+      if (interactionId && abortedInteractionId && abortedInteractionId === interactionId) {
+        // Ignore trailing turn_start emitted immediately after abort for the same interaction.
+      } else if (interactionId) {
+        activeInteractionId = interactionId;
+        abortedInteractionId = "";
+        lastAssistantWasFinal = false;
+      } else if (activeInteractionId) {
+        lastAssistantWasFinal = false;
+      }
     } else if (event.type === "assistant.message") {
       lastAssistantTurn = data.turnId == null ? "__no_turn__" : String(data.turnId);
       lastAssistantWasFinal = isFinalAssistantMessage(data);
+    } else if (event.type === "tool.execution_start") {
+      const callId = data.toolCallId || event.id || "";
+      if (callId) activeRootTools.add(String(callId));
+      lastAssistantWasFinal = false;
+    } else if (event.type === "tool.execution_complete") {
+      const callId = data.toolCallId || event.id || "";
+      if (callId) activeRootTools.delete(String(callId));
+    } else if (event.type === "system.notification") {
+      lastAssistantWasFinal = false;
     } else if (event.type === "assistant.turn_end") {
       const turn = data.turnId == null ? "__no_turn__" : String(data.turnId);
-      if (lastAssistantWasFinal && lastAssistantTurn === turn && !waitingInput) activeInteractionId = "";
-    } else if (["user_input.requested", "elicitation.requested"].includes(event.type)) {
-      waitingInput = true;
-    } else if (["user_input.completed", "elicitation.completed", "human_response.recorded"].includes(event.type)) {
-      waitingInput = false;
-    } else if (["assistant.idle", "session.idle", "session.shutdown", "abort", "session.error"].includes(event.type) ||
-      (event.type === "hook.start" && data.hookType === "agentStop" && !waitingInput) ||
-      (event.type === "session.usage_checkpoint" && lastAssistantWasFinal && !waitingInput)) {
+      if (lastAssistantWasFinal && lastAssistantTurn === turn && !hasPendingWork()) activeInteractionId = "";
+    } else if (WAITING_REQUEST_EVENTS.has(event.type)) {
+      pendingWaitingIds.add(waitingKeyFor(WAITING_REQUEST_EVENTS.get(event.type), data, event));
+    } else if (WAITING_COMPLETED_EVENTS.has(event.type)) {
+      const prefix = WAITING_COMPLETED_EVENTS.get(event.type);
+      const wKey = waitingKeyFor(prefix, data, event);
+      pendingWaitingIds.delete(wKey);
+      if (event.type === "human_response.recorded" && data.requestId) {
+        pendingWaitingIds.delete(`elicitation:${data.requestId}`);
+        pendingWaitingIds.delete(`user_input:${data.requestId}`);
+      }
+      if (!data.requestId && !data.toolCallId) {
+        for (const entry of [...pendingWaitingIds]) {
+          if (entry.startsWith(`${prefix}:`) || entry === prefix) pendingWaitingIds.delete(entry);
+        }
+      }
+    } else if (event.type === "abort" || event.type === "session.error" || event.type === "session.shutdown" || event.type === "session.idle") {
+      if (event.type === "abort") abortedInteractionId = data.interactionId || activeInteractionId;
+      activeInteractionId = "";
+      activeSubagents.clear();
+      activeRootTools.clear();
+      pendingWaitingIds.clear();
+      lastAssistantWasFinal = false;
+    } else if (
+      (event.type === "hook.start" && data.hookType === "agentStop" && !hasPendingWork()) ||
+      (event.type === "session.usage_checkpoint" && lastAssistantWasFinal && !hasPendingWork())
+    ) {
       activeInteractionId = "";
     }
     if (event.type === "session.start" || event.type === "session.resume") {
@@ -97,6 +218,45 @@ const stopListening = session.on((event) => {
   }
   broadcastSubscriberEvent(event);
 });
+
+async function hydrateInitialState() {
+  const [modelInfo, uiSnap, tasksInfo] = await Promise.all([
+    typeof session.rpc?.model?.getCurrent === "function" ? session.rpc.model.getCurrent().catch(() => null) : null,
+    typeof session.rpc?.ui?.snapshot === "function" ? session.rpc.ui.snapshot().catch(() => null) : null,
+    typeof session.rpc?.tasks?.list === "function" ? session.rpc.tasks.list().catch(() => null) : null,
+  ]);
+  if (modelInfo && typeof modelInfo === "object") {
+    const m = modelInfo.modelId || modelInfo.model || modelInfo.selectedModel || "";
+    if (m && !currentModel) currentModel = String(m);
+    if (modelInfo.reasoningEffort !== undefined && !currentReasoningEffort) {
+      currentReasoningEffort = String(modelInfo.reasoningEffort || "");
+    }
+  }
+  if (Array.isArray(tasksInfo?.agents)) {
+    for (const agent of tasksInfo.agents) {
+      const id = agent?.agentId || agent?.id || "";
+      const st = String(agent?.status || agent?.state || "").toLowerCase();
+      if (id && !["completed", "failed", "cancelled", "canceled", "stopped", "done"].includes(st)) {
+        activeSubagents.add(String(id));
+      }
+    }
+  }
+  if (uiSnap && typeof uiSnap === "object") {
+    for (const [key, list] of [
+      ["elicitation", uiSnap.pendingElicitationRequests],
+      ["user_input", uiSnap.pendingUserInputRequests],
+      ["exit_plan_mode", uiSnap.pendingExitPlanModeRequests],
+    ]) {
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const rid = item?.requestId || item?.id || "";
+          pendingWaitingIds.add(rid ? `${key}:${rid}` : key);
+        }
+      }
+    }
+  }
+}
+void hydrateInitialState().catch(() => {});
 
 function replyError(socket, code, error, statusCode = 409, extra = {}) {
   socket.end(JSON.stringify({ ok: false, code, error, statusCode, ...extra }) + "\n");
@@ -125,7 +285,7 @@ function normalizeAttachments(rawAttachments) {
   return normalized;
 }
 
-async function handleInteractionRequest(socket, request) {
+async function handleOperationRequest(socket, request) {
   const ui = session.rpc?.ui;
   const perms = session.rpc?.permissions;
   const operation = request.operation;
@@ -142,7 +302,8 @@ async function handleInteractionRequest(socket, request) {
         type: "subscribed",
         sessionId,
         activeTurnId: activeTurnId() || null,
-        turnActive: Boolean(activeInteractionId),
+        turnActive: Boolean(activeInteractionId || activeSubagents.size > 0),
+        hasBackgroundWork: activeSubagents.size > 0,
         model: currentModel || null,
         reasoningEffort: currentReasoningEffort || null,
       }) + "\n");
@@ -154,7 +315,8 @@ async function handleInteractionRequest(socket, request) {
         ok: true,
         sessionId,
         activeTurnId: activeTurnId() || null,
-        turnActive: Boolean(activeInteractionId),
+        turnActive: Boolean(activeInteractionId || activeSubagents.size > 0),
+        hasBackgroundWork: activeSubagents.size > 0,
         model: currentModel || null,
         reasoningEffort: currentReasoningEffort || null,
       }) + "\n");
@@ -165,11 +327,11 @@ async function handleInteractionRequest(socket, request) {
       const prompt = typeof request.prompt === "string" ? request.prompt.trim() : "";
       const attachments = normalizeAttachments(request.attachments);
       if ((!prompt && !attachments.length) || Buffer.byteLength(prompt, "utf8") > 512 * 1024) {
-        replyError(socket, "COPILOT_DESKTOP_STEER_INVALID", "Invalid Copilot Desktop turn payload.", 400);
+        replyError(socket, "COPILOT_DESKTOP_STEER_INVALID", "Copilot App 发送内容无效。", 400);
         return;
       }
       if (sending) {
-        replyError(socket, "COPILOT_DESKTOP_STEER_BUSY", "Another Copilot Desktop message is currently being submitted.", 409);
+        replyError(socket, "COPILOT_DESKTOP_STEER_BUSY", "正在提交另一条 Copilot App 消息。", 409);
         return;
       }
       if (activeInteractionId) {
@@ -215,7 +377,7 @@ async function handleInteractionRequest(socket, request) {
           clientTurnId,
         });
         if (!messageId) {
-          replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot Desktop did not confirm the turn submission.", 502);
+          replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
           return;
         }
         if (!activeInteractionId) activeInteractionId = clientTurnId;
@@ -227,7 +389,7 @@ async function handleInteractionRequest(socket, request) {
           activeTurnId: activeTurnId(),
         }) + "\n");
       } catch {
-        replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot Desktop did not confirm the turn submission.", 502);
+        replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
       } finally {
         sending = false;
       }
@@ -236,12 +398,20 @@ async function handleInteractionRequest(socket, request) {
 
     if (operation === "abort") {
       if (typeof session.abort !== "function") {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not support remote abort for this session.", 501);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 会话不支持远程中断。", 501);
         return;
       }
       const previousTurnId = activeTurnId() || null;
       await session.abort();
+      if (typeof session.rpc?.cancelAllBackgroundAgents === "function") {
+        await session.rpc.cancelAllBackgroundAgents().catch(() => {});
+      }
+      abortedInteractionId = activeInteractionId;
       activeInteractionId = "";
+      activeSubagents.clear();
+      activeRootTools.clear();
+      pendingWaitingIds.clear();
+      lastAssistantWasFinal = false;
       socket.end(JSON.stringify({ ok: true, aborted: true, previousTurnId }) + "\n");
       return;
     }
@@ -249,11 +419,11 @@ async function handleInteractionRequest(socket, request) {
     if (operation === "rename") {
       const title = typeof request.title === "string" ? request.title.trim() : "";
       if (!title || title.length > 300) {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_INVALID", "Invalid session title.", 400);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_INVALID", "会话标题无效。", 400);
         return;
       }
       if (typeof session.rpc?.workspaces?.updateMetadata !== "function") {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native session rename RPC.", 501);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 会话不支持原生标题更新。", 501);
         return;
       }
       await session.rpc.workspaces.updateMetadata({ name: title });
@@ -263,7 +433,7 @@ async function handleInteractionRequest(socket, request) {
 
     if (operation === "listInteractions") {
       if (typeof ui?.snapshot !== "function" && typeof perms?.pendingRequests !== "function") {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native interaction RPC for this session.", 501);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生交互接口。", 501);
         return;
       }
       const [current, pendingPerms] = await Promise.all([
@@ -283,31 +453,31 @@ async function handleInteractionRequest(socket, request) {
     if (operation === "replyElicitation" || operation === "replyUserInput" || operation === "replyPermission" || operation === "replyExitPlanMode") {
       const requestId = typeof request.requestId === "string" ? request.requestId.trim() : "";
       if (!requestId || requestId.length > 300 || !request.result || typeof request.result !== "object") {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_INVALID", "Invalid Copilot Desktop interaction request or reply.", 400);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_INVALID", "原生交互请求或回复无效。", 400);
         return;
       }
       let answered;
       if (operation === "replyElicitation") {
         if (typeof ui?.handlePendingElicitation !== "function") {
-          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native interaction RPC for this session.", 501);
+          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生交互接口。", 501);
           return;
         }
         answered = await ui.handlePendingElicitation({ requestId, result: request.result });
       } else if (operation === "replyUserInput") {
         if (typeof ui?.handlePendingUserInput !== "function") {
-          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native interaction RPC for this session.", 501);
+          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生交互接口。", 501);
           return;
         }
         answered = await ui.handlePendingUserInput({ requestId, response: request.result });
       } else if (operation === "replyPermission") {
         if (typeof perms?.handlePendingPermissionRequest !== "function") {
-          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native permission RPC for this session.", 501);
+          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生权限接口。", 501);
           return;
         }
         answered = await perms.handlePendingPermissionRequest({ requestId, result: request.result });
       } else {
         if (typeof ui?.handlePendingExitPlanMode !== "function") {
-          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native exit-plan RPC for this session.", 501);
+          replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生退出计划接口。", 501);
           return;
         }
         answered = await ui.handlePendingExitPlanMode({ requestId, response: request.result });
@@ -317,13 +487,13 @@ async function handleInteractionRequest(socket, request) {
         return;
       }
       if (answered?.success === false) {
-        replyError(socket, "COPILOT_DESKTOP_INTERACTION_GONE", "This Copilot Desktop interaction has expired or was already handled.", 404);
+        replyError(socket, "COPILOT_DESKTOP_INTERACTION_GONE", "原生交互请求已结束或已被其他客户端回复。", 404);
         return;
       }
     }
-    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "Copilot Desktop does not expose native interaction RPC for this session.", 501);
+    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生交互接口。", 501);
   } catch {
-    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED", "Copilot Desktop did not confirm the interaction request.", 502);
+    replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED", "Copilot App 未确认原生交互请求，请在 App 内查看。", 502);
   }
 }
 
@@ -336,7 +506,7 @@ async function handleRequest(socket, raw) {
     return;
   }
   if (request?.operation && typeof request.operation === "string" && request.sessionId === sessionId) {
-    await handleInteractionRequest(socket, request);
+    await handleOperationRequest(socket, request);
     return;
   }
   const prompt = typeof request?.prompt === "string" ? request.prompt.trim() : "";
@@ -419,4 +589,12 @@ process.once("exit", () => {
 process.once("SIGTERM", () => {
   removeSocket();
   process.kill(process.pid, "SIGTERM");
+});
+process.once("SIGINT", () => {
+  removeSocket();
+  process.kill(process.pid, "SIGINT");
+});
+process.once("SIGHUP", () => {
+  removeSocket();
+  process.kill(process.pid, "SIGHUP");
 });

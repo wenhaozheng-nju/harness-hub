@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 import { consoleCatalog, consoleEvent, consoleKbOverview, consoleOverview, consoleRun, summarizeSkills } from "./lib/console-protocol.mjs";
 import { loadConfig } from "./config.mjs";
 import { createMuseSync } from "./adapters/muse.mjs";
+import { transcriptMessageLimit } from "./adapters/transcript.mjs";
 import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
 import { createAuthManager } from "./lib/auth.mjs";
 import {
@@ -1468,7 +1469,8 @@ export async function createHubServer(opts = {}) {
       if (evtType === "turn.started" && evt.session?.nativeTitle) {
         runRecord.nativeTitle = evt.session.nativeTitle;
       }
-      if (evt.turnId && !runRecord.turnId) {
+      if (evt.turnId && (!runRecord.turnId ||
+          (evtType === "session.updated" && cleanHarness === "copilot" && evt.desktopNative === true))) {
         runRecord.turnId = String(evt.turnId);
       }
       if (evtType === "turn.started" || evtType === "session.updated") {
@@ -2160,7 +2162,7 @@ export async function createHubServer(opts = {}) {
             return;
           }
           const sid = safeSessionId(safeDecodeSegment(nodeSessMatch[2]));
-          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 2000));
+          const limit = transcriptMessageLimit(url.searchParams.get("limit"), Infinity);
           const detail = await adapters.getSessionDetail(harness, sid, { limit });
           const resolvedSid = detail.session?.id || sid;
           sendJson(res, 200, {
@@ -2578,7 +2580,7 @@ export async function createHubServer(opts = {}) {
         const sid = safeSessionId(safeDecodeSegment(sessMatch[2]));
 
         if (method === "GET") {
-          const limit = Math.min(5000, Math.max(1, Number(url.searchParams.get("limit")) || 2000));
+          const limit = transcriptMessageLimit(url.searchParams.get("limit"), Infinity);
           sendJson(res, 200, await readSession(harness, sid, limit));
           return;
         }

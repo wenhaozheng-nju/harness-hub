@@ -556,17 +556,38 @@ export function createInteractionStore() {
     return { ...item, resolvedReason: reason, resolvedAtMs: Date.now() };
   }
 
-  function resolveBySession(harness, sessionId, { reason = "session_ended", runId = "", turnId = "" } = {}) {
+  function resolveBySession(harness, sessionId, { reason = "session_ended", runId = "", turnId = "", sessionIdle = false } = {}) {
     const removed = [];
     for (const [key, item] of byRequestId.entries()) {
       if (harness && item.harness !== harness) continue;
       if (sessionId && item.sessionId !== sessionId) continue;
-      if (runId && item.runId !== runId && (item.runId || !turnId || item.turnId !== turnId)) continue;
+      if (runId || turnId) {
+        const hasScope = Boolean(item.runId || item.turnId);
+        if (!hasScope) {
+          if (!sessionIdle) continue;
+        } else {
+          const runMatches = runId && item.runId === runId;
+          const turnMatches = turnId && item.turnId === turnId;
+          if (!runMatches && !turnMatches) continue;
+        }
+      }
       byRequestId.delete(key);
       responders.delete(key);
       removed.push({ ...item, resolvedReason: reason, resolvedAtMs: Date.now() });
     }
     return removed;
+  }
+
+  function migrateSessionId(harness, oldSessionId, newSessionId) {
+    if (!harness || !oldSessionId || !newSessionId || oldSessionId === newSessionId) return 0;
+    let moved = 0;
+    for (const [key, item] of byRequestId.entries()) {
+      if (item.harness === harness && item.sessionId === oldSessionId) {
+        byRequestId.set(key, { ...item, sessionId: newSessionId });
+        moved++;
+      }
+    }
+    return moved;
   }
 
   function clearForRun(runId, { reason = "run_ended" } = {}) {
@@ -627,6 +648,7 @@ export function createInteractionStore() {
       ...session,
       waitingInput: false,
       pendingInteractionCount: 0,
+      ...(session.status === "waiting_input" ? { status: "idle" } : {}),
     };
   }
 
@@ -646,6 +668,7 @@ export function createInteractionStore() {
     respond,
     resolve,
     resolveBySession,
+    migrateSessionId,
     clearForRun,
     clearForSession: resolveBySession,
     get,

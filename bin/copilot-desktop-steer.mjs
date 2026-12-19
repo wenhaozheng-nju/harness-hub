@@ -21,14 +21,19 @@ const unconfirmed = {
   error: "Copilot App 未确认提交，请先核对原生会话再重试。",
 };
 
+const MUTATING_OPERATIONS = new Set([
+  "startTurn", "abort", "rename", "replyElicitation", "replyUserInput", "replyPermission", "replyExitPlanMode",
+]);
+
 function requestEndpoint(socketName, request, timeoutMs = 8000) {
-  const maxResponseBytes = request.operation === "listInteractions" ? 512 * 1024 : 32 * 1024;
+  const maxResponseBytes = request.operation === "listInteractions" ? 8 * 1024 * 1024 : 64 * 1024;
   return new Promise((resolve) => {
     const socket = net.createConnection(socketName);
     let response = "";
     let sent = false;
     socket.setEncoding("utf8");
-    socket.setTimeout(timeoutMs, () => socket.destroy());
+    const timer = setTimeout(() => socket.destroy(), timeoutMs);
+    socket.once("close", () => clearTimeout(timer));
     socket.on("error", () => {});
     socket.once("connect", () => {
       sent = true;
@@ -68,7 +73,13 @@ function sessionEndpoints(sessionId, copilotHome) {
         if (!entry.isSocket() || entry.uid !== process.getuid()) return [];
         process.kill(Number(name.slice(offset, -5)), 0);
         return [{ socketName, mtimeMs: entry.mtimeMs || 0 }];
-      } catch {
+      } catch (err) {
+        if (err?.code === "ESRCH") {
+          try {
+            const stale = fs.lstatSync(socketName);
+            if (stale.isSocket() && stale.uid === process.getuid()) fs.unlinkSync(socketName);
+          } catch {}
+        }
         return [];
       }
     });
@@ -96,8 +107,13 @@ export function listLiveDesktopSessionIds(copilotHome = defaultCopilotHome()) {
         if (!entry.isSocket() || entry.uid !== process.getuid()) continue;
         process.kill(Number(m[2]), 0);
         ids.add(m[1].toLowerCase());
-      } catch {
-        // Ignore stale socket whose PID exited
+      } catch (err) {
+        if (err?.code === "ESRCH") {
+          try {
+            const stale = fs.lstatSync(socketName);
+            if (stale.isSocket() && stale.uid === process.getuid()) fs.unlinkSync(socketName);
+          } catch {}
+        }
       }
     }
     return [...ids];
@@ -115,6 +131,7 @@ export async function dispatchDesktopSteer({ sessionId, turnId, prompt, copilotH
   for (const socketName of sessionEndpoints(sessionId, copilotHome)) {
     const reply = await requestEndpoint(socketName, { sessionId: sessionId.toLowerCase(), turnId, prompt });
     if (reply?.code === "COPILOT_DESKTOP_TURN_CHANGED") changed = reply;
+    else if (reply?.code === "COPILOT_DESKTOP_STEER_UNCONFIRMED") return reply;
     else if (reply) return reply;
   }
   return changed || unavailable;
@@ -139,6 +156,10 @@ export async function dispatchDesktopRpc({
       fallbackReply = reply;
       continue;
     }
+    if (MUTATING_OPERATIONS.has(operation) && (
+      reply?.code === "COPILOT_DESKTOP_STEER_UNCONFIRMED" ||
+      reply?.code === "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED"
+    )) return reply;
     if (reply) return reply;
   }
   return fallbackReply || unavailable;
@@ -150,6 +171,10 @@ export async function dispatchDesktopInteraction({ sessionId, operation, request
       sessionId: sessionId.toLowerCase(), operation, requestId, result,
     });
     if (reply?.code === "COPILOT_DESKTOP_STEER_INVALID" || reply?.code === "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED") continue;
+    if (MUTATING_OPERATIONS.has(operation) && (
+      reply?.code === "COPILOT_DESKTOP_STEER_UNCONFIRMED" ||
+      reply?.code === "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED"
+    )) return reply;
     if (reply) return reply;
   }
   return unavailable;
@@ -195,14 +220,17 @@ export function subscribeDesktopEvents({
     });
     sock.on("data", (chunk) => {
       buffer += chunk;
-      if (buffer.length > 4 * 1024 * 1024) {
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      if (Buffer.byteLength(buffer, "utf8") > 32 * 1024 * 1024) {
         sock.destroy();
         return;
       }
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.trim()) continue;
+        if (Buffer.byteLength(line, "utf8") > 32 * 1024 * 1024) {
+          continue;
+        }
         let packet;
         try {
           packet = JSON.parse(line);
@@ -216,6 +244,7 @@ export function subscribeDesktopEvents({
             onPacket?.(packet);
             continue;
           }
+          // Pre-upgrade extension socket rejected subscribe; try next socket if any.
           sock.destroy();
           return;
         }

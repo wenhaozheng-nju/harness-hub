@@ -2406,22 +2406,22 @@ function formatApprovalDetails(details) {
   if (details.serverName) lines.push("MCP 服务: " + String(details.serverName));
   if (details.reason) lines.push("原因: " + String(details.reason));
   if (Array.isArray(details.files) && details.files.length) {
-    lines.push("涉及文件:\n" + details.files.slice(0, 12).map((f) => "  • " + String(f)).join("\n"));
+    lines.push("涉及文件:\n" + details.files.map((f) => "  • " + String(f)).join("\n"));
   }
   if (details.grantRoot) lines.push("目录授权: " + String(details.grantRoot));
   if (details.patch && typeof details.patch === "string") {
-    lines.push(details.patch.slice(0, 800));
+    lines.push(details.patch);
   }
   if (details.permissions && typeof details.permissions === "object") {
     try {
-      lines.push("申请权限:\n" + JSON.stringify(details.permissions, null, 2).slice(0, 800));
+      lines.push("申请权限:\n" + JSON.stringify(details.permissions, null, 2));
     } catch {}
   }
   if (!lines.length) {
     const keys = Object.keys(details).filter((k) => k !== "url");
     if (keys.length) {
       try {
-        return JSON.stringify(details, null, 2).slice(0, 900);
+        return JSON.stringify(details, null, 2);
       } catch {}
     }
   }
@@ -3535,9 +3535,16 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     }
     const nowMs = Date.now();
     const acceptedTurnId = res.turnId || res.runId || undefined;
-    if (!expectedTurnId) followupQueue?.bindPendingTurn(key, acceptedTurnId, { replace: true });
-    const activeStream = expectedTurnId ? state.liveStream.get(key) : null;
-    const acknowledgedTurnId = expectedTurnId || acceptedTurnId;
+    const currentDesktopTurn = !expectedTurnId && harness === "copilot" && isCopilotDesktopTurn(acceptedTurnId)
+      ? state.liveStream.get(key)
+      : null;
+    const sameDesktopRun = Boolean(currentDesktopTurn && currentDesktopTurn.runId === res.runId);
+    const displayedTurnId = sameDesktopRun && isCopilotDesktopTurn(currentDesktopTurn.turnId)
+      ? currentDesktopTurn.turnId
+      : acceptedTurnId;
+    const activeStream = expectedTurnId ? state.liveStream.get(key) : sameDesktopRun ? currentDesktopTurn : null;
+    if (!expectedTurnId) followupQueue?.bindPendingTurn(key, displayedTurnId, { replace: true });
+    const acknowledgedTurnId = expectedTurnId || displayedTurnId;
     if (pendingQueueCompletions.get(key)?.has(acknowledgedTurnId) ||
         (expectedTurnId && (
           (activeStream?.turnId === expectedTurnId && activeStream.status !== "running") ||
@@ -3558,7 +3565,7 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     state.liveStream.set(key, {
       ...(activeStream || {}),
       runId: activeRunId,
-      turnId: acceptedTurnId || expectedTurnId,
+      turnId: displayedTurnId || expectedTurnId,
       text: activeStream?.text || "",
       reasoning: activeStream?.reasoning || "",
       tools: activeStream?.tools || [],
@@ -3570,8 +3577,8 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
       const optId = "u-" + nowMs;
       pendingOptimisticUser = { sessionKey: key, text: prompt, id: optId };
       state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [] });
-      if (!expectedTurnId && acceptedTurnId) state.chatDetail.activeTurnId = acceptedTurnId;
-      if (!expectedTurnId && Object.hasOwn(res, "canSteer")) state.chatDetail.canSteer = res.canSteer === true;
+      if (!expectedTurnId && displayedTurnId) state.chatDetail.activeTurnId = displayedTurnId;
+      if (!expectedTurnId) applyCopilotSteeringStart(state.chatDetail, { ...res, harness, turnId: displayedTurnId });
       if (state.chatDetail.session) {
         state.chatDetail.session = {
           ...state.chatDetail.session,
@@ -3615,14 +3622,30 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
   }
 }
 
+function isCopilotDesktopTurn(turnId) {
+  return typeof turnId === "string" && turnId.startsWith("desktop:") && turnId.length > "desktop:".length;
+}
+
+function applyCopilotSteeringStart(detail, info) {
+  if (!info || !detail) return;
+  if (Object.hasOwn(info, "canSteer")) detail.canSteer = info.canSteer === true;
+  if (info.harness !== "copilot") return;
+  const native = info.desktopNative === true || isCopilotDesktopTurn(info.turnId);
+  if (native) {
+    if (!Object.hasOwn(info, "canSteer")) detail.canSteer = true;
+    detail.desktopLiveBridge = true;
+  }
+}
+
 function getFollowupSteeringTurn(harness, id) {
   if (state.activeSession?.harness !== harness || state.activeSession?.id !== id) return null;
   const detail = state.chatDetail;
   if (detail?.session?.id !== id || detail.canReply === false || detail.session.archived || !isSessionRunning(detail.session) ||
       isSessionWaitingInput(detail.session)) return null;
   if (harness === "copilot") {
-    if (detail.canSteer !== true) return null;
-    return detail.activeTurnId || getFollowupActiveTurn(harness, id);
+    const turnId = detail.activeTurnId || getFollowupActiveTurn(harness, id);
+    if (detail.canSteer !== true && !(detail.desktopLiveBridge === true && isCopilotDesktopTurn(turnId))) return null;
+    return turnId;
   }
   return harness === "codex" ? getFollowupActiveTurn(harness, id) : null;
 }
@@ -4245,7 +4268,7 @@ async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconci
   const interactionRevision = state.interactionRevision;
   const task = (async () => {
     try {
-      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000");
+      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all");
       if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
           state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
       state.chatDetail = detail;
@@ -4339,7 +4362,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   }
   const loadTask = (async () => {
     try {
-      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=2000", {
+      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
         signal: activeSessionAbortCtrl.signal,
       });
       if (reqSeq !== sessionLoadSeq || !state.activeSession || state.activeSession.harness !== harness || state.activeSession.id !== id) return;
@@ -6072,6 +6095,21 @@ function connectSSE() {
       }
       return;
     }
+    if (evt.type === "session.updated" && evt.harness === "copilot" && evt.desktopNative === true && isCopilotDesktopTurn(evt.turnId)) {
+      const live = state.liveStream.get(key);
+      if (live && (!evt.runId || live.runId === evt.runId)) {
+        if (evt.previousTurnId && live.turnId === evt.previousTurnId) {
+          followupQueue?.bindPendingTurn(key, evt.turnId, { replace: true });
+        }
+        live.turnId = evt.turnId;
+      }
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId && state.chatDetail?.session) {
+        state.chatDetail.activeTurnId = evt.turnId;
+        applyCopilotSteeringStart(state.chatDetail, evt);
+        renderActiveChat();
+      }
+      return;
+    }
     if (evt.type === "session.snapshot" && evt.session) {
       const live = state.liveStream.get(key);
       if ((evt.harness === "codex" || evt.harness === "copilot") && evt.session.status === "idle" && evt.terminalTurnId &&
@@ -6136,6 +6174,8 @@ function connectSSE() {
       return;
     }
 
+    if (!String(evt.type || "").startsWith("run.")) return;
+
     const cur = state.liveStream.get(key) || {
       runId: evt.runId,
       text: "",
@@ -6147,11 +6187,11 @@ function connectSSE() {
     const previousTurnId = cur.turnId;
     const matchingRun = !evt.runId || !cur.runId || evt.runId === cur.runId;
     const terminalTurnId = evt.turnId || (matchingRun ? previousTurnId : "");
-    if (evt.type === "run.completed" && evt.harness === "codex" && (
+    if (evt.type === "run.completed" && (
       evt.retired || (cur.status === "running" && previousTurnId &&
         ((!matchingRun && !terminalTurnId) || (terminalTurnId && previousTurnId !== terminalTurnId)))
     )) return;
-    if (evt.runId && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
+    if (evt.runId && (matchingRun || evt.type === "run.started") && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
     if (!cur.startedAtMs) cur.startedAtMs = Date.now();
 
     if (evt.type === "run.started") {
@@ -6165,7 +6205,7 @@ function connectSSE() {
           state.chatDetail?.session?.id === evt.sessionId) {
         state.chatDetail.session.status = "running";
         if (evt.turnId || evt.runId) state.chatDetail.activeTurnId = evt.turnId || evt.runId;
-        if (Object.hasOwn(evt, "canSteer")) state.chatDetail.canSteer = evt.canSteer === true;
+        applyCopilotSteeringStart(state.chatDetail, evt);
       }
     } else if (evt.type === "run.commentary") {
       cur.status = "running";
@@ -6174,7 +6214,6 @@ function connectSSE() {
       if (commTxt && (!cur.commentaries.length || cur.commentaries[cur.commentaries.length - 1].text !== commTxt)) {
         cur.commentaries.push({ text: commTxt });
       }
-      cur.text = "";
       cur.liveCommentary = "";
     } else if (evt.type === "run.delta") {
       cur.status = "running";
@@ -8212,11 +8251,15 @@ function bindEvents() {
 
   setInterval(() => {
     if (document.visibilityState !== "visible" || !state.authenticated) return;
+    const now = Date.now();
+    const stalledConnecting = state.es?.readyState === EventSource.CONNECTING && now - state.lastSseEventAt > 15_000;
+    if (now - state.lastSseEventAt > 45_000 || stalledConnecting) {
+      probeHealthAndReconnect();
+      return;
+    }
     if (document.documentElement.classList.contains("kbd-open")) return;
     const anyRunning = state.sessions.some(isSessionRunning);
-    if (Date.now() - state.lastSseEventAt > 45_000) {
-      probeHealthAndReconnect();
-    } else if (anyRunning && Date.now() - (state.lastDataEventAt || state.lastSseEventAt) > 6500) {
+    if (anyRunning && now - (state.lastDataEventAt || state.lastSseEventAt) > 6500) {
       syncActiveIfVisible();
     }
   }, 6000);

@@ -523,9 +523,9 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
       "workspace delete must broadcast archive_workspace"
     );
 
-    // Verify web/app.js requests limit=2000 and preserves open <details class="step-details">
+    // Verify web/app.js requests limit=all and preserves open <details class="step-details">
     const appSrc = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
-    assert.ok(appSrc.includes('"?limit=2000"'));
+    assert.ok(appSrc.includes('"?limit=all"'));
     assert.ok(appSrc.includes("openStepIds"));
   } finally {
     adapter.stopObserver();

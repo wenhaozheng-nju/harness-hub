@@ -1,7 +1,7 @@
 // Shared transcript & preview sanitizer across all Harness Hub adapters.
-// Strips internal protocol XML wrappers, memory citations, injected system
-// blocks, and shell noise while protecting fenced/inline code, LaTeX math,
-// and CommonMark angle-bracket links.
+// Strips internal protocol XML/HTML wrappers, memory citations, injected system
+// blocks, and shell noise while strictly protecting fenced/inline code and
+// CommonMark angle-bracket file links (e.g. [Season 01](</Volumes/tmp/...>)).
 
 const SYSTEM_PAIRED_TAGS = [
   "oai-mem-citation",
@@ -10,6 +10,9 @@ const SYSTEM_PAIRED_TAGS = [
   "INSTRUCTIONS",
   "skills_instructions",
   "skill",
+  "skill-context",
+  "available_skills",
+  "subagent_model_preferences",
   "environment_context",
   "app-context",
   "codex_apps_client_time_context",
@@ -25,6 +28,8 @@ const SYSTEM_PAIRED_TAGS = [
   "USER_SETTINGS_CHANGE",
   "EPHEMERAL_MESSAGE",
   "system-reminder",
+  "system_reminder",
+  "system_notification",
   "relevant-memories",
   "antml:thinking",
   "antml:function_calls",
@@ -43,6 +48,9 @@ const DANGLING_TAIL_TAGS = [
   "oai-mem-citation",
   "skills_instructions",
   "skill",
+  "skill-context",
+  "available_skills",
+  "subagent_model_preferences",
   "INSTRUCTIONS",
   "environment_context",
   "app-context",
@@ -55,6 +63,9 @@ const DANGLING_TAIL_TAGS = [
   "ADDITIONAL_METADATA",
   "USER_SETTINGS_CHANGE",
   "EPHEMERAL_MESSAGE",
+  "system-reminder",
+  "system_reminder",
+  "system_notification",
 ];
 
 const DANGLING_TAIL_REGEXES = DANGLING_TAIL_TAGS.map((tag) => {
@@ -63,7 +74,7 @@ const DANGLING_TAIL_REGEXES = DANGLING_TAIL_TAGS.map((tag) => {
 });
 
 const STRAY_SYSTEM_TAG_RE = new RegExp(
-  "<\\/?(?:" + [...SYSTEM_PAIRED_TAGS, "USER_REQUEST"].map(escapeRegExp).join("|") + ")(?:\\s[^>]*)?>",
+  "<\\/?(?:" + [...SYSTEM_PAIRED_TAGS, "USER_REQUEST", "prompt-data"].map(escapeRegExp).join("|") + ")(?:\\s[^>]*)?>",
   "gi"
 );
 
@@ -110,7 +121,10 @@ function decodeHtmlEntities(str) {
     }
     return full;
   });
-  s = s.replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&amp;/gi, "&");
+  s = s
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
   return s;
 }
 
@@ -124,20 +138,18 @@ function formatResponseAnnotationsBlock(_, jsonPayload) {
         const selected = String(item.text || "").replace(/\s+/g, " ").trim();
         const note = String(item.annotation || "").replace(/\s+/g, " ").trim();
         if (selected && note) {
-          quotes.push('> Quote "' + selected + '": ' + note);
+          quotes.push("> 引用「" + selected + "」：" + note);
         } else if (note) {
-          quotes.push("> Note: " + note);
+          quotes.push("> 批注：" + note);
         } else if (selected) {
-          quotes.push('> Quote "' + selected + '"');
+          quotes.push("> 引用「" + selected + "」");
         }
       }
       if (quotes.length > 0) {
         return quotes.join("\n") + "\n\n";
       }
     }
-  } catch {
-    // Ignore malformed annotations payload.
-  }
+  } catch {}
   return "";
 }
 
@@ -145,8 +157,8 @@ function cleanShellAndTruncationTags(str) {
   let s = str;
   s = s.replace(/<shellId:\s*\d+\s+completed\s+with\s+exit\s+code\s+(-?\d+)\s*>/gi, "[exit code $1]");
   s = s.replace(/<shellId:\s*([^>\n]+?)\s*>/gi, "[shell $1]");
-  s = s.replace(/<truncated\s+omitted_approx_tokens=["']?(\d+)["']?\s*\/?>/gi, "…[omitted ~$1 tokens]…");
-  s = s.replace(/<truncated\s+(\d+)\s+bytes\s*\/?>/gi, "…[truncated $1 bytes]…");
+  s = s.replace(/<truncated\s+omitted_approx_tokens=["']?(\d+)["']?\s*\/?>/gi, "…[已省略约 $1 tokens]…");
+  s = s.replace(/<truncated\s+(\d+)\s+bytes\s*\/?>/gi, "…[已截断 $1 bytes]…");
   return s;
 }
 
@@ -165,7 +177,8 @@ const SANITIZE_MATH_ENV_RE =
 function stashInlineDollarMath(str, stash) {
   if (!str || !str.includes("$")) return str;
   return str.replace(/(^|[^\\$])\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?!\$|\d)/g, (full, pre, inner) => {
-    if (/^\d[\d.,]*(?:\s*(?:[kKmMbBtT%]|USD|EUR|GBP|JPY|CNY))?\s+[a-zA-Z\u4e00-\u9fff]/.test(inner)) {
+    // Guard currency ranges like "$100 to $200" or "$5.2M and $8.1M"
+    if (/^\d[\d.,]*(?:\s*(?:[kKmMbBtT%]|USD|HKD|CNY|RMB))?\s+[a-zA-Z\u4e00-\u9fff]/.test(inner)) {
       return full;
     }
     return pre + stash("$" + inner + "$");
@@ -188,6 +201,7 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
 
   let s = rawText.replace(/\r\n?/g, "\n");
 
+  // 1. Protect fenced code blocks, inline code spans, and CommonMark angle-bracket links.
   const tokens = [];
   const stash = (val) => {
     const id = "\u0000SANTOK_" + tokens.length + "\u0000";
@@ -199,35 +213,46 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
   s = s.replace(/(`+)([^`\n]+?)\1/g, stash);
   s = s.replace(/(!?\[[^\]\n]*\])\(<([^>\n]+)>\)/g, stash);
   s = s.replace(/<((?:https?|mailto):[^>\s]+)>/gi, stash);
+  // Protect LaTeX display & inline math spans so inequalities like "$0 < p < 1$" are never treated as HTML tags
   s = s.replace(/(?<!\\)\$\$[\s\S]+?(?<!\\)\$\$/g, stash);
   s = s.replace(/(?<!\\)\\\[[\s\S]+?(?<!\\)\\\]/g, stash);
   s = s.replace(SANITIZE_MATH_ENV_RE, stash);
   s = s.replace(/(?<!\\)\\\([^\n]+?(?<!\\)\\\)/g, stash);
   s = stashInlineDollarMath(s, stash);
 
+  // 2. Format Codex # Response annotations + <response-annotations> JSON cleanly
   s = s.replace(
     /(?:#[ \t]*Response annotations:[\s\S]*?)?<response-annotations>\s*([\s\S]*?)\s*<\/response-annotations>(?:\s*##[ \t]*My request:[ \t]*\n?)?/gi,
     formatResponseAnnotationsBlock
   );
 
+  // 3. Unwrap Antigravity <USER_REQUEST>...</USER_REQUEST> while dropping sibling metadata
   s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "");
   s = s.replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "");
   s = s.replace(/<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/gi, "");
   s = s.replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi, "\n$1\n");
 
+  // 4. Strip AGENTS.md header + paired / dangling system XML blocks
   s = s.replace(/#[ \t]*AGENTS\.md instructions[^\n]*\n+\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/gi, "");
   for (const re of PAIRED_TAG_REGEXES) {
     s = s.replace(re, "");
   }
   for (const re of DANGLING_TAIL_REGEXES) {
+    if (re.source.startsWith("<skill(?:")) continue;
     s = s.replace(re, "");
   }
   s = s.replace(STRAY_SYSTEM_TAG_RE, "");
 
+  // Antigravity custom UI cards, internal sidecar:// links & HTML comments
   s = s.replace(/<plugin-card\b[^>]*>[\s\S]*?<\/plugin-card>/gi, "");
   s = s.replace(/<plugin-card\b[^>]*\/?>/gi, "");
+  s = s.replace(/\[([^\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)/gi, (_, lbl) => {
+    const cleanLbl = String(lbl || "").trim();
+    return cleanLbl ? stash("`" + cleanLbl + "`") : "";
+  });
   s = s.replace(/<!--[\s\S]*?-->/g, "");
 
+  // 5. Strip Codex / Copilot / OpenClaw inline protocol directives & unwrap :::writing fences
   s = s.replace(
     /\[agent\.codex_apps_[^\]\n]+\][ \t]*(?:Companion Page snapshot part \d+ of \d+:[ \t]*)?(?:\{[^\n]*\})?/gi,
     ""
@@ -244,8 +269,11 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
   }
 
   s = cleanShellAndTruncationTags(s);
+
+  // Stash any unclosed trailing fenced code block (live delta streaming) before HTML/entity pass
   s = s.replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*$/m, stash);
 
+  // 6. Convert HTML typography & layout tags outside code blocks into clean Markdown / newlines.
   if (/<[a-zA-Z!/]/.test(s)) {
     s = s
       .split("\n")
@@ -271,6 +299,7 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
     s = s.replace(/<hr\b[^>]*\/?>/gi, "\n---\n");
     s = s.replace(/<li\b[^>]*>/gi, "\n- ");
     s = s.replace(/<\/li>/gi, "");
+
     s = s.replace(
       /<\/?(?:p|div|section|article|header|footer|main|aside|nav|blockquote|ul|ol|dl|dt|dd|table|thead|tbody|tfoot|tr|figure|figcaption|details)\b[^>]*>/gi,
       "\n"
@@ -282,12 +311,17 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
     );
   }
 
+  // 7. Decode HTML entities outside code blocks
   s = decodeHtmlEntities(s);
+
   s = s.replace(/[ \t]+\n/g, "\n");
   s = s.replace(/\n{3,}/g, "\n\n").trim();
 
+  // 8. Restore protected code blocks, inline code, and CommonMark angle-bracket links
   if (tokens.length > 0) {
-    s = s.replace(/\u0000SANTOK_(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] ?? "");
+    for (let pass = 0; pass < 4 && s.includes("\u0000SANTOK_"); pass++) {
+      s = s.replace(/\u0000SANTOK_(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] ?? "");
+    }
   }
 
   return s.trim();
@@ -299,16 +333,19 @@ export function toPlainPreview(rawText, maxLen = 110) {
   if (!s) return "";
 
   s = s.replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:^ {0,3}\1[ \t]*$|$)/gm, " $2 ");
-  s = s.replace(/!\[([^\]\n]*)\]\(<[^>\n]*>\)/g, (_, alt) => (alt && alt.trim() ? "[Image: " + alt.trim() + "]" : "[Image]"));
-  s = s.replace(/!\[([^\]\n]*)\]\([^)\n]*\)?/g, (_, alt) => (alt && alt.trim() ? "[Image: " + alt.trim() + "]" : "[Image]"));
+
+  s = s.replace(/!\[([^\]\n]*)\]\(<[^>\n]*>\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
+  s = s.replace(/!\[([^\]\n]*)\]\([^)\n]*\)?/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
   s = s.replace(/!?\[([^\]\n]+)\]\(<[^>\n]*>\)/g, "$1");
   s = s.replace(/!?\[([^\]\n]+)\]\([^)\n]*\)?/g, "$1");
   s = s.replace(/\$\$([\s\S]+?)\$\$/g, " $1 ");
   s = s.replace(/\\\[([\s\S]+?)\\\]/g, " $1 ");
   s = s.replace(/\\\(([^\n]+?)\\\)/g, "$1");
   s = s.replace(/(^|[^\\$])\$(?!\s|\$)([^\n$]+?)(?<!\s|\\)\$(?!\$|\d)/g, "$1$2");
+
   s = s.replace(/`+([^`\n]+)`+/g, "$1");
   s = s.replace(/`/g, "");
+
   s = s.replace(/^\s*#{1,6}\s+/gm, "");
   s = s.replace(/^\s*[-*+]\s+\[[ xX]\]\s+/gm, "");
   s = s.replace(/^\s*[-*+]\s+/gm, "");
@@ -316,12 +353,15 @@ export function toPlainPreview(rawText, maxLen = 110) {
   s = s.replace(/^\s*(?:---+|===+|\*\*\*+)\s*$/gm, " ");
   s = s.replace(/\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?/g, " ");
   s = s.replace(/\s*\|\s*/g, " ");
+
   s = s.replace(/\*\*([^*]+)\*\*/g, "$1");
   s = s.replace(/__([^_]+)__/g, "$1");
   s = s.replace(/~~([^~]+)~~/g, "$1");
   s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;，。！？：；)]|$)/g, "$1$2");
   s = s.replace(/\*\*|~~/g, "");
+
   s = s.replace(/<\/?[a-zA-Z!/][^>\n]{0,140}>/g, " ");
+
   s = s.replace(/\s+/g, " ").trim();
   if (!s) return "";
 

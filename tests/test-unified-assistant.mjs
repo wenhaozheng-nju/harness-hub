@@ -857,11 +857,12 @@ await test("acceptance reads the native final answer for the dispatched turn and
   for (const input of acceptanceInputs) {
     assert.match(input, /NATIVE REPORT START/);
     assert.match(input, /NATIVE REPORT END/);
-    assert.match(input, /Middle of reply omitted/);
+    assert.doesNotMatch(input, /Middle of reply omitted/);
     assert.doesNotMatch(input, /Early streamed progress|SYNTHETIC STREAM COPY|PREVIOUS ANSWER|LATER ANSWER/);
   }
-  assert.equal(dispatch.replyPreview.length, 1800);
-  assert.equal(dispatch.replyPreviewTruncated, true);
+  assert.equal(dispatch.replyPreview.length, nativeReply.length);
+  assert.equal(dispatch.replyPreviewTruncated, false);
+  assert.match(dispatch.replyPreview, /^NATIVE REPORT START/);
   assert.match(dispatch.replyPreview, /NATIVE REPORT END$/);
 
   returningEmpty = true;

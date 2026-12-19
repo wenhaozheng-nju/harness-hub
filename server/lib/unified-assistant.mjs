@@ -1698,9 +1698,9 @@ function excerptReply(text, maxChars, lang) {
   return text.slice(0, headChars) + marker + text.slice(-tailChars);
 }
 
-function updateReplyPreview(dispatch, reply, lang) {
-  dispatch.replyPreview = excerptReply(reply, MAX_REPLY_PREVIEW_CHARS, lang);
-  dispatch.replyPreviewTruncated = reply.length > MAX_REPLY_PREVIEW_CHARS;
+function updateReplyPreview(dispatch, reply) {
+  dispatch.replyPreview = String(reply || "");
+  dispatch.replyPreviewTruncated = false;
 }
 
 function getDispatchTranscript(detail, dispatch) {
@@ -1717,7 +1717,7 @@ function getDispatchTranscript(detail, dispatch) {
   const lastPrompt = throughDispatch.findLastIndex((m) => m?.role === "user" && !m.steering);
   return throughDispatch.slice(lastPrompt + 1).filter((m) => {
     const ts = Number(m?.createdAtMs || 0);
-    return ts >= startedAtMs && ts <= finishedAtMs + 2000;
+    return !ts || ts >= startedAtMs - 15_000;
   });
 }
 
@@ -1774,7 +1774,7 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     toolSummary ? "Tool calls: " + toolSummary : "",
     "",
     previewOnly ? "[Worker Reply (only a historical preview is available)]" : "[Worker Final Reply]",
-    excerptReply(workerReply || "(No text output)", MAX_VERIFICATION_REPLY_CHARS, lang),
+    String(workerReply || "(No text output)"),
   ].join("\n");
 
   return [
@@ -2770,7 +2770,7 @@ export function createUnifiedAssistantManager({
 
   async function loadDispatchDetail(dispatch) {
     if (dispatch.requiresNativeReview || !dispatch.sessionId || typeof getSessionDetail !== "function") return null;
-    return getSessionDetail(dispatch.harness, dispatch.sessionId, { limit: 160, includeNativeMessages: true })
+    return getSessionDetail(dispatch.harness, dispatch.sessionId, { limit: Infinity, includeNativeMessages: true })
       .catch(() => null);
   }
 

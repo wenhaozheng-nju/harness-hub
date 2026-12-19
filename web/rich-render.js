@@ -71,6 +71,14 @@ export function sanitizeUrl(rawUrl, { allowImageData = false } = {}) {
 export function stripRawProtocolNoise(raw) {
   let s = String(raw ?? "").replace(/\r\n/g, "\n");
   if (!s) return "";
+  // Protect fenced code blocks and inline code spans so literal protocol tags in code/docs are preserved.
+  const codeSlots = [];
+  const stashCode = (m) => {
+    const idx = codeSlots.length;
+    codeSlots.push(m);
+    return "\u0000RAWCODE_" + idx + "\u0000";
+  };
+  s = s.replace(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g, stashCode);
   s = s.replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "");
   s = s.replace(/<skills_instructions>[\s\S]*?<\/skills_instructions>/gi, "");
   s = s.replace(/<available_skills>[\s\S]*?<\/available_skills>/gi, "");
@@ -83,8 +91,8 @@ export function stripRawProtocolNoise(raw) {
   s = s.replace(/<system[-_]reminder>[\s\S]*?<\/system[-_]reminder>/gi, "");
   s = s.replace(/<system_notification>[\s\S]*?<\/system_notification>/gi, "");
   s = s.replace(/<turn_aborted>[\s\S]*?<\/turn_aborted>/gi, "");
-  // Strip truncated/dangling system blocks at end of text
-  s = s.replace(/<(?:system[-_]reminder|system_notification|available_skills|skills_instructions|environment_context|subagent_model_preferences)>[\s\S]*$/gi, "");
+  // Strip truncated/dangling system blocks outside code blocks at end of text
+  s = s.replace(/<(?:system[-_]reminder|system_notification|available_skills|skills_instructions|environment_context|subagent_model_preferences)(?:\s[^>]*)?>[\s\S]*$/gi, "");
   s = s.replace(/<\/?prompt-data>/gi, "");
   s = s.replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi, "$1");
   s = s.replace(/<shellId:\s*\d+[^>]*>/gi, "");
@@ -95,6 +103,9 @@ export function stripRawProtocolNoise(raw) {
   s = s.replace(/::code-comment\{[^\n]*\}/g, "");
   s = s.replace(/:::writing\{[^\n]*\}\n([\s\S]*?)\n:::/g, "$1");
   s = s.replace(/^\s*\[agent\.codex_apps_[^\n]*\n?/gm, "");
+  for (let pass = 0; pass < 4 && s.includes("\u0000RAWCODE_"); pass += 1) {
+    s = s.replace(/\u0000RAWCODE_(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)] ?? "");
+  }
   return s.trim();
 }
 
@@ -932,7 +943,7 @@ export function renderMarkdown(md, ctx = {}) {
       const pairs = [];
       for (const l of fmLines) {
         const kv = l.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/);
-        if (kv && !/^[>|]-?$/.test(kv[2].trim()) && (kv[1] === "name" || kv[1] === "version")) {
+        if (kv && !/^[>|]-?$/.test(kv[2].trim())) {
           pairs.push(`<span>${escHtml(kv[1])}: <strong>${escHtml(kv[2].replace(/^['"]|['"]$/g, ""))}</strong></span>`);
         }
       }
@@ -1283,16 +1294,17 @@ export function renderMarkdown(md, ctx = {}) {
           return "left";
         });
         const rows = tableBuf.slice(2).map(splitTableRowSafe);
-        const thHtml = headers
-          .map((h, i) => `<th style="text-align:${aligns[i] || "left"}">${fmtInline(h)}</th>`)
-          .join("");
+        const colCount = rows.reduce((max, r) => Math.max(max, r.length), headers.length);
+        const thHtml = Array.from({ length: colCount }, (_, i) =>
+          `<th style="text-align:${aligns[i] || "left"}">${fmtInline(headers[i] ?? "")}</th>`
+        ).join("");
         const trHtml = rows
           .map(
             (r) =>
               "<tr>" +
-              headers
-                .map((_, i) => `<td style="text-align:${aligns[i] || "left"}">${fmtInline(r[i] ?? "")}</td>`)
-                .join("") +
+              Array.from({ length: colCount }, (_, i) =>
+                `<td style="text-align:${aligns[i] || "left"}">${fmtInline(r[i] ?? "")}</td>`
+              ).join("") +
               "</tr>"
           )
           .join("");

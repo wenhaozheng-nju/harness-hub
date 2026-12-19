@@ -1123,7 +1123,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const dbPath = assertPathUnderRoots(database, [copilotDbRoot]);
       if (!statSync(dbPath).isFile()) return null;
       const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 100 });
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2500 });
       return reader(db);
     } catch {
       return null;
@@ -1928,7 +1928,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       canReply: true,
       desktopRegistered,
       desktopLiveBridge: liveBridge,
-      activeTurnId: active?.turnId || activeDesktopTurnId,
+      activeTurnId: (active?.transport === "desktop" ? active.desktopSteerTurnId : active?.turnId) || activeDesktopTurnId,
       ...(includeNativeMessages && nativeData?.messages?.length
         ? { nativeMessages: nativeData.messages.slice(-maxLimit) }
         : {}),
@@ -2004,8 +2004,20 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sessionId });
     const found = map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
     const nativeSessionId = found?.data.cliSessionId || found?.data.session.nativeSessionId || sessionId;
-    const result = await steerDesktopTurn({ ...request, sessionId: nativeSessionId });
-    return { ...result, sessionId };
+    const active = activeForSession(sessionId) || activeForSession(nativeSessionId);
+    let nativeTurnId = active?.transport === "desktop" && active.desktopClientTurnId === expectedTurnId
+      ? active.desktopSteerTurnId || expectedTurnId
+      : expectedTurnId;
+    if (active?.transport === "desktop" && active.desktopClientTurnId === expectedTurnId && nativeTurnId === expectedTurnId) {
+      const status = await dispatchDesktopRpc({ sessionId: nativeSessionId, copilotHome: copilotDbRoot, operation: "status", timeoutMs: 1500 }).catch(() => null);
+      if (status?.ok && status.turnActive && typeof status.activeTurnId === "string" && status.activeTurnId.startsWith("desktop:")) {
+        nativeTurnId = status.activeTurnId;
+        active.desktopSteerTurnId = nativeTurnId;
+        active.turnId = nativeTurnId;
+      }
+    }
+    const result = await steerDesktopTurn({ ...request, sessionId: nativeSessionId, expectedTurnId: nativeTurnId });
+    return { ...result, sessionId, turnId: expectedTurnId };
   };
 
   function watchSession(id, notify) {
@@ -2078,7 +2090,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
     const nativeTitle = typeof title === "string" ? title.trim().slice(0, 64) : "";
     const requestedModel = model ? String(model).trim() : "";
-    const turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
+    let turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();
 
@@ -2165,6 +2177,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           let launched = false;
           let dispatching = false;
           let seenTurnActivity = false;
+          let announced = false;
+          let nativeTurnConfirmed = false;
           let turnState = null;
           let idleTimer = null;
           let resolveTurn;
@@ -2200,6 +2214,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             record,
             turnId,
             desktopSteerTurnId: "",
+            desktopClientTurnId: "",
             onEvent: emit,
             interrupted: false,
             cancelDesktop: async () => {
@@ -2254,13 +2269,50 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             resolveTurn({ sessionId: sid, turnId, reply: assistantMsg.text });
           };
 
+          const nativeTurnFromPacket = (packet) => {
+            const evt = packet?.event || {};
+            const data = evt.data || {};
+            if (evt.agentId || data.parentToolCallId || String(data.source || "").startsWith("agent-")) return "";
+            if (evt.type === "user.message" && data.delivery !== "steering" && data.interactionId &&
+                (!data.clientTurnId || data.clientTurnId === active.desktopClientTurnId.slice("desktop:".length))) {
+              return "desktop:" + data.interactionId;
+            }
+            if (evt.type === "assistant.turn_start" && data.interactionId) return "desktop:" + data.interactionId;
+            return "";
+          };
+
+          const updateNativeTurn = (nativeTurn, { confirmed = false, notify = false } = {}) => {
+            if (!nativeTurn || (nativeTurnConfirmed && !confirmed && nativeTurn !== active.desktopSteerTurnId)) return;
+            if (confirmed) nativeTurnConfirmed = true;
+            const previous = active.desktopSteerTurnId;
+            active.desktopSteerTurnId = nativeTurn;
+            active.turnId = nativeTurn;
+            turnId = nativeTurn;
+            if (notify && announced && previous && previous !== nativeTurn) {
+              emit({
+                type: "session.updated",
+                runId: activeKey,
+                harness: "copilot",
+                sessionId: sid,
+                turnId: nativeTurn,
+                previousTurnId: previous,
+                desktopNative: true,
+                canSteer: true,
+              });
+            }
+          };
+
           const handleDesktopPacket = (packet) => {
             if (settled || packet?.type !== "session.event") return;
-            if (packet.activeTurnId) active.desktopSteerTurnId = packet.activeTurnId;
             const evt = packet.event || {};
             const evtType = String(evt.type || "");
             const data = evt.data || {};
-            const isRoot = !evt.agentId && !data.parentToolCallId;
+            const isRoot = !evt.agentId && !data.parentToolCallId && !String(data.source || "").startsWith("agent-");
+            if (isRoot) {
+              const nativeTurn = nativeTurnFromPacket(packet);
+              if (nativeTurn) updateNativeTurn(nativeTurn, { confirmed: true, notify: true });
+              else if (packet.activeTurnId) updateNativeTurn(packet.activeTurnId);
+            }
             const previousSettled = Number(turnState?.settledAtMs || 0);
             if (isRoot) turnState = advanceCopilotDesktopTurn(turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
 
@@ -2276,7 +2328,6 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
             if (isRoot && evtType === "assistant.turn_start" && data.interactionId) {
               seenTurnActivity = true;
-              active.desktopSteerTurnId = "desktop:" + data.interactionId;
             } else if (isRoot && (evtType === "assistant.message_delta" || evtType === "assistant.delta" || evtType === "content.delta")) {
               const delta = String(data.deltaContent ?? data.delta ?? data.content ?? data.text ?? "");
               if (delta) {
@@ -2322,7 +2373,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               void finishDesktopTurn({ ok: true, aborted: true });
             } else if (isRoot && evtType === "session.error") {
               void finishDesktopTurn({ ok: false, error: String(data.message || data.error || "Copilot Desktop turn failed") });
-            } else if (isRoot && (evtType === "session.idle" || evtType === "assistant.idle" || evtType === "session.shutdown")) {
+            } else if (isRoot && (evtType === "session.idle" || evtType === "session.shutdown")) {
               if (seenTurnActivity || active.interrupted || evtType === "session.shutdown") {
                 void finishDesktopTurn({ ok: true, aborted: active.interrupted });
               }
@@ -2385,6 +2436,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           }
 
           const clientTurnId = crypto.randomUUID();
+          active.desktopClientTurnId = "desktop:" + clientTurnId;
           dispatching = true;
           const sendReply = await dispatchDesktopRpc({
             sessionId: nativeSid,
@@ -2431,9 +2483,14 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           record.session.model = resolvedModel;
           if (effort || requestedModel) record.session.reasoningEffort = effort;
           record.session.updatedAtMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
-          active.desktopSteerTurnId = sendReply.activeTurnId || ("desktop:" + clientTurnId);
+          const acknowledgedTurn = sendReply.activeTurnId || active.desktopClientTurnId;
+          updateNativeTurn(acknowledgedTurn, { confirmed: acknowledgedTurn !== active.desktopClientTurnId });
+          for (const packet of bufferedPackets) {
+            const nativeTurn = nativeTurnFromPacket(packet);
+            if (nativeTurn) updateNativeTurn(nativeTurn, { confirmed: true });
+          }
           launched = true;
-          turnState = { id: active.desktopSteerTurnId || "desktop:" + clientTurnId, startedAtMs: Date.now() };
+          turnState = { id: active.desktopSteerTurnId, startedAtMs: Date.now() };
           activeProcs.set(activeKey, active);
           if (found?.kind === "hub") await saveHubSession(structuredClone(record)).catch(() => {});
 
@@ -2443,12 +2500,15 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             harness: "copilot",
             sessionId: sid,
             turnId,
+            desktopNative: true,
+            canSteer: true,
             nativeSessionId: nativeSid,
             model: resolvedModel,
             mode: safeMode,
             reasoningEffort: record.session.reasoningEffort,
             timestampMs: now,
           });
+          announced = true;
           emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...userMsg } });
           emit({ type: "message.created", runId: activeKey, harness: "copilot", sessionId: sid, message: { ...assistantMsg } });
           for (const pkt of bufferedPackets.splice(0)) {
@@ -3910,7 +3970,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           const evt = packet.event || {};
           const evtType = String(evt.type || "");
           const data = evt.data || {};
-          const isRoot = !evt.agentId && !data.parentToolCallId;
+          const isRoot = !evt.agentId && !data.parentToolCallId && !String(data.source || "").startsWith("agent-");
           const previousSettled = Number(st.turnState?.settledAtMs || 0);
           if (isRoot) st.turnState = advanceCopilotDesktopTurn(st.turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
 
@@ -3926,7 +3986,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
           // When Hub itself is running a turn on this session, Hub's startTurn stream owns emission.
           if (hasActiveProcForSession(st.canonicalSid) || hasActiveProcForSession(nativeSid)) {
-            if (isRoot && (["session.idle", "assistant.idle", "abort", "session.shutdown", "session.error"].includes(evtType) ||
+            if (isRoot && (["session.idle", "abort", "session.shutdown", "session.error"].includes(evtType) ||
                 (st.turnState?.settledAtMs && !previousSettled))) {
               st.activeTurnId = "";
             }
@@ -4000,7 +4060,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             finishPassiveTurn(true);
           } else if (isRoot && evtType === "session.error") {
             finishPassiveTurn(false, String(data.message || data.error || "Copilot Desktop turn failed"));
-          } else if (isRoot && ["session.idle", "assistant.idle", "session.shutdown"].includes(evtType)) {
+          } else if (isRoot && ["session.idle", "session.shutdown"].includes(evtType)) {
             finishPassiveTurn(false);
           } else if (isRoot && st.turnState?.settledAtMs && !previousSettled) {
             finishPassiveTurn(false);

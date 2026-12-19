@@ -1053,15 +1053,18 @@ export function createCopilotDesktopSyncBridge({
     if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
 
     if (msg.type === "session_activity" && (msg.session_id || msg.sessionId)) {
-      const sid = String(msg.session_id || msg.sessionId);
+      const sid = String(msg.session_id || msg.sessionId).toLowerCase();
       const phase = String(msg.activity?.phase || "");
+      const bw = msg.activity?.background_work || {};
+      const hasBackgroundWork = Boolean(bw.agents || bw.attached_shells || bw.compacting);
       const isRunning =
-        typeof msg.isRunning === "boolean"
+        hasBackgroundWork ||
+        (typeof msg.isRunning === "boolean"
           ? msg.isRunning
-          : Boolean(phase && phase !== "settled" && phase !== "idle");
+          : Boolean(phase && phase !== "settled" && phase !== "idle"));
       const prev = liveActivityBySession.get(sid);
-      liveActivityBySession.set(sid, { running: isRunning, updatedAtMs: Date.now(), phase });
-      if (!prev || prev.running !== isRunning) {
+      liveActivityBySession.set(sid, { running: isRunning, hasBackgroundWork, updatedAtMs: Date.now(), phase });
+      if ((prev && prev.running !== isRunning) || (!prev && isRunning)) {
         emit({
           type: isRunning ? "desktop.turn_activity" : "desktop.turn_completed",
           harness: "copilot",
@@ -1074,9 +1077,11 @@ export function createCopilotDesktopSyncBridge({
     }
 
     if (RELEVANT_WS_SESSION_EVENTS.has(msg.type)) {
-      const sid = String(msg.session_id || msg.sessionId || msg.session?.id || "");
+      const sid = String(msg.session_id || msg.sessionId || msg.session?.id || "").toLowerCase();
       if (msg.type === "session_interrupted" && sid) {
-        liveActivityBySession.set(sid, { running: false, updatedAtMs: Date.now(), phase: "interrupted" });
+        liveActivityBySession.set(sid, { running: false, hasBackgroundWork: false, updatedAtMs: Date.now(), phase: "interrupted" });
+      } else if (msg.type === "session_runtime_retired" && sid) {
+        liveActivityBySession.delete(sid);
       }
       emit({
         type: msg.type === "session_interrupted" ? "desktop.turn_completed" : "desktop.metadata_changed",
@@ -1115,6 +1120,7 @@ export function createCopilotDesktopSyncBridge({
     if (!started || !copilotHome) return;
     const ep = readCopilotAppWsEndpoint(copilotHome);
     if (!ep) {
+      liveActivityBySession.clear();
       if (wsClient) {
         const old = wsClient;
         wsClient = null;
@@ -1138,6 +1144,7 @@ export function createCopilotDesktopSyncBridge({
       onClose: () => {
         if (wsClient === client) {
           wsClient = null;
+          liveActivityBySession.clear();
         }
       },
     });
@@ -1444,7 +1451,7 @@ export function createCopilotDesktopSyncBridge({
     requestDesktopSidebarRefresh,
     sendAbortSessionViaWs,
     hasWsEndpoint: () => Boolean(wsClient?.isOpen() || readCopilotAppWsEndpoint(copilotHome)),
-    isWsSessionRunning: (sessionId) => Boolean(liveActivityBySession.get(sessionId)?.running),
-    getWsSessionActivity: (sessionId) => liveActivityBySession.get(sessionId) || null,
+    isWsSessionRunning: (sessionId) => Boolean(liveActivityBySession.get(String(sessionId || "").toLowerCase())?.running),
+    getWsSessionActivity: (sessionId) => liveActivityBySession.get(String(sessionId || "").toLowerCase()) || null,
   };
 }

@@ -118,6 +118,126 @@ test("Copilot Desktop steering advertises and uses the exact session's private s
   assert.deepEqual(received, [expected, expected]);
 });
 
+test("Copilot Desktop native start ACK and detail use a steerable ID and remap only its provisional alias", { skip: process.platform === "win32" }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hh-native-steer-"));
+  const nativeId = "b63b19a8-3d49-4e77-8eb9-4ffda0847b24";
+  const canonical = "desktop:8bc75d63-1a78-4c0d-83de-cbb607f82bd9";
+  const stateDir = path.join(root, "session-state");
+  const nativeDir = path.join(stateDir, nativeId);
+  await fs.mkdir(nativeDir, { recursive: true });
+  await fs.writeFile(path.join(nativeDir, "workspace.yaml"), "cwd: " + root + "\nclient_name: github/cli\n");
+  await fs.writeFile(path.join(nativeDir, "events.jsonl"), JSON.stringify({
+    type: "user.message", data: { interactionId: "previous", content: "Earlier prompt" }, timestamp: new Date(Date.now() - 10000).toISOString(),
+  }) + "\n");
+  const socketDir = path.join(root, ".hub-steer");
+  await fs.mkdir(socketDir, { mode: 0o700 });
+  const subscribers = new Set();
+  const sockets = new Set();
+  const requests = [];
+  let currentTurn = null;
+  let provisional = null;
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => { sockets.delete(socket); subscribers.delete(socket); });
+    socket.setEncoding("utf8");
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      if (!buffer.includes("\n")) return;
+      const request = JSON.parse(buffer.split("\n", 1)[0]);
+      buffer = "";
+      if (request.operation === "subscribe") {
+        subscribers.add(socket);
+        socket.write(JSON.stringify({ ok: true, type: "subscribed", sessionId: nativeId, activeTurnId: currentTurn, turnActive: Boolean(currentTurn) }) + "\n");
+      } else if (request.operation === "startTurn") {
+        provisional = "desktop:" + request.clientTurnId;
+        currentTurn = provisional;
+        requests.push(request);
+        socket.end(JSON.stringify({ ok: true, sessionId: nativeId, messageId: "native-message", clientTurnId: request.clientTurnId, activeTurnId: currentTurn }) + "\n");
+      } else if (request.operation === "listInteractions") {
+        socket.end(JSON.stringify({ ok: true, elicitation: [], userInput: [], permissions: [], exitPlanMode: [] }) + "\n");
+      } else if (request.operation) {
+        socket.end(JSON.stringify({ ok: true }) + "\n");
+      } else {
+        requests.push(request);
+        socket.end(JSON.stringify(request.turnId === currentTurn
+          ? { ok: true, messageId: "steered-message" }
+          : { ok: false, statusCode: 409, code: "COPILOT_DESKTOP_TURN_CHANGED" }) + "\n");
+      }
+    });
+  });
+  const emit = (type, data = {}) => {
+    const packet = { type: "session.event", sessionId: nativeId, activeTurnId: currentTurn, event: { type, data, timestamp: new Date().toISOString() } };
+    for (const socket of subscribers) socket.write(JSON.stringify(packet) + "\n");
+  };
+  await new Promise((resolve, reject) => server.once("error", reject).listen(path.join(socketDir, nativeId + "." + process.pid + ".sock"), resolve));
+  const registry = createAdapterRegistry({ config: { stateDir: root, copilotStateDir: stateDir }, discovery: {} });
+  const adapter = registry.getAdapter("copilot");
+  const startTurn = adapter.startTurn;
+  const events = [];
+  adapter.startTurn = (options) => startTurn({
+    ...options,
+    onEvent: (event) => { events.push(event); options.onEvent?.(event); },
+  });
+  const hub = await createHubServer({
+    host: "127.0.0.1", port: 0, noMdns: true, localOnly: true, dataDir: path.join(root, "hub"), workspaces: [root],
+    memory: {}, discovery: {}, adapters: registry,
+  });
+  t.after(async () => {
+    emit("session.shutdown");
+    await hub.stop();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const sessionUrl = hub.url + "/api/sessions/copilot/" + nativeId;
+  const response = await fetch(hub.url + "/api/sessions/copilot/send", {
+    method: "POST", headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ sessionId: nativeId, cwd: root, prompt: "Native start" }),
+  });
+  assert.equal(response.status, 200);
+  const started = await response.json();
+  assert.equal(started.turnId, provisional);
+  assert.equal(started.canSteer, true);
+  assert.equal(events.find((event) => event.type === "turn.started")?.canSteer, true);
+  const initial = await fetch(sessionUrl).then((res) => res.json());
+  assert.equal(initial.activeTurnId, provisional);
+  assert.equal(initial.canSteer, true);
+
+  currentTurn = canonical;
+  emit("user.message", { interactionId: canonical.slice("desktop:".length), clientTurnId: provisional.slice("desktop:".length), delivery: "idle", content: "Native start" });
+  emit("assistant.turn_start", { interactionId: canonical.slice("desktop:".length), turnId: "0" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const detail = await fetch(sessionUrl).then((res) => res.json());
+  assert.equal(detail.activeTurnId, canonical);
+  assert.equal(detail.canSteer, true);
+  assert.ok(events.some((event) => event.type === "session.updated" && event.turnId === canonical && event.canSteer === true));
+
+  const steer = (expectedTurnId, prompt) => fetch(sessionUrl + "/steer", {
+    method: "POST", headers: { origin: hub.url, "content-type": "application/json" },
+    body: JSON.stringify({ expectedTurnId, prompt }),
+  });
+  const stale = await steer("desktop:stale", "Wrong");
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, "COPILOT_DESKTOP_TURN_CHANGED");
+  assert.equal(requests.filter((req) => req.prompt === "Wrong").length, 0);
+  const alias = await steer(provisional, "Provisional");
+  assert.equal(alias.status, 200);
+  assert.deepEqual(await alias.json(), { ok: true, sessionId: nativeId, turnId: provisional, steered: true });
+  const native = await steer(canonical, "Canonical");
+  assert.equal(native.status, 200);
+  assert.deepEqual(await native.json(), { ok: true, sessionId: nativeId, turnId: canonical, steered: true });
+  assert.deepEqual(requests.filter((req) => !req.operation).map((req) => [req.turnId, req.prompt]), [
+    [canonical, "Provisional"], [canonical, "Canonical"],
+  ]);
+  emit("session.shutdown");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const finished = await steer(provisional, "After completion");
+  assert.equal(finished.status, 409);
+  assert.equal((await finished.json()).code, "COPILOT_DESKTOP_TURN_CHANGED");
+});
+
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-native-"));
   const cli = path.join(root, "fixture.mjs");

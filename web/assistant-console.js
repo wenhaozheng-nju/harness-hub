@@ -716,7 +716,8 @@ async function onStreamClick(e) {
   }
 
   if (btn.classList?.contains?.("code-copy-btn")) {
-    const codeText = btn.closest(".code-wrap")?.querySelector("pre code")?.textContent || "";
+    e.stopPropagation?.();
+    const codeText = btn.closest(".code-block, .code-wrap")?.querySelector("pre code")?.textContent || "";
     const copied = codeText && await ast.deps.copyTextToClipboard?.(codeText);
     ast.deps.toast?.(copied ? "已复制代码" : "复制失败，可选中代码后复制");
     return;

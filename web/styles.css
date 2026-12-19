@@ -977,7 +977,7 @@ html[data-theme="light"] .msg-empty-notice {
 .msg-row-step + .msg-row-step { margin-top: -5px; }
 .msg-fold .fold-body { padding: 8px 12px 12px; border-top: 1px solid var(--border); white-space: pre-wrap; font-family: var(--font-mono); font-size: 12px; }
 .msg-fold.is-tool > .fold-body:not(.fold-body-md) { max-height: 340px; overflow: auto; }
-.msg-fold .fold-body.fold-body-md { white-space: normal; font-family: inherit; font-size: 13.5px; line-height: 1.64; color: var(--text); max-height: 440px; overflow-y: auto; }
+.msg-fold .fold-body.fold-body-md { white-space: normal; font-family: inherit; font-size: 13.5px; line-height: 1.64; color: var(--text); }
 .live-comm-item > :last-child { margin-bottom: 0; }
 .user-plain-text { white-space: pre-wrap; word-break: break-word; }
 .user-markdown-body { white-space: normal; }
@@ -1020,7 +1020,6 @@ html[data-theme="light"] .live-progress-strip.is-waiting .lp-timer { color: #b45
 }
 .msg-step-group-body {
   display: flex; flex-direction: column; gap: 5px; padding: 7px 10px 10px;
-  max-height: 520px; overflow-y: auto;
 }
 .msg-step-group-body .msg-row { margin: 0; }
 .msg-step-group-body .msg-row-step + .msg-row-step { margin-top: 0; }
@@ -2477,8 +2476,10 @@ html[data-theme="light"] .code-block { background: #161b26; border-color: rgba(1
   html.kbd-open .chat-header .chat-header-actions,
   html.kbd-open .chat-header.is-running:not(.is-mobile-expanded) .chat-header-actions,
   html.kbd-open .chat-header .chat-header-toggle { display: none; }
-  html.kbd-open .live-progress-strip,
+  html.kbd-open .live-progress-strip:not(.is-running):not(.is-waiting),
   html.kbd-open .global-interaction-banner { display: none !important; }
+  html.kbd-open .live-progress-strip.is-running,
+  html.kbd-open .live-progress-strip.is-waiting { padding: 4px 9px; margin-bottom: 4px; font-size: 11px; }
   html.kbd-open .messages-viewport { padding: 8px 10px 10px; }
   html.kbd-open .interaction-dock { width: calc(100% - 12px); max-height: 32dvh; margin-bottom: 6px; }
   html.kbd-open .chat-controls-bar { display: none; }

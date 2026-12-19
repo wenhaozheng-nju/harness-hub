@@ -2687,9 +2687,6 @@ html[data-theme="light"] .ch-status-pill.is-err { color: #b91c1c; }
   color: var(--text-menu-sub);
 }
 .ch-relay-reply-body {
-  max-height: 280px;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--border);

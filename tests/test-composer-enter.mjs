@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 import { bindComposerEnter } from "../web/composer-enter.js";
 import { mimeTypeFor, normalizeImageMimeType } from "../web/composer-images.js";
 
@@ -58,4 +60,33 @@ test("composer image MIME normalization maps image/jpg to image/jpeg", () => {
   assert.equal(mimeTypeFor({ type: "image/jpg", name: "shot.jpg" }), "image/jpeg");
   assert.equal(mimeTypeFor({ type: "application/octet-stream", name: "IMG_001.JPG" }), "image/jpeg");
   assert.equal(mimeTypeFor({ type: "image/webp", name: "preview.webp" }), "image/webp");
+});
+
+test("Copilot native run starts enable immediate steering before a watcher refresh", () => {
+  const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const start = source.indexOf("function isCopilotDesktopTurn(");
+  const end = source.indexOf("\nfunction canDirectSteerFollowup(", start);
+  assert.ok(start > 0 && end > start);
+  const detail = { session: { id: "native", status: "running" }, activeTurnId: "desktop:turn", canSteer: false, desktopLiveBridge: true };
+  const state = { activeSession: { harness: "copilot", id: "native" }, chatDetail: detail, liveStream: new Map() };
+  const { apply, turn } = runInNewContext(source.slice(start, end) + "\n({ apply: applyCopilotSteeringStart, turn: getFollowupSteeringTurn });", {
+    state,
+    isSessionRunning: (s) => s.status === "running",
+    isSessionWaitingInput: () => false,
+  });
+  assert.equal(turn("copilot", "native"), "desktop:turn", "connected native session can steer despite an older idle snapshot");
+  detail.desktopLiveBridge = false;
+  assert.equal(turn("copilot", "native"), null);
+  apply(detail, { harness: "copilot", desktopNative: true, turnId: "desktop:turn" });
+  assert.equal(detail.canSteer, true);
+  assert.equal(detail.desktopLiveBridge, true);
+  assert.equal(turn("copilot", "native"), "desktop:turn");
+  apply(detail, { harness: "copilot", turnId: "desktop:turn", canSteer: false });
+  assert.equal(detail.canSteer, false, "explicit capability must still win");
+  apply(detail, { harness: "copilot", turnId: "acp-run", canSteer: true });
+  assert.equal(detail.canSteer, true);
+  apply(detail, { harness: "codex", turnId: "codex-run" });
+  assert.equal(detail.canSteer, true);
+  assert.ok(source.includes("applyCopilotSteeringStart(state.chatDetail, evt)"), "SSE native starts must update composer state");
+  assert.ok(source.includes("applyCopilotSteeringStart(state.chatDetail, { ...res, harness, turnId: displayedTurnId })"), "start ACK must update composer state");
 });
