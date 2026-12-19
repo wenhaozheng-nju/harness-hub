@@ -1319,6 +1319,34 @@ test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure cred
     assert.equal(unbilled.cutoffIso, "2026-12-08T00:00:00.000Z");
     assert.equal(unbilled.reqCount, 2);
     assert.equal(unbilled.estUsd, 10.28);
+
+    // Partial-day elapsedDays + non-Foundry (Bing / Web IQ) exclusion + Azure Monitor max merge
+    const partialSum = summarizeAzureUsageDetails(
+      [
+        { properties: { cost: 18.0, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-17", resourceGroup: "vm-east-rg", consumedService: "Microsoft.Compute", product: "Virtual Machines Basv2 Series - B2ats v2", quantity: 24 } },
+        { properties: { cost: 1.21, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "vm-east-rg", consumedService: "Microsoft.Network", product: "IP Addresses - Standard IPv4 Static Public IP", quantity: 12 } },
+        { properties: { cost: 0.028, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-17", resourceGroup: "ai-foundry-rg", consumedService: "microsoft.cognitiveservices", product: "Microsoft Web IQ - Transactions" } },
+        { properties: { cost: 6.3554, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-13", resourceGroup: "ai-foundry-rg", consumedService: "Microsoft.CognitiveServices", product: "Azure OpenAI GPT6 - 6.2-astra" } },
+      ],
+      { periodStart: "2026-12-08", periodEnd: "2027-01-07", subscriptionName: "Visual Studio Enterprise Subscription", nowMs }
+    );
+    assert.equal(partialSum.elapsedDays, 10.5);
+    assert.deepEqual(partialSum.billedAiByDay, { "2026-12-13": 6.3554, "2026-12-17": 0.028 });
+    assert.deepEqual(partialSum.billedFoundryAiByDay, { "2026-12-13": 6.3554 });
+    assert.ok(partialSum.projectedInfraCycleUsd > 56.5 && partialSum.projectedInfraCycleUsd < 57.0);
+
+    const mergedUnbilled = readUnbilledLocalAstraUsage({
+      latestUsageDate: "2026-12-18",
+      periodStart: "2026-12-08",
+      periodEnd: "2027-01-07",
+      billedAiByDay: partialSum.billedAiByDay,
+      billedFoundryAiByDay: partialSum.billedFoundryAiByDay,
+      monitorAiByDay: { "2026-12-16": 19.74, "2026-12-17": 65.81 },
+      auditPathOverride: auditFile,
+      nowMs: Date.parse("2026-12-29T12:00:00.000Z"),
+    });
+    assert.equal(mergedUnbilled.unbilledSource, "audit+azure_monitor");
+    assert.equal(mergedUnbilled.estUsd, 95.55);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

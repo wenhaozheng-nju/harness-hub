@@ -1291,6 +1291,32 @@ function resolveAzureVmReserveConfig({ reservedVmCount, reservedVmMonthlyUsd, de
   };
 }
 
+function isAzureNonFoundryAiRow(p) {
+  const haystack = [
+    p?.consumedService,
+    p?.product,
+    p?.meterCategory,
+    p?.meterName,
+    p?.meterDetails?.meterCategory,
+    p?.meterDetails?.meterName,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return /bing|web\s*iq/i.test(haystack);
+}
+
+function extractAzurePartialDayHours(p) {
+  const svc = String(p?.consumedService || "").toLowerCase();
+  const prod = String(p?.product || p?.meterDetails?.meterName || "").toLowerCase();
+  const isHourlyInfra =
+    (svc.includes("compute") && prod.includes("virtual machines")) ||
+    (svc.includes("network") && (prod.includes("ip addresses") || prod.includes("static public ip")));
+  if (!isHourlyInfra) return null;
+  const qty = Number(p?.quantity);
+  if (!Number.isFinite(qty) || qty <= 0 || qty > 24) return null;
+  return qty;
+}
+
 export function summarizeAzureUsageDetails(
   items,
   {
@@ -1313,6 +1339,8 @@ export function summarizeAzureUsageDetails(
 
   const byGroup = new Map();
   const aiByDay = new Map();
+  const foundryAiByDay = new Map();
+  const maxHoursByDay = new Map();
   const computeGroups = new Set();
   const recent7dCutoffMs = nowMs - 7 * 86400_000;
   let recent7dCost = 0;
@@ -1335,6 +1363,13 @@ export function summarizeAzureUsageDetails(
     if (rawDate) {
       if (category === "ai" && cost > 0) {
         aiByDay.set(rawDate, (aiByDay.get(rawDate) || 0) + cost);
+        if (!isAzureNonFoundryAiRow(p)) {
+          foundryAiByDay.set(rawDate, (foundryAiByDay.get(rawDate) || 0) + cost);
+        }
+      }
+      const hrs = extractAzurePartialDayHours(p);
+      if (hrs != null) {
+        maxHoursByDay.set(rawDate, Math.max(maxHoursByDay.get(rawDate) || 0, hrs));
       }
       const dMs = Date.parse(`${rawDate}T00:00:00Z`);
       if (Number.isFinite(dMs) && dMs >= recent7dCutoffMs) {
@@ -1377,7 +1412,11 @@ export function summarizeAzureUsageDetails(
 
   let projectedInfraCycleUsd = 0;
   const cycleDays = utcDaysInclusive(periodStart, periodEnd);
-  const elapsedDays = latestUsageDate ? utcDaysInclusive(periodStart, latestUsageDate) : 0;
+  const rawElapsedDays = latestUsageDate ? utcDaysInclusive(periodStart, latestUsageDate) : 0;
+  const latestDayHours = latestUsageDate ? maxHoursByDay.get(latestUsageDate) : null;
+  const partialDayFraction =
+    latestDayHours != null ? Math.max(0.1, Math.min(1, latestDayHours / 24)) : 1;
+  const elapsedDays = rawElapsedDays > 0 ? Math.max(1, rawElapsedDays - 1 + partialDayFraction) : 0;
   if ((vmCount > 0 || configuredVmReserveUsd > 0) && cycleDays > 0 && elapsedDays >= 3 && infraCost > 0) {
     const remainingDays = Math.max(0, cycleDays - elapsedDays);
     projectedInfraCycleUsd = infraCost + remainingDays * (infraCost / elapsedDays);
@@ -1436,6 +1475,10 @@ export function summarizeAzureUsageDetails(
   for (const [d, v] of Array.from(aiByDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
     billedAiByDay[d] = Number(v.toFixed(4));
   }
+  const billedFoundryAiByDay = {};
+  for (const [d, v] of Array.from(foundryAiByDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    billedFoundryAiByDay[d] = Number(v.toFixed(4));
+  }
 
   return {
     currency,
@@ -1445,6 +1488,9 @@ export function summarizeAzureUsageDetails(
     infraUsedUsd,
     aiUsedUsd,
     billedAiByDay,
+    billedFoundryAiByDay,
+    elapsedDays: Number(elapsedDays.toFixed(2)),
+    projectedInfraCycleUsd: Number(projectedInfraCycleUsd.toFixed(2)),
     grossRemainingUsd,
     grossRemainingPct,
     reservedVmCount: vmCount,
@@ -1468,23 +1514,33 @@ export function summarizeAzureUsageDetails(
 export function readUnbilledLocalAstraUsage({
   latestUsageDate = "",
   periodStart = "",
+  periodEnd = "",
   billedAiByDay = null,
+  billedFoundryAiByDay = null,
+  monitorAiByDay = null,
   settlementWindowHours = Number(process.env.HARNESS_HUB_AZURE_SETTLEMENT_HOURS) || 744,
   auditPathOverride = "",
   homes = [],
   nowMs = Date.now(),
 } = {}) {
   if (process.env.HARNESS_HUB_AZURE_DISABLE_UNBILLED_EST === "1") {
-    return { reqCount: 0, estUsd: 0, cutoffIso: "" };
+    return { reqCount: 0, grossEstUsd: 0, auditGrossEstUsd: 0, monitorGrossEstUsd: 0, estUsd: 0, unbilledSource: "none", cutoffIso: "" };
   }
   const baseHome = Array.isArray(homes) && homes[0] ? homes[0] : os.homedir();
   const auditPath =
     auditPathOverride ||
     process.env.ASTRA_LIMITER_AUDIT_PATH ||
     path.join(baseHome, ".local", "state", "azure-astra-limiter", "requests.jsonl");
-  const hasDailyAiLedger = Boolean(billedAiByDay && typeof billedAiByDay === "object");
+  const dailyBilledLedger =
+    billedFoundryAiByDay && typeof billedFoundryAiByDay === "object"
+      ? billedFoundryAiByDay
+      : billedAiByDay && typeof billedAiByDay === "object"
+      ? billedAiByDay
+      : null;
+  const hasDailyAiLedger = Boolean(dailyBilledLedger);
+  const hasMonitorLedger = Boolean(monitorAiByDay && typeof monitorAiByDay === "object" && Object.keys(monitorAiByDay).length > 0);
   let cutoffIso = "";
-  if (hasDailyAiLedger) {
+  if (hasDailyAiLedger || hasMonitorLedger) {
     const rollingIso = new Date(nowMs - Math.max(1, Number(settlementWindowHours) || 744) * 3600_000).toISOString();
     const periodIso =
       periodStart && /^\d{4}-\d{2}-\d{2}$/.test(periodStart) ? `${periodStart}T00:00:00.000Z` : "";
@@ -1497,13 +1553,15 @@ export function readUnbilledLocalAstraUsage({
         ? `${periodStart}T00:00:00.000Z`
         : "";
   }
-  if (!cutoffIso) return { reqCount: 0, estUsd: 0, cutoffIso: "" };
+  if (!cutoffIso) {
+    return { reqCount: 0, grossEstUsd: 0, auditGrossEstUsd: 0, monitorGrossEstUsd: 0, estUsd: 0, unbilledSource: "none", cutoffIso: "" };
+  }
   try {
-    if (!fs.existsSync(auditPath)) return { reqCount: 0, estUsd: 0, cutoffIso };
-    const lines = fs.readFileSync(auditPath, "utf8").split("\n");
+    const hasFile = fs.existsSync(auditPath);
+    const lines = hasFile ? fs.readFileSync(auditPath, "utf8").split("\n") : [];
     let reqCount = 0;
-    let grossEstUsd = 0;
-    const byDayUsd = new Map();
+    let auditGrossUsd = 0;
+    const byDayAuditUsd = new Map();
     for (const line of lines) {
       if (!line) continue;
       let rec;
@@ -1536,24 +1594,161 @@ export function readUnbilledLocalAstraUsage({
       const outRate = isLongCtx ? (isDataZone ? 66.0 : 60.0) : isDataZone ? 44.0 : 40.0;
       const usd = (cachedTok * cachedRate * inMult + nonCachedTok * writeRate * inMult + outputTok * outRate) / 1_000_000;
       if (usd <= 0) continue;
-      grossEstUsd += usd;
+      auditGrossUsd += usd;
       reqCount += 1;
-      if (hasDailyAiLedger) {
-        const day = ts.slice(0, 10);
-        byDayUsd.set(day, (byDayUsd.get(day) || 0) + usd);
+      const day = ts.slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        byDayAuditUsd.set(day, (byDayAuditUsd.get(day) || 0) + usd);
       }
     }
-    let netEstUsd = grossEstUsd;
-    if (hasDailyAiLedger && byDayUsd.size > 0) {
+    let monitorGrossUsd = 0;
+    const byDayMonitorUsd = new Map();
+    if (hasMonitorLedger) {
+      for (const [day, rawVal] of Object.entries(monitorAiByDay)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+        if (periodStart && day < periodStart) continue;
+        if (periodEnd && day > periodEnd) continue;
+        const val = Number(rawVal);
+        if (!Number.isFinite(val) || val <= 0) continue;
+        byDayMonitorUsd.set(day, val);
+        monitorGrossUsd += val;
+      }
+    }
+    const allDays = new Set([...byDayAuditUsd.keys(), ...byDayMonitorUsd.keys()]);
+    let grossEstUsd = auditGrossUsd;
+    let netEstUsd = auditGrossUsd;
+    if (allDays.size > 0 && (hasDailyAiLedger || byDayMonitorUsd.size > 0)) {
+      grossEstUsd = 0;
       netEstUsd = 0;
-      for (const [day, dayAuditUsd] of byDayUsd.entries()) {
-        const billedAi = Math.max(0, Number(billedAiByDay[day]) || 0);
-        netEstUsd += Math.max(0, dayAuditUsd - billedAi);
+      for (const day of allDays) {
+        const dayExpected = Math.max(byDayAuditUsd.get(day) || 0, byDayMonitorUsd.get(day) || 0);
+        grossEstUsd += dayExpected;
+        const billedAi = hasDailyAiLedger ? Math.max(0, Number(dailyBilledLedger[day]) || 0) : 0;
+        netEstUsd += Math.max(0, dayExpected - billedAi);
       }
     }
-    return { reqCount, grossEstUsd: Number(grossEstUsd.toFixed(2)), estUsd: Number(netEstUsd.toFixed(2)), cutoffIso };
+    const unbilledSource =
+      auditGrossUsd > 0 && monitorGrossUsd > 0
+        ? "audit+azure_monitor"
+        : monitorGrossUsd > 0
+        ? "azure_monitor"
+        : auditGrossUsd > 0
+        ? "audit"
+        : "none";
+    return {
+      reqCount,
+      grossEstUsd: Number(grossEstUsd.toFixed(2)),
+      auditGrossEstUsd: Number(auditGrossUsd.toFixed(2)),
+      monitorGrossEstUsd: Number(monitorGrossUsd.toFixed(2)),
+      estUsd: Number(netEstUsd.toFixed(2)),
+      unbilledSource,
+      cutoffIso,
+    };
   } catch {
-    return { reqCount: 0, estUsd: 0, cutoffIso };
+    return { reqCount: 0, grossEstUsd: 0, auditGrossEstUsd: 0, monitorGrossEstUsd: 0, estUsd: 0, unbilledSource: "none", cutoffIso };
+  }
+}
+
+async function fetchAzureMonitorAstraByDay({ baseMgmt, periodStart, periodEnd, authHeaders, nowMs }) {
+  try {
+    const acctsRes = await fetchJsonWithTimeout(
+      `${baseMgmt}/providers/Microsoft.CognitiveServices/accounts?api-version=2024-10-01`,
+      { headers: authHeaders, timeoutMs: PROBE_TIMEOUT_MS }
+    );
+    if (!Array.isArray(acctsRes?.value)) return {};
+    const endCapMs = Date.parse(`${periodEnd}T23:59:59Z`);
+    const timespanEndMs = Number.isFinite(endCapMs) ? Math.min(nowMs + 3600_000, endCapMs + 1000) : nowMs;
+    const timespan = `${periodStart}T00:00:00Z/${new Date(timespanEndMs).toISOString().replace(/\.\d{3}Z$/, "Z")}`;
+    const metricNames = [
+      "ProcessedPromptTokens",
+      "GeneratedTokens",
+      "AzureOpenAIContextTokensCached",
+      "AzureOpenAIContextTokensCachedWrite",
+      "AzureOpenAILongContextContextTokens",
+      "AzureOpenAILongContextGeneratedTokens",
+      "AzureOpenAILongContextContextCachedTokens",
+      "AzureOpenAILongContextContextCacheWriteTokens",
+    ].join(",");
+
+    const dailyUsd = new Map();
+    for (const acct of acctsRes.value) {
+      const rid = String(acct?.id || "");
+      if (!rid.startsWith("/")) continue;
+      const depRes = await fetchJsonWithTimeout(
+        `https://management.azure.com${rid}/deployments?api-version=2024-10-01`,
+        { headers: authHeaders, timeoutMs: PROBE_TIMEOUT_MS }
+      ).catch(() => null);
+      const skuByDep = new Map();
+      for (const d of Array.isArray(depRes?.value) ? depRes.value : []) {
+        const depName = String(d?.name || "");
+        const modelName = String(d?.properties?.model?.name || "");
+        if (/gpt-6\.3-astra/i.test(modelName) || /gpt-6\.3-astra/i.test(depName)) {
+          skuByDep.set(depName, String(d?.sku?.name || "").toLowerCase().includes("datazone"));
+        }
+      }
+      if (skuByDep.size === 0) continue;
+
+      const mUrl =
+        `https://management.azure.com${rid}/providers/Microsoft.Insights/metrics` +
+        `?api-version=2023-10-01&timespan=${encodeURIComponent(timespan)}&interval=P1D` +
+        `&metricnames=${encodeURIComponent(metricNames)}&aggregation=Total` +
+        `&$filter=${encodeURIComponent("ModelDeploymentName eq '*'")}`;
+      const mRes = await fetchJsonWithTimeout(mUrl, { headers: authHeaders, timeoutMs: PROBE_TIMEOUT_MS }).catch(() => null);
+      if (!Array.isArray(mRes?.value)) continue;
+
+      const bucket = new Map();
+      for (const metric of mRes.value) {
+        const mName = String(metric?.name?.value || "");
+        for (const ts of Array.isArray(metric?.timeseries) ? metric.timeseries : []) {
+          const depName = String(ts?.metadatavalues?.[0]?.value || "");
+          if (!skuByDep.has(depName)) continue;
+          for (const pt of Array.isArray(ts?.data) ? ts.data : []) {
+            const val = Number(pt?.total || 0);
+            if (!Number.isFinite(val) || val <= 0) continue;
+            const day = String(pt?.timeStamp || "").slice(0, 10);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+            const key = `${day}|${depName}`;
+            let row = bucket.get(key);
+            if (!row) {
+              row = { day, depName, isDataZone: skuByDep.get(depName) };
+              bucket.set(key, row);
+            }
+            row[mName] = (row[mName] || 0) + val;
+          }
+        }
+      }
+
+      for (const row of bucket.values()) {
+        const dz = Boolean(row.isDataZone);
+        const rUc = dz ? 8.8 : 8.0;
+        const rCw = dz ? 11.0 : 10.0;
+        const rCa = dz ? 0.44 : 0.4;
+        const rOut = dz ? 44.0 : 40.0;
+        const prompt = Number(row.ProcessedPromptTokens || 0);
+        const ca = Number(row.AzureOpenAIContextTokensCached || 0);
+        const cw = Number(row.AzureOpenAIContextTokensCachedWrite || 0);
+        const rem = Math.max(0, prompt - ca - cw);
+        const out = Number(row.GeneratedTokens || 0);
+        const lPrompt = Number(row.AzureOpenAILongContextContextTokens || 0);
+        const lCa = Number(row.AzureOpenAILongContextContextCachedTokens || 0);
+        const lCw = Number(row.AzureOpenAILongContextContextCacheWriteTokens || 0);
+        const lRem = Math.max(0, lPrompt - lCa - lCw);
+        const lOut = Number(row.AzureOpenAILongContextGeneratedTokens || 0);
+        const usd =
+          (ca * rCa + cw * rCw + rem * rUc + out * rOut + lCa * rCa * 2 + lCw * rCw * 2 + lRem * rUc * 2 + lOut * rOut * 1.5) /
+          1_000_000;
+        if (usd > 0) {
+          dailyUsd.set(row.day, (dailyUsd.get(row.day) || 0) + usd);
+        }
+      }
+    }
+    const result = {};
+    for (const [day, val] of Array.from(dailyUsd.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+      result[day] = Number(val.toFixed(4));
+    }
+    return result;
+  } catch {
+    return {};
   }
 }
 
@@ -1655,17 +1850,27 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
           nowMs,
           lang,
         });
+        const monitorAiByDay = await fetchAzureMonitorAstraByDay({
+          baseMgmt,
+          periodStart: sum.periodStart,
+          periodEnd: sum.periodEnd,
+          authHeaders,
+          nowMs,
+        });
         const sym = sum.currency === "USD" ? "$" : `${sum.currency} `;
         const hasCap = sum.monthlyCreditUsd != null;
         const unbilledLocal = hasCap
           ? readUnbilledLocalAstraUsage({
               latestUsageDate: sum.latestUsageDate,
               periodStart: sum.periodStart,
+              periodEnd: sum.periodEnd,
               billedAiByDay: sum.billedAiByDay || null,
+              billedFoundryAiByDay: sum.billedFoundryAiByDay || null,
+              monitorAiByDay,
               homes,
               nowMs,
             })
-          : { reqCount: 0, estUsd: 0, cutoffIso: "" };
+          : { reqCount: 0, grossEstUsd: 0, auditGrossEstUsd: 0, monitorGrossEstUsd: 0, estUsd: 0, unbilledSource: "none", cutoffIso: "" };
         const effectiveRemainingUsd =
           hasCap && sum.remainingUsd != null
             ? Math.max(0, Math.round((sum.remainingUsd - unbilledLocal.estUsd) * 100) / 100)
