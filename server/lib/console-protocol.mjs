@@ -223,6 +223,8 @@ export function consoleOverview({ adapters, models, resources, cron, subscriptio
   const gateways = Object.fromEntries(adapters.filter((adapter) => Object.hasOwn(GATEWAYS, adapter.id))
     .map((adapter) => [GATEWAYS[adapter.id], {
       online: Boolean(adapter.available), mode: adapter.category, detail: adapter.name,
+      ...(typeof adapter.desktopOnline === "boolean" ? { desktopOnline: adapter.desktopOnline } : {}),
+      ...(typeof adapter.desktopAvailable === "boolean" ? { desktopAvailable: adapter.desktopAvailable } : {}),
     }]));
   const { cpu, memory, disk, swap } = resources || {};
   const memoryStats = (stats) => ({

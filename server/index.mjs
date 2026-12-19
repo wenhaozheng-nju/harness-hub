@@ -882,6 +882,9 @@ export async function createHubServer(opts = {}) {
       ? interactions.list().filter((i) => !isRemoteHarness(i.harness))
       : interactions.list();
     const consoleFormat = !nodeScope && url.searchParams.get("format") === "console";
+    const copilotDescriptor = !nodeScope && consoleFormat
+      ? adapters.listAdapters?.().find((adapter) => adapter.id === "copilot")
+      : null;
     const helloPayload = {
       type: consoleFormat ? "connected" : "hello",
       seq: helloSeq,
@@ -890,6 +893,7 @@ export async function createHubServer(opts = {}) {
       serverTimeMs: Date.now(),
       pendingInteractions: visibleInteractions,
       pendingInteractionsSeq: eventSeq,
+      ...(typeof copilotDescriptor?.desktopOnline === "boolean" ? { copilotDesktopOnline: copilotDescriptor.desktopOnline } : {}),
       ...(replayReset ? { replayReset: true } : {}),
     };
     const keepAlive = consoleFormat ? 'event: message\ndata: {"type":"ping"}\n\n' : ": keepalive\n\n";

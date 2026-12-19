@@ -422,6 +422,12 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     }
     assert.ok(sockets.size >= 1, "observer should connect to local Copilot App WebSocket");
     assert.ok(upgradeUrls[0].includes("observer=1"));
+    const connectedDeadline = Date.now() + 1500;
+    while (!observedEvents.some((e) => e.type === "desktop.connection_changed" && e.online) && Date.now() < connectedDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(adapter.getDescriptor().desktopOnline, true);
+    assert.equal(adapter.getDescriptor().desktopAvailable, true);
 
     // Verify >160/200 steps and >1.5MB head+tail metadata preserved via HTTP API
     const detailRes = await fetch(`${hub.url}/api/sessions/copilot/${longSessionId}`);
@@ -527,6 +533,9 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     const appSrc = fs.readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
     assert.ok(appSrc.includes('"?limit=all"'));
     assert.ok(appSrc.includes("openStepIds"));
+    adapter.stopObserver();
+    assert.equal(adapter.getDescriptor().desktopOnline, false);
+    assert.ok(observedEvents.some((e) => e.type === "desktop.connection_changed" && e.online === false));
   } finally {
     adapter.stopObserver();
     if (hub) await hub.stop();

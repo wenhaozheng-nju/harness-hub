@@ -5,7 +5,7 @@ import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs"
 import { toPlainPreview } from "./sanitize.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPromptDerivedTitle } from "./session-titles.mjs";
-import { isBlockedSystemPath } from "./security.mjs";
+import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject } from "./assistant-task-intent.mjs";
@@ -768,6 +768,16 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "", explicit = f
   }
 
   return { cwd: "", projectName: "" };
+}
+
+function isConfiguredWorkspace(cwd, workspaces) {
+  if (!cwd || !Array.isArray(workspaces) || !workspaces.length) return false;
+  try {
+    assertPathUnderRoots(cwd, workspaces);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function extractTelemetrySnapshot({
@@ -3473,6 +3483,9 @@ export function createUnifiedAssistantManager({
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
     const switchedHarness =
       Boolean(overrides.harness) && overrides.harness !== turn.routing.harness;
+    const staleContinuationWorkspace = switchedHarness && turn.routing.action === "continue_session" &&
+      turn.routing.projectCwd && overrides.projectCwd === undefined &&
+      !isConfiguredWorkspace(turn.routing.projectCwd, ctx.workspaces);
     const mergedRaw = {
       ...turn.routing,
       ...(switchedHarness
@@ -3480,6 +3493,7 @@ export function createUnifiedAssistantManager({
             action: overrides.action || "create_session",
             targetSessionId: "",
             targetSessionTitle: "",
+            ...(staleContinuationWorkspace ? { projectCwd: "", projectName: "" } : {}),
             model: overrides.model || "",
             reasoningEffort: "",
             mode: overrides.mode || "",

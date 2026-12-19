@@ -27,7 +27,7 @@ test("Copilot Desktop steering binds to the same native UUID and turn without re
     async dispatch(params) {
       calls.push(params);
       await new Promise((resolve) => { release = resolve; });
-      return { ok: true };
+      return { ok: true, delivery: "steering" };
     },
   });
   await assert.rejects(steer({ ...request, expectedTurnId: "desktop:stale" }), { code: "COPILOT_DESKTOP_TURN_CHANGED" });
@@ -37,6 +37,21 @@ test("Copilot Desktop steering binds to the same native UUID and turn without re
   release();
   assert.deepEqual(await sending, { sessionId, turnId, steered: true });
   assert.deepEqual(calls, [{ sessionId, turnId, prompt: request.prompt, copilotHome: "/fixture" }]);
+});
+
+test("Copilot Desktop ACK preserves queued and unconfirmed native delivery", async () => {
+  const sessionId = "531ea791-9d4c-42ea-b96a-c873cc56f0b3";
+  const turnId = "desktop:fixture-turn";
+  for (const delivery of ["queued", "idle", undefined]) {
+    const steer = createCopilotDesktopSteerer({
+      available: () => true,
+      getActiveTurn: () => turnId,
+      dispatch: async () => ({ ok: true, delivery }),
+    });
+    assert.deepEqual(await steer({ sessionId, expectedTurnId: turnId, prompt: "Continue" }), {
+      sessionId, turnId, steered: false, accepted: true, delivery: delivery || "pending",
+    });
+  }
 });
 
 test("Copilot Desktop steering advertises and uses the exact session's private socket", { skip: process.platform === "win32" }, async (t) => {
@@ -55,7 +70,7 @@ test("Copilot Desktop steering advertises and uses the exact session's private s
       request += chunk;
       if (!request.includes("\n")) return;
       received.push(JSON.parse(request.split("\n", 1)[0]));
-      socket.end('{"ok":true,"messageId":"fixture-message"}\n');
+      socket.end('{"ok":true,"messageId":"fixture-message","delivery":"steering"}\n');
     });
   });
   t.after(async () => {
@@ -161,7 +176,7 @@ test("Copilot Desktop native start ACK and detail use a steerable ID and remap o
       } else {
         requests.push(request);
         socket.end(JSON.stringify(request.turnId === currentTurn
-          ? { ok: true, messageId: "steered-message" }
+          ? { ok: true, messageId: "steered-message", delivery: "steering" }
           : { ok: false, statusCode: 409, code: "COPILOT_DESKTOP_TURN_CHANGED" }) + "\n");
       }
     });
@@ -231,6 +246,16 @@ test("Copilot Desktop native start ACK and detail use a steerable ID and remap o
   assert.deepEqual(requests.filter((req) => !req.operation).map((req) => [req.turnId, req.prompt]), [
     [canonical, "Provisional"], [canonical, "Canonical"],
   ]);
+  emit("session.fusion_resolved", { syntheticModel: "hydrafusion" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal((await fetch(sessionUrl).then((res) => res.json())).canSteer, false);
+  const queued = await steer(canonical, "Queue during fusion");
+  assert.equal(queued.status, 409);
+  assert.equal((await queued.json()).code, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE");
+  assert.equal(requests.filter((req) => req.prompt === "Queue during fusion").length, 0);
+  emit("session.fusion_completed");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal((await fetch(sessionUrl).then((res) => res.json())).canSteer, true);
   emit("session.shutdown");
   await new Promise((resolve) => setTimeout(resolve, 25));
   const finished = await steer(provisional, "After completion");

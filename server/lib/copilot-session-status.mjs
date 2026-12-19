@@ -112,7 +112,11 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     ...(Array.isArray(state.pendingWaitingIds) ? { pendingWaitingIds: state.pendingWaitingIds.slice() } : {}),
   };
 
-  if (type === "user.message") {
+  if (type === "session.fusion_resolved") {
+    next.fusionActive = true;
+  } else if (type === "session.fusion_completed") {
+    next.fusionActive = false;
+  } else if (type === "user.message") {
     next.abortedInteractionId = "";
     next.shutdownConfirmed = false;
     if ((data.delivery === "steering" || data.delivery === "queued") && state.id) {
@@ -127,6 +131,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       const id = "desktop:" + interactionId;
       if (state.id !== id) {
         next.id = id;
+        if (state.id) next.fusionActive = false;
         next.interrupted = false;
         next.waitingInput = false;
         next.pendingWaitingIds = [];
@@ -145,6 +150,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     if (incomingId || (state.id && state.settledAtMs)) {
       if (incomingId && state.id !== incomingId) {
         next.id = incomingId;
+        if (state.id) next.fusionActive = false;
         next.interrupted = false;
         next.waitingInput = false;
         next.pendingWaitingIds = [];
@@ -254,6 +260,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     next.pendingWaitingIds = ids;
     next.waitingInput = next.pendingWaitingIds.length > 0;
   } else if (type === "abort" || type === "session.error" || type === "session.shutdown") {
+    next.fusionActive = false;
     if (state.id || type === "session.shutdown") {
       if (type === "abort") {
         next.interrupted = true;

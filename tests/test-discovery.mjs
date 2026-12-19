@@ -360,6 +360,61 @@ await test("Unreachable LAN node circuit-breaker + bootstrapFastCache prevent re
   }
 });
 
+await test("demo registry and HTTP only expose fake sessions even when a real native fixture exists", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hh-demo-isolation-"));
+  const dataDir = path.join(root, "data");
+  const nativeDir = path.join(dataDir, "sessions", "codex");
+  const codexHome = path.join(root, "codex");
+  fs.mkdirSync(nativeDir, { recursive: true });
+  fs.mkdirSync(codexHome, { recursive: true });
+  const nativeId = "native-private";
+  fs.writeFileSync(path.join(nativeDir, nativeId + ".json"), JSON.stringify({
+    session: { id: nativeId, harness: "codex", title: "Native fixture", preview: "Native fixture", cwd: root, status: "idle", updatedAtMs: Date.now() },
+    messages: [{ id: "native-message", role: "assistant", text: "Native fixture transcript", status: "completed" }],
+  }));
+  let remoteCalls = 0;
+  const discovery = {
+    getSnapshot: () => ({ localHarnesses: [] }),
+    getConnectedNodes: () => { remoteCalls += 1; return [{ nodeId: "fixture", mode: "node", harnesses: ["codex"] }]; },
+  };
+  const config = { dataDir, stateDir: dataDir, codexHome, allowedRoots: [root] };
+  const { createAdapterRegistry } = await import("../server/adapters/registry.mjs");
+  const real = createAdapterRegistry({ config: { ...config, demo: false }, discovery });
+  assert.ok((await real.listSessions({ harness: "codex" })).some((session) => session.id === nativeId));
+  assert.equal((await real.getSessionDetail("codex", nativeId)).messages[0].text, "Native fixture transcript");
+
+  remoteCalls = 0;
+  const demo = createAdapterRegistry({ config: { ...config, demo: true }, discovery });
+  assert.equal(demo.getAdapter("codex"), null);
+  assert.deepEqual(await demo.listSessions({ harness: "codex" }), []);
+  const all = await demo.listSessions({ limit: 150 });
+  assert.ok(all.length > 0);
+  assert.ok(all.every((session) => session.harness === "demo"));
+  assert.ok(!all.some((session) => session.id === nativeId));
+  assert.deepEqual(Object.keys(await demo.listModels()), ["demo"]);
+  assert.equal(demo.listAdapters().find((adapter) => adapter.id === "codex").available, false);
+  assert.ok(remoteCalls > 0, "demo may discover fake-only remote peers");
+  assert.equal(demo.getAdapter("remote:fixture:codex"), null);
+  assert.equal(demo.listAdapters().some((adapter) => adapter.id === "remote:fixture:codex"), false);
+  await assert.rejects(demo.getSessionDetail("codex", nativeId), { statusCode: 404 });
+  assert.equal((await demo.getSessionDetail("demo", "demo-welcome-en")).session.harness, "demo");
+
+  const { createHubServer } = await import("../server/index.mjs");
+  const hub = await createHubServer({
+    host: "127.0.0.1", port: 0, noMdns: true, localOnly: true, demo: true,
+    dataDir, memoryDir: path.join(root, "memory"), workspaces: [root], discovery, adapters: demo,
+  });
+  try {
+    const listed = await (await fetch(hub.url + "/api/sessions?limit=150")).json();
+    assert.ok(listed.sessions.length > 0 && listed.sessions.every((session) => session.harness === "demo"));
+    assert.deepEqual((await (await fetch(hub.url + "/api/sessions?harness=codex")).json()).sessions, []);
+    assert.equal((await fetch(hub.url + "/api/sessions/codex/" + nativeId)).status, 404);
+  } finally {
+    await hub.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`Discovery suite: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length > 0) process.exit(1);

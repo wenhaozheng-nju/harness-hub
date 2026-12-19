@@ -14,13 +14,13 @@ export function createCopilotDesktopSteerer({
   copilotHome,
 }) {
   const dispatching = new Set();
-  return async ({ sessionId, expectedTurnId, prompt, inputImages = [] } = {}) => {
+  return async ({ sessionId, expectedTurnId, prompt, inputImages = [], images = [] } = {}) => {
     if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId) ||
         typeof expectedTurnId !== "string" || !expectedTurnId.startsWith("desktop:") ||
         expectedTurnId.length > 100) {
       throw steerError(400, "COPILOT_DESKTOP_STEER_INVALID", "A valid Copilot Desktop session and active turn are required.");
     }
-    if (inputImages.length) {
+    if (!Array.isArray(inputImages) || !Array.isArray(images) || inputImages.length || images.length) {
       throw steerError(415, "COPILOT_DESKTOP_STEER_TEXT_ONLY", "Copilot Desktop steering accepts text only.");
     }
     const text = typeof prompt === "string" ? prompt.trim() : "";
@@ -43,7 +43,16 @@ export function createCopilotDesktopSteerer({
         throw steerError(result?.statusCode === 503 ? 503 : result?.statusCode === 502 ? 502 : 409,
           result?.code || "COPILOT_DESKTOP_STEER_BLOCKED", result?.error || "Copilot Desktop rejected the steering message.");
       }
-      return { sessionId, turnId: expectedTurnId, steered: true };
+      if (result.delivery === "steering" || result.steered === true) {
+        return { sessionId, turnId: expectedTurnId, steered: true };
+      }
+      return {
+        sessionId,
+        turnId: expectedTurnId,
+        steered: false,
+        accepted: true,
+        delivery: result.delivery === "queued" || result.delivery === "idle" ? result.delivery : "pending",
+      };
     } finally {
       dispatching.delete(sessionId);
     }

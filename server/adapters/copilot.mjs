@@ -201,6 +201,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
         desktopTurn.startedAtMs = desktopTurnState.startedAtMs || 0;
         desktopTurn.settledAtMs = desktopTurnState.settledAtMs || 0;
         desktopTurn.waitingInput = Boolean(desktopTurnState.waitingInput);
+        desktopTurn.fusionActive = Boolean(desktopTurnState.fusionActive);
       }
     }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
@@ -1097,6 +1098,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       category: "cli",
       available: Boolean(info?.available),
       running: Boolean(info?.running),
+      ...(!config.demo && config.mode !== "node" ? {
+        desktopOnline: Boolean(desktopSyncBridge?.isWsConnected()),
+        desktopAvailable: Boolean(desktopSyncBridge?.hasWsEndpoint()),
+      } : {}),
       remote: false,
       safeModes: allowFullAccess() ? [...SAFE_MODES] : SAFE_MODES.filter((m) => m !== "full"),
       defaultMode: "sandbox",
@@ -1510,6 +1515,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     return turn.endedAtMs && refMs && turn.endedAtMs < refMs ? null : turn.id;
   }
 
+  function desktopCanSteer({ turn, model = "", live = null } = {}) {
+    if (turn?.fusionActive || live?.turnState?.fusionActive) return false;
+    if (typeof live?.canSteer === "boolean") return live.canSteer;
+    return !["auto", "hydrafusion"].includes(String(live?.model || model || "").trim().toLowerCase());
+  }
+
   function applyDesktopStatus(data, desktop, wsMeta = null, steerCheck = desktopSteeringAvailable) {
     const nativeId = data?.session?.nativeSessionId || data?.session?.id || "";
     const activity = nativeId ? desktopSyncBridge?.getWsSessionActivity(nativeId) : null;
@@ -1902,6 +1913,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     });
     const activeDesktopTurnId = externalRunning ? getRunningDesktopTurnId(desktop, desktopTurn, nativeSessionId) : null;
     const liveBridge = desktopSteeringAvailable(nativeSessionId);
+    const canSteerDesktop = desktopCanSteer({ turn: desktopTurn, model: found.data.session.model, live: liveStream });
     const wsAbortAvailable = Boolean(!config.demo && config.mode !== "node" && desktopSyncBridge?.hasWsEndpoint());
     const desktopRegistered = Boolean(desktop || wsMeta?.clientName === "github/cli" || liveBridge);
     const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
@@ -1937,12 +1949,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         : {}),
       ...(externalRunning ? {
         externalTurn: true,
-        canSteer: Boolean(activeDesktopTurnId && liveBridge),
+        canSteer: Boolean(activeDesktopTurnId && liveBridge && canSteerDesktop),
         canInterrupt: Boolean(liveBridge || wsAbortAvailable),
       } : active ? {
         canSteer: Boolean(
           (active.transport === "acp" && active.canSteer && active.turnId && !hasPendingInteractionForRun(active.runId)) ||
-          (active.transport === "desktop" && active.desktopSteerTurnId && liveBridge)
+          (active.transport === "desktop" && active.desktopSteerTurnId && liveBridge && active.canSteer !== false)
         ),
         canInterrupt: true,
       } : {}),
@@ -2015,6 +2027,16 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         active.desktopSteerTurnId = nativeTurnId;
         active.turnId = nativeTurnId;
       }
+    }
+    if (active?.transport === "desktop" && active.desktopSteerTurnId === nativeTurnId && active.canSteer === false) {
+      throw acpSteerError(409, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE", "Use queued delivery for this Copilot Desktop turn.");
+    }
+    if (!active && !desktopCanSteer({
+      turn: found?.desktopTurn,
+      model: found?.data.session.model,
+      live: liveDesktopStreams.get(nativeSessionId),
+    })) {
+      throw acpSteerError(409, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE", "Use queued delivery for this Copilot Desktop turn.");
     }
     const result = await steerDesktopTurn({ ...request, sessionId: nativeSessionId, expectedTurnId: nativeTurnId });
     return { ...result, sessionId, turnId: expectedTurnId };
@@ -2213,6 +2235,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             nativeSessionId: nativeSid,
             record,
             turnId,
+            canSteer: undefined,
             desktopSteerTurnId: "",
             desktopClientTurnId: "",
             onEvent: emit,
@@ -2297,7 +2320,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 turnId: nativeTurn,
                 previousTurnId: previous,
                 desktopNative: true,
-                canSteer: true,
+                canSteer: active.canSteer !== false,
               });
             }
           };
@@ -2315,6 +2338,15 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             }
             const previousSettled = Number(turnState?.settledAtMs || 0);
             if (isRoot) turnState = advanceCopilotDesktopTurn(turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
+            if (isRoot) {
+              const previousCanSteer = active.canSteer;
+              if (typeof packet.canSteer === "boolean") active.canSteer = packet.canSteer;
+              else if (evtType === "session.fusion_resolved") active.canSteer = false;
+              else if (evtType === "session.fusion_completed") active.canSteer = desktopCanSteer({ model: resolvedModel });
+              if (announced && previousCanSteer !== active.canSteer && typeof active.canSteer === "boolean") {
+                emit({ type: "session.updated", runId: activeKey, harness: "copilot", sessionId: sid, turnId, canSteer: active.canSteer });
+              }
+            }
 
             if (
               evtType.startsWith("elicitation.") ||
@@ -2485,6 +2517,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           record.session.updatedAtMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
           const acknowledgedTurn = sendReply.activeTurnId || active.desktopClientTurnId;
           updateNativeTurn(acknowledgedTurn, { confirmed: acknowledgedTurn !== active.desktopClientTurnId });
+          active.canSteer = typeof sendReply.canSteer === "boolean"
+            ? sendReply.canSteer
+            : desktopCanSteer({ model: resolvedModel });
           for (const packet of bufferedPackets) {
             const nativeTurn = nativeTurnFromPacket(packet);
             if (nativeTurn) updateNativeTurn(nativeTurn, { confirmed: true });
@@ -2501,7 +2536,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             sessionId: sid,
             turnId,
             desktopNative: true,
-            canSteer: true,
+            canSteer: active.canSteer,
             nativeSessionId: nativeSid,
             model: resolvedModel,
             mode: safeMode,
@@ -3863,6 +3898,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         assistantMsgId: "",
         accumulatedText: "",
         model: "",
+        canSteer: undefined,
         turnState: null,
         unsubscribe: null,
       };
@@ -3883,7 +3919,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           turnId: st.activeTurnId,
           nativeSessionId: nativeSid,
           externalTurn: true,
-          canSteer: true,
+          canSteer: desktopCanSteer({ live: st }),
           canInterrupt: true,
           ...(st.model ? { model: st.model } : {}),
           timestampMs: Date.now(),
@@ -3961,6 +3997,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         onPacket: (packet) => {
           if (packet?.type === "subscribed") {
             if (packet.model) st.model = String(packet.model);
+            if (typeof packet.canSteer === "boolean") st.canSteer = packet.canSteer;
             if (packet.turnActive && packet.activeTurnId) st.activeTurnId = String(packet.activeTurnId);
             if (packet.turnActive === false) st.activeTurnId = "";
             if (st.activeTurnId) st.turnState = { id: st.activeTurnId };
@@ -3972,7 +4009,20 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           const data = evt.data || {};
           const isRoot = !evt.agentId && !data.parentToolCallId && !String(data.source || "").startsWith("agent-");
           const previousSettled = Number(st.turnState?.settledAtMs || 0);
+          const previousCanSteer = isRoot ? desktopCanSteer({ live: st }) : false;
           if (isRoot) st.turnState = advanceCopilotDesktopTurn(st.turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
+          if (isRoot) {
+            if (typeof packet.canSteer === "boolean") st.canSteer = packet.canSteer;
+            else if (evtType === "session.fusion_completed" || evtType === "session.model_change") st.canSteer = undefined;
+            if (["session.start", "session.resume", "session.model_change"].includes(evtType) && data.source !== "agent") {
+              const nextModel = data.selectedModel || data.newModel || data.model;
+              if (typeof nextModel === "string" && nextModel) st.model = nextModel;
+            }
+            const nextCanSteer = desktopCanSteer({ live: st });
+            if (st.runId && previousCanSteer !== nextCanSteer) {
+              emitPassiveEvent({ type: "session.updated", runId: st.runId, harness: "copilot", sessionId: st.canonicalSid, turnId: st.activeTurnId, canSteer: nextCanSteer });
+            }
+          }
 
           if (
             evtType.startsWith("elicitation.") ||
@@ -4136,6 +4186,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
   const handleDesktopSyncEvent = (evt) => {
     if (!evt || typeof evt !== "object") return;
+    if (evt.type === "desktop.connection_changed") {
+      emitPassiveEvent(evt);
+      return;
+    }
     const rawSid = String(evt.sessionId || "").trim();
     if (rawSid) {
       void (async () => {

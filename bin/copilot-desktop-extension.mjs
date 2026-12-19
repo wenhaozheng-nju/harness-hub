@@ -47,7 +47,9 @@ let activeInteractionId = "";
 let abortedInteractionId = "";
 let currentModel = "";
 let currentReasoningEffort = "";
+let fusionActive = false;
 let sending = false;
+let pendingSteer = null;
 const subscribers = new Set();
 let lastAssistantTurn = "";
 let lastAssistantWasFinal = false;
@@ -81,6 +83,10 @@ function activeTurnId() {
   return activeInteractionId ? "desktop:" + activeInteractionId : "";
 }
 
+function canSteerTurn() {
+  return Boolean(activeInteractionId && !fusionActive && !["auto", "hydrafusion"].includes(currentModel.toLowerCase()));
+}
+
 function normalizeEventForBroadcast(event) {
   const evtType = String(event?.type || "");
   if (DROPPED_STREAM_EVENTS.has(evtType)) return null;
@@ -103,6 +109,7 @@ function broadcastSubscriberEvent(rawEvent) {
     type: "session.event",
     sessionId,
     activeTurnId: activeTurnId() || null,
+    canSteer: canSteerTurn(),
     hasBackgroundWork: activeSubagents.size > 0,
     event,
   }) + "\n";
@@ -111,6 +118,7 @@ function broadcastSubscriberEvent(rawEvent) {
       type: "session.event_oversized",
       sessionId,
       activeTurnId: activeTurnId() || null,
+      canSteer: canSteerTurn(),
       hasBackgroundWork: activeSubagents.size > 0,
       eventType: String(event.type || ""),
       interactionId: event?.data?.interactionId || null,
@@ -133,6 +141,11 @@ function broadcastSubscriberEvent(rawEvent) {
 
 const stopListening = session.on((event) => {
   const data = event.data || {};
+  if (event.type === "user.message" && pendingSteer && pendingSteer.clientTurnId === data.clientTurnId) {
+    pendingSteer.confirm(data.delivery);
+  }
+  if (event.type === "session.fusion_resolved") fusionActive = true;
+  if (["session.fusion_completed", "abort", "session.shutdown", "session.error"].includes(event.type)) fusionActive = false;
   if (event.type === "subagent.started") {
     const subKey = data.agentId || event.agentId || data.toolCallId || "";
     if (subKey) activeSubagents.add(String(subKey));
@@ -303,6 +316,7 @@ async function handleOperationRequest(socket, request) {
         sessionId,
         activeTurnId: activeTurnId() || null,
         turnActive: Boolean(activeInteractionId || activeSubagents.size > 0),
+        canSteer: canSteerTurn(),
         hasBackgroundWork: activeSubagents.size > 0,
         model: currentModel || null,
         reasoningEffort: currentReasoningEffort || null,
@@ -316,6 +330,7 @@ async function handleOperationRequest(socket, request) {
         sessionId,
         activeTurnId: activeTurnId() || null,
         turnActive: Boolean(activeInteractionId || activeSubagents.size > 0),
+        canSteer: canSteerTurn(),
         hasBackgroundWork: activeSubagents.size > 0,
         model: currentModel || null,
         reasoningEffort: currentReasoningEffort || null,
@@ -345,6 +360,10 @@ async function handleOperationRequest(socket, request) {
         return;
       }
       sending = true;
+      const clientTurnId = typeof request.clientTurnId === "string" && request.clientTurnId.trim()
+        ? request.clientTurnId.trim()
+        : randomUUID();
+      let accepted = false;
       try {
         const agentMode = typeof request.agentMode === "string" && VALID_AGENT_MODES.has(request.agentMode)
           ? request.agentMode
@@ -367,9 +386,11 @@ async function handleOperationRequest(socket, request) {
         if (typeof request.approveAll === "boolean" && typeof perms?.setApproveAll === "function") {
           await perms.setApproveAll({ approveAll: request.approveAll }).catch(() => {});
         }
-        const clientTurnId = typeof request.clientTurnId === "string" && request.clientTurnId.trim()
-          ? request.clientTurnId.trim()
-          : randomUUID();
+        if (activeInteractionId) {
+          replyError(socket, "COPILOT_DESKTOP_BUSY", "Copilot Desktop is still running this turn.", 409, { activeTurnId: activeTurnId() });
+          return;
+        }
+        activeInteractionId = clientTurnId;
         const messageId = await session.send({
           prompt,
           ...(attachments.length ? { attachments } : {}),
@@ -380,17 +401,19 @@ async function handleOperationRequest(socket, request) {
           replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
           return;
         }
-        if (!activeInteractionId) activeInteractionId = clientTurnId;
+        accepted = true;
         socket.end(JSON.stringify({
           ok: true,
           sessionId,
           messageId,
           clientTurnId,
-          activeTurnId: activeTurnId(),
+          activeTurnId: activeTurnId() || null,
+          canSteer: canSteerTurn(),
         }) + "\n");
       } catch {
         replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
       } finally {
+        if (!accepted && activeInteractionId === clientTurnId) activeInteractionId = "";
         sending = false;
       }
       return;
@@ -522,18 +545,32 @@ async function handleRequest(socket, raw) {
     replyError(socket, "COPILOT_DESKTOP_TURN_CHANGED", "Copilot App 的活动轮次已变化，请刷新后再试。");
     return;
   }
+  if (!canSteerTurn()) {
+    replyError(socket, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE", "Use queued delivery for this Copilot Desktop turn.", 409);
+    return;
+  }
 
   sending = true;
+  const clientTurnId = randomUUID();
+  let confirm;
+  const delivered = new Promise((resolve) => { confirm = resolve; });
+  pendingSteer = { clientTurnId, confirm };
+  let timer;
   try {
-    const messageId = await session.send({ prompt, mode: "immediate", clientTurnId: randomUUID() });
+    const messageId = await session.send({ prompt, mode: "immediate", clientTurnId });
     if (!messageId) {
       replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
       return;
     }
-    socket.end(JSON.stringify({ ok: true, messageId }) + "\n");
+    timer = setTimeout(() => confirm("pending"), 1200);
+    timer.unref?.();
+    const delivery = await delivered;
+    socket.end(JSON.stringify({ ok: true, messageId, delivery: delivery || "pending" }) + "\n");
   } catch {
     replyError(socket, "COPILOT_DESKTOP_STEER_UNCONFIRMED", "Copilot App 未确认提交，请先核对原生会话再重试。", 502);
   } finally {
+    clearTimeout(timer);
+    if (pendingSteer?.clientTurnId === clientTurnId) pendingSteer = null;
     sending = false;
   }
 }

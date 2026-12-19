@@ -927,6 +927,7 @@ export function createCopilotDesktopSyncBridge({
   const liveActivityBySession = new Map();
   let wsClient = null;
   let wsEndpointKey = "";
+  let wsConnected = false;
   let started = false;
   let diskTimer = null;
   let refreshTimer = null;
@@ -1116,35 +1117,56 @@ export function createCopilotDesktopSyncBridge({
     }
   };
 
+  const clearLiveActivities = () => {
+    const active = [...liveActivityBySession].filter(([, info]) => info.running);
+    liveActivityBySession.clear();
+    for (const [sessionId] of active) {
+      emit({ type: "desktop.metadata_changed", harness: "copilot", sessionId, source: "app_ws", createdAtMs: Date.now() });
+    }
+  };
+
+  const emitConnectionChanged = (online) => {
+    if (wsConnected === online) return;
+    wsConnected = online;
+    emit({ type: "desktop.connection_changed", harness: "copilot", online });
+  };
+
   const ensureWsConnected = () => {
     if (!started || !copilotHome) return;
     const ep = readCopilotAppWsEndpoint(copilotHome);
     if (!ep) {
-      liveActivityBySession.clear();
       if (wsClient) {
+        const wasOnline = wsClient.isOpen();
         const old = wsClient;
         wsClient = null;
         wsEndpointKey = "";
         old.close();
+        if (wasOnline) emitConnectionChanged(false);
       }
+      clearLiveActivities();
       return;
     }
     const nextKey = `${ep.port}:${ep.token}`;
     if (wsClient && wsClient.isOpen() && wsEndpointKey === nextKey) return;
     if (wsClient) {
-      try { wsClient.close(); } catch {}
+      const old = wsClient;
       wsClient = null;
+      try { old.close(); } catch {}
+      emitConnectionChanged(false);
     }
     wsEndpointKey = nextKey;
     const client = openLocalWsClient({
       host: "127.0.0.1",
       port: ep.port,
       pathWithQuery: `/?token=${encodeURIComponent(ep.token)}&observer=1`,
+      onOpen: () => { if (wsClient === client) emitConnectionChanged(true); },
       onMessage: handleWsMessage,
       onClose: () => {
         if (wsClient === client) {
           wsClient = null;
-          liveActivityBySession.clear();
+          wsEndpointKey = "";
+          clearLiveActivities();
+          emitConnectionChanged(false);
         }
       },
     });
@@ -1440,9 +1462,12 @@ export function createCopilotDesktopSyncBridge({
     }
     fsWatchers = [];
     if (wsClient) {
-      try { wsClient.close(); } catch {}
+      const old = wsClient;
       wsClient = null;
+      try { old.close(); } catch {}
     }
+    clearLiveActivities();
+    emitConnectionChanged(false);
   };
 
   return {
@@ -1451,6 +1476,7 @@ export function createCopilotDesktopSyncBridge({
     requestDesktopSidebarRefresh,
     sendAbortSessionViaWs,
     hasWsEndpoint: () => Boolean(wsClient?.isOpen() || readCopilotAppWsEndpoint(copilotHome)),
+    isWsConnected: () => Boolean(wsClient?.isOpen()),
     isWsSessionRunning: (sessionId) => Boolean(liveActivityBySession.get(String(sessionId || "").toLowerCase())?.running),
     getWsSessionActivity: (sessionId) => liveActivityBySession.get(String(sessionId || "").toLowerCase()) || null,
   };

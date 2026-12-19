@@ -71,9 +71,10 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     for (const peer of peers) {
       if (!peer || !peer.nodeId) continue;
       if (peer.mode === "hub") continue;
-      const harnesses = Array.isArray(peer.harnesses) && peer.harnesses.length > 0
+      const advertised = Array.isArray(peer.harnesses) && peer.harnesses.length > 0
         ? peer.harnesses
         : [];
+      const harnesses = config.demo ? (advertised.includes("demo") ? ["demo"] : []) : advertised;
       for (const remoteHarness of harnesses) {
         const id = formatRemoteHarnessId(peer.nodeId, remoteHarness);
         activeIds.add(id);
@@ -108,6 +109,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
   const getAdapter = (harnessId) => {
     if (!harnessId || typeof harnessId !== "string") return null;
     const key = harnessId.trim().toLowerCase();
+    if (config.demo && key !== "demo" && parseRemoteHarnessId(key)?.remoteHarness !== "demo") return null;
     if (localAdapters.has(key)) {
       return localAdapters.get(key);
     }
@@ -149,6 +151,16 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     for (const adapter of localAdapters.values()) {
       const desc = adapter.getDescriptor();
       if (desc.id === "demo" && !config.demo) continue;
+      if (config.demo && desc.id !== "demo") {
+        descriptors.push({
+          id: desc.id, name: desc.name, category: desc.category, icon: desc.icon,
+          available: false, running: false, remote: false,
+          safeModes: desc.safeModes || [], defaultMode: desc.defaultMode,
+          supportsStreaming: desc.supportsStreaming, supportsSessions: desc.supportsSessions,
+          supportsImageInput: false,
+        });
+        continue;
+      }
       descriptors.push({ ...desc, supportsImageInput: acceptsInputImages(adapter) });
     }
     for (const remote of remoteAdapterCache.values()) {
@@ -172,6 +184,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     const targets = [];
     for (const adapter of localAdapters.values()) {
       if (adapter.id === "demo" && !config.demo) continue;
+      if (config.demo && adapter.id !== "demo") continue;
       targets.push(adapter);
     }
     for (const remote of remoteAdapterCache.values()) {
@@ -208,6 +221,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     const targets = [];
     for (const adapter of localAdapters.values()) {
       if (adapter.id === "demo" && !config.demo) continue;
+      if (config.demo && adapter.id !== "demo") continue;
       targets.push(adapter);
     }
     for (const remote of remoteAdapterCache.values()) {

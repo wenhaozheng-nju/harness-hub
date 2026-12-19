@@ -16,6 +16,7 @@ function setup(followupQueue = null) {
   const handlers = {};
   const requests = [];
   const toasts = [];
+  const desktopUpdates = [];
   const classes = new Set(["hidden"]);
   const dock = {
     get hidden() {
@@ -90,6 +91,9 @@ function setup(followupQueue = null) {
       return nextResponse;
     },
     setMacOffline() {},
+    updateCopilotDesktopOnline(online) {
+      if (typeof online === "boolean") desktopUpdates.push(online);
+    },
     sendSseFocus() {},
     renderSessionRail() {},
     scheduleRailRender() {},
@@ -128,6 +132,7 @@ function setup(followupQueue = null) {
     state,
     requests,
     toasts,
+    desktopUpdates,
     dock,
     classes,
     emit,
@@ -307,6 +312,145 @@ await test("late terminal SSE events do not stop the current turn or pause its q
   await emit("run.error", { ...current, error: "current error" });
   assert.equal(state.liveStream.get(key).status, "error");
   assert.deepEqual(paused, [[key, "current error"]]);
+});
+
+await test("stale progress cannot overwrite a newer turn or revive an idle turn", async () => {
+  const { state, emit } = setup();
+  const session = { harness: "codex", sessionId: "fixture/session" };
+  const key = "codex:fixture/session";
+  state.liveStream.delete(key);
+  const current = { ...session, runId: "current-run", turnId: "current-turn" };
+  const older = { ...session, runId: "older-run", turnId: "older-turn" };
+  await emit("run.started", current);
+  await emit("run.delta", { ...current, delta: "current output" });
+  await emit("run.delta", { ...older, delta: "old output" });
+  await emit("run.message", { ...older, text: "old final output" });
+  await emit("run.commentary", { ...older, text: "old commentary" });
+  await emit("run.reasoning", { ...older, delta: "old reasoning" });
+  await emit("run.tool", { ...older, title: "old tool" });
+  assert.equal(state.liveStream.get(key).text, "current output");
+  assert.deepEqual(Array.from(state.liveStream.get(key).commentaries), []);
+  assert.equal(state.liveStream.get(key).reasoning, "");
+  assert.deepEqual(Array.from(state.liveStream.get(key).tools), []);
+  await emit("run.delta", { ...current, runId: "steered-run", steered: true, delta: " + steering" });
+  assert.equal(state.liveStream.get(key).text, "current output + steering");
+  assert.equal(state.liveStream.get(key).runId, "current-run");
+  await emit("run.delta", { ...current, turnId: "older-turn", delta: "old same-run output" });
+  assert.equal(state.liveStream.get(key).text, "current output + steering");
+
+  state.liveStream.get(key).status = "idle";
+  await emit("run.delta", { ...older, delta: "late output" });
+  await emit("run.error", { ...older, error: "old failure" });
+  assert.equal(state.liveStream.get(key).status, "idle");
+  assert.equal(state.liveStream.get(key).error, undefined);
+});
+
+await test("a new native turn clears prior output and accepts its own progress", async () => {
+  const { state, emit } = setup();
+  const session = { harness: "codex", sessionId: "fixture/session" };
+  const key = "codex:fixture/session";
+  state.liveStream.delete(key);
+  await emit("run.started", { ...session, runId: "old-run", turnId: "old-turn" });
+  await emit("run.delta", { ...session, runId: "old-run", turnId: "old-turn", delta: "old output", itemId: "old-item" });
+  await emit("run.commentary", { ...session, runId: "old-run", turnId: "old-turn", text: "old commentary" });
+  await emit("run.reasoning", { ...session, runId: "old-run", turnId: "old-turn", delta: "old reasoning" });
+  await emit("run.tool", { ...session, runId: "old-run", turnId: "old-turn", title: "old tool" });
+  await emit("run.started", { ...session, runId: "new-run", turnId: "new-turn" });
+  const live = state.liveStream.get(key);
+  assert.equal(live.text, "");
+  assert.equal(live.reasoning, "");
+  assert.deepEqual(Array.from(live.tools), []);
+  assert.deepEqual(Array.from(live.commentaries), []);
+  await emit("run.delta", { ...session, runId: "new-run", turnId: "new-turn", delta: "new output", itemId: "new-item" });
+  assert.equal(live.text, "new output");
+});
+
+function steeringFixture(receipt) {
+  const history = [];
+  const refreshes = [];
+  const toasts = [];
+  const send = runInNewContext(
+    appCode("async function sendFollowupPayload(", "function isCopilotDesktopTurn(") + ";sendFollowupPayload;",
+    {
+      $: () => null,
+      api: async () => receipt,
+      state: { activeSession: { harness: "copilot", id: "native" } },
+      draftHistoryStore: { pushHistory: (prompt) => history.push(prompt) },
+      refreshActiveSessionInPlace: (...args) => refreshes.push(Array.from(args)),
+      toast: (message) => toasts.push(message),
+    }
+  );
+  return { history, refreshes, toasts, send: () => send({ harness: "copilot", id: "native", prompt: "steer", expectedTurnId: "turn" }) };
+}
+
+await test("Copilot accepted queued and pending delivery is not falsely reported as failed", async () => {
+  for (const [receipt, message] of [
+    [{ steered: true, turnId: "turn" }, "已引导 Copilot 当前轮次"],
+    [{ accepted: true, steered: false, delivery: "queued", turnId: "turn" }, "Copilot App 已将此消息排入下一轮"],
+    [{ accepted: true, steered: false, delivery: "pending", turnId: "turn" }, "Copilot App 已接收消息，可在会话中查看送达状态"],
+  ]) {
+    const fixture = steeringFixture(receipt);
+    assert.equal(await fixture.send(), true);
+    assert.deepEqual(fixture.history, ["steer"]);
+    assert.deepEqual(fixture.refreshes, [["copilot", "native"]]);
+    assert.deepEqual(fixture.toasts, [message]);
+  }
+  for (const receipt of [{ steered: false, accepted: false, turnId: "turn" }, { steered: true, turnId: "wrong" }]) {
+    const fixture = steeringFixture(receipt);
+    assert.equal(await fixture.send(), false);
+    assert.deepEqual(fixture.history, []);
+    assert.deepEqual(fixture.refreshes, []);
+    assert.match(fixture.toasts[0], /未确认/);
+  }
+});
+
+await test("Copilot desktop connection events reach the UI without a session ID", async () => {
+  const { emit, desktopUpdates } = setup();
+  await emit("connected", { seq: 11, copilotDesktopOnline: true });
+  await emit("desktop.connection_changed", { seq: 12, harness: "copilot", online: false });
+  await emit("desktop.connection_changed", { seq: 13, harness: "other", online: true });
+  await emit("desktop.connection_changed", { seq: 14, harness: "copilot", online: true });
+  assert.deepEqual(desktopUpdates, [true, false, true]);
+});
+
+await test("Copilot desktop status warns independently of CLI availability", () => {
+  const classes = new Set();
+  const probe = { textContent: "", classList: { toggle: (name, value) => value ? classes.add(name) : classes.delete(name) } };
+  const state = {
+    activeView: "runtime",
+    adapters: [{ id: "copilot", desktopAvailable: true, desktopOnline: false }],
+    overview: { gateways: { copilotApi: { online: true } } },
+  };
+  let runtimeRenders = 0;
+  const app = runInNewContext([
+    appCode("function getCopilotDesktopStatus(", "function renderProbeBadges("),
+    appCode("function renderProbeBadges(", "function updateCopilotDesktopOnline("),
+    appCode("function updateCopilotDesktopOnline(", "function renderHarnessQuotas("),
+    "({status:getCopilotDesktopStatus,render:renderProbeBadges,update:updateCopilotDesktopOnline});",
+  ].join(";"), {
+    state,
+    $: (id) => id === "probe-copilot" ? probe : null,
+    getExtraActiveHarnesses: () => [],
+    renderHarnessQuotas() {},
+    renderRuntimeView: () => runtimeRenders++,
+  });
+  app.render();
+  assert.equal(app.status().available, true);
+  assert.equal(app.status().online, false);
+  assert.equal(probe.textContent, "桌面离线");
+  assert.equal(classes.has("down"), true);
+  app.update(true);
+  assert.equal(probe.textContent, "本机在线");
+  assert.equal(classes.has("down"), false);
+  assert.equal(runtimeRenders, 1);
+  app.update(false);
+  assert.equal(probe.textContent, "桌面离线");
+  assert.equal(classes.has("down"), true);
+  state.overview = { gateways: { copilotApi: { online: true } } };
+  state.adapters = [{ id: "copilot", desktopAvailable: false, desktopOnline: false }];
+  app.render();
+  assert.equal(probe.textContent, "本机在线");
+  assert.equal(classes.has("down"), false);
 });
 
 const failed = results.filter((r) => !r.ok);

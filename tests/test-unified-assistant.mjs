@@ -202,6 +202,8 @@ await test("manager executes continue_session, acceptance verification, runtime-
   const tmp = makeTempDir();
   const stateFile = path.join(tmp, "assistant-threads.json");
   const repoDir = fixtureWorkspace("web-app");
+  const outsideDir = path.join(tmp, "outside");
+  fs.mkdirSync(outsideDir, { recursive: true });
   const launched = [];
   let mode = "continue_ok";
 
@@ -361,6 +363,10 @@ await test("manager executes continue_session, acceptance verification, runtime-
     await sub3.done;
     assert.equal(sub3.turn.status, "awaiting_confirm");
     assert.equal(launched.length, 4);
+    sub3.turn.routing.action = "continue_session";
+    sub3.turn.routing.targetSessionId = "outside-session";
+    sub3.turn.routing.projectCwd = outsideDir;
+    sub3.turn.routing.projectName = "outside";
     await assert.rejects(mgr.confirmTurnDispatch(sub1.thread.id, sub3.turn.id, {
       harness: "claude", model: "claude-haiku-3.5", reasoningEffort: "ultra",
     }), { statusCode: 400 });
@@ -376,6 +382,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
     assert.equal(launched[4].harness, "claude");
     assert.equal(launched[4].body.reasoningEffort, "low");
     assert.equal(launched[4].body.model, "claude-opus-4");
+    assert.equal(launched[4].body.cwd, repoDir, "a switched harness must not inherit an out-of-scope continuation workspace");
     assert.ok(!launched[4].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
 
     const retry = await mgr.escalateTurn(sub1.thread.id, native.turn.id, {
@@ -472,7 +479,7 @@ await test("live isolated Hub HTTP API in --demo mode runs full Assistant lifecy
     }
     assert.ok(settled && settled.dispatches.length === 1);
     assert.equal(settled.dispatches[0].harness, "demo");
-    assert.ok(settled.dispatches[0].sessionId);
+    assert.ok(settled.dispatches[0].sessionId, JSON.stringify(settled.dispatches[0]));
     assert.ok(settled.dispatches[0].acceptance);
 
     const renRes = await fetch(base + "/api/assistant/threads/" + encodeURIComponent(msgData.threadId), {

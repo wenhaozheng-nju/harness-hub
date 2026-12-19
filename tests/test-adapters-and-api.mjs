@@ -245,6 +245,76 @@ function writeCopilotEventsFile(filePath, { cwd, model = "claude-sonnet-4.5", me
   }
 }
 
+await test("Copilot desktop availability and live state stay separate from CLI availability in HTTP and SSE", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-copilot-desktop-http-"));
+  const dataDir = path.join(tmpDir, "data");
+  const discovery = createStubDiscovery(["copilot"]);
+  const registry = createAdapterRegistry({ config: { demo: true, dataDir, stateDir: dataDir }, discovery });
+  let desktopAvailable = true;
+  let desktopOnline = false;
+  const adapters = {
+    ...registry,
+    startObservers: () => {},
+    listAdapters: () => registry.listAdapters().map((adapter) => adapter.id === "copilot" ? {
+      ...adapter, available: true, desktopAvailable,
+      ...(desktopAvailable ? { desktopOnline } : {}),
+    } : adapter),
+  };
+  const hub = await createHubServer({
+    mode: "hub", host: "127.0.0.1", port: 0, demo: true, mdns: false, noMdns: true,
+    dataDir, memoryDir: path.join(tmpDir, "memory"), discovery, adapters,
+  });
+  try {
+    const overview = await (await fetch(hub.url + "/api/overview")).json();
+    assert.equal(overview.gateways.copilotApi.online, true);
+    assert.equal(overview.gateways.copilotApi.desktopAvailable, true);
+    assert.equal(overview.gateways.copilotApi.desktopOnline, false);
+    const first = await collectSseUntil(hub.url + "/api/events?format=console", {}, (evt) => evt.data?.type === "connected");
+    assert.equal(first[0].data.copilotDesktopOnline, false);
+
+    desktopOnline = true;
+    const changed = collectSseUntil(hub.url + "/api/events?format=console", {}, (evt) => evt.data?.type === "desktop.connection_changed");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    hub.broadcastEvent({ type: "desktop.connection_changed", harness: "copilot", online: desktopOnline });
+    const events = await changed;
+    assert.equal(events[0].data.copilotDesktopOnline, true);
+    assert.equal(events.at(-1).data.online, true);
+
+    desktopAvailable = false;
+    const unavailable = await collectSseUntil(hub.url + "/api/events?format=console", {}, (evt) => evt.data?.type === "connected");
+    assert.equal(Object.hasOwn(unavailable[0].data, "copilotDesktopOnline"), false);
+  } finally {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("demo registry never exposes native sessions, models, or direct adapter access", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-demo-isolation-"));
+  const dataDir = path.join(tmpDir, "data");
+  const discovery = createStubDiscovery(["codex", "copilot"]);
+  const registry = createAdapterRegistry({
+    config: { demo: true, dataDir, stateDir: dataDir, codexHome: path.join(tmpDir, "codex"), copilotStateDir: path.join(tmpDir, "copilot") },
+    discovery,
+  });
+  try {
+    const descriptors = registry.listAdapters();
+    assert.equal(descriptors.find((adapter) => adapter.id === "demo")?.available, true);
+    const codex = descriptors.find((adapter) => adapter.id === "codex");
+    assert.equal(codex?.available, false);
+    assert.equal(Object.hasOwn(codex || {}, "workspaces"), false);
+    assert.deepEqual(Object.keys(await registry.listModels()), ["demo"]);
+    assert.ok((await registry.listSessions()).every((session) => session.harness === "demo"));
+    assert.deepEqual(await registry.listSessions({ harness: "codex" }), []);
+    assert.equal(registry.getAdapter("codex"), null);
+    await assert.rejects(registry.getSessionDetail("codex", "fixture"), { statusCode: 404 });
+    await assert.rejects(registry.startTurn("copilot", { prompt: "fixture" }), { statusCode: 404 });
+  } finally {
+    registry.stopObservers();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 await test("Full Hub --demo HTTP + SSE E2E covers core routes, streaming, CRUD, git diff, cross-harness & KB", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-e2e-demo-"));
   const repoDir = path.join(tmpDir, "sample-repo");

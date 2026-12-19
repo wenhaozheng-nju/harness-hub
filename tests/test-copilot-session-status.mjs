@@ -9,6 +9,23 @@ import { advanceCopilotDesktopTurn, resolveCopilotDesktopRunning } from "../serv
 
 const event = (type, data = {}, timestamp = 1000) => ({ type, data, timestamp: new Date(timestamp).toISOString() });
 
+test("Copilot Fusion state changes steering eligibility without ending the active turn", () => {
+  let turn = advanceCopilotDesktopTurn(null, event("user.message", { interactionId: "fusion" }), 1000);
+  turn = advanceCopilotDesktopTurn(turn, event("session.fusion_resolved", {}, 1010), 1010);
+  assert.equal(turn.fusionActive, true);
+  assert.equal(turn.id, "desktop:fusion");
+  assert.equal(turn.settledAtMs, 0);
+  turn = advanceCopilotDesktopTurn(turn, event("session.fusion_completed", {}, 1020), 1020);
+  assert.equal(turn.fusionActive, false);
+  turn = advanceCopilotDesktopTurn(turn, event("session.fusion_resolved", {}, 1030), 1030);
+  turn = advanceCopilotDesktopTurn(turn, event("abort", {}, 1040), 1040);
+  assert.equal(turn.fusionActive, false);
+  turn = advanceCopilotDesktopTurn(turn, event("session.fusion_resolved", {}, 1050), 1050);
+  turn = advanceCopilotDesktopTurn(turn, event("user.message", { interactionId: "next" }, 1060), 1060);
+  assert.equal(turn.id, "desktop:next");
+  assert.equal(turn.fusionActive, false);
+});
+
 test("Copilot only settles a final answer or an explicit stop, not commentary or tool boundaries", () => {
   let turn = null;
   const apply = (type, data, ts) => { turn = advanceCopilotDesktopTurn(turn, event(type, data, ts), ts); };

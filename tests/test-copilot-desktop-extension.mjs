@@ -21,6 +21,7 @@ test("Desktop extension admits immediate sends only for the matching activity", 
   await fs.writeFile(path.join(packageDir, "index.js"), `
     import { appendFileSync } from "node:fs";
     export async function joinSession() {
+      let listener;
       const forms = [{ requestId: "native-form", request: {
         mode: "form", message: "Synthetic form", requestedSchema: {
           type: "object", properties: { choice: { type: "string", enum: ["A", "B"] } }, required: ["choice"]
@@ -45,6 +46,7 @@ test("Desktop extension admits immediate sends only for the matching activity", 
           }
         } },
         on(handler) {
+          listener = handler;
           const receive = (event) => {
             handler(event);
             process.send("event");
@@ -54,6 +56,9 @@ test("Desktop extension admits immediate sends only for the matching activity", 
         },
         async send(args) {
           appendFileSync(process.env.TEST_NATIVE_MESSAGES, JSON.stringify(args) + "\\n");
+          if (["queued steering", "confirmed steering"].includes(args.prompt)) {
+            listener({ type: "user.message", data: { clientTurnId: args.clientTurnId, delivery: args.prompt === "queued steering" ? "queued" : "steering" } });
+          }
           return "native-message-id";
         },
       };
@@ -85,10 +90,10 @@ test("Desktop extension admits immediate sends only for the matching activity", 
   t.after(() => adapter.stopObserver());
 
   const helper = fileURLToPath(new URL("../bin/copilot-desktop-steer.mjs", import.meta.url));
-  const send = (target, turn) => new Promise((resolve, reject) => {
+  const send = (target, turn, prompt = "steer this message") => new Promise((resolve, reject) => {
     const processCall = execFile(process.execPath, [helper, "--send", target, turn], { env, timeout: 5000 },
       (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout)));
-    processCall.stdin.end("steer this message");
+    processCall.stdin.end(prompt);
   });
   assert.equal((await send(sessionId, "desktop:idle")).code, "COPILOT_DESKTOP_TURN_CHANGED");
   assert.equal((await send("d384329a-be87-4a43-9a7c-99fa12941b40", "desktop:idle")).statusCode, 503);
@@ -98,12 +103,24 @@ test("Desktop extension admits immediate sends only for the matching activity", 
     const [status] = await confirmation;
     assert.equal(status, "event");
   };
-  await emit({ type: "assistant.turn_start", data: { interactionId: "native-turn" } });
-  assert.equal((await send(sessionId, "desktop:stale-turn")).code, "COPILOT_DESKTOP_TURN_CHANGED");
-  assert.deepEqual(await send(sessionId, "desktop:native-turn"), { ok: true, messageId: "native-message-id" });
-
   const interactions = (operation, rest = {}) =>
     dispatchDesktopInteraction({ sessionId, copilotHome: root, operation, ...rest });
+  await emit({ type: "assistant.turn_start", data: { interactionId: "native-turn" } });
+  assert.equal((await send(sessionId, "desktop:stale-turn")).code, "COPILOT_DESKTOP_TURN_CHANGED");
+  assert.equal((await interactions("status")).canSteer, true);
+  assert.deepEqual(await send(sessionId, "desktop:native-turn"), { ok: true, messageId: "native-message-id", delivery: "pending" });
+  assert.deepEqual(await send(sessionId, "desktop:native-turn", "queued steering"), { ok: true, messageId: "native-message-id", delivery: "queued" });
+  assert.deepEqual(await send(sessionId, "desktop:native-turn", "confirmed steering"), { ok: true, messageId: "native-message-id", delivery: "steering" });
+  await emit({ type: "session.fusion_resolved", data: { syntheticModel: "hydrafusion" } });
+  assert.equal((await interactions("status")).canSteer, false);
+  assert.equal((await send(sessionId, "desktop:native-turn")).code, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE");
+  await emit({ type: "session.fusion_completed" });
+  assert.equal((await interactions("status")).canSteer, true);
+  await emit({ type: "session.model_change", data: { newModel: "auto" } });
+  assert.equal((await interactions("status")).canSteer, false);
+  await emit({ type: "session.model_change", data: { newModel: "mai-code-2.1" } });
+  assert.equal((await interactions("status")).canSteer, true);
+
   let pending = await interactions("listInteractions");
   assert.equal(pending.elicitation[0]?.requestId, "native-form");
   assert.equal(pending.userInput[0]?.requestId, "native-question");
@@ -170,7 +187,7 @@ test("Desktop extension admits immediate sends only for the matching activity", 
   await emit({ type: "hook.start", data: { hookType: "agentStop" } });
   assert.equal((await interactions("status")).turnActive, false);
   const calls = (await fs.readFile(messages, "utf8")).trim().split("\n").map(JSON.parse);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].mode, "immediate");
   assert.equal(calls[0].prompt, "steer this message");
   assert.match(calls[0].clientTurnId, /^[a-f0-9-]+$/);

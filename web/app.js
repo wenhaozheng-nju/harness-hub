@@ -1684,15 +1684,27 @@ function getHarnessOnlineMap() {
   return out;
 }
 
+function getCopilotDesktopStatus() {
+  const adapter = (state.adapters || []).find((item) => item?.id === "copilot");
+  const gateway = state.overview?.gateways?.copilotApi;
+  const online = typeof gateway?.desktopOnline === "boolean" ? gateway.desktopOnline
+    : typeof adapter?.desktopOnline === "boolean" ? adapter.desktopOnline : null;
+  const available = typeof gateway?.desktopAvailable === "boolean" ? gateway.desktopAvailable
+    : typeof adapter?.desktopAvailable === "boolean" ? adapter.desktopAvailable : online !== null;
+  return { available, online };
+}
+
 function renderProbeBadges() {
   const gw = state.overview?.gateways || {};
   const museProbe = gw.museEngine || gw.muse;
   const geminiProbe = gw.geminiDesktop || gw.gemini;
   const claudeProbe = gw.claudeWin || gw.claude;
+  const copilotDesktop = getCopilotDesktopStatus();
+  const copilotDesktopOffline = copilotDesktop.available && copilotDesktop.online === false;
   const map = [
     ["probe-codex", gw.codexAppServer, "本机在线"],
     ["probe-openclaw", gw.openclawGateway, "网关在线"],
-    ["probe-copilot", gw.copilotApi, "本机在线"],
+    ["probe-copilot", gw.copilotApi, copilotDesktopOffline ? "桌面离线" : "本机在线"],
     ["probe-antigravity", gw.antigravityHub, "本机在线"],
     ["probe-muse", museProbe, "云端就绪"],
     ["probe-claude", claudeProbe, state.capabilities?.claude?.host ? "远端在线" : "在线"],
@@ -1723,7 +1735,7 @@ function renderProbeBadges() {
     if (!el || !info) continue;
     const online = info.online !== false && info.ok !== false;
     el.textContent = online ? upText : "离线";
-    el.classList.toggle("down", !online);
+    el.classList.toggle("down", !online || (elId === "probe-copilot" && copilotDesktopOffline));
   }
   for (const extraId of getExtraActiveHarnesses()) {
     const el = document.getElementById("probe-" + extraId);
@@ -1734,6 +1746,18 @@ function renderProbeBadges() {
     el.classList.toggle("down", !online);
   }
   renderHarnessQuotas();
+}
+
+function updateCopilotDesktopOnline(online) {
+  if (typeof online !== "boolean") return;
+  const overview = state.overview || {};
+  const gateways = overview.gateways || {};
+  state.overview = {
+    ...overview,
+    gateways: { ...gateways, copilotApi: { ...gateways.copilotApi, desktopAvailable: true, desktopOnline: online } },
+  };
+  renderProbeBadges();
+  if (state.activeView === "runtime") renderRuntimeView();
 }
 
 function renderHarnessQuotas() {
@@ -3493,14 +3517,15 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     });
     const key = harness + ":" + id;
     if (copilotSteer) {
-      if (res.steered !== true || res.turnId !== expectedTurnId) {
+      if ((res.steered !== true && res.accepted !== true) || res.turnId !== expectedTurnId) {
         throw new Error("Copilot 未确认已收到本轮引导，请先核对会话");
       }
       draftHistoryStore?.pushHistory?.(prompt);
       if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
         void refreshActiveSessionInPlace(harness, id);
       }
-      toast("已引导 Copilot 当前轮次");
+      toast(res.steered === true ? "已引导 Copilot 当前轮次" : res.delivery === "queued"
+        ? "Copilot App 已将此消息排入下一轮" : "Copilot App 已接收消息，可在会话中查看送达状态");
       return true;
     }
     draftHistoryStore?.pushHistory?.(prompt);
@@ -3535,15 +3560,19 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     }
     const nowMs = Date.now();
     const acceptedTurnId = res.turnId || res.runId || undefined;
-    const currentDesktopTurn = !expectedTurnId && harness === "copilot" && isCopilotDesktopTurn(acceptedTurnId)
+    const currentCopilotStream = !expectedTurnId && harness === "copilot"
       ? state.liveStream.get(key)
       : null;
-    const sameDesktopRun = Boolean(currentDesktopTurn && currentDesktopTurn.runId === res.runId);
-    const displayedTurnId = sameDesktopRun && isCopilotDesktopTurn(currentDesktopTurn.turnId)
-      ? currentDesktopTurn.turnId
+    const sameCopilotRun = currentCopilotStream?.runId === res.runId && Boolean(res.runId);
+    const displayedTurnId = sameCopilotRun && currentCopilotStream.turnId
+      ? currentCopilotStream.turnId
       : acceptedTurnId;
-    const activeStream = expectedTurnId ? state.liveStream.get(key) : sameDesktopRun ? currentDesktopTurn : null;
+    const activeStream = expectedTurnId ? state.liveStream.get(key) : sameCopilotRun ? currentCopilotStream : null;
     if (!expectedTurnId) followupQueue?.bindPendingTurn(key, displayedTurnId, { replace: true });
+    if (!expectedTurnId && harness === "copilot" && isTerminalCopilotStart(res, activeStream)) {
+      void refreshActiveSessionInPlace(harness, id);
+      return true;
+    }
     const acknowledgedTurnId = expectedTurnId || displayedTurnId;
     if (pendingQueueCompletions.get(key)?.has(acknowledgedTurnId) ||
         (expectedTurnId && (
@@ -3626,15 +3655,19 @@ function isCopilotDesktopTurn(turnId) {
   return typeof turnId === "string" && turnId.startsWith("desktop:") && turnId.length > "desktop:".length;
 }
 
+function isTerminalCopilotStart(receipt, live) {
+  return ["completed", "interrupted", "error"].includes(receipt.status) ||
+    (live?.runId === receipt.runId && Boolean(receipt.runId) &&
+      ["idle", "completed", "interrupted", "error"].includes(live.status));
+}
+
 function applyCopilotSteeringStart(detail, info) {
   if (!info || !detail) return;
   if (Object.hasOwn(info, "canSteer")) detail.canSteer = info.canSteer === true;
   if (info.harness !== "copilot") return;
   const native = info.desktopNative === true || isCopilotDesktopTurn(info.turnId);
-  if (native) {
-    if (!Object.hasOwn(info, "canSteer")) detail.canSteer = true;
-    detail.desktopLiveBridge = true;
-  }
+  if (!Object.hasOwn(info, "canSteer")) detail.canSteer = native;
+  if (native) detail.desktopLiveBridge = true;
 }
 
 function getFollowupSteeringTurn(harness, id) {
@@ -3644,8 +3677,8 @@ function getFollowupSteeringTurn(harness, id) {
       isSessionWaitingInput(detail.session)) return null;
   if (harness === "copilot") {
     const turnId = detail.activeTurnId || getFollowupActiveTurn(harness, id);
-    if (detail.canSteer !== true && !(detail.desktopLiveBridge === true && isCopilotDesktopTurn(turnId))) return null;
-    return turnId;
+    const canSteer = detail.canSteer ?? (detail.desktopLiveBridge === true && isCopilotDesktopTurn(turnId));
+    return canSteer === true ? turnId : null;
   }
   return harness === "codex" ? getFollowupActiveTurn(harness, id) : null;
 }
@@ -5924,6 +5957,7 @@ function connectSSE() {
     if (evt.type === "connected") {
       state.sseClientId = evt.clientId || "";
       setMacOffline(false);
+      updateCopilotDesktopOnline(evt.copilotDesktopOnline);
       sendSseFocus();
       if (Array.isArray(evt.pendingInteractions)) {
         applyInteractionSnapshot(evt.pendingInteractions, evt.pendingInteractionsSeq, { reset: evt.replayReset === true });
@@ -5943,6 +5977,10 @@ function connectSSE() {
         // The replay ring omits focus-scoped deltas and transcript snapshots.
         void refreshActiveSessionInPlace(state.activeSession.harness, state.activeSession.id);
       }
+      return;
+    }
+    if (evt.type === "desktop.connection_changed" && evt.harness === "copilot") {
+      updateCopilotDesktopOnline(evt.online);
       return;
     }
     if (evt.type === "interaction.requested") {
@@ -6187,10 +6225,21 @@ function connectSSE() {
     const previousTurnId = cur.turnId;
     const matchingRun = !evt.runId || !cur.runId || evt.runId === cur.runId;
     const terminalTurnId = evt.turnId || (matchingRun ? previousTurnId : "");
-    if (evt.type === "run.completed" || evt.type === "run.error") {
-      // Steering can attach another run ID to the same native turn.
-      const matchingTurn = previousTurnId && evt.turnId ? previousTurnId === evt.turnId : matchingRun;
-      if (evt.retired || (cur.status === "running" && !matchingTurn)) return;
+    // Steering can attach another run ID to the same native turn. Other late events must not alter it.
+    const matchingTurn = previousTurnId && evt.turnId ? previousTurnId === evt.turnId : matchingRun;
+    if (evt.retired || (evt.type !== "run.started" && !matchingTurn) ||
+        (evt.type === "run.started" && evt.steered && previousTurnId && evt.turnId && !matchingTurn)) return;
+    if (evt.type === "run.started" && evt.runId && cur.runId && !matchingRun && !evt.steered) {
+      cur.text = "";
+      cur.reasoning = "";
+      cur.tools = [];
+      cur.turnId = "";
+      cur.startedAtMs = Date.now();
+      cur.localStartedAtMs = 0;
+      cur.lastDeltaSegId = "";
+      cur.lastCommentarySegId = "";
+      cur.commentaries = [];
+      cur.liveCommentary = "";
     }
     if (evt.runId && (matchingRun || evt.type === "run.started") && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
     if (!cur.startedAtMs) cur.startedAtMs = Date.now();
@@ -6448,6 +6497,8 @@ function renderRuntimeView() {
   const museProbe = gw.museEngine || gw.muse;
   const geminiProbe = gw.geminiDesktop || gw.gemini;
   const claudeProbe = gw.claudeWin || gw.claude;
+  const copilotDesktop = getCopilotDesktopStatus();
+  const copilotDesc = gw.copilotApi?.detail || gw.copilotApi?.endpoint || "GitHub Copilot 桌面端 / CLI";
   const cards = [
     {
       title: "Codex App-Server",
@@ -6462,7 +6513,9 @@ function renderRuntimeView() {
     {
       title: "GitHub Copilot",
       item: gw.copilotApi,
-      desc: gw.copilotApi?.detail || gw.copilotApi?.endpoint || "GitHub Copilot 桌面端 / CLI",
+      desc: copilotDesktop.available && typeof copilotDesktop.online === "boolean"
+        ? copilotDesc + (copilotDesktop.online ? " · 桌面同步在线" : " · 桌面同步离线")
+        : copilotDesc,
     },
     {
       title: "反重力 Cascade Hub",
@@ -7449,16 +7502,24 @@ function bindEvents() {
       $("inputTitle").value = "";
       draftHistoryStore?.clearDraft?.("launchpad");
       draftHistoryStore?.pushHistory?.(prompt);
-      state.liveStream.set(harness + ":" + res.sessionId, {
-        runId: res.runId,
-        turnId: res.turnId,
-        text: "",
-        reasoning: "",
-        tools: [],
-        status: "running",
-        startedAtMs: Date.now(),
-        localStartedAtMs: Date.now(),
-      });
+      if (res.sessionId) {
+        const key = harness + ":" + res.sessionId;
+        const live = harness === "copilot" ? state.liveStream.get(key) : null;
+        if (harness !== "copilot" || !isTerminalCopilotStart(res, live)) {
+          const acknowledgedStream = live && live.runId === res.runId ? live : null;
+          state.liveStream.set(key, {
+            text: "",
+            reasoning: "",
+            tools: [],
+            startedAtMs: Date.now(),
+            ...acknowledgedStream,
+            runId: res.runId,
+            turnId: acknowledgedStream?.turnId || res.turnId,
+            status: acknowledgedStream?.status || "running",
+            localStartedAtMs: Date.now(),
+          });
+        }
+      }
       toast(
         harness === "muse"
           ? "已启动 Muse 云端研究任务"
