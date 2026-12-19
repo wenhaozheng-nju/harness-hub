@@ -40,7 +40,22 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     receipt(id, { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } });
   } else if (method === "session/new") {
     receipt(id, { sessionId: "native-fixture" });
+  } else if (method === "session/set_config_option" && params.configId === "model") {
+    fs.writeFileSync("model-requested", params.value);
+    if (fs.existsSync("reject-model")) {
+      send({ id, error: { code: -32602, message: "Model selection rejected" } });
+    } else if (fs.existsSync("replace-model")) {
+      receipt(id, { configOptions: [{ id: "model", currentValue: "claude-sonnet-4.5" }] });
+    } else if (fs.existsSync("legacy-model-receipt")) {
+      receipt(id, {});
+    } else {
+      receipt(id, { configOptions: [{ id: "model", currentValue: params.value }] });
+    }
+  } else if (method === "session/prompt" && fs.existsSync("legacy-model-receipt")) {
+    fs.writeFileSync("prompt-invoked", "true");
+    receipt(id, { stopReason: "end_turn" });
   } else if (method === "session/prompt") {
+    fs.writeFileSync("prompt-invoked", "true");
     promptId = id;
     request(41, "elicitation/create", {
       sessionId: params.sessionId,
@@ -87,16 +102,19 @@ test("Copilot ACP choices remain pending until the exact response is delivered",
     config: { copilotBin, copilotHome, stateDir },
     interactions: { emit: (event) => seen.push(event) },
   });
+  assert.ok((await adapter.listModels()).some(({ id }) => id === "mai-code-2.1"));
   const ready = once(events, "message.delta");
   const runId = "run-fixture";
   const turnPromise = adapter.startTurn({
     cwd: root,
     runId,
+    model: "mai-code-2.1",
     prompt: "Prompt fixture.",
     onEvent: (event) => events.emit(event.type, event),
   });
   try {
     const [deltaEvt] = await ready;
+    assert.equal(fs.readFileSync(path.join(root, "model-requested"), "utf8"), "mai-code-2.1");
     const sessionId = deltaEvt.sessionId;
     assert.equal(await adapter.isSessionIdle(sessionId), false);
     const [form, approval] = adapter.listPendingInteractions();
@@ -143,6 +161,24 @@ test("Copilot ACP choices remain pending until the exact response is delivered",
   } finally {
     await adapter.interruptTurn({ runId }).catch(() => {});
   }
+});
+
+test("ACP blocks the prompt when an explicitly selected Copilot model is rejected or replaced", { timeout: 10000 }, async () => {
+  const cwd = fs.mkdtempSync(path.join(root, "model-selection-"));
+  const adapter = createCopilotAdapter({ config: { copilotBin, copilotHome, stateDir } });
+  const start = () => adapter.startTurn({ cwd, model: "mai-code-2.1", prompt: "Model selection fixture." });
+  const rejected = path.join(cwd, "reject-model");
+  fs.writeFileSync(rejected, "");
+  await assert.rejects(start, { statusCode: 502, message: /could not select model mai-code-2.1: Model selection rejected/ });
+  fs.unlinkSync(rejected);
+  const replaced = path.join(cwd, "replace-model");
+  fs.writeFileSync(replaced, "");
+  await assert.rejects(start, { statusCode: 502, message: /selected model claude-sonnet-4.5 instead of mai-code-2.1/ });
+  assert.equal(fs.existsSync(path.join(cwd, "prompt-invoked")), false);
+  fs.unlinkSync(replaced);
+  fs.writeFileSync(path.join(cwd, "legacy-model-receipt"), "");
+  await start();
+  assert.equal(fs.existsSync(path.join(cwd, "prompt-invoked")), true);
 });
 
 test("failed ACP setup does not silently start an unanswerable print-mode turn", { timeout: 10000 }, async () => {

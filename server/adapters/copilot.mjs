@@ -102,6 +102,7 @@ async function hasShebang(filePath) {
 
 const OFFICIAL_COPILOT_MODELS = Object.freeze([
   { id: "claude-sonnet-4.5", label: "Claude Sonnet 4.5 (Copilot CLI)", provider: "github-copilot", default: true },
+  { id: "mai-code-2.1", label: "MAI Code 2.1 (Early Access)", provider: "github-copilot" },
   { id: "gpt-5", label: "GPT-5 (Copilot CLI)", provider: "github-copilot" },
   { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Copilot CLI)", provider: "github-copilot" },
   { id: "gpt-4.1", label: "GPT-4.1 (Copilot CLI)", provider: "github-copilot" }
@@ -3444,11 +3445,20 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               await rpcCall("session/set_mode", { sessionId: acpSessionId, modeId: modeUri }, 6_000).catch(() => {});
             }
             if ((requestedModel || !sessionId) && resolvedModel && resolvedModel !== "auto") {
-              await rpcCall(
+              const selected = await rpcCall(
                 "session/set_config_option",
                 { sessionId: acpSessionId, configId: "model", value: resolvedModel },
                 8_000
-              ).catch(() => {});
+              ).catch((error) => {
+                if (!requestedModel) return null;
+                throw Object.assign(new Error(`Copilot could not select model ${resolvedModel}: ${error.message}`, { cause: error }), { statusCode: 502 });
+              });
+              const option = Array.isArray(selected?.configOptions)
+                ? selected.configOptions.find((entry) => entry?.id === "model")
+                : null;
+              if (requestedModel && typeof option?.currentValue === "string" && option.currentValue !== resolvedModel) {
+                throw Object.assign(new Error(`Copilot selected model ${option.currentValue} instead of ${resolvedModel}.`), { statusCode: 502 });
+              }
             }
             if (effort) {
               await rpcCall(
