@@ -149,6 +149,26 @@ test("Desktop extension admits immediate sends only for the matching activity", 
 
   await emit({ type: "session.idle" });
   assert.equal((await send(sessionId, "desktop:native-turn")).code, "COPILOT_DESKTOP_TURN_CHANGED");
+  await emit({ type: "assistant.turn_start", data: { interactionId: "final-turn", turnId: "0" } });
+  await emit({ type: "assistant.message", data: { phase: "commentary", content: "Working", turnId: "0" } });
+  await emit({ type: "assistant.turn_end", data: { turnId: "0" } });
+  assert.equal((await interactions("status")).turnActive, true);
+  await emit({ type: "assistant.message", data: { content: "", toolRequests: [{ toolCallId: "tool" }], turnId: "1" } });
+  await emit({ type: "assistant.turn_end", data: { turnId: "1" } });
+  assert.equal((await interactions("status")).turnActive, true);
+  await emit({ type: "assistant.message", data: { content: "Finished", toolRequests: [], turnId: "2" } });
+  await emit({ type: "assistant.turn_end", data: { turnId: "2" } });
+  assert.equal((await interactions("status")).turnActive, false);
+  await emit({ type: "assistant.turn_start", data: { interactionId: "hook-turn", turnId: "3" } });
+  await emit({ type: "hook.start", data: { hookType: "agentStop" } });
+  assert.equal((await interactions("status")).turnActive, false);
+  await emit({ type: "assistant.turn_start", data: { interactionId: "waiting-turn", turnId: "4" } });
+  await emit({ type: "user_input.requested", data: { requestId: "pending" } });
+  await emit({ type: "hook.start", data: { hookType: "agentStop" } });
+  assert.equal((await interactions("status")).turnActive, true);
+  await emit({ type: "user_input.completed", data: { requestId: "pending" } });
+  await emit({ type: "hook.start", data: { hookType: "agentStop" } });
+  assert.equal((await interactions("status")).turnActive, false);
   const calls = (await fs.readFile(messages, "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].mode, "immediate");

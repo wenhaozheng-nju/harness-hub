@@ -20,6 +20,19 @@ let currentModel = "";
 let currentReasoningEffort = "";
 let sending = false;
 const subscribers = new Set();
+let lastAssistantTurn = "";
+let lastAssistantWasFinal = false;
+let waitingInput = false;
+
+function isFinalAssistantMessage(data) {
+  if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) return false;
+  const phase = String(data.phase || "").toLowerCase();
+  if (phase && !["final", "final_answer", "answer"].includes(phase)) return false;
+  const content = Array.isArray(data.content)
+    ? data.content.map((part) => typeof part === "string" ? part : part?.type === "text" ? part.text : "").join("")
+    : typeof data.content === "string" ? data.content : "";
+  return Boolean(content.trim());
+}
 
 function activeTurnId() {
   return activeInteractionId ? "desktop:" + activeInteractionId : "";
@@ -52,9 +65,24 @@ const stopListening = session.on((event) => {
   if (!event.agentId && !data.parentToolCallId) {
     if (event.type === "user.message" && data.delivery !== "steering" && data.interactionId) {
       activeInteractionId = data.interactionId;
+      lastAssistantWasFinal = false;
+      waitingInput = false;
     } else if (event.type === "assistant.turn_start" && data.interactionId) {
       activeInteractionId = data.interactionId;
-    } else if (["assistant.idle", "session.idle", "session.shutdown", "abort", "session.error"].includes(event.type)) {
+      lastAssistantWasFinal = false;
+    } else if (event.type === "assistant.message") {
+      lastAssistantTurn = data.turnId == null ? "__no_turn__" : String(data.turnId);
+      lastAssistantWasFinal = isFinalAssistantMessage(data);
+    } else if (event.type === "assistant.turn_end") {
+      const turn = data.turnId == null ? "__no_turn__" : String(data.turnId);
+      if (lastAssistantWasFinal && lastAssistantTurn === turn && !waitingInput) activeInteractionId = "";
+    } else if (["user_input.requested", "elicitation.requested"].includes(event.type)) {
+      waitingInput = true;
+    } else if (["user_input.completed", "elicitation.completed", "human_response.recorded"].includes(event.type)) {
+      waitingInput = false;
+    } else if (["assistant.idle", "session.idle", "session.shutdown", "abort", "session.error"].includes(event.type) ||
+      (event.type === "hook.start" && data.hookType === "agentStop" && !waitingInput) ||
+      (event.type === "session.usage_checkpoint" && lastAssistantWasFinal && !waitingInput)) {
       activeInteractionId = "";
     }
     if (event.type === "session.start" || event.type === "session.resume") {

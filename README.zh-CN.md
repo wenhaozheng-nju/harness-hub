@@ -200,7 +200,7 @@ Harness Hub 并行扫描本机工具、桌面/网页应用以及局域网节点�
 
 ### 可选桌面集成
 
-- **GitHub Copilot App（macOS）。** 在同时运行 Copilot App 和 Hub 桥接的 Mac 上执行 `./bin/install-copilot-desktop-steering.sh`。在 App 新建本机会话，或等已有会话的当前轮结束后重新打开，让扩展加入会话。网页识别到活动轮次和扩展后，可从输入框或队列选择「引导当前轮次」发送文字。普通排队会在当前轮结束后发送。
+- **GitHub Copilot App（macOS）。** 在同时运行 Copilot App 和 Hub 桥接的 Mac 上执行 `./bin/install-copilot-desktop-steering.sh`。在 App 新建本机会话，或等已有会话的当前轮结束后重新打开，让扩展加入会话。网页识别到活动轮次和扩展后，可从输入框或队列选择「引导当前轮次」发送文字。普通排队会在当前轮结束后发送。原生最终回复和代理停止信号会清除运行状态；中间工具步骤不会误判为结束。
 - **Codex。** 将 `HARNESS_HUB_CODEX_APP_SERVER_URL` 设为原生客户端共用的 Codex App Server 回环 WebSocket 地址。如果服务启用了 capability token 认证，通过 `HARNESS_HUB_CODEX_APP_SERVER_TOKEN_FILE` 指定本机私有令牌文件。Hub 在该服务创建持久线程，原生客户端可向同一活动轮次追加消息。规划协作模式需要 App Server，且不会改变所选沙盒。默认 CLI 路径可以在轮次结束后按原生 ID 续聊。统一助手识别到明确的离线要求时，只派给禁用工具网络的本机 Codex 沙盒；模型服务连接不受这一限制。
 - **Claude Code。** 在支持 Agent view 与 `--bg` 的客户端上启用 `HARNESS_HUB_CLAUDE_NATIVE_ATTACH=1`。新会话交由 Claude Code 后台代理执行，可从 Agent view 打开，或在 Hub 的「原生会话」复制 `claude attach` 命令。普通打印模式可在当前轮次结束后续聊。
 - **反重力。** 在桌面主机启用 `HARNESS_HUB_ANTIGRAVITY_NATIVE=1`。指定工作区前先在桌面端注册。派发使用桌面原生会话 ID、权限和会话记录。蜂群主控在等待期间仍保持运行状态，直到原生工作完成；显式停止时也会请求取消正在运行的子代理。可在桌面查看任务、处理确认和继续输入。

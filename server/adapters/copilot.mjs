@@ -23,6 +23,7 @@ import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCopilotDesktopSteerer } from "../lib/copilot-desktop-steering.mjs";
+import { advanceCopilotDesktopTurn, resolveCopilotDesktopRunning } from "../lib/copilot-session-status.mjs";
 import {
   backfillRecentSessionsToDesktopDb,
   createCopilotDesktopSyncBridge,
@@ -159,6 +160,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
   let updatedAtMs = Math.floor(stat.mtimeMs || Date.now());
   let createdAtMs = Math.floor(stat.birthtimeMs || updatedAtMs);
   let desktopTurn = null;
+  let desktopTurnState = null;
   let interruptedAtMs = 0;
   let nativeInterruptedAtMs = 0;
 
@@ -178,12 +180,14 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
     const data = evt.data || {};
-    if (!data.parentToolCallId) {
+    if (!evt.agentId && !data.parentToolCallId) {
+      desktopTurnState = advanceCopilotDesktopTurn(desktopTurnState, evt, ts);
       const promptId = evt.type === "user.message" && data.delivery !== "steering"
         ? data.interactionId || evt.id
         : evt.type === "assistant.turn_start" ? data.interactionId : "";
       if (promptId) {
-        desktopTurn = { id: "desktop:" + promptId, endedAtMs: 0, interrupted: false };
+        const nextId = "desktop:" + promptId;
+        if (desktopTurn?.id !== nextId) desktopTurn = { id: nextId, endedAtMs: 0, interrupted: false };
         interruptedAtMs = 0;
         nativeInterruptedAtMs = 0;
       } else if (desktopTurn && (evt.type === "assistant.turn_end" || evt.type === "abort")) {
@@ -192,6 +196,11 @@ function parseCopilotEvents(rawText, sessionId, stat) {
         if (evt.type === "abort" && Number.isFinite(ts)) interruptedAtMs = ts;
       } else if (evt.type === "session.shutdown" && Number.isFinite(ts) && interruptedAtMs && ts >= interruptedAtMs) {
         nativeInterruptedAtMs = interruptedAtMs;
+      }
+      if (desktopTurn && desktopTurnState) {
+        desktopTurn.startedAtMs = desktopTurnState.startedAtMs || 0;
+        desktopTurn.settledAtMs = desktopTurnState.settledAtMs || 0;
+        desktopTurn.waitingInput = Boolean(desktopTurnState.waitingInput);
       }
     }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
@@ -1484,8 +1493,14 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
   function getRunningDesktopTurnId(desktop, turn, nativeSid = "") {
     const liveTurn = nativeSid ? liveDesktopStreams.get(nativeSid)?.activeTurnId : "";
+    const diskSettled = turn?.settledAtMs && turn.settledAtMs >= Number(turn.startedAtMs || 0);
+    if (diskSettled && (!liveTurn || liveTurn === turn.id)) return null;
     if (liveTurn) return liveTurn;
-    const isRunning = Boolean(desktop?.is_running || (nativeSid && desktopSyncBridge?.isWsSessionRunning(nativeSid)));
+    const isRunning = resolveCopilotDesktopRunning({
+      nativeRunning: Boolean(desktop?.is_running),
+      activity: nativeSid ? desktopSyncBridge?.getWsSessionActivity(nativeSid) : null,
+      turn,
+    });
     // The App updates its running flag before the new prompt reaches the transcript.
     if (!isRunning || !turn) return null;
     const refMs = Math.max(
@@ -1497,8 +1512,16 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
   function applyDesktopStatus(data, desktop, wsMeta = null, steerCheck = desktopSteeringAvailable) {
     const nativeId = data?.session?.nativeSessionId || data?.session?.id || "";
-    const wsRunning = Boolean(nativeId && desktopSyncBridge?.isWsSessionRunning(nativeId));
-    if (!desktop && !wsMeta && !wsRunning) return data;
+    const activity = nativeId ? desktopSyncBridge?.getWsSessionActivity(nativeId) : null;
+    const liveTurn = nativeId ? liveDesktopStreams.get(nativeId)?.activeTurnId : "";
+    const turn = data?.desktopTurn;
+    const running = resolveCopilotDesktopRunning({
+      nativeRunning: Boolean(desktop?.is_running),
+      activity,
+      turn,
+      ownRunning: Boolean(liveTurn && liveTurn !== turn?.id),
+    });
+    if (!desktop && !wsMeta && !activity && !liveTurn) return data;
     const nextSession = { ...data.session };
     if (desktop || wsMeta?.clientName) nextSession.desktopRegistered = true;
     const liveBridge = steerCheck(nextSession.nativeSessionId || nextSession.id);
@@ -1548,9 +1571,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         nextSession.createdAtMs = desktopCreatedMs;
       }
     }
-    if (desktop?.is_running || wsRunning) {
-      nextSession.status = "running";
-    }
+    if (desktop || activity || liveTurn) nextSession.status = running ? "running" : "idle";
     return { ...data, session: nextSession };
   }
 
@@ -1873,8 +1894,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const { desktop, wsMeta, desktopTurn, nativeData } = found;
     const nativeSessionId = found.data.cliSessionId || found.data.session.nativeSessionId || cleanId;
     const liveStream = liveDesktopStreams.get(nativeSessionId);
-    const wsRunning = Boolean(desktopSyncBridge?.isWsSessionRunning(nativeSessionId));
-    const externalRunning = !active && Boolean(desktop?.is_running || liveStream?.activeTurnId || wsRunning);
+    const externalRunning = !active && resolveCopilotDesktopRunning({
+      nativeRunning: Boolean(desktop?.is_running),
+      activity: desktopSyncBridge?.getWsSessionActivity(nativeSessionId),
+      turn: desktopTurn,
+      ownRunning: Boolean(liveStream?.activeTurnId && liveStream.activeTurnId !== desktopTurn?.id),
+    });
     const activeDesktopTurnId = externalRunning ? getRunningDesktopTurnId(desktop, desktopTurn, nativeSessionId) : null;
     const liveBridge = desktopSteeringAvailable(nativeSessionId);
     const wsAbortAvailable = Boolean(!config.demo && config.mode !== "node" && desktopSyncBridge?.hasWsEndpoint());
@@ -1921,10 +1946,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         ),
         canInterrupt: true,
       } : {}),
-      ...(!active && desktop && !externalRunning && desktopTurn && endedAtMs ? {
+      ...(!active && desktop && !externalRunning && desktopTurn && (desktopTurn.settledAtMs || endedAtMs) ? {
         terminalTurnId: desktopTurn.id,
         terminalTurnStatus: desktop.was_interrupted || desktopTurn.interrupted ? "interrupted" : "completed",
-        terminalTurnEndedAtMs: endedAtMs,
+        terminalTurnEndedAtMs: desktopTurn.settledAtMs || endedAtMs,
       } : {}),
     };
   };
@@ -2064,7 +2089,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sid });
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
-      if (found?.desktop?.is_running) {
+      if (resolveCopilotDesktopRunning({
+        nativeRunning: Boolean(found?.desktop?.is_running),
+        activity: desktopSyncBridge?.getWsSessionActivity(sid),
+        turn: found?.desktopTurn,
+      })) {
         const nativeTarget = found.data?.cliSessionId || found.data?.session?.nativeSessionId || sid;
         throw Object.assign(new Error("Copilot Desktop is still running this turn."), {
           statusCode: 409, code: "COPILOT_DESKTOP_BUSY", activeTurnId: getRunningDesktopTurnId(found.desktop, found.desktopTurn, nativeTarget),
@@ -2136,6 +2165,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           let launched = false;
           let dispatching = false;
           let seenTurnActivity = false;
+          let turnState = null;
           let idleTimer = null;
           let resolveTurn;
           let rejectTurn;
@@ -2231,6 +2261,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             const evtType = String(evt.type || "");
             const data = evt.data || {};
             const isRoot = !evt.agentId && !data.parentToolCallId;
+            const previousSettled = Number(turnState?.settledAtMs || 0);
+            if (isRoot) turnState = advanceCopilotDesktopTurn(turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
 
             if (
               evtType.startsWith("elicitation.") ||
@@ -2294,6 +2326,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               if (seenTurnActivity || active.interrupted || evtType === "session.shutdown") {
                 void finishDesktopTurn({ ok: true, aborted: active.interrupted });
               }
+            } else if (isRoot && turnState?.settledAtMs && !previousSettled && seenTurnActivity) {
+              void finishDesktopTurn({ ok: true, aborted: active.interrupted });
             }
           };
 
@@ -2319,7 +2353,13 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               if (launched && !settled) {
                 idleTimer = setInterval(async () => {
                   const latest = await readDesktopSession(nativeSid).catch(() => null);
-                  if (!latest?.is_running) {
+                  const activity = desktopSyncBridge?.getWsSessionActivity(nativeSid);
+                  const native = latest?.is_running || activity?.running ? await readNativeSessionById(nativeSid).catch(() => null) : null;
+                  if (!resolveCopilotDesktopRunning({
+                    nativeRunning: Boolean(latest?.is_running),
+                    activity,
+                    turn: native?.data?.desktopTurn,
+                  })) {
                     void finishDesktopTurn({ ok: true, aborted: active.interrupted });
                   }
                 }, 1200);
@@ -2333,7 +2373,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             try { unsubscribe?.(); } catch {}
             return null;
           }
-          if (subRes.packet?.turnActive) {
+          const diskTurn = found?.desktopTurn;
+          if (subRes.packet?.turnActive &&
+              !(diskTurn?.settledAtMs && diskTurn.id === subRes.packet.activeTurnId)) {
             try { unsubscribe?.(); } catch {}
             throw Object.assign(new Error("Copilot Desktop is still running this turn."), {
               statusCode: 409,
@@ -2391,6 +2433,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           record.session.updatedAtMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
           active.desktopSteerTurnId = sendReply.activeTurnId || ("desktop:" + clientTurnId);
           launched = true;
+          turnState = { id: active.desktopSteerTurnId || "desktop:" + clientTurnId, startedAtMs: Date.now() };
           activeProcs.set(activeKey, active);
           if (found?.kind === "hub") await saveHubSession(structuredClone(record)).catch(() => {});
 
@@ -3718,8 +3761,14 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       if (entry.sessionId === cleanId || entry.nativeSessionId === cleanId) return false;
     }
     const desktop = await readDesktopSession(cleanId).catch(() => null);
-    if (desktop?.is_running || desktopSyncBridge?.isWsSessionRunning(cleanId)) return false;
-    return true;
+    const activity = desktopSyncBridge?.getWsSessionActivity(cleanId);
+    if (!desktop?.is_running && !activity?.running) return true;
+    const native = await readNativeSessionById(cleanId).catch(() => null);
+    return !resolveCopilotDesktopRunning({
+      nativeRunning: Boolean(desktop?.is_running),
+      activity,
+      turn: native?.data?.desktopTurn,
+    });
   };
 
   const emitPassiveEvent = (evt) => {
@@ -3754,6 +3803,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         assistantMsgId: "",
         accumulatedText: "",
         model: "",
+        turnState: null,
         unsubscribe: null,
       };
       liveDesktopStreams.set(nativeSid, st);
@@ -3852,6 +3902,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           if (packet?.type === "subscribed") {
             if (packet.model) st.model = String(packet.model);
             if (packet.turnActive && packet.activeTurnId) st.activeTurnId = String(packet.activeTurnId);
+            if (packet.turnActive === false) st.activeTurnId = "";
+            if (st.activeTurnId) st.turnState = { id: st.activeTurnId };
             return;
           }
           if (packet?.type !== "session.event") return;
@@ -3859,6 +3911,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           const evtType = String(evt.type || "");
           const data = evt.data || {};
           const isRoot = !evt.agentId && !data.parentToolCallId;
+          const previousSettled = Number(st.turnState?.settledAtMs || 0);
+          if (isRoot) st.turnState = advanceCopilotDesktopTurn(st.turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
 
           if (
             evtType.startsWith("elicitation.") ||
@@ -3872,7 +3926,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
           // When Hub itself is running a turn on this session, Hub's startTurn stream owns emission.
           if (hasActiveProcForSession(st.canonicalSid) || hasActiveProcForSession(nativeSid)) {
-            if (isRoot && ["session.idle", "assistant.idle", "abort", "session.shutdown"].includes(evtType)) {
+            if (isRoot && (["session.idle", "assistant.idle", "abort", "session.shutdown", "session.error"].includes(evtType) ||
+                (st.turnState?.settledAtMs && !previousSettled))) {
               st.activeTurnId = "";
             }
             return;
@@ -3946,6 +4001,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           } else if (isRoot && evtType === "session.error") {
             finishPassiveTurn(false, String(data.message || data.error || "Copilot Desktop turn failed"));
           } else if (isRoot && ["session.idle", "assistant.idle", "session.shutdown"].includes(evtType)) {
+            finishPassiveTurn(false);
+          } else if (isRoot && st.turnState?.settledAtMs && !previousSettled) {
             finishPassiveTurn(false);
           }
         },
