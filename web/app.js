@@ -6187,10 +6187,11 @@ function connectSSE() {
     const previousTurnId = cur.turnId;
     const matchingRun = !evt.runId || !cur.runId || evt.runId === cur.runId;
     const terminalTurnId = evt.turnId || (matchingRun ? previousTurnId : "");
-    if (evt.type === "run.completed" && (
-      evt.retired || (cur.status === "running" && previousTurnId &&
-        ((!matchingRun && !terminalTurnId) || (terminalTurnId && previousTurnId !== terminalTurnId)))
-    )) return;
+    if (evt.type === "run.completed" || evt.type === "run.error") {
+      // Steering can attach another run ID to the same native turn.
+      const matchingTurn = previousTurnId && evt.turnId ? previousTurnId === evt.turnId : matchingRun;
+      if (evt.retired || (cur.status === "running" && !matchingTurn)) return;
+    }
     if (evt.runId && (matchingRun || evt.type === "run.started") && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
     if (!cur.startedAtMs) cur.startedAtMs = Date.now();
 

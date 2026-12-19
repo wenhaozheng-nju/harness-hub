@@ -12,7 +12,7 @@ function appCode(start, end) {
   return source.slice(first, last);
 }
 
-function setup() {
+function setup(followupQueue = null) {
   const handlers = {};
   const requests = [];
   const toasts = [];
@@ -68,7 +68,9 @@ function setup() {
     lastWakeProbeAt: 0,
     attentionTracker: null,
     followupImages: null,
-    followupQueue: null,
+    followupQueue,
+    renderActiveFollowupQueue() {},
+    applyCopilotSteeringStart() {},
     pendingQueueCompletions: new Map(),
     draftHistoryStore: null,
     queueSettlingKeys: new Set(),
@@ -279,6 +281,32 @@ await test("elicitation sends typed choice values and retains the card on a refu
   assert.equal(state.pendingInteractions.length, 1);
   assert.equal(state.interactionSubmitting.has(question.requestId), false);
   assert.match(toasts.at(-1)?.msg || "", /Fixture transport refused the reply/);
+});
+
+await test("late terminal SSE events do not stop the current turn or pause its queue", async () => {
+  const paused = [];
+  const { state, emit } = setup({
+    getQueue: () => [{}],
+    bindPendingTurn() {},
+    pauseOnError: (key, error) => paused.push([key, error]),
+  });
+  const session = { harness: "codex", sessionId: "fixture/session" };
+  const key = "codex:fixture/session";
+  state.liveStream.delete(key);
+  const current = { ...session, runId: "current-run", turnId: "current-turn" };
+  await emit("run.started", current);
+  await emit("run.delta", { ...current, delta: "current output" });
+  await emit("run.error", { ...session, runId: "older-run", turnId: "older-turn", error: "old error" });
+  assert.equal(state.liveStream.get(key).status, "running");
+  await emit("run.error", { ...current, turnId: "older-turn", error: "old subturn error" });
+  await emit("run.completed", { ...session, runId: "older-run" });
+  assert.equal(state.liveStream.get(key).status, "running");
+  assert.equal(state.liveStream.get(key).text, "current output");
+  assert.deepEqual(paused, []);
+
+  await emit("run.error", { ...current, error: "current error" });
+  assert.equal(state.liveStream.get(key).status, "error");
+  assert.deepEqual(paused, [[key, "current error"]]);
 });
 
 const failed = results.filter((r) => !r.ok);
