@@ -272,6 +272,8 @@ The Web UI (`web/`) is built with pure browser ESM and CSS with zero external CD
 
 ## Deployment
 
+The repository includes an optional [macOS maintenance runner](docs/maintenance.md) for read-only health and version checks and managed CLI releases.
+
 Production-ready templates live in `deploy/`:
 
 - **Docker** — [deploy/Dockerfile](deploy/Dockerfile) runs on `node:24-alpine` as a non-root user with an embedded `/healthz` check.

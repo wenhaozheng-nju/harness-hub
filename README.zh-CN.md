@@ -272,6 +272,8 @@ Web UI（`web/`）采用零框架、零外部 CDN 的原生浏览器 ESM 与现�
 
 ## 部署方式
 
+仓库提供可选的 [macOS 维护命令](docs/maintenance.md)，用于健康检查、版本巡检和独立 CLI 版本发布。
+
 `deploy/` 目录提供开箱即用的生产化模板：
 
 - **Docker 镜像** — [deploy/Dockerfile](deploy/Dockerfile) 基于 `node:24-alpine` 以非 root 用户运行，内置 `/healthz` 健康检查。
