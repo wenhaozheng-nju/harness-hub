@@ -1863,15 +1863,21 @@ function renderSubscriptionsSection() {
     },
     {
       k:
-        "Azure 赠金" +
+        (s.azureVmReserveUsd > 0 ? "Azure 模型可用赠金" : "Azure 赠金") +
         (s.azureMonthlyCreditUsd != null ? " ($" + Number(s.azureMonthlyCreditUsd).toFixed(0) + "/月)" : ""),
       v:
         s.azureRemainingUsd != null
-          ? (s.azureStale ? "参考剩 $" : "剩 $") + Number(s.azureRemainingUsd).toFixed(2)
+          ? (s.azureStale ? "参考可用 $" : s.azureVmReserveUsd > 0 ? "可用 $" : "剩 $") + Number(s.azureRemainingUsd).toFixed(2)
           : azureItem?.statusLabel || "-",
       cls: s.azureStale ? "warn" : toneFromPct(s.azureRemainingPct),
       s:
-        s.azureUsedUsd != null
+        s.azureVmReserveUsd > 0 && s.azureGrossRemainingUsd != null
+          ? "总剩 $" +
+            Number(s.azureGrossRemainingUsd).toFixed(2) +
+            " · VM待留 $" +
+            Number(s.azureVmRemainingReserveUsd ?? 0).toFixed(2) +
+            (azureGrant?.latestUsageDate ? " · 至 " + azureGrant.latestUsageDate : "")
+          : s.azureUsedUsd != null
           ? "本期已入账 $" +
             Number(s.azureUsedUsd).toFixed(2) +
             (s.azureResetLabel ? " · " + s.azureResetLabel : azureGrant?.latestUsageDate ? " · 至 " + azureGrant.latestUsageDate : "")

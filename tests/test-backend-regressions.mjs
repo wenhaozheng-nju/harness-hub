@@ -1227,3 +1227,51 @@ test("nginx template includes /api/node/sessions/:h/send in 17m upload block and
   assert.ok(zhReadme.includes("五标签页"));
   assert.equal(zhReadme.includes("四标签页"), false);
 });
+
+// 5. Azure monthly credit calculation reserves cloud server (VM) expenditure
+test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure credit before computing model budget", async () => {
+  const { summarizeAzureUsageDetails } = await import("../server/lib/subscriptions.mjs");
+  const nowMs = Date.parse("2026-12-19T00:00:00Z");
+
+  // Auto-detects 2 distinct Compute resource groups => $70/cycle VM reserve out of $150
+  const twoVm = summarizeAzureUsageDetails(
+    [
+      { properties: { cost: 9.5, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "vm-east-rg", consumedService: "Microsoft.Compute" } },
+      { properties: { cost: 9.71, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "vm-south-rg", consumedService: "Microsoft.Compute" } },
+      { properties: { cost: 7.21, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "ai-foundry-rg", consumedService: "Microsoft.CognitiveServices" } },
+    ],
+    { periodStart: "2026-12-08", periodEnd: "2027-01-07", subscriptionName: "Visual Studio Enterprise Subscription", nowMs }
+  );
+  assert.equal(twoVm.monthlyCreditUsd, 150);
+  assert.equal(twoVm.usedUsd, 26.42);
+  assert.equal(twoVm.infraUsedUsd, 19.21);
+  assert.equal(twoVm.aiUsedUsd, 7.21);
+  assert.equal(twoVm.grossRemainingUsd, 123.58);
+  assert.equal(twoVm.reservedVmCount, 2);
+  assert.equal(twoVm.vmCycleReserveUsd, 70);
+  assert.equal(twoVm.vmRemainingReserveUsd, 50.79);
+  assert.equal(twoVm.modelCycleBudgetUsd, 80);
+  assert.equal(twoVm.remainingUsd, 72.79);
+
+  // Exhausting the $80 model pool drops remainingUsd to 0 while keeping $50.79 protected for VMs
+  const exhaustedModel = summarizeAzureUsageDetails(
+    [
+      { properties: { cost: 19.21, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "vm-east-rg", consumedService: "Microsoft.Compute" } },
+      { properties: { cost: 85.0, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "ai-foundry-rg", consumedService: "Microsoft.CognitiveServices" } },
+    ],
+    { periodStart: "2026-12-08", periodEnd: "2027-01-07", reservedVmCount: 2, nowMs }
+  );
+  assert.equal(exhaustedModel.grossRemainingUsd, 45.79);
+  assert.equal(exhaustedModel.vmRemainingReserveUsd, 50.79);
+  assert.equal(exhaustedModel.remainingUsd, 0);
+  assert.equal(exhaustedModel.remainingPct, 0);
+
+  // AI-only subscription without VMs retains full $150 pool
+  const aiOnly = summarizeAzureUsageDetails(
+    [{ properties: { cost: 10, billingCurrency: "USD", offerId: "MS-AZR-0063P", date: "2026-12-18", resourceGroup: "ai-foundry-rg", consumedService: "Microsoft.CognitiveServices" } }],
+    { periodStart: "2026-12-08", periodEnd: "2027-01-07", nowMs }
+  );
+  assert.equal(aiOnly.reservedVmCount, 0);
+  assert.equal(aiOnly.vmCycleReserveUsd, 0);
+  assert.equal(aiOnly.remainingUsd, 140);
+});

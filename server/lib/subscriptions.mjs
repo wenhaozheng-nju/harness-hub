@@ -1230,14 +1230,89 @@ export function inferAzureMonthlyCreditUsd({ offerId = "", subscriptionName = ""
   return null;
 }
 
-export function summarizeAzureUsageDetails(items, { periodStart = "", periodEnd = "", subscriptionName = "", nowMs = Date.now(), lang = "zh" } = {}) {
+const DEFAULT_AZURE_PER_VM_MONTHLY_USD = 35;
+
+function utcDaysInclusive(startStr, endStr) {
+  const sm = String(startStr || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const em = String(endStr || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!sm || !em) return 0;
+  const sMs = Date.UTC(Number(sm[1]), Number(sm[2]) - 1, Number(sm[3]));
+  const eMs = Date.UTC(Number(em[1]), Number(em[2]) - 1, Number(em[3]));
+  if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs < sMs) return 0;
+  return Math.round((eMs - sMs) / 86400_000) + 1;
+}
+
+function classifyAzureConsumedCategory(consumedService, resourceGroup) {
+  const svc = String(consumedService || "").toLowerCase();
+  const rg = String(resourceGroup || "").toLowerCase();
+  if (
+    svc.includes("cognitiveservices") ||
+    svc.includes("openai") ||
+    svc.includes("machinelearning") ||
+    svc.includes("bing") ||
+    rg.includes("foundry") ||
+    rg.includes("openai")
+  ) {
+    return "ai";
+  }
+  if (svc.includes("compute") || svc.includes("network") || svc.includes("storage") || rg.includes("vm")) {
+    return "infra";
+  }
+  return "other";
+}
+
+function resolveAzureVmReserveConfig({ reservedVmCount, reservedVmMonthlyUsd, detectedVmGroupCount = 0 } = {}) {
+  const envCount = process.env.HARNESS_HUB_AZURE_VM_COUNT;
+  const envReserve = process.env.HARNESS_HUB_AZURE_VM_RESERVE_USD;
+  const envPerVm = process.env.HARNESS_HUB_AZURE_PER_VM_RESERVE_USD;
+
+  let vmCount = Math.max(0, Math.floor(Number(detectedVmGroupCount) || 0));
+  if (reservedVmCount != null && Number.isFinite(Number(reservedVmCount))) {
+    vmCount = Math.max(0, Math.floor(Number(reservedVmCount)));
+  } else if (envCount != null && String(envCount).trim() !== "" && Number.isFinite(Number(envCount))) {
+    vmCount = Math.max(0, Math.floor(Number(envCount)));
+  }
+
+  const perVmUsd =
+    envPerVm != null && String(envPerVm).trim() !== "" && Number.isFinite(Number(envPerVm))
+      ? Math.max(0, Number(envPerVm))
+      : DEFAULT_AZURE_PER_VM_MONTHLY_USD;
+
+  let baseReserveUsd = vmCount * perVmUsd;
+  if (reservedVmMonthlyUsd != null && Number.isFinite(Number(reservedVmMonthlyUsd))) {
+    baseReserveUsd = Math.max(0, Number(reservedVmMonthlyUsd));
+  } else if (envReserve != null && String(envReserve).trim() !== "" && Number.isFinite(Number(envReserve))) {
+    baseReserveUsd = Math.max(0, Number(envReserve));
+  }
+
+  return {
+    reservedVmCount: vmCount,
+    configuredVmReserveUsd: Math.round(baseReserveUsd * 100) / 100,
+  };
+}
+
+export function summarizeAzureUsageDetails(
+  items,
+  {
+    periodStart = "",
+    periodEnd = "",
+    subscriptionName = "",
+    reservedVmCount = null,
+    reservedVmMonthlyUsd = null,
+    nowMs = Date.now(),
+    lang = "zh",
+  } = {}
+) {
   const list = Array.isArray(items) ? items : [];
   let totalCost = 0;
+  let infraCost = 0;
+  let aiCost = 0;
   let currency = "USD";
   let offerId = "";
   let latestUsageDate = "";
 
   const byGroup = new Map();
+  const computeGroups = new Set();
   const recent7dCutoffMs = nowMs - 7 * 86400_000;
   let recent7dCost = 0;
   const recent7dDates = new Set();
@@ -1247,6 +1322,10 @@ export function summarizeAzureUsageDetails(items, { periodStart = "", periodEnd 
     const cost = Number(p.cost ?? p.pretaxCost ?? 0);
     if (!Number.isFinite(cost)) continue;
     totalCost += cost;
+    const category = classifyAzureConsumedCategory(p.consumedService, p.resourceGroup);
+    if (category === "infra") infraCost += cost;
+    else if (category === "ai") aiCost += cost;
+
     if (p.billingCurrency && typeof p.billingCurrency === "string") currency = p.billingCurrency;
     if (p.offerId && typeof p.offerId === "string" && !offerId) offerId = p.offerId;
 
@@ -1262,6 +1341,9 @@ export function summarizeAzureUsageDetails(items, { periodStart = "", periodEnd 
 
     const rgRaw = String(p.resourceGroup || "").trim();
     const svc = String(p.consumedService || "").replace(/^Microsoft\./i, "");
+    if (/^compute$/i.test(svc) && cost > 0) {
+      computeGroups.add(rgRaw ? rgRaw.toLowerCase() : "default-compute");
+    }
     const key = rgRaw ? rgRaw.toLowerCase() : svc ? `svc:${svc.toLowerCase()}` : "other";
     const prev = byGroup.get(key) || { label: rgRaw ? rgRaw.toLowerCase() : svc || "Other", cost: 0, services: new Set() };
     prev.cost += cost;
@@ -1276,8 +1358,50 @@ export function summarizeAzureUsageDetails(items, { periodStart = "", periodEnd 
   });
 
   const usedUsd = Math.round(totalCost * 100) / 100;
-  const remainingUsd = monthlyCreditUsd != null ? Math.max(0, Math.round((monthlyCreditUsd - usedUsd) * 100) / 100) : null;
-  const remainingPct = monthlyCreditUsd != null && monthlyCreditUsd > 0 ? clampPct((remainingUsd / monthlyCreditUsd) * 100) : null;
+  const infraUsedUsd = Math.round(infraCost * 100) / 100;
+  const aiUsedUsd = Math.round(aiCost * 100) / 100;
+  const grossRemainingUsd =
+    monthlyCreditUsd != null ? Math.max(0, Math.round((monthlyCreditUsd - usedUsd) * 100) / 100) : null;
+  const grossRemainingPct =
+    monthlyCreditUsd != null && monthlyCreditUsd > 0 ? clampPct((grossRemainingUsd / monthlyCreditUsd) * 100) : null;
+
+  const { reservedVmCount: vmCount, configuredVmReserveUsd } = resolveAzureVmReserveConfig({
+    reservedVmCount,
+    reservedVmMonthlyUsd,
+    detectedVmGroupCount: computeGroups.size,
+  });
+
+  let projectedInfraCycleUsd = 0;
+  const cycleDays = utcDaysInclusive(periodStart, periodEnd);
+  const elapsedDays = latestUsageDate ? utcDaysInclusive(periodStart, latestUsageDate) : 0;
+  if ((vmCount > 0 || configuredVmReserveUsd > 0) && cycleDays > 0 && elapsedDays >= 3 && infraCost > 0) {
+    const remainingDays = Math.max(0, cycleDays - elapsedDays);
+    projectedInfraCycleUsd = infraCost + remainingDays * (infraCost / elapsedDays);
+  }
+
+  const vmCycleReserveUsd =
+    monthlyCreditUsd != null
+      ? Math.round(
+          Math.min(
+            monthlyCreditUsd,
+            Math.max(configuredVmReserveUsd, vmCount > 0 ? infraUsedUsd : 0, projectedInfraCycleUsd)
+          ) * 100
+        ) / 100
+      : Math.round(Math.max(configuredVmReserveUsd, projectedInfraCycleUsd) * 100) / 100;
+  const vmRemainingReserveUsd = Math.max(0, Math.round((vmCycleReserveUsd - infraUsedUsd) * 100) / 100);
+  const modelCycleBudgetUsd =
+    monthlyCreditUsd != null ? Math.max(0, Math.round((monthlyCreditUsd - vmCycleReserveUsd) * 100) / 100) : null;
+
+  const remainingUsd =
+    grossRemainingUsd != null ? Math.max(0, Math.round((grossRemainingUsd - vmRemainingReserveUsd) * 100) / 100) : null;
+  const remainingPct =
+    remainingUsd != null && monthlyCreditUsd != null && monthlyCreditUsd > 0
+      ? vmCycleReserveUsd > 0
+        ? modelCycleBudgetUsd > 0
+          ? clampPct((remainingUsd / modelCycleBudgetUsd) * 100)
+          : 0
+        : clampPct((remainingUsd / monthlyCreditUsd) * 100)
+      : null;
   const usedPct = remainingPct != null ? clampPct(100 - remainingPct) : null;
 
   let nextResetIso = "";
@@ -1309,6 +1433,14 @@ export function summarizeAzureUsageDetails(items, { periodStart = "", periodEnd 
     offerId,
     monthlyCreditUsd,
     usedUsd,
+    infraUsedUsd,
+    aiUsedUsd,
+    grossRemainingUsd,
+    grossRemainingPct,
+    reservedVmCount: vmCount,
+    vmCycleReserveUsd,
+    vmRemainingReserveUsd,
+    modelCycleBudgetUsd,
     remainingUsd,
     remainingPct,
     usedPct,
@@ -1422,20 +1554,32 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
         });
         const sym = sum.currency === "USD" ? "$" : `${sum.currency} `;
         const hasCap = sum.monthlyCreditUsd != null;
-        const card = {
-          id: "azure_grant",
-          harness: "azure",
-          providerKey: "azure_grant",
-          name: "Microsoft Azure",
-          plan: hasCap ? `${profile.subscriptionName} (${sym}${sum.monthlyCreditUsd}/mo)` : profile.subscriptionName,
-          account: profile.userEmail || "Azure CLI",
-          status: hasCap ? toneFromRemainingPct(sum.remainingPct) : "ok",
-          statusLabel: hasCap ? `${zh ? "剩余" : "Left"} ${sym}${sum.remainingUsd.toFixed(2)}` : `${zh ? "已用" : "Used"} ${sym}${sum.usedUsd.toFixed(2)}`,
-          accent: "azure",
-          primaryPct: sum.remainingPct,
-          resetText: sum.resetText,
-          bars: hasCap
+        const hasVmReserve = hasCap && sum.vmCycleReserveUsd > 0;
+        const bars = hasCap
+          ? hasVmReserve
             ? [
+                {
+                  label: zh
+                    ? `模型可用额度 (已预留 ${sum.reservedVmCount || 1} 台 VM)`
+                    : `Available Model Credit (${sum.reservedVmCount || 1} VM Reserved)`,
+                  remainingPct: sum.remainingPct,
+                  usedPct: sum.usedPct,
+                  detail: `${zh ? "可用" : "Avail"} ${sym}${sum.remainingUsd.toFixed(2)} / ${sym}${sum.modelCycleBudgetUsd} (${sum.remainingPct}%)`,
+                  subtext: zh
+                    ? `整期预留 VM ${sym}${sum.vmCycleReserveUsd.toFixed(0)} · 待付预留 ${sym}${sum.vmRemainingReserveUsd.toFixed(2)}`
+                    : `Cycle VM reserve ${sym}${sum.vmCycleReserveUsd.toFixed(0)} · Held ${sym}${sum.vmRemainingReserveUsd.toFixed(2)}`,
+                  tone: toneFromRemainingPct(sum.remainingPct),
+                },
+                {
+                  label: zh ? `账单总剩余 (${sum.periodStart} ~ ${sum.periodEnd})` : `Gross Credit (${sum.periodStart} ~ ${sum.periodEnd})`,
+                  remainingPct: sum.grossRemainingPct,
+                  usedPct: sum.grossRemainingPct != null ? clampPct(100 - sum.grossRemainingPct) : null,
+                  detail: `${zh ? "总剩" : "Gross"} ${sym}${sum.grossRemainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd} · ${zh ? "已用" : "Used"} ${sym}${sum.usedUsd.toFixed(2)}`,
+                  subtext: sum.resetText,
+                  tone: toneFromRemainingPct(sum.grossRemainingPct),
+                },
+              ]
+            : [
                 {
                   label: zh ? `月度额度 (${sum.periodStart} ~ ${sum.periodEnd})` : `Monthly Credit (${sum.periodStart} ~ ${sum.periodEnd})`,
                   remainingPct: sum.remainingPct,
@@ -1445,13 +1589,39 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
                   tone: toneFromRemainingPct(sum.remainingPct),
                 },
               ]
-            : [],
-          metrics: [
-            { label: zh ? "本期已用" : "Used", value: `${sym}${sum.usedUsd.toFixed(2)}` },
-            { label: zh ? "本期剩余" : "Remaining", value: hasCap ? `${sym}${sum.remainingUsd.toFixed(2)}` : "—" },
-          ],
+          : [];
+        const card = {
+          id: "azure_grant",
+          harness: "azure",
+          providerKey: "azure_grant",
+          name: "Microsoft Azure",
+          plan: hasCap ? `${profile.subscriptionName} (${sym}${sum.monthlyCreditUsd}/mo)` : profile.subscriptionName,
+          account: profile.userEmail || "Azure CLI",
+          status: hasCap ? toneFromRemainingPct(sum.remainingPct) : "ok",
+          statusLabel: hasCap
+            ? `${hasVmReserve ? (zh ? "可用" : "Avail") : zh ? "剩余" : "Left"} ${sym}${sum.remainingUsd.toFixed(2)}`
+            : `${zh ? "已用" : "Used"} ${sym}${sum.usedUsd.toFixed(2)}`,
+          accent: "azure",
+          primaryPct: sum.remainingPct,
+          resetText: sum.resetText,
+          bars,
+          metrics: hasVmReserve
+            ? [
+                { label: zh ? "模型可用" : "Model Avail", value: `${sym}${sum.remainingUsd.toFixed(2)}` },
+                { label: zh ? "VM 待付预留" : "VM Reserve", value: `${sym}${sum.vmRemainingReserveUsd.toFixed(2)}` },
+                { label: zh ? "账单总剩余" : "Gross Left", value: `${sym}${sum.grossRemainingUsd.toFixed(2)}` },
+              ]
+            : [
+                { label: zh ? "本期已用" : "Used", value: `${sym}${sum.usedUsd.toFixed(2)}` },
+                { label: zh ? "本期剩余" : "Remaining", value: hasCap ? `${sym}${sum.remainingUsd.toFixed(2)}` : "—" },
+              ],
           breakdown: sum.breakdown,
           azureRemainingUsd: sum.remainingUsd,
+          azureRemainingPct: sum.remainingPct,
+          azureUsedUsd: sum.usedUsd,
+          azureGrossRemainingUsd: sum.grossRemainingUsd,
+          azureVmReserveUsd: sum.vmCycleReserveUsd,
+          azureVmRemainingReserveUsd: sum.vmRemainingReserveUsd,
           azureMonthlyCreditUsd: sum.monthlyCreditUsd,
           note: "",
         };
@@ -1584,6 +1754,11 @@ function buildSnapshotPayload({ items, nowMs, startedMs, cached = false, lang = 
     ...(azure
       ? {
           azureRemainingUsd: azure.azureRemainingUsd ?? null,
+          azureRemainingPct: azure.azureRemainingPct ?? null,
+          azureUsedUsd: azure.azureUsedUsd ?? null,
+          azureGrossRemainingUsd: azure.azureGrossRemainingUsd ?? null,
+          azureVmReserveUsd: azure.azureVmReserveUsd ?? null,
+          azureVmRemainingReserveUsd: azure.azureVmRemainingReserveUsd ?? null,
           azureMonthlyCreditUsd: azure.azureMonthlyCreditUsd ?? null,
         }
       : {}),
