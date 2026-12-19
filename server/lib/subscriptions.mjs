@@ -1469,7 +1469,7 @@ export function readUnbilledLocalAstraUsage({
   latestUsageDate = "",
   periodStart = "",
   billedAiByDay = null,
-  settlementWindowHours = Number(process.env.HARNESS_HUB_AZURE_SETTLEMENT_HOURS) || 96,
+  settlementWindowHours = Number(process.env.HARNESS_HUB_AZURE_SETTLEMENT_HOURS) || 744,
   auditPathOverride = "",
   homes = [],
   nowMs = Date.now(),
@@ -1485,7 +1485,7 @@ export function readUnbilledLocalAstraUsage({
   const hasDailyAiLedger = Boolean(billedAiByDay && typeof billedAiByDay === "object");
   let cutoffIso = "";
   if (hasDailyAiLedger) {
-    const rollingIso = new Date(nowMs - Math.max(1, Number(settlementWindowHours) || 96) * 3600_000).toISOString();
+    const rollingIso = new Date(nowMs - Math.max(1, Number(settlementWindowHours) || 744) * 3600_000).toISOString();
     const periodIso =
       periodStart && /^\d{4}-\d{2}-\d{2}$/.test(periodStart) ? `${periodStart}T00:00:00.000Z` : "";
     cutoffIso = periodIso && periodIso > rollingIso ? periodIso : rollingIso;
@@ -1692,7 +1692,7 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
                   detail: `${zh ? "可用" : "Avail"} ${sym}${effectiveRemainingUsd.toFixed(2)} / ${sym}${sum.modelCycleBudgetUsd}${
                     unbilledLocal.estUsd > 0
                       ? zh
-                        ? ` · 账面 ${sym}${sum.remainingUsd.toFixed(2)} - 近96h待入账 ~${sym}${unbilledLocal.estUsd.toFixed(2)}`
+                        ? ` · 账面 ${sym}${sum.remainingUsd.toFixed(2)} - 本期未入账 ~${sym}${unbilledLocal.estUsd.toFixed(2)}`
                         : ` · Billed ${sym}${sum.remainingUsd.toFixed(2)} - Pending ~${sym}${unbilledLocal.estUsd.toFixed(2)}`
                       : ` (${effectiveRemainingPct}%)`
                   }`,

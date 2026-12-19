@@ -1283,6 +1283,14 @@ test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure cred
       auditFile,
       [
         JSON.stringify({
+          ts: "2026-12-07T22:00:00.000Z",
+          status: 200,
+          routedPool: "primary",
+          actualInputTokens: 500_000,
+          cachedTokens: 0,
+          actualOutputTokens: 0,
+        }),
+        JSON.stringify({
           ts: "2026-12-17T10:00:00.000Z",
           status: 200,
           routedPool: "primary",
@@ -1302,13 +1310,13 @@ test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure cred
       "utf8"
     );
     const unbilled = readUnbilledLocalAstraUsage({
-      latestUsageDate: "2026-12-18",
+      latestUsageDate: "2026-12-28",
       periodStart: "2026-12-08",
       billedAiByDay: { "2026-12-17": 0.1 },
-      settlementWindowHours: 96,
       auditPathOverride: auditFile,
-      nowMs: Date.parse("2026-12-19T12:00:00.000Z"),
+      nowMs: Date.parse("2026-12-29T12:00:00.000Z"),
     });
+    assert.equal(unbilled.cutoffIso, "2026-12-08T00:00:00.000Z");
     assert.equal(unbilled.reqCount, 2);
     assert.equal(unbilled.estUsd, 10.28);
   } finally {
