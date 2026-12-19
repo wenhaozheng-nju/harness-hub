@@ -1652,7 +1652,7 @@ export function readUnbilledLocalAstraUsage({
 async function fetchAzureMonitorAstraByDay({ baseMgmt, periodStart, periodEnd, authHeaders, nowMs }) {
   try {
     const acctsRes = await fetchJsonWithTimeout(
-      `${baseMgmt}/providers/Microsoft.CognitiveServices/accounts?api-version=2024-10-01`,
+      `${baseMgmt}/resources?$filter=${encodeURIComponent("resourceType eq 'Microsoft.CognitiveServices/accounts'")}&api-version=2021-04-01`,
       { headers: authHeaders, timeoutMs: PROBE_TIMEOUT_MS }
     );
     if (!Array.isArray(acctsRes?.value)) return {};
