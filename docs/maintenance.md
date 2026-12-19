@@ -1,10 +1,8 @@
 # Local maintenance / 本机维护
 
-The optional macOS maintenance runner uses Python 3.9 or later and a user-owned JSON inventory. Schedule only `inspect` with launchd. It records versions, health checks and recent reports in a private local state directory. Stable upstream versions can be read from npm or GitHub Releases. A failed probe is recorded even if the remaining probes succeed. A site may configure an absolute `notificationCommand` to receive the title and body as arguments.
+The macOS maintenance runner uses Python 3.9 or later and a user-owned JSON inventory to inspect versions and service health, run idle-gated side-by-side CLI upgrades, coordinate safe Bridge reloads through `/api/maintenance`, and quarantine broken upstream candidates before cutover. Upstream versions can be queried from npm, GitHub Releases, Sparkle appcasts, Google Omaha feeds, or JSON endpoints.
 
-macOS 可选维护命令使用 Python 3.9 及以上版本和用户自建的 JSON 清单。定时任务执行 `inspect`，在用户私有状态目录写入版本、健康检查与近期巡检摘要。支持查询 npm 或 GitHub Releases 的稳定版本。单项探测失败会写入报告。可用 `notificationCommand` 指定接收标题和正文参数的本地程序。
-
-Start with an inventory like this:
+macOS 维护运行器基于 Python 3.9 及以上版本与用户私有的 JSON 清单，负责版本与健康探测、空闲门禁下的并排 CLI 升级、基于 `/api/maintenance` 入流锁的桥接服务平滑重载，以及切换前的异常候选自动隔离。上游版本源支持 npm、GitHub Releases、Sparkle appcast、Google Omaha 与通用 JSON 端点。
 
 ```json
 {
@@ -12,15 +10,22 @@ Start with an inventory like this:
   "items": [
     {
       "id": "copilot-cli",
+      "autoUpgrade": true,
       "npm": "@github/copilot",
       "checks": [
         {
           "name": "cli",
           "kind": "command",
-          "argv": ["/absolute/path/to/copilot", "--version"],
+          "argv": ["/absolute/path/to/copilot-shim", "--version"],
           "env": { "COPILOT_AUTO_UPDATE": "false" }
         }
-      ]
+      ],
+      "managed": {
+        "bin": "copilot",
+        "fallback": "/absolute/path/to/fallback-copilot",
+        "hubHarnesses": ["copilot"],
+        "processPatterns": ["(^|/)[c]opilot([ ]+--acp|[ ]+-p|$)"]
+      }
     }
   ]
 }
@@ -28,13 +33,15 @@ Start with an inventory like this:
 
 ```sh
 python3 bin/harness_maintenance.py --config /path/to/local.json inspect
+python3 bin/harness_maintenance.py --config /path/to/local.json maintain --scheduled
+python3 bin/harness_maintenance.py --config /path/to/local.json reload-bridge
 python3 -B tests/test_maintenance.py -v
 ```
 
-A managed CLI requires a pinned version, the matching supported npm package, a `managed` object with a binary name and fallback, and site-specific process and lock checks. Add the `hub` connection settings only after verifying the authenticated health-metrics, interaction, assistant and SSE response shapes for your bridge. An unavailable or incompatible activity probe blocks publication. Set `guard.isolated` only for an isolated installation with its own state directory and launch path. Use the runner's `run` command as the consumer entry point to participate in the runtime lock. `guards` reports blockers. `upgrade` and `rollback` are on-demand commands.
+Each `maintain` pass evaluates health probes first, skips unhealthy items, defers busy components with exit status `75` for the next idle window, and quarantines any candidate version that fails isolated staging or protocol smoke checks so subsequent runs keep the live installation intact. `publish` atomically updates both `active-<id>.json` and `current/<id>` symlinks and rolls back automatically if post-switch verification fails.
 
-托管 CLI 需要固定版本、受支持的 npm 包、包含二进制名和回退路径的 `managed` 配置，以及本站进程和锁检测项。参照实际 Bridge 验证认证后的活动指标、待答交互、助手和 SSE 契约，再配置 `hub`。活动探针不可用或不兼容时会拒绝发布。`guard.isolated` 用于拥有独立状态目录和启动入口的隔离安装。消费者使用 `run` 入口持有运行租约。`guards` 报告阻塞项，`upgrade` 和 `rollback` 按需执行。
+每轮 `maintain` 先完成健康探测，遇到繁忙在途任务以退出码 `75` 自动延后至下一空闲窗口，遇到预演或协议冒烟失败则将该上游版本写入隔离记录并保持现网版本可用。发布阶段同步原子更新 `active-<id>.json` 与 `current/<id>` 软链，切换后复验失败立即自动回退。
 
-Managed npm releases are installed side by side, with lifecycle scripts disabled. The candidate runs version and protocol checks in an isolated home. A failed check after activation restores the earlier entry while its runtime lock is still held. Pending activations survive interruption by retaining the previous entry for consumers. Production desktop bundles, services, shared interpreters and Windows hosts require their own owner-controlled admission and deployment process.
+Bridge instances expose `GET /api/maintenance` and loopback-only `POST /api/maintenance` with automatic lease expiration. During an active drain lease, new turn submissions return HTTP `503` (`MAINTENANCE_DRAINING`) while read-only endpoints, SSE streams, and active-turn steering or interruption continue normally.
 
-托管 npm 版本并排安装，禁用安装生命周期脚本。在隔离 HOME 检查版本和协议。激活后冒烟失败会在运行锁释放前恢复旧入口。激活被中断时，启动器继续使用上一已确认入口。桌面应用、服务、共享解释器和 Windows 主机由各自的生产部署流程管理。
+Bridge 服务提供 `GET /api/maintenance` 与仅限本机回环直连的 `POST /api/maintenance` 租约门禁，租约到期自动释放。排空期间新回合派发返回 HTTP `503`（`MAINTENANCE_DRAINING`），只读查询、SSE 事件流以及在途回合引导和中断保持正常通行。

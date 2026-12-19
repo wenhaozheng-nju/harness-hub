@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
 import { consoleCatalog, consoleEvent, consoleKbOverview, consoleOverview, consoleRun, summarizeSkills } from "./lib/console-protocol.mjs";
-import { loadConfig } from "./config.mjs";
+import { loadConfig, REPO_ROOT } from "./config.mjs";
 import { createMuseSync } from "./adapters/muse.mjs";
 import { transcriptMessageLimit } from "./adapters/transcript.mjs";
 import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
@@ -67,6 +67,7 @@ import { buildSessionTitle, isPromptDerivedTitle } from "./lib/session-titles.mj
 import { getWorkspaceDiff } from "./lib/workspace-git.mjs";
 import { summarizeModelScores } from "./lib/model-scoring.mjs";
 import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
+import { createMaintenanceGate, isDirectLoopbackRequest } from "./lib/maintenance-gate.mjs";
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_EVENT_BUFFER = 500;
@@ -425,6 +426,7 @@ export async function createHubServer(opts = {}) {
   const lineage = createLineageStore(config.handoffFile);
   const relays = createRelayRegistry();
   const relayToken = ensureRelayToken(config.relayTokenFile);
+  const maintenanceGate = createMaintenanceGate({ rootDir: opts.bundleRoot || REPO_ROOT });
   const mediaStore = createMediaStore({
     dataDir: config.dataDir,
     allowedRoots: config.allowedRoots,
@@ -2140,6 +2142,12 @@ export async function createHubServer(opts = {}) {
 
         const nodeSendMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/send$/);
         if (method === "POST" && nodeSendMatch) {
+          const admission = maintenanceGate.checkAdmission({ method, pathname });
+          if (!admission.allowed) {
+            res.setHeader("Retry-After", String(admission.retryAfterSec));
+            sendJson(res, admission.status, admission.payload);
+            return;
+          }
           const harness = safeDecodeSegment(nodeSendMatch[1]);
           const body = await readJsonBody(req);
           const { started } = await runAdapterTurn(harness, body, {
@@ -2314,6 +2322,7 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "GET" && pathname === "/api/health-metrics") {
+        const maint = maintenanceGate.status();
         sendJson(res, 200, {
           ok: true,
           ...getHubHealthMetrics({
@@ -2321,8 +2330,39 @@ export async function createHubServer(opts = {}) {
             sseClients: sseClients.size,
             activeRuns: countActiveRuns(),
           }),
+          draining: maint.draining,
+          bootDigest: maint.bootDigest,
         });
         return;
+      }
+
+      if (method === "GET" && pathname === "/api/maintenance") {
+        sendJson(res, 200, maintenanceGate.status({ includeDiskDigest: true }));
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/maintenance") {
+        if (!isDirectLoopbackRequest(req)) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "MAINTENANCE_LOOPBACK_ONLY",
+            error: "Maintenance drain state can only be modified from a direct loopback connection",
+          });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const updated = maintenanceGate.configure(body || {});
+        sendJson(res, updated.ok ? 200 : updated.status || 400, updated);
+        return;
+      }
+
+      if (method === "POST" && !/^\/api\/sessions\/[^/]+\/send$/.test(pathname)) {
+        const admission = maintenanceGate.checkAdmission({ method, pathname });
+        if (!admission.allowed) {
+          res.setHeader("Retry-After", String(admission.retryAfterSec));
+          sendJson(res, admission.status, admission.payload);
+          return;
+        }
       }
 
       const inputImageMatch = pathname.match(INPUT_IMAGE_ROUTE);
@@ -2514,6 +2554,13 @@ export async function createHubServer(opts = {}) {
         const harness = safeHarnessId(safeDecodeSegment((sendMatch || steerMatch)[1]));
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
           if (!steerMatch && body.expectedTurnId === undefined) {
+            const admission = maintenanceGate.checkAdmission({ method, pathname });
+            if (!admission.allowed) {
+              throw Object.assign(makeHttpError(admission.payload.error, admission.status), {
+                code: admission.payload.code,
+                retryAfterSec: admission.retryAfterSec,
+              });
+            }
             const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
             return { ok: true, ...started, ...(images ? { images } : {}) };
           }
@@ -3411,10 +3458,14 @@ export async function createHubServer(opts = {}) {
       sendJson(res, 404, { ok: false, error: "API route not found" });
     } catch (err) {
       const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      if (err?.retryAfterSec) {
+        res.setHeader("Retry-After", String(err.retryAfterSec));
+      }
       sendJson(res, status, {
         ok: false,
         error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
         ...(err?.code === "COPILOT_DESKTOP_BUSY" ? { code: err.code, activeTurnId: err.activeTurnId } : {}),
+        ...(err?.code === "MAINTENANCE_DRAINING" ? { code: err.code, retryAfterSec: err.retryAfterSec } : {}),
         ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") ||
           String(err?.code || "").startsWith("COPILOT_ACP_") ||
           err?.code === "COPILOT_DESKTOP_TURN_CHANGED"

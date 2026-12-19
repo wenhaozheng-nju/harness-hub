@@ -39,6 +39,7 @@ const SUITES = [
   { name: "composer-enter", file: "test-composer-enter.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
+  { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },
 ];
 
 const SUITE_TIMEOUT_MS = Number(process.env.HARNESS_HUB_TEST_TIMEOUT_MS || 90_000);

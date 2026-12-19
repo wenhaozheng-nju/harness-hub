@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,18 +21,24 @@ class MaintenanceTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.store = maintenance.Store(Path(self.temp.name))
 
-    def test_normalizes_real_version_output(self):
+    def test_normalizes_real_version_output_including_four_segments(self):
         for text, expected in {
             "GitHub Copilot CLI 1.0.126-4.": "1.0.126-4",
             "v24.22.1": "24.22.1",
             "codex-cli 0.178.0-alpha.5": "0.178.0-alpha.5",
+            "2.1.330 (Claude Code)": "2.1.330",
+            "0.52.1.1": "0.52.1.1",
+            "1.159.4.1815": "1.159.4.1815",
         }.items():
             self.assertEqual(maintenance.version(text), expected)
         self.assertGreater(maintenance.version_key("1.2.3"), maintenance.version_key("1.2.3-9"))
+        self.assertGreater(maintenance.version_key("1.159.4.1815"), maintenance.version_key("1.153.4.1690"))
+        self.assertEqual(maintenance.version_key("1.2.3"), maintenance.version_key("1.2.3.0"))
 
     def test_validates_health_body(self):
         self.assertTrue(maintenance.health_payload(b"ok\n"))
         self.assertTrue(maintenance.health_payload(b'{"ok":true}'))
+        self.assertTrue(maintenance.health_payload(b'{"status":"live"}'))
         self.assertFalse(maintenance.health_payload(b'{"ok":false}'))
 
     def test_protocol_smoke_waits_for_response_before_closing_stdin(self):
@@ -44,18 +52,33 @@ sys.stdin.read()
         maintenance.protocol_smoke([sys.executable, "-c", responder], self.store.root, None,
                                    {"id": 1}, "ready")
 
-    def test_busy_process_children_and_disk_locks(self):
+    def test_busy_process_children_excludes_and_live_pid_locks(self):
         sentinel = self.store.root / "operation.lock"
         sentinel.touch()
+        dead_lock = self.store.root / "inuse.999999.lock"
+        dead_lock.touch()
+        live_lock = self.store.root / f"inuse.{os.getpid()}.lock"
+        live_lock.touch()
+
         cfg = {"guard": {"isolated": True, "lockGlobs": [str(sentinel)]}}
-        item = {"managed": {"processPatterns": ["/tool([ ]|$)"]}}
+        item = {
+            "managed": {
+                "processPatterns": ["/tool([ ]|$)", "/DesktopApp/tool([ ]|$)"],
+                "excludeProcessPatterns": ["/DesktopApp/"],
+                "livePidLockGlobs": [str(self.store.root / "inuse.*.lock")],
+                "livePidLockRegex": r"inuse\.(\d+)\.lock$",
+            }
+        }
         with patch.object(maintenance, "process_rows", return_value=[
-            (90001, 1, "/opt/tool --run"), (90002, 90001, "/opt/child"),
+            (90001, 1, "/opt/tool --run"),
+            (90002, 90001, "/opt/child"),
+            (90003, 1, "/Applications/DesktopApp/tool --daemon"),
         ]):
             evidence = maintenance.guard_report(cfg, item)
             self.assertEqual(evidence["matchingProcesses"], 1)
             self.assertEqual(evidence["descendantProcesses"], 1)
-            self.assertEqual(evidence["lockFiles"], 1)
+            # sentinel + live_lock counted; dead_lock ignored
+            self.assertEqual(evidence["lockFiles"], 2)
             with self.assertRaises(maintenance.Blocked):
                 maintenance.require_idle(cfg, item)
 
@@ -94,9 +117,10 @@ with open(sys.argv[1]) as stream:
             maintenance.promote(self.store, "codex", Path("/new"), lambda _: None, blocked)
         self.assertEqual(maintenance.active_release(self.store, "codex"), old)
 
-    def test_post_switch_failure_rolls_back_before_consumers_can_adopt(self):
+    def test_post_switch_failure_rolls_back_active_and_symlink(self):
         old = {"executable": "/previous", "version": "1.0.0"}
         self.store.write("active-codex.json", old)
+        maintenance._sync_current_symlink(self.store, "codex", "/previous")
         calls = []
 
         def validate(candidate):
@@ -108,8 +132,9 @@ with open(sys.argv[1]) as stream:
 
         with self.assertRaisesRegex(ValueError, "post-switch"):
             maintenance.promote(self.store, "codex", Path("/candidate"), validate, lambda: None,
-                                {"version": "2.0.0"})
+                                {"version": "2.0.0"}, fallback="/fallback")
         self.assertEqual(self.store.read("active-codex.json"), old)
+        self.assertEqual(os.readlink(self.store.root / "current" / "codex"), "/previous")
         self.assertIsNone(self.store.read("pending-codex.json"))
 
     def test_interrupted_publication_uses_old_release(self):
@@ -118,7 +143,7 @@ with open(sys.argv[1]) as stream:
         self.store.write("active-codex.json", {"executable": "/broken"})
         self.assertEqual(maintenance.active_release(self.store, "codex"), old)
 
-    def test_completed_publication_preserves_previous_release(self):
+    def test_completed_publication_preserves_previous_release_and_updates_symlink(self):
         old = {"executable": "/previous", "version": "1.0.0"}
         self.store.write("active-codex.json", old)
         maintenance.promote(self.store, "codex", Path("/candidate"), lambda _: None, lambda: None,
@@ -126,7 +151,79 @@ with open(sys.argv[1]) as stream:
         active = maintenance.active_release(self.store, "codex")
         self.assertEqual(active["executable"], "/candidate")
         self.assertEqual(active["previous"], old)
+        self.assertEqual(os.readlink(self.store.root / "current" / "codex"), "/candidate")
         self.assertIsNone(self.store.read("pending-codex.json"))
+
+    def test_sparkle_and_omaha_upstream_parsers(self):
+        sparkle_xml = b'''<?xml version="1.0"?>
+        <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+          <channel>
+            <item><sparkle:shortVersionString>26.1215.40051</sparkle:shortVersionString></item>
+            <item><sparkle:shortVersionString>26.1215.41732</sparkle:shortVersionString></item>
+          </channel>
+        </rss>'''
+        omaha_xml = b'''<?xml version="1.0"?>
+        <response protocol="3.0"><app appid="x"><updatecheck status="ok">
+          <manifest version="1.159.4.1815"/>
+        </updatecheck></app></response>'''
+        with patch.object(maintenance, "request", return_value=(200, sparkle_xml)):
+            v = maintenance.resolve_upstream_version(
+                {"upstream": {"kind": "sparkle", "url": "https://example.com/appcast.xml"}},
+                "26.1212.21740",
+            )
+            self.assertEqual(v, "26.1215.41732")
+        with patch.object(maintenance, "request", return_value=(200, omaha_xml)):
+            v2 = maintenance.resolve_upstream_version(
+                {"upstream": {"kind": "omaha", "appId": "x"}},
+                "1.153.4.1690",
+            )
+            self.assertEqual(v2, "1.159.4.1815")
+
+    def test_maintain_defers_busy_quarantines_broken_and_skips_quarantined(self):
+        cfg = {
+            "stateDir": str(self.store.root),
+            "guard": {"isolated": True},
+            "items": [
+                {"id": "busy-cli", "autoUpgrade": True, "npm": "@openai/codex"},
+                {"id": "broken-cli", "autoUpgrade": True, "npm": "@github/copilot"},
+            ],
+        }
+        fake_baseline = {
+            "at": "now",
+            "items": [
+                {
+                    "id": "busy-cli",
+                    "installed": "0.170.0",
+                    "latest": "0.179.0",
+                    "alerts": [{"state": "update_available", "installed": "0.170.0", "latest": "0.179.0"}],
+                },
+                {
+                    "id": "broken-cli",
+                    "installed": "1.0.0",
+                    "latest": "1.0.2",
+                    "alerts": [{"state": "update_available", "installed": "1.0.0", "latest": "1.0.2"}],
+                },
+            ],
+            "issues": [],
+        }
+
+        def fake_upgrade(_cfg, _store, item, target, **_kw):
+            if item["id"] == "busy-cli":
+                raise maintenance.Blocked("active session")
+            raise ValueError("patch anchor mismatch")
+
+        with patch.object(maintenance, "inspect", return_value=fake_baseline), \
+             patch.object(maintenance, "upgrade", side_effect=fake_upgrade):
+            first = maintenance.maintain(cfg, self.store, scheduled=True)
+            by_comp = {a["component"]: a for a in first["actions"]}
+            self.assertEqual(by_comp["busy-cli"]["result"], "deferred_busy")
+            self.assertEqual(by_comp["broken-cli"]["result"], "quarantined_failed")
+
+            # Next scheduled maintain retries busy-cli and skips already-quarantined broken-cli 1.0.2
+            second = maintenance.maintain(cfg, self.store, scheduled=True)
+            by_comp2 = {a["component"]: a for a in second["actions"]}
+            self.assertEqual(by_comp2["busy-cli"]["result"], "deferred_busy")
+            self.assertEqual(by_comp2["broken-cli"]["result"], "quarantined_skip")
 
 
 if __name__ == "__main__":
