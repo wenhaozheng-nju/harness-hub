@@ -1312,6 +1312,7 @@ export function summarizeAzureUsageDetails(
   let latestUsageDate = "";
 
   const byGroup = new Map();
+  const aiByDay = new Map();
   const computeGroups = new Set();
   const recent7dCutoffMs = nowMs - 7 * 86400_000;
   let recent7dCost = 0;
@@ -1332,6 +1333,9 @@ export function summarizeAzureUsageDetails(
     const rawDate = typeof p.date === "string" ? p.date.slice(0, 10) : "";
     if (rawDate && rawDate > latestUsageDate) latestUsageDate = rawDate;
     if (rawDate) {
+      if (category === "ai" && cost > 0) {
+        aiByDay.set(rawDate, (aiByDay.get(rawDate) || 0) + cost);
+      }
       const dMs = Date.parse(`${rawDate}T00:00:00Z`);
       if (Number.isFinite(dMs) && dMs >= recent7dCutoffMs) {
         recent7dCost += cost;
@@ -1428,6 +1432,11 @@ export function summarizeAzureUsageDetails(
 
   const avgDaily7d = recent7dDates.size > 0 ? Math.round((recent7dCost / recent7dDates.size) * 100) / 100 : null;
 
+  const billedAiByDay = {};
+  for (const [d, v] of Array.from(aiByDay.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    billedAiByDay[d] = Number(v.toFixed(4));
+  }
+
   return {
     currency,
     offerId,
@@ -1435,12 +1444,14 @@ export function summarizeAzureUsageDetails(
     usedUsd,
     infraUsedUsd,
     aiUsedUsd,
+    billedAiByDay,
     grossRemainingUsd,
     grossRemainingPct,
     reservedVmCount: vmCount,
     vmCycleReserveUsd,
     vmRemainingReserveUsd,
     modelCycleBudgetUsd,
+    billedAvailableUsd: remainingUsd,
     remainingUsd,
     remainingPct,
     usedPct,
@@ -1452,6 +1463,98 @@ export function summarizeAzureUsageDetails(
     recent7dAvgUsd: avgDaily7d,
     breakdown,
   };
+}
+
+export function readUnbilledLocalAstraUsage({
+  latestUsageDate = "",
+  periodStart = "",
+  billedAiByDay = null,
+  settlementWindowHours = Number(process.env.HARNESS_HUB_AZURE_SETTLEMENT_HOURS) || 96,
+  auditPathOverride = "",
+  homes = [],
+  nowMs = Date.now(),
+} = {}) {
+  if (process.env.HARNESS_HUB_AZURE_DISABLE_UNBILLED_EST === "1") {
+    return { reqCount: 0, estUsd: 0, cutoffIso: "" };
+  }
+  const baseHome = Array.isArray(homes) && homes[0] ? homes[0] : os.homedir();
+  const auditPath =
+    auditPathOverride ||
+    process.env.ASTRA_LIMITER_AUDIT_PATH ||
+    path.join(baseHome, ".local", "state", "azure-astra-limiter", "requests.jsonl");
+  const hasDailyAiLedger = Boolean(billedAiByDay && typeof billedAiByDay === "object");
+  let cutoffIso = "";
+  if (hasDailyAiLedger) {
+    const rollingIso = new Date(nowMs - Math.max(1, Number(settlementWindowHours) || 96) * 3600_000).toISOString();
+    const periodIso =
+      periodStart && /^\d{4}-\d{2}-\d{2}$/.test(periodStart) ? `${periodStart}T00:00:00.000Z` : "";
+    cutoffIso = periodIso && periodIso > rollingIso ? periodIso : rollingIso;
+  } else {
+    cutoffIso =
+      latestUsageDate && /^\d{4}-\d{2}-\d{2}$/.test(latestUsageDate)
+        ? `${latestUsageDate}T23:59:59.999Z`
+        : periodStart && /^\d{4}-\d{2}-\d{2}$/.test(periodStart)
+        ? `${periodStart}T00:00:00.000Z`
+        : "";
+  }
+  if (!cutoffIso) return { reqCount: 0, estUsd: 0, cutoffIso: "" };
+  try {
+    if (!fs.existsSync(auditPath)) return { reqCount: 0, estUsd: 0, cutoffIso };
+    const lines = fs.readFileSync(auditPath, "utf8").split("\n");
+    let reqCount = 0;
+    let grossEstUsd = 0;
+    const byDayUsd = new Map();
+    for (const line of lines) {
+      if (!line) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (rec?.status !== 200) continue;
+      const ts = String(rec.ts || "");
+      if (!ts || ts <= cutoffIso) continue;
+      const rawActualInput = Number(rec.actualInputTokens);
+      const inputTok =
+        Number.isFinite(rawActualInput) && rawActualInput > 0
+          ? rawActualInput
+          : rec.clientAbortedMidStream
+          ? Math.max(0, Number(rec.estInputTokens) || 0)
+          : 0;
+      if (!Number.isFinite(inputTok) || inputTok <= 0) continue;
+      const cachedTok = Math.max(0, Math.min(inputTok, Number(rec.cachedTokens ?? rec.actualCachedTokens) || 0));
+      const nonCachedTok = Math.max(0, inputTok - cachedTok);
+      const outputTok = Math.max(0, Number(rec.actualOutputTokens) || 0);
+      const pool = String(rec.routedPool || "").toLowerCase();
+      const dep = String(rec.deployment || "").toLowerCase();
+      const isDataZone = pool.includes("eu") || pool.includes("eus") || pool.includes("dz") || dep.includes("-eu");
+      const isLongCtx = inputTok > 272_000 && inputTok <= 400_000;
+      const inMult = isLongCtx ? 2 : 1;
+      const cachedRate = isDataZone ? 0.44 : 0.4;
+      const writeRate = isDataZone ? 11.0 : 10.0;
+      const outRate = isLongCtx ? (isDataZone ? 66.0 : 60.0) : isDataZone ? 44.0 : 40.0;
+      const usd = (cachedTok * cachedRate * inMult + nonCachedTok * writeRate * inMult + outputTok * outRate) / 1_000_000;
+      if (usd <= 0) continue;
+      grossEstUsd += usd;
+      reqCount += 1;
+      if (hasDailyAiLedger) {
+        const day = ts.slice(0, 10);
+        byDayUsd.set(day, (byDayUsd.get(day) || 0) + usd);
+      }
+    }
+    let netEstUsd = grossEstUsd;
+    if (hasDailyAiLedger && byDayUsd.size > 0) {
+      netEstUsd = 0;
+      for (const [day, dayAuditUsd] of byDayUsd.entries()) {
+        const billedAi = Math.max(0, Number(billedAiByDay[day]) || 0);
+        netEstUsd += Math.max(0, dayAuditUsd - billedAi);
+      }
+    }
+    return { reqCount, grossEstUsd: Number(grossEstUsd.toFixed(2)), estUsd: Number(netEstUsd.toFixed(2)), cutoffIso };
+  } catch {
+    return { reqCount: 0, estUsd: 0, cutoffIso };
+  }
 }
 
 function readLocalAzureProfile(azureHome) {
@@ -1554,6 +1657,28 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
         });
         const sym = sum.currency === "USD" ? "$" : `${sum.currency} `;
         const hasCap = sum.monthlyCreditUsd != null;
+        const unbilledLocal = hasCap
+          ? readUnbilledLocalAstraUsage({
+              latestUsageDate: sum.latestUsageDate,
+              periodStart: sum.periodStart,
+              billedAiByDay: sum.billedAiByDay || null,
+              homes,
+              nowMs,
+            })
+          : { reqCount: 0, estUsd: 0, cutoffIso: "" };
+        const effectiveRemainingUsd =
+          hasCap && sum.remainingUsd != null
+            ? Math.max(0, Math.round((sum.remainingUsd - unbilledLocal.estUsd) * 100) / 100)
+            : sum.remainingUsd;
+        const effectiveRemainingPct =
+          hasCap && effectiveRemainingUsd != null && sum.monthlyCreditUsd > 0
+            ? sum.vmCycleReserveUsd > 0
+              ? sum.modelCycleBudgetUsd > 0
+                ? clampPct((effectiveRemainingUsd / sum.modelCycleBudgetUsd) * 100)
+                : 0
+              : clampPct((effectiveRemainingUsd / sum.monthlyCreditUsd) * 100)
+            : sum.remainingPct;
+        const effectiveUsedPct = effectiveRemainingPct != null ? clampPct(100 - effectiveRemainingPct) : sum.usedPct;
         const hasVmReserve = hasCap && sum.vmCycleReserveUsd > 0;
         const bars = hasCap
           ? hasVmReserve
@@ -1562,31 +1687,37 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
                   label: zh
                     ? `模型可用额度 (已预留 ${sum.reservedVmCount || 1} 台 VM)`
                     : `Available Model Credit (${sum.reservedVmCount || 1} VM Reserved)`,
-                  remainingPct: sum.remainingPct,
-                  usedPct: sum.usedPct,
-                  detail: `${zh ? "可用" : "Avail"} ${sym}${sum.remainingUsd.toFixed(2)} / ${sym}${sum.modelCycleBudgetUsd} (${sum.remainingPct}%)`,
-                  subtext: zh
-                    ? `整期预留 VM ${sym}${sum.vmCycleReserveUsd.toFixed(0)} · 待付预留 ${sym}${sum.vmRemainingReserveUsd.toFixed(2)}`
-                    : `Cycle VM reserve ${sym}${sum.vmCycleReserveUsd.toFixed(0)} · Held ${sym}${sum.vmRemainingReserveUsd.toFixed(2)}`,
-                  tone: toneFromRemainingPct(sum.remainingPct),
-                },
-                {
-                  label: zh ? `账单总剩余 (${sum.periodStart} ~ ${sum.periodEnd})` : `Gross Credit (${sum.periodStart} ~ ${sum.periodEnd})`,
-                  remainingPct: sum.grossRemainingPct,
-                  usedPct: sum.grossRemainingPct != null ? clampPct(100 - sum.grossRemainingPct) : null,
-                  detail: `${zh ? "总剩" : "Gross"} ${sym}${sum.grossRemainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd} · ${zh ? "已用" : "Used"} ${sym}${sum.usedUsd.toFixed(2)}`,
-                  subtext: sum.resetText,
-                  tone: toneFromRemainingPct(sum.grossRemainingPct),
+                  remainingPct: effectiveRemainingPct,
+                  usedPct: effectiveUsedPct,
+                  detail: `${zh ? "可用" : "Avail"} ${sym}${effectiveRemainingUsd.toFixed(2)} / ${sym}${sum.modelCycleBudgetUsd}${
+                    unbilledLocal.estUsd > 0
+                      ? zh
+                        ? ` · 账面 ${sym}${sum.remainingUsd.toFixed(2)} - 近96h待入账 ~${sym}${unbilledLocal.estUsd.toFixed(2)}`
+                        : ` · Billed ${sym}${sum.remainingUsd.toFixed(2)} - Pending ~${sym}${unbilledLocal.estUsd.toFixed(2)}`
+                      : ` (${effectiveRemainingPct}%)`
+                  }`,
+                  subtext: [
+                    zh
+                      ? `总剩 ${sym}${sum.grossRemainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd}`
+                      : `Gross ${sym}${sum.grossRemainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd}`,
+                    zh
+                      ? `预留 VM ${sym}${sum.vmCycleReserveUsd.toFixed(0)} (待付 ${sym}${sum.vmRemainingReserveUsd.toFixed(2)})`
+                      : `VM reserve ${sym}${sum.vmCycleReserveUsd.toFixed(0)} (held ${sym}${sum.vmRemainingReserveUsd.toFixed(2)})`,
+                    sum.resetText,
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                  tone: toneFromRemainingPct(effectiveRemainingPct),
                 },
               ]
             : [
                 {
                   label: zh ? `月度额度 (${sum.periodStart} ~ ${sum.periodEnd})` : `Monthly Credit (${sum.periodStart} ~ ${sum.periodEnd})`,
-                  remainingPct: sum.remainingPct,
-                  usedPct: sum.usedPct,
-                  detail: `${zh ? "剩余" : "Left"} ${sym}${sum.remainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd} (${sum.remainingPct}%)`,
+                  remainingPct: effectiveRemainingPct,
+                  usedPct: effectiveUsedPct,
+                  detail: `${zh ? "剩余" : "Left"} ${sym}${effectiveRemainingUsd.toFixed(2)} / ${sym}${sum.monthlyCreditUsd} (${effectiveRemainingPct}%)`,
                   subtext: sum.resetText,
-                  tone: toneFromRemainingPct(sum.remainingPct),
+                  tone: toneFromRemainingPct(effectiveRemainingPct),
                 },
               ]
           : [];
@@ -1597,27 +1728,29 @@ async function collectOptionalAzureSubscription({ homes, azureCostCache, nowMs, 
           name: "Microsoft Azure",
           plan: hasCap ? `${profile.subscriptionName} (${sym}${sum.monthlyCreditUsd}/mo)` : profile.subscriptionName,
           account: profile.userEmail || "Azure CLI",
-          status: hasCap ? toneFromRemainingPct(sum.remainingPct) : "ok",
+          status: hasCap ? toneFromRemainingPct(effectiveRemainingPct) : "ok",
           statusLabel: hasCap
-            ? `${hasVmReserve ? (zh ? "可用" : "Avail") : zh ? "剩余" : "Left"} ${sym}${sum.remainingUsd.toFixed(2)}`
+            ? `${hasVmReserve ? (zh ? "可用" : "Avail") : zh ? "剩余" : "Left"} ${sym}${effectiveRemainingUsd.toFixed(2)}`
             : `${zh ? "已用" : "Used"} ${sym}${sum.usedUsd.toFixed(2)}`,
           accent: "azure",
-          primaryPct: sum.remainingPct,
+          primaryPct: effectiveRemainingPct,
           resetText: sum.resetText,
           bars,
           metrics: hasVmReserve
             ? [
-                { label: zh ? "模型可用" : "Model Avail", value: `${sym}${sum.remainingUsd.toFixed(2)}` },
+                { label: zh ? "模型可用" : "Model Avail", value: `${sym}${effectiveRemainingUsd.toFixed(2)}` },
                 { label: zh ? "VM 待付预留" : "VM Reserve", value: `${sym}${sum.vmRemainingReserveUsd.toFixed(2)}` },
                 { label: zh ? "账单总剩余" : "Gross Left", value: `${sym}${sum.grossRemainingUsd.toFixed(2)}` },
               ]
             : [
                 { label: zh ? "本期已用" : "Used", value: `${sym}${sum.usedUsd.toFixed(2)}` },
-                { label: zh ? "本期剩余" : "Remaining", value: hasCap ? `${sym}${sum.remainingUsd.toFixed(2)}` : "—" },
+                { label: zh ? "本期剩余" : "Remaining", value: hasCap ? `${sym}${effectiveRemainingUsd.toFixed(2)}` : "—" },
               ],
           breakdown: sum.breakdown,
-          azureRemainingUsd: sum.remainingUsd,
-          azureRemainingPct: sum.remainingPct,
+          azureRemainingUsd: effectiveRemainingUsd,
+          azureBilledAvailableUsd: sum.remainingUsd,
+          azureUnbilledAiEstUsd: unbilledLocal.estUsd,
+          azureRemainingPct: effectiveRemainingPct,
           azureUsedUsd: sum.usedUsd,
           azureGrossRemainingUsd: sum.grossRemainingUsd,
           azureVmReserveUsd: sum.vmCycleReserveUsd,
@@ -1752,16 +1885,18 @@ function buildSnapshotPayload({ items, nowMs, startedMs, cached = false, lang = 
     claudeTokens7d: parseMetricNum(claude, /7\s*天\s*Tokens|7d\s*Tokens/i),
     geminiSessionsCount: parseMetricNum(gemini, /会话数|Sessions/i),
     ...(azure
-      ? {
-          azureRemainingUsd: azure.azureRemainingUsd ?? null,
-          azureRemainingPct: azure.azureRemainingPct ?? null,
-          azureUsedUsd: azure.azureUsedUsd ?? null,
-          azureGrossRemainingUsd: azure.azureGrossRemainingUsd ?? null,
-          azureVmReserveUsd: azure.azureVmReserveUsd ?? null,
-          azureVmRemainingReserveUsd: azure.azureVmRemainingReserveUsd ?? null,
-          azureMonthlyCreditUsd: azure.azureMonthlyCreditUsd ?? null,
-        }
-      : {}),
+       ? {
+           azureRemainingUsd: azure.azureRemainingUsd ?? null,
+           azureBilledAvailableUsd: azure.azureBilledAvailableUsd ?? null,
+           azureUnbilledAiEstUsd: azure.azureUnbilledAiEstUsd ?? null,
+           azureRemainingPct: azure.azureRemainingPct ?? null,
+           azureUsedUsd: azure.azureUsedUsd ?? null,
+           azureGrossRemainingUsd: azure.azureGrossRemainingUsd ?? null,
+           azureVmReserveUsd: azure.azureVmReserveUsd ?? null,
+           azureVmRemainingReserveUsd: azure.azureVmRemainingReserveUsd ?? null,
+           azureMonthlyCreditUsd: azure.azureMonthlyCreditUsd ?? null,
+         }
+       : {}),
   };
 
   return {

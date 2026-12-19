@@ -1872,11 +1872,18 @@ function renderSubscriptionsSection() {
       cls: s.azureStale ? "warn" : toneFromPct(s.azureRemainingPct),
       s:
         s.azureVmReserveUsd > 0 && s.azureGrossRemainingUsd != null
-          ? "总剩 $" +
-            Number(s.azureGrossRemainingUsd).toFixed(2) +
-            " · VM待留 $" +
-            Number(s.azureVmRemainingReserveUsd ?? 0).toFixed(2) +
-            (azureGrant?.latestUsageDate ? " · 至 " + azureGrant.latestUsageDate : "")
+          ? (s.azureUnbilledAiEstUsd > 0
+              ? "账面可用 $" +
+                Number(s.azureBilledAvailableUsd ?? 0).toFixed(2) +
+                " · 总剩 $" +
+                Number(s.azureGrossRemainingUsd).toFixed(2) +
+                " · VM待留 $" +
+                Number(s.azureVmRemainingReserveUsd ?? 0).toFixed(2)
+              : "总剩 $" +
+                Number(s.azureGrossRemainingUsd).toFixed(2) +
+                " · VM待留 $" +
+                Number(s.azureVmRemainingReserveUsd ?? 0).toFixed(2) +
+                (azureGrant?.latestUsageDate ? " · 至 " + azureGrant.latestUsageDate : ""))
           : s.azureUsedUsd != null
           ? "本期已入账 $" +
             Number(s.azureUsedUsd).toFixed(2) +

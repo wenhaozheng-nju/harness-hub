@@ -1230,7 +1230,7 @@ test("nginx template includes /api/node/sessions/:h/send in 17m upload block and
 
 // 5. Azure monthly credit calculation reserves cloud server (VM) expenditure
 test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure credit before computing model budget", async () => {
-  const { summarizeAzureUsageDetails } = await import("../server/lib/subscriptions.mjs");
+  const { summarizeAzureUsageDetails, readUnbilledLocalAstraUsage } = await import("../server/lib/subscriptions.mjs");
   const nowMs = Date.parse("2026-12-19T00:00:00Z");
 
   // Auto-detects 2 distinct Compute resource groups => $70/cycle VM reserve out of $150
@@ -1274,4 +1274,44 @@ test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure cred
   assert.equal(aiOnly.reservedVmCount, 0);
   assert.equal(aiOnly.vmCycleReserveUsd, 0);
   assert.equal(aiOnly.remainingUsd, 140);
+  assert.deepEqual(twoVm.billedAiByDay, { "2026-12-18": 7.21 });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-azure-audit-"));
+  try {
+    const auditFile = path.join(tmpDir, "requests.jsonl");
+    fs.writeFileSync(
+      auditFile,
+      [
+        JSON.stringify({
+          ts: "2026-12-17T10:00:00.000Z",
+          status: 200,
+          routedPool: "primary",
+          actualInputTokens: 200_000,
+          cachedTokens: 190_000,
+          actualOutputTokens: 5_000,
+        }),
+        JSON.stringify({
+          ts: "2026-12-18T15:00:00.000Z",
+          status: 200,
+          routedPool: "primary",
+          actualInputTokens: 1_000_000,
+          cachedTokens: 0,
+          actualOutputTokens: 0,
+        }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const unbilled = readUnbilledLocalAstraUsage({
+      latestUsageDate: "2026-12-18",
+      periodStart: "2026-12-08",
+      billedAiByDay: { "2026-12-17": 0.1 },
+      settlementWindowHours: 96,
+      auditPathOverride: auditFile,
+      nowMs: Date.parse("2026-12-19T12:00:00.000Z"),
+    });
+    assert.equal(unbilled.reqCount, 2);
+    assert.equal(unbilled.estUsd, 10.28);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
