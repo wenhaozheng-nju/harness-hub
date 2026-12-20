@@ -33,9 +33,12 @@ function isHubWorkspace(cwd) {
 const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
 const MAX_AUTO_ESCALATIONS = 1;
+const MAX_SAME_SESSION_COMPLETIONS = 2;
 const MAX_REPLY_PREVIEW_CHARS = 1800;
 const MAX_VERIFICATION_REPLY_CHARS = 12_000;
 const TERMINAL_DISPATCH_STATUSES = new Set(["completed", "error", "interrupted"]);
+const RELATED_COMPLETION_GAP_RE = /related[- ]path (?:checks?|audit|evidence)|same[- ]root[- ]cause (?:paths?|checks?)|同类路径排查|同根因(?:路径)?(?:核查|排查)/i;
+const EXTERNAL_COMPLETION_BLOCKER_RE = /(?:needs?|requires?|lacks?|wait(?:s|ing)?)\b.{0,30}\b(?:approval|permission|consent|credentials?|mfa|manual intervention)|\b(?:permission denied|access denied|manual intervention|external dependency|external service (?:is )?unavailable)\b|(?:需|待|缺少|没有|等待).{0,12}(?:用户确认|人工确认|额外授权|权限|凭据|验证码|人工介入)|(?:外部依赖|上游服务).{0,12}(?:不可用|离线)/i;
 
 function taskScopePrompt(turn) {
   return turn.repairSourcePrompt ? turn.repairSourcePrompt + "\n\n" + turn.userPrompt : turn.userPrompt;
@@ -44,7 +47,11 @@ function taskScopePrompt(turn) {
 function refusesContextRollover(prompt) {
   const text = String(prompt || "").trim();
   return /^(?:(?:请(?:你)?|麻烦(?:你)?|直接|务必|please)\s*)*(?:(?:继续|续接|恢复|接着|沿用)[^。！？；，,.!?\n]{0,20}会话|(?:continue|resume) (?:(?:the|this|my|same|existing|previous|native|worker) )*session\b)/i.test(text) ||
-    /(?:不要|禁止|请勿|不得|无需|别)\s*(?:再|自动)?\s*(?:重试|重跑|续跑|补跑)|\b(?:do not|don['’]t|never)\s+(?:automatically\s+)?(?:retry|rerun)\b/i.test(text);
+    refusesRepairContinuation(text);
+}
+
+function refusesRepairContinuation(text) {
+  return /(?:不要|禁止|请勿|不得|无需|别)\s*(?:再|自动)?\s*(?:重试|重跑|续跑|补跑)|\b(?:do not|don['’]t|never)\s+(?:automatically\s+)?(?:retry|rerun)\b|(?:等|待|须经)(?:我|用户|人工)(?:确认|批准|同意)(?:后|再|才)|\b(?:wait for my (?:approval|confirmation|next message)|after i (?:approve|confirm))\b/i.test(text);
 }
 
 function requiresRepairEvidence(turn, routing = turn.routing) {
@@ -56,8 +63,8 @@ function requiresRepairEvidence(turn, routing = turn.routing) {
 function addRepairCriterion(turn, routing) {
   if (!requiresRepairEvidence(turn, routing)) return;
   const criterion = L(turn.lang,
-    "Apply the fix within scope and provide the actual change, targeted test results, and readback through the normal entry point.",
-    "在授权范围内完成修复，给出实际改动、针对性测试结果和正常功能入口读回的证据。");
+    "Apply the fix within scope and provide the actual change, checks of paths affected by the same root cause, targeted regression results, and readback through the normal entry point.",
+    "在授权范围内完成修复，给出实际改动、同根因路径排查、针对性回归结果和正常功能入口读回的证据。");
   routing.outcomeCriteria = [...new Set([...routing.outcomeCriteria, criterion])];
 }
 
@@ -1812,7 +1819,7 @@ function priorNativePatchEvidence(messages, dispatch) {
   return "";
 }
 
-function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, priorDispatch, priorNativeChange = "" }) {
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, requireRelated, priorDispatch, priorNativeChange = "" }) {
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
@@ -1827,8 +1834,13 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
       "For each repairEvidence field, quote a concrete result verbatim from the worker reply or tool records. Use an empty string for evidence that is missing, failed, or still pending. Set continueInSession=true only when the original session can safely finish the remaining work without additional authorization, manual intervention, or an external dependency.",
       "The change must identify the changed file and location, a diff, or an executed operation. The test must have an actual result; readback must identify the normal entry point and the observed output. Negative or generic claims are not evidence.",
     ] : []),
+    ...(requireRelated ? [
+      "Related-path evidence must name a caller, entry point or boundary affected by the same root cause and state what its check found. When there is only one entry point, accept a concrete search result establishing the scope. A generic claim of wider coverage or a promise to check later is insufficient.",
+      "Check that the reported regression runs covered the original failure and a representative neighboring case or boundary where one exists. If coverage is missing or a case failed, record the gap and do not pass.",
+    ] : []),
     ...(priorDispatch ? [
-      "The previous attempt used the same native session. Previously verified evidence may be quoted exactly from repairEvidence; this turn must add a fresh targeted test or entry-point readback.",
+      "The previous attempt used the same native session. Reuse its previously verified evidence only for the same change. This turn must add " +
+        (requireRelated ? "a fresh related-path check, targeted test, or entry-point readback." : "a fresh targeted test or entry-point readback."),
     ] : []),
     ...(priorNativeChange ? ["", "[Previously verified change in the same native session]", priorNativeChange] : []),
     "Write summary, unmetGaps, escalationReason, and handoffPrompt in " + responseLang + ".",
@@ -1839,7 +1851,9 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     '  "summary": "<2-3 concise sentences summarizing what was actually delivered or where it failed>",',
     '  "unmetGaps": ["<specific unmet item, empty array when passed>"],',
     ...(requireRepair ? [
-      '  "repairEvidence": {"change": "<applied change>", "test": "<targeted test result>", "readback": "<entry point and observed result>"},',
+      '  "repairEvidence": {"change": "<applied change>", ' +
+        (requireRelated ? '"related": "<related path and observed result>", ' : "") +
+        '"test": "<targeted test result>", "readback": "<entry point and observed result>"},',
       '  "continueInSession": false,',
     ] : []),
     '  "shouldEscalate": true | false,',
@@ -2721,8 +2735,8 @@ export function createUnifiedAssistantManager({
     const originalDelivered = nativeContext.some((dispatch) =>
       dispatch.handoffOriginalDelivered ?? (dispatch.attempt === 1 && dispatch.repairRequired));
     const repairInstruction = requireRepair ? L(lang,
-      "Apply the fix within the authorized scope, run targeted tests and read back the result through the normal entry point. Report any specific blocker and missing evidence.",
-      "在已授权范围内实际修复、运行针对性测试，并从正常功能入口读回结果。若确有阻塞，报告具体阻塞和仍缺的证据。") : "";
+      "Apply the fix within the authorized scope. Report what you checked in named entry points, callers, or boundaries affected by the same root cause on a line starting with ‘Related-path check:’. If there is only one entry point, give the search and what it found. Add or extend regression coverage for the original failure and a representative neighboring case or boundary where one exists. Report the test command and actual result, and read back the observed result through the normal consumer entry point. Report any specific blocker and missing evidence.",
+      "在已授权范围内实际修复。用以「同类路径排查：」开头的一行列出同根因的具名入口、调用点或边界，以及核查结果。仅有一个入口时给出检索依据和结果。补充或扩展原故障和代表性邻案或边界的回归测试，给出命令和实际结果，并从正常消费者入口读回观测值。确有阻塞时报告具体阻塞和仍缺的证据。") : "";
     let taskPrompt = routing.promptToWorker || turn.userPrompt;
     const composeHandoff = isHandoff || Boolean(workerPromptOverride && (requireRepair || turn.repairSourcePrompt));
     if (composeHandoff) {
@@ -2795,6 +2809,7 @@ export function createUnifiedAssistantManager({
       const failedDispatch = {
         attempt,
         repairRequired: requireRepair,
+        ...(requireRepair ? { repairFollowthroughRequired: true } : {}),
         ...(workerPromptOverride ? { handoffUserPrompt: workerPromptOverride } : {}),
         ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
         action: escalatedFromAttempt
@@ -2837,6 +2852,7 @@ export function createUnifiedAssistantManager({
     const dispatch = {
       attempt,
       repairRequired: requireRepair,
+      ...(requireRepair ? { repairFollowthroughRequired: true } : {}),
       handoffOriginalDelivered: originalDelivered || (composeHandoff ||
         (taskPrompt.includes(turn.userPrompt) && (!turn.repairSourcePrompt || taskPrompt.includes(turn.repairSourcePrompt)))),
       workerPolicy: { mode: body.mode || "", networkAccess: body.networkAccess },
@@ -3081,6 +3097,7 @@ export function createUnifiedAssistantManager({
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
     const requireRepair = dispatch.repairRequired ?? requiresRepairEvidence(turn);
+    const requireRelated = requireRepair && dispatch.repairFollowthroughRequired === true;
     const acceptanceRouting = turn.routing && (turn.repairSourcePrompt || dispatch.repairContinuation)
       ? { ...turn.routing, outcomeCriteria: currentRepairCriteria(turn.routing.outcomeCriteria, turn.userPrompt) }
       : turn.routing;
@@ -3211,6 +3228,7 @@ export function createUnifiedAssistantManager({
               lang,
               previewOnly,
               requireRepair,
+              requireRelated,
               priorDispatch,
               priorNativeChange,
             }),
@@ -3230,8 +3248,10 @@ export function createUnifiedAssistantManager({
           if (requireRepair) {
             const sources = [workerReply, toolSummary];
             const currentEvidence = new Set();
+            const previousEvidence = priorDispatch?.acceptance.repairEvidence || {};
             const labels = {
               change: L(lang, "an applied change", "实际改动"),
+              ...(requireRelated ? { related: L(lang, "related-path checks", "同类路径排查") } : {}),
               test: L(lang, "targeted test results", "针对性测试结果"),
               readback: L(lang, "normal entry-point readback", "正常功能入口读回"),
             };
@@ -3247,25 +3267,51 @@ export function createUnifiedAssistantManager({
               } else if (fallback) {
                 repairEvidence[field] = fallback;
                 currentEvidence.add(field);
-              } else if (typeof evidence === "string" && evidence.trim() === priorDispatch?.acceptance.repairEvidence?.[field] &&
+              } else if (requireRelated && ["passed", "partial"].includes(priorDispatch?.acceptance.verdict) && previousEvidence[field]) {
+                repairEvidence[field] = previousEvidence[field];
+              } else if (typeof evidence === "string" && evidence.trim() === previousEvidence[field] &&
                   matchRepairEvidence(field, evidence, [evidence, priorDispatch?.replyPreview])) {
                 repairEvidence[field] = evidence.trim();
               } else {
                 repairGaps.push(L(lang, "Missing evidence of ", "缺少") + label);
               }
             }
-            if (priorDispatch && !currentEvidence.has("test") && !currentEvidence.has("readback")) {
-              repairGaps.push(L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
+            if (requireRelated && currentEvidence.has("change") && previousEvidence.change &&
+                repairEvidence.change !== previousEvidence.change) {
+              for (const field of ["related", "test", "readback"]) {
+                if (currentEvidence.has(field) || !repairEvidence[field]) continue;
+                delete repairEvidence[field];
+                repairGaps.push(L(lang, "Change updated. Missing evidence of ", "改动更新后缺少") + labels[field]);
+              }
             }
-            if (priorNativeChange && !currentEvidence.has("test") && !currentEvidence.has("readback")) {
-              repairGaps.push(L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
+            if ((priorDispatch || priorNativeChange) && !currentEvidence.has("test") && !currentEvidence.has("readback") &&
+                !(requireRelated && currentEvidence.has("related") && !priorNativeChange)) {
+              repairGaps.push(requireRelated && !priorNativeChange
+                ? L(lang, "Missing fresh related-path checks, targeted verification, or entry-point readback in this turn",
+                  "缺少本轮新的同类路径排查、针对性验证或入口读回")
+                : L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
             }
           }
-          const incompleteRepair = requireRepair && repairGaps.length > 0;
+          const reportedGaps = Array.isArray(parsed?.unmetGaps)
+            ? parsed.unmetGaps.map((gap) => safeTrim(gap, 160)).filter(Boolean)
+                .filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)) : [];
+          const incompleteRepair = repairGaps.length > 0 || requireRelated && reportedGaps.length > 0;
           const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed"
             : incompleteRepair && rawVerdict === "passed" ? "partial" : rawVerdict;
-          continueRepair = requireRepair && verdict !== "passed" && parsed?.continueInSession === true;
-          if (continueRepair) repairContinuationPrompt = safeTrim(parsed?.handoffPrompt);
+          const externalBlocker = requireRelated && [...reportedGaps, safeTrim(parsed?.summary, 420)]
+            .some((gap) => EXTERNAL_COMPLETION_BLOCKER_RE.test(gap));
+          const unattendedRelatedGap = requireRelated && verdict === "partial" &&
+            reportedGaps.every((gap) => RELATED_COMPLETION_GAP_RE.test(gap)) &&
+            repairGaps.length === 1 && !repairEvidence.related &&
+            repairEvidence.change && repairEvidence.test && repairEvidence.readback;
+          continueRepair = requireRepair && verdict !== "passed" && !refusesRepairContinuation(taskScopePrompt(turn)) &&
+            !externalBlocker && (parsed?.continueInSession === true || unattendedRelatedGap);
+          if (continueRepair) {
+            repairContinuationPrompt = [
+              safeTrim(parsed?.handoffPrompt),
+              ...repairGaps,
+            ].filter(Boolean).join("\n");
+          }
           const wantsEscalation =
             continueRepair ? false : isEmptyCompleted
               ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
@@ -3311,11 +3357,7 @@ export function createUnifiedAssistantManager({
                   ? "子会话未达验收标准，建议升级重试。"
                   : "子会话未达验收标准。"
               ),
-            unmetGaps: [...new Set([
-              ...repairGaps,
-              ...(Array.isArray(parsed?.unmetGaps) ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean)
-                .filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)) : []),
-            ])].slice(0, 5),
+            unmetGaps: [...new Set([...repairGaps, ...reportedGaps])].slice(0, 5),
             ...(requireRepair ? { repairEvidence } : {}),
             shouldEscalate,
             escalationPlan,
@@ -3402,8 +3444,15 @@ export function createUnifiedAssistantManager({
       }
     }
 
-    if (continueRepair && allowRepairContinuation && !previewOnly && turn.dispatchMode === "auto" &&
-        dispatch.status === "completed" && dispatch.attempt === 1 && dispatch.sessionId &&
+    const madeProgress = !dispatch.repairContinuation || !priorDispatch ||
+      dispatch.acceptance?.unmetGaps.length < (priorDispatch.acceptance.unmetGaps || []).length ||
+      Object.keys(dispatch.acceptance?.repairEvidence || {}).some((field) => !priorDispatch.acceptance.repairEvidence?.[field]);
+    const canContinueAttempt = requireRelated
+      ? dispatch.attempt <= MAX_SAME_SESSION_COMPLETIONS && madeProgress
+      : dispatch.attempt === 1;
+    if (continueRepair && allowRepairContinuation && !previewOnly &&
+        (turn.dispatchMode === "auto" || requireRelated && turn.dispatchConfirmed === true) &&
+        dispatch.status === "completed" && canContinueAttempt && dispatch.sessionId &&
         !dispatch.requiresNativeReview && getThread(th.id) === th &&
         th.turns.at(-1) === turn && turn.dispatches.at(-1) === dispatch &&
         compatibleAdapters.some((adapter) => adapter.id === dispatch.harness && adapter.available) &&
@@ -3988,6 +4037,7 @@ export function createUnifiedAssistantManager({
     }
     addRepairCriterion(turn, normalized);
     turn.routing = normalized;
+    turn.dispatchConfirmed = true;
     const dispatch = await executeDispatch(th, turn, normalized, { workerPromptOverride: safeTrim(overrides.promptToWorker) });
     return { thread: th, turn, dispatch };
     } finally {

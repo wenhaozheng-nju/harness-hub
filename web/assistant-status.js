@@ -8,8 +8,8 @@ export function getAssistantRepairEvidence(evidence, lang = "zh") {
   if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return [];
   evidence = sanitizeRepairEvidence(evidence);
   const labels = lang === "en"
-    ? { change: "Applied change", test: "Targeted test", readback: "Entry-point readback" }
-    : { change: "实际改动", test: "针对性测试", readback: "正常入口读回" };
+    ? { change: "Applied change", related: "Related-path check", test: "Targeted test", readback: "Entry-point readback" }
+    : { change: "实际改动", related: "同类路径排查", test: "针对性测试", readback: "正常入口读回" };
   return Object.entries(labels).flatMap(([field, label]) => {
     const value = typeof evidence[field] === "string" ? evidence[field].trim() : "";
     return value ? [{ field, label, value }] : [];

@@ -6,6 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import {
+  formatAssistantAcceptance,
   getAssistantDispatchOutcome,
   getAssistantThreadStatus,
   isActiveDispatch,
@@ -17,6 +18,7 @@ import {
 import {
   initUnifiedAssistant,
   ensureAssistantLoaded,
+  renderRepairEvidenceHtml,
 } from "../web/assistant-console.js";
 
 import {
@@ -828,4 +830,66 @@ test("stored test evidence retains explicit passing counts without accepting com
     assert.equal(extractRepairEvidenceFromReply("test", quote), "");
     assert.deepEqual(sanitizeRepairEvidence({ test: quote }), {});
   }
+});
+
+test("related-path evidence records a named direct observation or a supported single entry", () => {
+  const related = "同类路径排查：GET /widget/fallback 返回 409";
+  const target = "GET /widget/fallback";
+  const reply = "本轮修复 widget.mjs。\n- " + related + "\n回归测试通过。";
+  assert.equal(matchRepairEvidence("related", target, [reply]), related);
+  assert.equal(extractRepairEvidenceFromReply("related", reply), related);
+  assert.deepEqual(sanitizeRepairEvidence({ related }), { related });
+  const result = "**Related-path check:** `resumeWidget()` returned `duplicate_rejected`";
+  assert.equal(extractRepairEvidenceFromReply("related", result), result);
+  const relatedTest = "Related-path check: test `emptyFallback` passed";
+  assert.equal(extractRepairEvidenceFromReply("related", relatedTest), relatedTest);
+  const singleton = "Related-path check: rg -n 'handleWidget' server.mjs found only GET /widget";
+  assert.equal(extractRepairEvidenceFromReply("related", singleton), singleton);
+  const singletonZh = "同类路径排查：路由表 routes.mjs 仅命中 GET /widget";
+  assert.equal(extractRepairEvidenceFromReply("related", singletonZh), singletonZh);
+  assert.equal(matchRepairEvidence("related", singleton, [reply]), "");
+});
+
+test("related-path evidence rejects general claims, unsupported scope and pending work", () => {
+  for (const related of [
+    "",
+    "同类路径排查：已覆盖全部，全部通过",
+    "同类路径排查：已核查 server.mjs",
+    "同类路径排查：GET /widget/fallback 全部通过",
+    "同类路径排查：GET /widget/fallback 返回 `全部通过`",
+    "同类路径排查：仅命中 GET /widget",
+    "同类路径排查：返回 `duplicate_rejected`",
+    "同类路径排查：预计 GET /widget/fallback 返回 409",
+    "同类路径排查：计划核查 GET /widget/fallback 返回 409",
+    "Related-path check: GET /widget/fallback returned `<result>`",
+    "Related-path check: GET /widget/fallback should return 409",
+    "Related-path check: test `emptyFallback` failed",
+    "Related-path check: GET /widget/fallback returned 409; GET /widget/bulk not checked",
+  ]) {
+    assert.equal(matchRepairEvidence("related", related, [related]), "", related);
+    assert.equal(extractRepairEvidenceFromReply("related", related), "", related);
+    assert.deepEqual(sanitizeRepairEvidence({ related }), {}, related);
+  }
+  assert.equal(matchRepairEvidence("related", "GET /widget/fallback returned 409", [
+    "Related-path check: GET /widget/fallback returned 409; coverage pending",
+  ]), "");
+});
+
+test("the assistant UI and copy show localized related-path evidence", () => {
+  const related = "同类路径排查：GET /widget/fallback 返回 409";
+  const evidence = { related };
+  assert.match(renderRepairEvidenceHtml(evidence), /data-repair-field="related"/);
+  assert.match(renderRepairEvidenceHtml(evidence), /同类路径排查/);
+  assert.match(renderRepairEvidenceHtml(evidence, "en"), /Related-path check/);
+  assert.match(formatAssistantAcceptance({ repairEvidence: evidence }, "en"), /Related-path check: .*返回 409/);
+  assert.equal(renderRepairEvidenceHtml({ related: "同类路径都通过" }), "");
+});
+
+test("related-path evidence does not double as original readback or regression", () => {
+  const related = "同类路径排查：GET /widget/fallback 返回 409；GET /widget/bulk 返回 410";
+  assert.equal(matchRepairEvidence("readback", "GET /widget/bulk 返回 410", [related]), "");
+  assert.equal(extractRepairEvidenceFromReply("readback", related), "");
+  assert.deepEqual(sanitizeRepairEvidence({ related, readback: related }), { related });
+  assert.equal(extractRepairEvidenceFromReply("test", "Related-path check: test `emptyFallback` passed"), "");
+  assert.equal(extractRepairEvidenceFromReply("readback", related + "\nGET /widget 返回 200"), "GET /widget 返回 200");
 });

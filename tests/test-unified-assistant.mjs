@@ -238,7 +238,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
         session: { id, title: "Improve web-app routing and tests", status: "idle" },
         messages: [
           { role: "user", text: "Update router" },
-          { role: "assistant", text: "Updated router.mjs. Router tests passed. GET /route returned the right value." },
+          { role: "assistant", text: "Updated router.mjs. Router tests passed. GET /route returned the right value.\nRelated-path check: GET /route/fallback returned 409" },
         ],
       }),
       launchSessionTurn: async (harness, body) => {
@@ -265,7 +265,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
         return {
           started: { runId, harness, sessionId },
           runRecord: { runId, harness, sessionId, status: "running", reply: "" },
-          turnPromise: Promise.resolve({ sessionId, reply: "Updated router.mjs. Router tests passed. GET /route returned the right value." }),
+          turnPromise: Promise.resolve({ sessionId, reply: "Updated router.mjs. Router tests passed. GET /route returned the right value.\nRelated-path check: GET /route/fallback returned 409" }),
         };
       },
       interruptRun: async () => ({ ok: true }),
@@ -284,7 +284,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
               summary: "All tests pass and the task is verified.",
               unmetGaps: [],
               shouldEscalate: false,
-              repairEvidence: { change: "Updated router.mjs", test: "Router tests passed", readback: "GET /route returned the right value" },
+              repairEvidence: { change: "Updated router.mjs", related: "Related-path check: GET /route/fallback returned 409", test: "Router tests passed", readback: "GET /route returned the right value" },
             }),
             modelUsed: "openai-compat:gpt-4.1",
           };
@@ -1044,7 +1044,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
         }
         return {
           modelUsed: "gemini-web",
-          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []repairEvidence: {change: "Updated parser.mjs"test: "Parser tests passed"readback: "GET /parse returned 7"}shouldEscalate: false',
+          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []repairEvidence: {change: "Updated parser.mjs"related: "Related-path check: GET /parse/fallback returned 409"test: "Parser tests passed"readback: "GET /parse returned 7"}shouldEscalate: false',
         };
       }
       if (mode === "prose_only") {
@@ -1065,7 +1065,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
           status: "completed",
           startedAtMs: now,
           completedAtMs: now + 5,
-          reply: mode === "empty_worker" ? "" : "Updated parser.mjs. Parser tests passed. GET /parse returned 7.",
+          reply: mode === "empty_worker" ? "" : "Updated parser.mjs. Parser tests passed. GET /parse returned 7.\nRelated-path check: GET /parse/fallback returned 409",
         },
       };
     },
@@ -1115,7 +1115,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
 await test("repair feedback keeps the original session and completes only with matched evidence", async () => {
   const tmp = makeTempDir();
   const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
-  const evidence = { change: "Changed widget.mjs", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
+  const evidence = { change: "Changed widget.mjs", related: "Related-path check: GET /widget/fallback returned 409", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
   const calls = [];
   try {
     const manager = createUnifiedAssistantManager({
@@ -1186,6 +1186,94 @@ await test("repair acceptance rejects negative evidence and the UI exposes concr
   assert.doesNotMatch(renderRepairEvidenceHtml({ change: "No source changes were made." }, "en"), /Applied change/);
 });
 
+for (const scenario of [
+  { dispatchMode: "auto", expected: "completed", continuation: "related" },
+  { dispatchMode: "plan", expected: "completed", continuation: "related", reportsPartial: true },
+  { dispatchMode: "auto", expected: "partial", continuation: "new change" },
+  { dispatchMode: "auto", expected: "partial", continuation: "blocked" },
+  { dispatchMode: "auto", expected: "partial", continuation: "external approval", reportsPartial: true },
+]) {
+  await test("related-path repair gate: " + scenario.dispatchMode + ", " + scenario.continuation, async () => {
+    const tmp = makeTempDir();
+    try {
+      const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+      const originalEvidence = {
+        change: "Changed widget.mjs at widget.mjs:4",
+        test: "node --test widget.test.mjs: 2 passed",
+        readback: "GET /widget returned 7",
+      };
+      const related = "Related-path check: GET /widget/fallback returned 409";
+      const missingRelated = "Missing evidence of related-path checks";
+      const externalApproval = scenario.continuation === "external approval";
+      const continuationReply = scenario.continuation === "new change"
+        ? ["Changed widget.mjs at widget.mjs:12", related].join("\n") : related;
+      const launches = [];
+      const manager = createUnifiedAssistantManager({
+        stateFile: path.join(tmp, "assistant.json"),
+        getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+        listSessions: async () => [],
+        getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+        discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+        callMasterLlm: async ({ messages }) => {
+          const verification = messages[0].content.includes("Outcome Acceptance Reviewer");
+          if (verification) assert.match(messages[0].content, /"related":/);
+          const reportsPartial = launches.length === 1 && scenario.reportsPartial;
+          return { modelUsed: model.id, text: JSON.stringify(verification
+            ? {
+                verdict: reportsPartial ? "partial" : "passed",
+                repairEvidence: { ...originalEvidence, related },
+                continueInSession: false,
+                unmetGaps: reportsPartial
+                  ? [externalApproval ? missingRelated + " needs user approval" : missingRelated] : [],
+              }
+            : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }) };
+        },
+        launchSessionTurn: async (harness, body) => {
+          const n = launches.push(body);
+          return { started: { sessionId: "native-id", harness, runId: "run-" + n }, runRecord: {
+            status: "completed", reply: n === 1 ? Object.values(originalEvidence).join("\n") : continuationReply,
+          } };
+        },
+      });
+      const prompt = "Fix widget.mjs and verify its behavior." +
+        (scenario.continuation === "blocked" ? " Do not automatically retry." : "");
+      const submitted = manager.submitUserMessage("", { prompt, dispatchMode: scenario.dispatchMode, lang: "en" });
+      await submitted.done;
+      if (scenario.dispatchMode === "plan") {
+        assert.equal(launches.length, 0);
+        await manager.confirmTurnDispatch(submitted.thread.id, submitted.turn.id);
+      }
+      const { turn } = submitted;
+      assert.match(launches[0].prompt, /Related-path check:.*Add or extend regression coverage/);
+      assert.equal(turn.dispatches[0].repairFollowthroughRequired, true);
+      assert.equal(turn.dispatches[0].acceptance.verdict, "partial");
+      assert.deepEqual(turn.dispatches[0].acceptance.unmetGaps,
+        externalApproval ? [missingRelated, missingRelated + " needs user approval"] : [missingRelated]);
+      assert.deepEqual(turn.dispatches[0].acceptance.repairEvidence, originalEvidence);
+      assert.equal(turn.status, scenario.expected);
+      if (scenario.continuation === "blocked" || externalApproval) {
+        assert.equal(launches.length, 1);
+        return;
+      }
+      assert.equal(launches.length, 2);
+      assert.equal(launches[1].sessionId, "native-id");
+      assert.match(launches[1].prompt, /Missing evidence of related-path checks/);
+      const { acceptance } = turn.dispatches[1];
+      if (scenario.continuation === "new change") {
+        assert.deepEqual(acceptance.repairEvidence, { change: "Changed widget.mjs at widget.mjs:12", related });
+        assert.deepEqual(acceptance.unmetGaps, [
+          "Change updated. Missing evidence of targeted test results",
+          "Change updated. Missing evidence of normal entry-point readback",
+        ]);
+      } else {
+        assert.deepEqual(acceptance.repairEvidence, { ...originalEvidence, related });
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
+
 await test("a model cannot mark an unchanged repair with a missing readback as passed", async () => {
   const tmp = makeTempDir();
   const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
@@ -1208,7 +1296,11 @@ await test("a model cannot mark an unchanged repair with a missing readback as p
     await task.done;
     assert.equal(task.turn.status, "partial");
     assert.deepEqual(task.turn.dispatches[0].acceptance.repairEvidence, { test: testResult });
-    assert.deepEqual(task.turn.dispatches[0].acceptance.unmetGaps, ["Missing evidence of an applied change", "Missing evidence of normal entry-point readback"]);
+    assert.deepEqual(task.turn.dispatches[0].acceptance.unmetGaps, [
+      "Missing evidence of an applied change",
+      "Missing evidence of related-path checks",
+      "Missing evidence of normal entry-point readback",
+    ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1233,10 +1325,42 @@ await test("legacy negative change evidence is hidden without deleting the nativ
   }
 });
 
+await test("reverification preserves the three-field contract of historical repairs", async () => {
+  const tmp = makeTempDir();
+  const stateFile = path.join(tmp, "assistant.json");
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const evidence = { change: "Changed widget.mjs", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
+  try {
+    fs.writeFileSync(stateFile, JSON.stringify({
+      threads: [{ id: "legacy", title: "Legacy", turns: [{
+        id: "turn", status: "completed", userPrompt: "Fix widget.mjs.", masterModelRequested: model.id, lang: "en",
+        dispatches: [{ attempt: 1, status: "completed", harness: "codex", sessionId: "native-id",
+          repairRequired: true, replyPreview: Object.values(evidence).join("\n"),
+          acceptance: { verdict: "passed", repairEvidence: evidence } }],
+      }] }],
+    }));
+    const manager = createUnifiedAssistantManager({
+      stateFile,
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => {
+        assert.doesNotMatch(messages[0].content, /"related":/);
+        return { modelUsed: model.id, text: JSON.stringify({ verdict: "passed", repairEvidence: evidence }) };
+      },
+    });
+    const { turn } = await manager.reverifyTurn("legacy", "turn", { allowAutoEscalate: false });
+    assert.equal(turn.status, "completed");
+    assert.equal(turn.dispatches.length, 1);
+    assert.deepEqual(turn.dispatches[0].acceptance.repairEvidence, evidence);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 await test("manual same-harness repair escalation resumes the partial native session", async () => {
   const tmp = makeTempDir();
   const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
-  const evidence = { change: "Changed widget.mjs", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
+  const evidence = { change: "Changed widget.mjs", related: "Related-path check: GET /widget/fallback returned 409", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
   const calls = [];
   try {
     const manager = createUnifiedAssistantManager({
@@ -1341,6 +1465,7 @@ await test("confirmed Codex repair continuation rolls over a full native context
   const original = "Fix widget.mjs without renaming its public method.";
   const evidence = {
     change: "Patched widget.mjs line 1.",
+    related: "Related-path check: GET /widget/fallback returned 409",
     test: "node --test widget.test.mjs: 1 passed.",
     readback: "GET /widget returned 7.",
   };
@@ -1369,7 +1494,7 @@ await test("confirmed Codex repair continuation rolls over a full native context
           runRecord: n === 2 ? {
             status: "error", error: "Codex ran out of room in the model's context window.",
           } : {
-            status: "completed", reply: (n === 1 ? [evidence.change, evidence.test] : Object.values(evidence)).join(" "),
+            status: "completed", reply: (n === 1 ? [evidence.change, evidence.test] : Object.values(evidence)).join("\n"),
           },
         };
       },
