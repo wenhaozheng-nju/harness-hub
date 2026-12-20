@@ -19,6 +19,12 @@ function normalize(value) {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
+function hasReadbackResult(text) {
+  const observations = text.replace(/\[([^\]\n]+)\]\([^\n)]*\)/g, "$1")
+    .replace(/https?:\/\/[^\s<>\x60"'，。；|]+/gi, "");
+  return ENTRY_RESULT_RE.test(observations) || /(?:均|都)(?:为|是)\s*(?:\x60[^\x60]+\x60|\d+)/i.test(observations);
+}
+
 const CHANGE_LOCATION_RE = /(?:\b|\x60)(?::\d+\b|#L\d+\b)/i;
 const PENDING_CHANGE_RE = /(?:计划|拟|建议|准备|待|需要|将要)\s*(?:新增|接入|补充|移除|修改|改动|修复|应用|实施|落地|部署)|\b(?:plan(?:ned)?|propos(?:e|ed)|recommend(?:ed)?|pending|intend(?:ed)?|will)\s+(?:to\s+)?(?:add|remove|integrate|change|update|modify|patch|fix|apply|implement|deploy)\b/i;
 
@@ -67,7 +73,7 @@ export function matchRepairEvidence(field, value, sources) {
         OPERATION_RE.test(quote)
       : field === "test"
       ? TEST_RE.test(quote) && TEST_TARGET_RE.test(quote) && TEST_RESULT_RE.test(quote)
-      : ENTRY_RE.test(quote) && ENTRY_TARGET_RE.test(quote) && ENTRY_RESULT_RE.test(quote);
+      : ENTRY_RE.test(quote) && ENTRY_TARGET_RE.test(quote) && hasReadbackResult(quote);
     if (positive) return quote;
   }
   return "";

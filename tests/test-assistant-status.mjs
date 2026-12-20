@@ -790,3 +790,27 @@ test("a diagnostic row does not hide a distinct applied change for the same file
   assert.equal(matchRepairEvidence("change", "runner.mjs", [report]), change);
   assert.equal(extractRepairEvidenceFromReply("change", report), change);
 });
+
+test("URLs and Markdown links alone do not provide an observed readback result", () => {
+  const links = [
+    "GET https://example.test/api?build=123",
+    "Mac [targeted tests](https://example.test/tests?run=123) and NAS [commit](https://example.test/commit/abc123)",
+  ];
+  for (const quote of links) {
+    assert.equal(matchRepairEvidence("readback", quote, [quote]), "");
+    assert.equal(extractRepairEvidenceFromReply("readback", quote), "");
+    assert.deepEqual(sanitizeRepairEvidence({ readback: quote }), {});
+  }
+});
+
+test("readback evidence retains endpoint results and a digest observed across two origins", () => {
+  const results = [
+    "GET https://example.test/api?build=123 returned 7",
+    "Mac 和 NAS 的 [入口资源](https://example.test/assets/index.js) 摘要均为 `abc123d4`。",
+  ];
+  for (const quote of results) {
+    assert.equal(matchRepairEvidence("readback", quote, [quote]), quote);
+    assert.equal(extractRepairEvidenceFromReply("readback", quote), quote.replace(/。$/, ""));
+    assert.deepEqual(sanitizeRepairEvidence({ readback: quote }), { readback: quote });
+  }
+});
