@@ -62,3 +62,26 @@ export function explicitlyContinuesLinkedWork(prompt) {
     String(prompt || "")
   );
 }
+
+export function requestsExactOutput(prompt) {
+  return /(?:只|仅)\s*(?:需|能|允许|可以)?\s*(?:回复|输出|返回)|\b(?:reply|respond|return|output)\s+(?:with\s+)?(?:only|exactly)\b|\b(?:only|exactly)\s+(?:reply|respond|return|output)\b/i.test(prompt);
+}
+
+export function requestsImplementedFix(prompt) {
+  const intent = inspectTaskIntent(prompt);
+  if (intent.readOnly || intent.planOnly || requestsExactOutput(prompt)) return false;
+  const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim();
+  return /(?:^|[\n。！？；，,.!?;])\s*(?:(?:那你|你要|你得|请你?|帮我|直接|立即|继续|实际|彻底|最终|需要|把|将|排查并|please\b|(?:can|could) you\b)\s*)*(?:修复|修一下|修好|修掉|修正|解决(?:这个|该|原始|上一轮|问题)|落地(?:修复|修改|改动)|(?:fix|repair|patch)\b)|(?:需要|应该|请|务必)(?:实际|真正|最终|直接)?(?:落地)?修复/i.test(request);
+}
+
+export function requestsRepairFollowup(prompt, previousPrompt) {
+  const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim();
+  if (!requestsImplementedFix(request)) {
+    const intent = inspectTaskIntent(request);
+    if (intent.readOnly || intent.planOnly || requestsExactOutput(request)) return false;
+    return requestsImplementedFix(previousPrompt) &&
+      /不要(?:老是)?只读|别只读|只读就结束|还没(?:实际)?修|修复没落地|\b(?:don't just inspect|still not fixed)\b/i.test(request);
+  }
+  return /上(?:一|个)?轮|之前|先前|刚才|原(?:始)?(?:任务|需求|问题|会话)|同一(?:个)?(?:任务|会话)|这个问题|把它|\b(?:previous|earlier|same task|that issue|fix it)\b/i.test(request) ||
+    /^(?:那你|你要|你得|继续|直接|请)\s*(?:修复|修好|落地)(?:[啊吧呀\s。！!？?，,]|$)/.test(request);
+}

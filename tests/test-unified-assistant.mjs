@@ -234,7 +234,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
         session: { id, title: "Improve web-app routing and tests", status: "idle" },
         messages: [
           { role: "user", text: "Update router" },
-          { role: "assistant", text: "Router updated and all unit tests pass." },
+          { role: "assistant", text: "Updated router.mjs. Router tests passed. GET /route returned the right value." },
         ],
       }),
       launchSessionTurn: async (harness, body) => {
@@ -261,7 +261,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
         return {
           started: { runId, harness, sessionId },
           runRecord: { runId, harness, sessionId, status: "running", reply: "" },
-          turnPromise: Promise.resolve({ sessionId, reply: "Completed cleanly and verified tests." }),
+          turnPromise: Promise.resolve({ sessionId, reply: "Updated router.mjs. Router tests passed. GET /route returned the right value." }),
         };
       },
       interruptRun: async () => ({ ok: true }),
@@ -280,6 +280,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
               summary: "All tests pass and the task is verified.",
               unmetGaps: [],
               shouldEscalate: false,
+              repairEvidence: { change: "Updated router.mjs", test: "Router tests passed", readback: "GET /route returned the right value" },
             }),
             modelUsed: "openai-compat:gpt-4.1",
           };
@@ -1018,7 +1019,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
         }
         return {
           modelUsed: "gemini-web",
-          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []shouldEscalate: false',
+          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []repairEvidence: {change: "Updated parser.mjs"test: "Parser tests passed"readback: "GET /parse returned the parsed value"}shouldEscalate: false',
         };
       }
       if (mode === "prose_only") {
@@ -1039,7 +1040,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
           status: "completed",
           startedAtMs: now,
           completedAtMs: now + 5,
-          reply: mode === "empty_worker" ? "" : "Parser fixed and all unit tests passed.",
+          reply: mode === "empty_worker" ? "" : "Updated parser.mjs. Parser tests passed. GET /parse returned the parsed value.",
         },
       };
     },
@@ -1081,6 +1082,46 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
   assert.equal(emptyTurn.turn.dispatches[0].emptyOutput, true);
   assert.equal(emptyTurn.turn.dispatches[0].acceptance?.verdict, "failed");
   assert.equal(emptyTurn.turn.dispatches[0].acceptance?.escalationPlan?.harness, "claude");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("repair feedback keeps the original session and completes only with matched evidence", async () => {
+  const tmp = makeTempDir();
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const evidence = { change: "Changed widget.mjs", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
+  const calls = [];
+  try {
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => ({
+        modelUsed: model.id, text: JSON.stringify(messages[0].content.includes("Outcome Acceptance Reviewer")
+          ? { verdict: "passed", repairEvidence: evidence, continueInSession: calls.length > 1 }
+          : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }),
+      }),
+      launchSessionTurn: async (harness, body) => {
+        calls.push(body);
+        return { started: { sessionId: "native-id", harness, runId: "run-" + calls.length }, runRecord: {
+          status: "completed", reply: calls.length < 3 ? "Only inspected the issue." : Object.values(evidence).join("\n"),
+        } };
+      },
+    });
+    const original = manager.submitUserMessage("", { prompt: "Fix the widget. Only change widget.mjs.", dispatchMode: "auto" });
+    await original.done;
+    assert.equal(original.turn.status, "partial");
+    const fix = manager.submitUserMessage(original.thread.id, { prompt: "Please fix the previous issue.", dispatchMode: "auto" });
+    await fix.done;
+    assert.equal(fix.turn.routing.action, "continue_session");
+    assert.equal(fix.turn.dispatches[0].acceptance.verdict, "partial");
+    assert.deepEqual(fix.turn.dispatches[1].acceptance.repairEvidence, evidence);
+    assert.equal(fix.turn.status, "completed");
+    assert.deepEqual(calls.map((body) => body.sessionId), [undefined, "native-id", "native-id"]);
+    assert.ok(calls.slice(1).every(({ prompt }) => prompt.includes("Only change widget.mjs.")));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

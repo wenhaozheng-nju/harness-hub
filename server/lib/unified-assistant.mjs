@@ -9,7 +9,10 @@ import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPr
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
-import { explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject } from "./assistant-task-intent.mjs";
+import {
+  explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
+  requestsExactOutput, requestsImplementedFix, requestsRepairFollowup,
+} from "./assistant-task-intent.mjs";
 import {
   getAssistantDispatchOutcome,
   getAssistantThreadStatus,
@@ -31,6 +34,24 @@ const MAX_AUTO_ESCALATIONS = 1;
 const MAX_REPLY_PREVIEW_CHARS = 1800;
 const MAX_VERIFICATION_REPLY_CHARS = 12_000;
 const TERMINAL_DISPATCH_STATUSES = new Set(["completed", "error", "interrupted"]);
+
+function taskScopePrompt(turn) {
+  return turn.repairSourcePrompt ? turn.repairSourcePrompt + "\n\n" + turn.userPrompt : turn.userPrompt;
+}
+
+function requiresRepairEvidence(turn, routing = turn.routing) {
+  const intent = inspectTaskIntent(taskScopePrompt(turn));
+  return !["read-only", "plan"].includes(routing?.mode) && !intent.readOnly && !intent.planOnly &&
+    (requestsImplementedFix(turn.userPrompt) || requestsImplementedFix(turn.repairSourcePrompt));
+}
+
+function addRepairCriterion(turn, routing) {
+  if (!requiresRepairEvidence(turn, routing)) return;
+  const criterion = L(turn.lang,
+    "Apply the fix within scope and provide the actual change, targeted test results, and readback through the normal entry point.",
+    "在授权范围内完成修复，给出实际改动、针对性测试结果和正常功能入口读回的证据。");
+  routing.outcomeCriteria = [...new Set([...routing.outcomeCriteria, criterion])];
+}
 
 function workerPromptWithLinks(text, userPrompt, lang) {
   return preservePromptUrls(text, userPrompt, L(lang, "Original URLs from this request", "本次请求中的原始链接"));
@@ -1027,7 +1048,7 @@ export function validateAndNormalizeRoutingDecision({
     );
   }
 
-  if (action === "direct_reply" && profile.needsCodeExecution) {
+  if (action === "direct_reply" && (profile.needsCodeExecution || requestsImplementedFix(prompt))) {
     action = "create_session";
     adjustments.push(
       L(
@@ -1741,7 +1762,7 @@ function readDispatchEvidence(messages) {
   return { reply: String(reply?.text || "").trim(), toolSummary };
 }
 
-function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly }) {
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair }) {
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
@@ -1750,6 +1771,10 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     "- passed: Core goal is substantively solved with no unresolved errors or material gaps.",
     "- partial: Only partial progress or advice without concrete completion/verification.",
     "- failed: Runtime error, blocked permissions/tools, empty/off-topic output, or core goal unsolved.",
+    ...(requireRepair ? [
+      "A repair requires an applied fix, targeted test results and readback through the normal entry point. Diagnosis, suggested changes and health checks alone leave the repair incomplete.",
+      "For each repairEvidence field, quote a concrete result verbatim from the worker reply or tool records. Use an empty string for evidence that is missing, failed, or still pending. Set continueInSession=true only when the original session can safely finish the remaining work without additional authorization, manual intervention, or an external dependency.",
+    ] : []),
     "Write summary, unmetGaps, escalationReason, and handoffPrompt in " + responseLang + ".",
     "",
     "Output ONLY one valid JSON object:",
@@ -1757,6 +1782,10 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     '  "verdict": "passed" | "partial" | "failed",',
     '  "summary": "<2-3 concise sentences summarizing what was actually delivered or where it failed>",',
     '  "unmetGaps": ["<specific unmet item, empty array when passed>"],',
+    ...(requireRepair ? [
+      '  "repairEvidence": {"change": "<applied change>", "test": "<targeted test result>", "readback": "<entry point and observed result>"},',
+      '  "continueInSession": false,',
+    ] : []),
     '  "shouldEscalate": true | false,',
     '  "escalationReason": "<why a stronger model/effort/harness is needed if not passed>",',
     '  "handoffPrompt": "<concise handoff instructions for the escalated attempt>"',
@@ -2006,6 +2035,7 @@ export function createUnifiedAssistantManager({
   };
 
   const trackedRuns = new Map();
+  const startingSessions = new Set();
   const confirmingTurns = new Set();
   const verifyingDispatches = new WeakMap();
   const pendingImageDeletes = new Map();
@@ -2583,10 +2613,10 @@ export function createUnifiedAssistantManager({
     th,
     turn,
     routing,
-    { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "" } = {}
+    { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "", repairContinuation = false } = {}
   ) {
     const lang = turn.lang || "en";
-    const intent = inspectTaskIntent(turn.userPrompt);
+    const intent = inspectTaskIntent(taskScopePrompt(turn));
     if (intent.offline && (routing.harness !== "codex" ||
         routing.mode !== offlineWorkerMode(intent, routing.mode) || routing.networkAccess !== false)) {
       throw offlineWorkerRequired(lang);
@@ -2594,9 +2624,35 @@ export function createUnifiedAssistantManager({
     const attempt = (turn.dispatches || []).length + 1;
     const isContinue =
       (actionOverride || routing.action) === "continue_session" && Boolean(routing.targetSessionId);
+    const targetKey = isContinue ? routing.harness + ":" + routing.targetSessionId : "";
+    const scopedContinuation = isContinue && (repairContinuation || turn.repairSourcePrompt);
+    if (scopedContinuation) {
+      const detail = await getSessionDetail?.(routing.harness, routing.targetSessionId, { limit: 1 }).catch(() => null);
+      if (detail?.canReply === false || detail?.session?.archived ||
+          (detail?.session?.cwd && !samePath(detail.session.cwd, routing.projectCwd)) ||
+          ["running", "waiting_input"].includes(detail?.session?.status)) {
+        throw Object.assign(new Error(L(lang, "The original session is busy or unavailable in its original workspace.",
+          "原生会话仍在执行或无法在原工作区继续。")), { statusCode: 409 });
+      }
+    }
+
+    const requireRepair = requiresRepairEvidence(turn, routing);
+    let taskPrompt = routing.promptToWorker || turn.userPrompt;
+    if (requireRepair || turn.repairSourcePrompt) {
+      const gaps = repairContinuation ? turn.dispatches.at(-1)?.acceptance?.unmetGaps || [] : [];
+      taskPrompt = [
+        turn.userPrompt,
+        turn.repairSourcePrompt
+          ? L(lang, "Original task and authorization", "同一任务的原始目标与授权") + "\n" + turn.repairSourcePrompt : "",
+        requireRepair ? L(lang,
+          "Apply the fix within the authorized scope, run targeted tests and read back the result through the normal entry point. Report any specific blocker and missing evidence.",
+          "在已授权范围内实际修复、运行针对性测试，并从正常功能入口读回结果。若确有阻塞，报告具体阻塞和仍缺的证据。") : "",
+        gaps.length ? L(lang, "Evidence still needed", "上次未满足项") + "\n" + gaps.join("\n") : "",
+      ].filter(Boolean).join("\n\n");
+    }
 
     const body = {
-      prompt: workerPromptWithLinks(routing.promptToWorker || turn.userPrompt, turn.userPrompt, lang),
+      prompt: workerPromptWithLinks(taskPrompt, turn.userPrompt, lang),
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
       ...(typeof routing.networkAccess === "boolean" ? { networkAccess: routing.networkAccess } : {}),
@@ -2617,6 +2673,13 @@ export function createUnifiedAssistantManager({
       }
       body.images = images;
     }
+    if (getThread(th.id) !== th) return null;
+    if (targetKey && (startingSessions.has(targetKey) || (scopedContinuation &&
+        ["running", "waiting_input"].includes(getLiveSessionStatus?.(routing.harness, routing.targetSessionId)?.status)))) {
+      throw Object.assign(new Error(L(lang, "The original session already has an active turn.",
+        "原生会话已有在途回合，本轮尚未补跑。")), { statusCode: 409 });
+    }
+    if (targetKey) startingSessions.add(targetKey);
 
     turn.status = "dispatching";
     turn.updatedAtMs = nowMs();
@@ -2629,6 +2692,7 @@ export function createUnifiedAssistantManager({
     } catch (err) {
       const failedDispatch = {
         attempt,
+        repairRequired: requireRepair,
         ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
         action: escalatedFromAttempt
           ? "escalate_session"
@@ -2658,6 +2722,8 @@ export function createUnifiedAssistantManager({
       turn.dispatches.push(failedDispatch);
       await finalizeAndVerifyDispatch(th, turn, failedDispatch, "");
       return failedDispatch;
+    } finally {
+      if (targetKey) startingSessions.delete(targetKey);
     }
 
     const started = launched?.started || launched || {};
@@ -2667,6 +2733,8 @@ export function createUnifiedAssistantManager({
 
     const dispatch = {
       attempt,
+      repairRequired: requireRepair,
+      ...(repairContinuation ? { repairContinuation: true } : {}),
       ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
       action: escalatedFromAttempt
         ? "escalate_session"
@@ -2812,7 +2880,7 @@ export function createUnifiedAssistantManager({
       effort: dispatch.reasoningEffort,
     });
 
-    await verifyDispatch(th, turn, dispatch, finalReply, toolSummary, { previewOnly });
+    await verifyDispatch(th, turn, dispatch, finalReply, toolSummary, { previewOnly, allowRepairContinuation: true });
   }
 
   async function loadDispatchDetail(dispatch) {
@@ -2840,10 +2908,13 @@ export function createUnifiedAssistantManager({
 
   async function verifyDispatch(th, turn, dispatch, workerReply, toolSummary, {
     allowAutoEscalate = true,
+    allowRepairContinuation = false,
     previewOnly = false,
   } = {}) {
     const lang = turn.lang || "en";
-    const intent = inspectTaskIntent(turn.userPrompt);
+    const intent = inspectTaskIntent(taskScopePrompt(turn));
+    const requireRepair = dispatch.repairRequired ?? requiresRepairEvidence(turn);
+    let continueRepair = false;
     turn.status = "verifying";
     turn.updatedAtMs = nowMs();
     saveStore();
@@ -2957,13 +3028,14 @@ export function createUnifiedAssistantManager({
           const llmRes = await callMasterLlm({
             spec,
             messages: buildAcceptanceMessages({
-              userPrompt: turn.userPrompt,
+              userPrompt: taskScopePrompt(turn),
               routing: turn.routing,
               dispatch,
               workerReply,
               toolSummary,
               lang,
               previewOnly,
+              requireRepair,
             }),
             timeoutMs: 60_000,
           });
@@ -2976,9 +3048,27 @@ export function createUnifiedAssistantManager({
           if (!rawVerdict) {
             throw new Error("Master LLM acceptance response missing valid verdict");
           }
-          const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed" : rawVerdict;
+          const repairEvidence = {};
+          const repairGaps = [];
+          if (requireRepair) {
+            const sources = [workerReply, toolSummary].map((source) => String(source || "").replace(/\s+/g, " "));
+            const labels = {
+              change: L(lang, "an applied change", "实际改动"),
+              test: L(lang, "targeted test results", "针对性测试结果"),
+              readback: L(lang, "normal entry-point readback", "正常功能入口读回"),
+            };
+            for (const [field, label] of Object.entries(labels)) {
+              const quote = safeTrim(parsed.repairEvidence?.[field], 400).replace(/\s+/g, " ");
+              if (quote && sources.some((source) => source.includes(quote))) repairEvidence[field] = quote;
+              else repairGaps.push(L(lang, "Missing evidence of ", "缺少") + label);
+            }
+          }
+          const incompleteRepair = requireRepair && repairGaps.length > 0;
+          const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed"
+            : incompleteRepair && rawVerdict === "passed" ? "partial" : rawVerdict;
+          continueRepair = requireRepair && verdict !== "passed" && parsed?.continueInSession === true;
           const wantsEscalation =
-            isEmptyCompleted
+            continueRepair ? false : isEmptyCompleted
               ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
               : verdict === "failed"
               ? parsed?.shouldEscalate !== false
@@ -3002,7 +3092,9 @@ export function createUnifiedAssistantManager({
             checkedAtMs: nowMs(),
             verifierModel: llmRes.modelUsed,
             summary:
-              safeTrim(parsed?.summary, 420) ||
+              (incompleteRepair && rawVerdict === "passed"
+                ? L(lang, "The repair still lacks verifiable evidence.", "修复尚缺少可核对证据。")
+                : safeTrim(parsed?.summary, 420)) ||
               L(
                 lang,
                 verdict === "passed"
@@ -3020,9 +3112,11 @@ export function createUnifiedAssistantManager({
                   ? "子会话未达验收标准，建议升级重试。"
                   : "子会话未达验收标准。"
               ),
-            unmetGaps: Array.isArray(parsed?.unmetGaps)
-              ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean).slice(0, 5)
-              : [],
+            unmetGaps: [...new Set([
+              ...repairGaps,
+              ...(Array.isArray(parsed?.unmetGaps) ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean) : []),
+            ])].slice(0, 5),
+            ...(requireRepair ? { repairEvidence } : {}),
             shouldEscalate,
             escalationPlan,
           };
@@ -3075,7 +3169,7 @@ export function createUnifiedAssistantManager({
             workerReply
           );
         const hasReply = Boolean(workerReply && workerReply.trim().length > 10);
-        const verdict = !hasReply ? "partial" : looksFailed ? "partial" : "passed";
+        const verdict = requireRepair ? "unverified" : !hasReply || looksFailed ? "partial" : "passed";
         dispatch.acceptance = {
           verdict,
           checkedAtMs: nowMs(),
@@ -3108,8 +3202,32 @@ export function createUnifiedAssistantManager({
       }
     }
 
+    if (continueRepair && allowRepairContinuation && !previewOnly && turn.dispatchMode === "auto" &&
+        dispatch.status === "completed" && dispatch.attempt === 1 && dispatch.sessionId &&
+        !dispatch.requiresNativeReview && getThread(th.id) === th &&
+        th.turns.at(-1) === turn && turn.dispatches.at(-1) === dispatch &&
+        compatibleAdapters.some((adapter) => adapter.id === dispatch.harness && adapter.available) &&
+        dispatch.harness === turn.routing?.harness && dispatch.cwd === turn.routing.projectCwd) {
+      saveStore();
+      emit("assistant.acceptance.updated", {
+        threadId: th.id, turnId: turn.id, attempt: dispatch.attempt, acceptance: dispatch.acceptance, turn,
+      });
+      try {
+        await executeDispatch(th, turn, {
+          ...turn.routing,
+          action: "continue_session",
+          targetSessionId: dispatch.sessionId,
+          targetSessionTitle: dispatch.sessionTitle,
+        }, { repairContinuation: true });
+        return;
+      } catch (error) {
+        dispatch.acceptance.unmetGaps.push(L(lang, "Could not continue the original session: ", "原会话未能补跑：") + error.message);
+      }
+    }
+
     const canAutoEscalate =
       allowAutoEscalate &&
+      !turn.repairSourcePrompt &&
       !previewOnly &&
       !dispatch.requiresNativeReview &&
       store.preferences.autoEscalate &&
@@ -3295,8 +3413,36 @@ export function createUnifiedAssistantManager({
       turn.telemetrySnapshot = telemetry;
 
       const availableSet = new Set(adapters.filter((a) => a && a.available).map((a) => a.id));
+      const previousTurn = th.turns[th.turns.indexOf(turn) - 1];
+      const previousDispatch = previousTurn?.dispatches?.at(-1);
+      const namesOtherWorkspace = workspaces.some((workspace) => {
+        const cwd = typeof workspace === "string" ? workspace : workspace?.path;
+        return cwd && !samePath(cwd, previousDispatch?.cwd) &&
+          (turn.userPrompt.toLowerCase().includes(cwd.toLowerCase()) ||
+            namesWorkspace(turn.userPrompt, workspace?.name || path.basename(cwd)));
+      });
+      const repairSource = previousDispatch?.sessionId && previousTurn.routing &&
+        previousDispatch.harness === previousTurn.routing.harness &&
+        (!turn.requestedHarness || turn.requestedHarness === previousDispatch.harness) &&
+        !namesOtherWorkspace && !requestsExactOutput(previousTurn.userPrompt) &&
+        requestsRepairFollowup(turn.userPrompt, taskScopePrompt(previousTurn)) ? previousDispatch : null;
+      if (repairSource) {
+        turn.repairSourcePrompt = taskScopePrompt(previousTurn);
+        const originalIntent = inspectTaskIntent(turn.repairSourcePrompt);
+        if (originalIntent.readOnly || originalIntent.planOnly || ["read-only", "plan"].includes(previousTurn.routing.mode)) {
+          throw new Error(L(lang, "The original task authorized inspection or planning. Applying a change requires an explicit scope update.",
+            "原任务只授权查看或规划，实际修改需要明确更新授权范围。"));
+        }
+        const current = sessions.find((session) => session.harness === repairSource.harness && session.id === repairSource.sessionId);
+        if (current?.archived || current?.canReply === false || !availableSet.has(repairSource.harness) ||
+            (current?.cwd && !samePath(current.cwd, repairSource.cwd))) {
+          throw new Error(L(lang, "The original session is unavailable in its original workspace.",
+            "上一轮原生会话已无法在原工作区继续。"));
+        }
+      }
+      const scopePrompt = taskScopePrompt(turn);
       const ranked = rankExistingSessions({
-        prompt: turn.userPrompt,
+        prompt: scopePrompt,
         sessions: refersToAssistantProject(turn.userPrompt) ? sessions : sessions.filter((session) =>
           !isHubWorkspace(session.cwd) || (explicitlyContinuesLinkedWork(turn.userPrompt) &&
             th.linkedSessions.some((linked) => linked.harness === session.harness && linked.sessionId === session.id))),
@@ -3304,11 +3450,33 @@ export function createUnifiedAssistantManager({
         availableHarnessIds: availableSet,
         limit: 16,
       });
+      if (repairSource && !ranked.some((candidate) =>
+        candidate.harness === repairSource.harness && candidate.sessionId === repairSource.sessionId)) {
+        ranked.unshift({
+          ...repairSource,
+          title: repairSource.sessionTitle,
+          online: true,
+          linkedToCurrentAssistantThread: true,
+        });
+      }
       const enriched = await enrichTopCandidatesWithSnippets(ranked, 6);
 
       const spec = resolveEffectiveMasterSpec(masterModel, providers);
       let rawDecision = null;
-      if (spec && spec.provider !== "builtin") {
+      if (repairSource) {
+        rawDecision = {
+          ...previousTurn.routing,
+          action: "continue_session",
+          targetSessionId: repairSource.sessionId,
+          model: repairSource.model,
+          reasoningEffort: repairSource.reasoningEffort,
+          promptToWorker: turn.userPrompt,
+          assistantReply: "",
+          contextMatchReason: L(lang, "User requested a correction to the same task; resuming its native session.",
+            "用户要求继续修复上一轮任务，沿用相同的原生会话与授权范围。"),
+        };
+        turn.masterModelUsed = "builtin:heuristic";
+      } else if (spec && spec.provider !== "builtin") {
         const messages = buildRoutingMessages({
           prompt: turn.userPrompt,
           thread: th,
@@ -3368,15 +3536,25 @@ export function createUnifiedAssistantManager({
       }
       const normalized = validateAndNormalizeRoutingDecision({
         rawDecision,
-        prompt: turn.userPrompt,
+        prompt: scopePrompt,
         adapters,
         modelsByHarness,
         modelScoring: assistantConfig.modelScoring,
         workspaces,
         telemetry,
         candidates: enriched,
+        explicitWorkspace: Boolean(repairSource),
+        explicitMode: Boolean(repairSource && rawDecision.mode),
+        explicitModel: Boolean(repairSource && rawDecision.model),
+        explicitEffort: Boolean(repairSource && rawDecision.reasoningEffort),
         lang,
       });
+      if (repairSource && (normalized.action !== "continue_session" || normalized.harness !== repairSource.harness ||
+          normalized.targetSessionId !== repairSource.sessionId || !samePath(normalized.projectCwd, repairSource.cwd))) {
+        throw new Error(L(lang, "The original session cannot satisfy the current task constraints.",
+          "本轮约束与上一轮原生会话不兼容。"));
+      }
+      addRepairCriterion(turn, normalized);
       if (turn.images?.length) normalized.promptToWorker = turn.userPrompt;
 
       turn.routing = normalized;
@@ -3457,6 +3635,7 @@ export function createUnifiedAssistantManager({
       createdAtMs: now,
       updatedAtMs: now,
       userPrompt: prompt,
+      dispatchMode,
       ...(hasImages ? {
         images: images.map(({ url, mimeType, bytes, alt }) => ({ url, mimeType, bytes, alt })),
         ...(body.harness ? { requestedHarness: safeTrim(body.harness, 100) } : {}),
@@ -3512,7 +3691,7 @@ export function createUnifiedAssistantManager({
     if (turn.status !== "awaiting_confirm" || confirmingTurns.has(turnId)) {
       throw Object.assign(new Error("This dispatch has already been confirmed / 此轮已确认或正在确认派活"), { statusCode: 409 });
     }
-    if (overrides.harness && overrides.harness !== "codex" && inspectTaskIntent(turn.userPrompt).offline) {
+    if (overrides.harness && overrides.harness !== "codex" && inspectTaskIntent(taskScopePrompt(turn)).offline) {
       throw offlineWorkerRequired(turn.lang);
     }
     confirmingTurns.add(turnId);
@@ -3581,19 +3760,26 @@ export function createUnifiedAssistantManager({
     const normalized = validateAndNormalizeRoutingDecision({
       rawDecision: turn.images?.length && mergedRaw.action === "direct_reply"
         ? { ...mergedRaw, action: "create_session" } : mergedRaw,
-      prompt: turn.userPrompt,
+      prompt: taskScopePrompt(turn),
       adapters: assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness),
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
       workspaces: ctx.workspaces || [],
       telemetry: extractTelemetrySnapshot(ctx),
       candidates,
-      explicitWorkspace: overrides.projectCwd !== undefined || overrides.targetSessionId !== undefined,
-      explicitMode: Boolean(overrides.mode),
+      explicitWorkspace: Boolean(turn.repairSourcePrompt) || overrides.projectCwd !== undefined || overrides.targetSessionId !== undefined,
+      explicitMode: Boolean(overrides.mode || (turn.repairSourcePrompt && turn.routing.mode)),
       explicitModel: overrides.model !== undefined,
       explicitEffort: overrides.reasoningEffort !== undefined,
       lang: turn.lang || "en",
     });
+    if (turn.repairSourcePrompt && (normalized.action !== "continue_session" ||
+        normalized.harness !== turn.routing.harness || normalized.targetSessionId !== turn.routing.targetSessionId ||
+        !samePath(normalized.projectCwd, turn.routing.projectCwd))) {
+      throw Object.assign(new Error(L(turn.lang, "The correction must keep the original session and workspace.",
+        "同一任务的纠正需要继续原生会话和原工作区。")), { statusCode: 409 });
+    }
+    addRepairCriterion(turn, normalized);
     turn.routing = normalized;
     const dispatch = await executeDispatch(th, turn, normalized);
     return { thread: th, turn, dispatch };

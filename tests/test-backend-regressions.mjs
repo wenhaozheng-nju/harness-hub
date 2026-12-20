@@ -166,7 +166,8 @@ test("Assistant confirmation and retries preserve explicit offline tool isolatio
   assert.deepEqual(launched, []);
   await assert.rejects(mgr.confirmTurnDispatch(thread.id, turn.id, { harness: "claude" }), { statusCode: 415 });
   await mgr.confirmTurnDispatch(thread.id, turn.id, { mode: "danger-full-access" });
-  assert.equal(turn.status, "completed");
+  assert.equal(turn.status, "needs_review");
+  assert.equal(turn.dispatches.at(-1).acceptance.verdict, "unverified");
   assert.equal(launched.length, 2, "confirmation and automatic retry each dispatch once");
   await assert.rejects(mgr.escalateTurn(thread.id, turn.id, { harness: "claude" }), { statusCode: 415 });
   await mgr.escalateTurn(thread.id, turn.id, { mode: "danger-full-access" });
