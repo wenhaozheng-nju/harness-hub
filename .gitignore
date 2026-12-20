@@ -43,3 +43,11 @@ Desktop.ini
 # Python artifacts (if any)
 __pycache__/
 *.pyc
+
+# iOS / Swift build artifacts
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.ipa
+*.mobileprovision
