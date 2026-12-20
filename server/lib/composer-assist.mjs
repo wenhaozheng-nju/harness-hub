@@ -86,7 +86,7 @@ const BLOCKED_BYPASS_MODES = new Set([
   "full",
 ]);
 
-const SAFE_EFFORT_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const SAFE_EFFORT_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "persistent", "xhigh", "max", "ultra"]);
 const SAFE_THINK_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
 const SAFE_SANDBOX_VALUES = new Set(["sandbox", "read-only", "workspace-write"]);
 

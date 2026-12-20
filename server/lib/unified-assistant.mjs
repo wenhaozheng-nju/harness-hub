@@ -64,6 +64,7 @@ const EFFORT_RANK = Object.freeze({
   low: 2,
   medium: 3,
   high: 4,
+  persistent: 5,
   xhigh: 5,
   max: 6,
   ultra: 7,

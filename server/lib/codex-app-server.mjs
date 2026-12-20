@@ -776,16 +776,29 @@ export function createCodexAppServer({
       const nativeModel = [threadResponse.model, thread.model]
         .find((value) => typeof value === "string" && value.trim())?.trim() || "";
       const effectiveModel = requestedModel || (sessionId ? nativeModel : "");
+      const modelChanged = Boolean(requestedModel && nativeModel && requestedModel !== nativeModel);
+      const inheritedEffort = modelChanged
+        ? ""
+        : ([threadResponse.reasoningEffort, thread.reasoningEffort]
+            .find((value) => typeof value === "string" && value.trim())?.trim() || "");
       if (!requestedModel && effort) await validateReasoningEffort?.(nativeModel, effort);
       let collaboration;
       if (requestedCollabMode) {
         const collaborationModel = effectiveModel || nativeModel;
         if (!collaborationModel) throw httpError("Codex App Server did not return a model for collaboration mode", 502);
+        let collabEffort = effort || inheritedEffort || null;
+        if (!effort && collabEffort && validateReasoningEffort) {
+          try {
+            await validateReasoningEffort(collaborationModel, collabEffort);
+          } catch {
+            collabEffort = null;
+          }
+        }
         collaboration = {
           mode: requestedCollabMode,
           settings: {
             model: collaborationModel,
-            reasoning_effort: effort || threadResponse.reasoningEffort || thread.reasoningEffort || null,
+            reasoning_effort: collabEffort,
             developer_instructions: null,
           },
         };
@@ -813,7 +826,7 @@ export function createCodexAppServer({
       run.turnId = safeSessionId(result?.turn?.id);
       if (effectiveModel) session.model = effectiveModel;
       const effectiveEffort = result?.turn?.reasoningEffort || result?.turn?.effort ||
-        collaboration?.settings.reasoning_effort || effort || threadResponse.reasoningEffort;
+        collaboration?.settings.reasoning_effort || effort || inheritedEffort;
       if (effectiveEffort) session.reasoningEffort = effectiveEffort;
       emit({ type: "turn.started", session, model: session.model, mode: safeMode });
       emit({ type: "session.updated", session });

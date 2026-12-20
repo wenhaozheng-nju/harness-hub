@@ -9,13 +9,14 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createCodexAdapter } from "../server/adapters/codex.mjs";
 import { createCodexAppServer } from "../server/lib/codex-app-server.mjs";
+import { parseInlineSlashDirectives } from "../server/lib/composer-assist.mjs";
 import { createInteractionStore } from "../server/lib/interactions.mjs";
 
 const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", nativeModel } = {}) {
+function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
   const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
   const clients = new Set();
   const calls = [];
@@ -42,7 +43,11 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
         if (method === "thread/list") return { data: [structuredClone(thread)] };
         if (method === "thread/read" || method === "thread/resume") {
           assert.equal(params.threadId, threadId);
-          return { thread: structuredClone(thread), ...(nativeModel ? { model: nativeModel } : {}) };
+          return {
+            thread: structuredClone(thread),
+            ...(nativeModel ? { model: nativeModel } : {}),
+            ...(nativeReasoningEffort ? { reasoningEffort: nativeReasoningEffort } : {}),
+          };
         }
         if (method === "thread/name/set") {
           assert.equal(params.threadId, threadId);
@@ -109,6 +114,38 @@ test("native Codex resume validates effort against its actual model before sendi
   }), { statusCode: 400 });
   assert.deepEqual(checked, [["fixture-native-model", "max"]]);
   assert.ok(!app.calls.some(({ method }) => method === "turn/start"));
+});
+
+test("native Codex resume drops stale model reasoning effort when switching models in collaboration mode", async () => {
+  const app = daemon({ nativeModel: "gpt-5-codex", nativeReasoningEffort: "xhigh" });
+  const events = new EventEmitter();
+  const starting = once(events, "started");
+  const pending = app.service.startTurn({
+    sessionId: threadId,
+    prompt: "Switch to Gemini in plan mode",
+    model: "gemini-4-carbon",
+    mode: "read-only",
+    collaborationMode: "plan",
+    validateReasoningEffort(model, effort) {
+      if (model === "gemini-4-carbon" && effort === "xhigh") {
+        throw Object.assign(new Error("Unsupported effort"), { statusCode: 400 });
+      }
+    },
+    onEvent(event) { if (event.type === "turn.started") events.emit("started", event); },
+  });
+  const [started] = await starting;
+  assert.equal(started.session.model, "gemini-4-carbon");
+  assert.equal(started.session.reasoningEffort, undefined);
+  app.finish();
+  await pending;
+  const turn = app.calls.find(({ method }) => method === "turn/start").params;
+  assert.equal(turn.model, "gemini-4-carbon");
+  assert.equal(turn.collaborationMode.settings.model, "gemini-4-carbon");
+  assert.equal(turn.collaborationMode.settings.reasoning_effort, null);
+
+  const parsedPersistent = parseInlineSlashDirectives("/effort persistent summarize changes", { harness: "codex" });
+  assert.equal(parsedPersistent.overrides.reasoningEffort, "persistent");
+  assert.equal(parsedPersistent.cleanedPrompt, "summarize changes");
 });
 
 test("native App Server carries advertised extra-high effort and explicitly chosen full access", async () => {
