@@ -19,6 +19,10 @@ import {
   ensureAssistantLoaded,
 } from "../web/assistant-console.js";
 
+import {
+  extractRepairEvidenceFromReply, matchRepairEvidence, sanitizeRepairEvidence,
+} from "../server/lib/assistant-repair-evidence.mjs";
+
 async function withFixtureDir(t, fn) {
   const dir = path.join(import.meta.dirname, ".assistant-status-fixture-" + randomUUID());
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -744,4 +748,45 @@ test("assistant-console renders statuses, gates escalation banner, and counts on
       else delete globalThis[key];
     }
   }
+});
+
+test("applied change table rows preserve the file citation alongside the implementation", () => {
+  const rows = [
+    "| [runner.mjs](/fixture/runner.mjs:45) | 新增稳定的验收入口 |",
+    "| [router.mjs](./router.mjs#L23) | 接入正常执行链路 |",
+    "| [verify.mjs](/fixture/verify.mjs:8) | 补充入口读回验证 |",
+    "| [widget.js](./widget.js#L12) | Added focused validation for empty input |",
+  ];
+  const report = "改动如下。\n\n| 文件 | 实际改动 |\n| --- | --- |\n" + rows.join("\n") +
+    "\n\n专项回归 4/4 通过。\n" + "Additional details about the fixture. ".repeat(6);
+  assert.ok(report.length > 400);
+  for (const row of rows) {
+    const file = row.match(/\[([\w.]+)\]/u)[1];
+    assert.equal(matchRepairEvidence("change", file, [report]), row);
+    assert.deepEqual(sanitizeRepairEvidence({ change: row }), { change: row });
+  }
+  assert.equal(extractRepairEvidenceFromReply("change", report), rows[0]);
+});
+
+test("change tables distinguish applied changes from plans, negations, and diagnosis", () => {
+  const rows = [
+    "| [runner.mjs](/fixture/runner.mjs:45) | 未新增稳定的验收入口 |",
+    "| [runner.mjs](/fixture/runner.mjs:45) | 计划新增稳定的验收入口 |",
+    "| [runner.mjs](/fixture/runner.mjs:45) | 诊断出修复点 |",
+    "| [runner.mjs](/fixture/runner.mjs:45) | Not integrated into the command path |",
+    "| [runner.mjs](/fixture/runner.mjs:45) | Planned to add trace information |",
+  ];
+  for (const row of rows) {
+    assert.equal(matchRepairEvidence("change", "runner.mjs", [row]), "", row);
+    assert.equal(extractRepairEvidenceFromReply("change", row), "", row);
+    assert.deepEqual(sanitizeRepairEvidence({ change: row }), {}, row);
+  }
+});
+
+test("a diagnostic row does not hide a distinct applied change for the same file", () => {
+  const diagnosis = "| [runner.mjs](/fixture/runner.mjs:45) | 诊断出修复点 |";
+  const change = "| [runner.mjs](/fixture/runner.mjs:47) | 新增输入校验 |";
+  const report = diagnosis + "\n" + change;
+  assert.equal(matchRepairEvidence("change", "runner.mjs", [report]), change);
+  assert.equal(extractRepairEvidenceFromReply("change", report), change);
 });

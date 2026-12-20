@@ -1,6 +1,6 @@
-const FILE_RE = /(?:^|[\s/\\\x60"'(:])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh|json|ya?ml|toml|md|html|css|swift|go|rs|java|kt|sql|conf|plist|xml|ini|env|service)\b/i;
+const FILE_RE = /(?:^|[\s/\\\x60"'(:\[])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh|json|ya?ml|toml|md|html|css|swift|go|rs|java|kt|sql|conf|plist|xml|ini|env|service)\b/i;
 const DIFF_RE = /(?:^|\s)[+-]\s*(?:export|import|const|let|var|function|class|return|if|for|def|async|await|from|package|struct|enum)\b/;
-const CHANGE_RE = /(?:修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
+const CHANGE_RE = /(?:新增|接入|补充|移除|修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:added|removed|integrated|changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
 const OPERATION_RE = /(?:\b(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose)|已(?:部署|重启|切换|更新|配置|应用|实施|落地|修复|修好)\s*(?:到|在|至|服务|进程|配置|版本|PID|端口|系统|实例|网关|桥接)|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b.{1,60}\b(?:to|on|in|service|process|config|version|pid|port|instance|gateway|bridge)\b)/i;
 const TEST_RE = /(?:测试|单测|单元测试|集成测试|端到端|回归|断言|针对性|专项|冒烟|视口|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?|smoke)\b)/i;
 const TEST_TARGET_RE = /(?:\b(?:node|npm|pnpm|yarn|pytest|unittest|cargo|go)\s+|[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b|[\x60"']?\d+[\x60"']?\s*\/\s*[\x60"']?\d+[\x60"']?|[\x60"']?\d+[\x60"']?\s*(?:项|个|条|套|组|档|前端|后端|扫描|单测|单元测试|回归|测试|视口|Rust|Node|Swift)|\b\d+\s*(?:tests?|checks?|passed|pass)\b|\b[\w.-]+\s+(?:tests?|suite|regression)\b|\b[\w.-]+\s+(?:回归|测试|断言|单测))/i;
@@ -10,13 +10,27 @@ const ENTRY_TARGET_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:ht
 const ENTRY_RESULT_RE = /(?:正确(?:值|结果)|一致|匹配|通过|成功|\b(?:the right value|matched|verified|confirmed|ok|success|passed)\b|\bHTTP(?:\/\d(?:\.\d)?)?\s+[1-5]\d{2}\b|[=:＝：]\s*[\x60"']?[^\s,;，。；|]+|\|\s*[\x60"']?[^|\s]+[^|]*\|\s*[\x60"']?[^|\s]+|(?:返回|输出|显示|\b(?:returned|returns|output|shows?|displayed)\b)\s*[:=：]?\s*(?:\d+|[\x60"'][^\x60"']+[\x60"']))/i;
 
 const NEGATIVE = {
-  change: /(?:未再|尚未|仍未|没有|未曾|未能|不曾|不再|无需|不能|禁止|没|未)\s*(?:再|做|进行|完成|任何|实际|真正|直接)?\s*(?:修改|修正|更改|改(?:动|变|源码|代码|文件|了)?|修复|修好|落地|应用|实施|编辑|写入|提交|推送|部署|重启|切换)|(?:只(?:做了|进行|是)?(?:只读|调查|诊断)|仅(?:做了|进行)?(?:调查|诊断))|\b(?:no (?:source |code )?changes?|unchanged|not (?:yet )?(?:changed|modified|patched|fixed|applied|deployed)|did not (?:change|modify|patch|fix|apply|deploy)|only (?:inspected|diagnosed|reviewed)|read-only)\b/i,
+  change: /(?:未再|尚未|仍未|没有|未曾|未能|不曾|不再|无需|不能|禁止|没|未)\s*(?:再|做|进行|完成|任何|实际|真正|直接)?\s*(?:新增|接入|补充|移除|删除|修改|修正|更改|改(?:动|变|源码|代码|文件|了)?|修复|修好|落地|应用|实施|编辑|写入|提交|推送|部署|重启|切换)|(?:只(?:做了|进行|是)?(?:只读|调查|诊断)|仅(?:做了|进行)?(?:调查|诊断))|\b(?:no (?:source |code )?changes?|unchanged|not (?:yet )?(?:added|removed|integrated|changed|modified|patched|fixed|applied|deployed)|did not (?:add|remove|integrate|change|modify|patch|fix|apply|deploy)|only (?:inspected|diagnosed|reviewed)|read-only)\b/i,
   test: /(?:未|尚未|仍未|没有|未能|没|待|仍需|需要)\s*(?:再|实际|运行|执行|做|进行|完成)?\s*(?:跑|运行|执行|通过|测|验证)|(?:测试|回归|断言|检查)\s*(?:失败|未通过|未跑|未执行|跳过|仍待)|(?:未通过|待跑|未测|未运行|未执行)|\b(?:not (?:yet )?(?:run|executed|passed)|did not (?:run|execute|pass)|haven't (?:run|executed|passed)|(?:tests?|regression|suite|checks?)\s+(?:failed|skipped|pending|not run)|pending|skipped)\b/i,
   readback: /(?:缺少|未|尚未|仍未|没有|未能|待|仍需|需要|没).{0,14}(?:读回|入口|验证|核对|回读|界面|页面)|(?:入口|读回|验证|核对|回读|界面|页面).{0,8}(?:未|失败|待|不完整|仍需)|\b(?:not (?:yet )?(?:verified|checked|read back)|(?:missing|pending|unverified|not run|not checked|failed)\s+(?:(?:the|normal|actual|entry|point|live)\s+)*(?:readback|entry point|endpoint|ui|verification))\b/i,
 };
 
 function normalize(value) {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+const CHANGE_LOCATION_RE = /(?:\b|\x60)(?::\d+\b|#L\d+\b)/i;
+const PENDING_CHANGE_RE = /(?:计划|拟|建议|准备|待|需要|将要)\s*(?:新增|接入|补充|移除|修改|改动|修复|应用|实施|落地|部署)|\b(?:plan(?:ned)?|propos(?:e|ed)|recommend(?:ed)?|pending|intend(?:ed)?|will)\s+(?:to\s+)?(?:add|remove|integrate|change|update|modify|patch|fix|apply|implement|deploy)\b/i;
+
+const TABLE_ACTION_RE = /(?:^(?:本轮\s*)?(?:新增|接入|补充|移除|删除|修复了|修改了|更新了|调整了|替换了)|(?:^|[；;。])\s*(?:本轮\s*)?已(?:新增|接入|补充|移除|删除|修改|修复|应用|实施|落地|部署|更新|调整|切换|提交|推送)|^将[^。；;]{1,100}(?:接入|改为|替换为|迁移到)|^(?:added|removed|integrated|changed|updated|modified|patched|fixed|applied|implemented|deployed)\b)/i;
+
+function changeTableRow(line) {
+  const row = normalize(line);
+  if (!row.startsWith("|") || row.length > 400 || NEGATIVE.change.test(row) || PENDING_CHANGE_RE.test(row)) return "";
+  const cells = row.split("|").map((cell) => cell.trim()).filter(Boolean);
+  const locationIndex = cells.findIndex((cell) => FILE_RE.test(cell) && CHANGE_LOCATION_RE.test(cell));
+  if (locationIndex === -1) return "";
+  return cells.some((cell, index) => index !== locationIndex && TABLE_ACTION_RE.test(cell)) ? row : "";
 }
 
 function evidenceContext(source, quote) {
@@ -39,8 +53,14 @@ export function matchRepairEvidence(field, value, sources) {
   for (const source of sources) {
     if (typeof source !== "string") continue;
     if (!normalize(source).includes(quote)) continue;
+    if (field === "change") {
+      const containingLines = source.split(/\r?\n/).map(normalize).filter((line) => line.includes(quote));
+      const row = containingLines.map(changeTableRow).find(Boolean);
+      if (row) return row;
+      if (containingLines.length && containingLines.every((line) => line.startsWith("|"))) continue;
+    }
     const context = evidenceContext(source, quote);
-    if (NEGATIVE[field].test(context)) continue;
+    if (NEGATIVE[field].test(context) || (field === "change" && PENDING_CHANGE_RE.test(context))) continue;
     const evidence = context.includes(quote) ? context : quote;
     const positive = field === "change"
       ? (FILE_RE.test(quote) && CHANGE_RE.test(evidence)) || DIFF_RE.test(quote) ||
@@ -59,7 +79,8 @@ export function sanitizeRepairEvidence(evidence) {
   for (const field of Object.keys(NEGATIVE)) {
     const value = typeof evidence[field] === "string" ? evidence[field].trim() : "";
     if (!value) continue;
-    const historical = field === "change" && FILE_RE.test(value) && /:\d+\b/.test(value) && !NEGATIVE.change.test(value) ||
+    const historical = field === "change" && !value.startsWith("|") && FILE_RE.test(value) && /:\d+\b/.test(value) &&
+      !NEGATIVE.change.test(value) && !PENDING_CHANGE_RE.test(value) ||
       field === "test" && TEST_TARGET_RE.test(value) && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value);
     if (!historical && !matchRepairEvidence(field, value, [value])) delete cleaned[field];
   }
@@ -99,6 +120,10 @@ export function summarizeToolEvidence(text) {
 
 export function extractRepairEvidenceFromReply(field, workerReply) {
   if (!Object.hasOwn(NEGATIVE, field)) return "";
+  if (field === "change") {
+    const row = String(workerReply || "").split(/\r?\n/).map(changeTableRow).find(Boolean);
+    if (row) return row;
+  }
   const segments = String(workerReply || "").split(/\r?\n|[。；;]/).map((part) => part.trim().replace(/^[-*]\s+/, "")).filter(Boolean);
   for (const segment of segments) {
     if (field === "change" && !/:\d+\b/.test(segment) && !DIFF_RE.test(segment) && !OPERATION_RE.test(segment)) continue;
