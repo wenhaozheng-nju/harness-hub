@@ -1,1 +1,1 @@
-export { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../../web/assistant-repair-evidence.js";
+export { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../../web/assistant-repair-evidence.js";

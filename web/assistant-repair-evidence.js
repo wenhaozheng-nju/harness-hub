@@ -2,11 +2,11 @@ const FILE_RE = /(?:^|[\s/\\\x60"'(:])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|js|
 const DIFF_RE = /(?:^|\s)[+-]\s*(?:export|import|const|let|var|function|class|return|if|for|def|async|await|from|package|struct|enum)\b/;
 const CHANGE_RE = /(?:修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
 const OPERATION_RE = /(?:\b(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose)|已(?:部署|重启|切换|更新|配置|应用|实施|落地|修复|修好)\s*(?:到|在|至|服务|进程|配置|版本|PID|端口|系统|实例|网关|桥接)|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b.{1,60}\b(?:to|on|in|service|process|config|version|pid|port|instance|gateway|bridge)\b)/i;
-const TEST_RE = /(?:测试|回归|断言|针对性|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?)\b)/i;
-const TEST_TARGET_RE = /(?:\b(?:node|npm|pnpm|yarn|pytest|unittest|cargo|go)\s+|[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b|\d+\s*(?:项|个|条)|\b\d+\s*(?:tests?|checks?|passed|pass)\b|\b[\w.-]+\s+(?:tests?|suite|regression)\b|\b[\w.-]+\s+(?:回归|测试|断言))/i;
+const TEST_RE = /(?:测试|单测|单元测试|集成测试|端到端|回归|断言|针对性|专项|冒烟|视口|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?|smoke)\b)/i;
+const TEST_TARGET_RE = /(?:\b(?:node|npm|pnpm|yarn|pytest|unittest|cargo|go)\s+|[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b|[\x60"']?\d+[\x60"']?\s*\/\s*[\x60"']?\d+[\x60"']?|[\x60"']?\d+[\x60"']?\s*(?:项|个|条|套|组|档|前端|后端|扫描|单测|单元测试|回归|测试|视口|Rust|Node|Swift)|\b\d+\s*(?:tests?|checks?|passed|pass)\b|\b[\w.-]+\s+(?:tests?|suite|regression)\b|\b[\w.-]+\s+(?:回归|测试|断言|单测))/i;
 const TEST_RESULT_RE = /(?:通过|全绿|成功|无失败|\b(?:passed|pass|ok|success|succeeded|green)\b|\b(?:exit(?:\s+(?:code|status))?|退出码|退出状态)\s*[:=：]?\s*0\b|\b0\s*(?:failed|errors|failures)|\|\s*[^|]+\|\s*[\x60"']?0[\x60"']?\s*\||[✓✔])/i;
 const ENTRY_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|入口|界面|页面|前端|\b(?:API|CLI|UI|Mac|NAS)\b|网关|原生会话)/i;
-const ENTRY_TARGET_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|(?:网关|Mac|NAS|统一助手|Harness Hub|工作台|浏览器|原生会话)(?:入口|界面|页面|会话)?)/i;
+const ENTRY_TARGET_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|(?:正常(?:功能)?入口|网关|Mac|NAS|统一助手|Harness Hub|工作台|浏览器|原生会话)(?:入口|界面|页面|会话)?)/i;
 const ENTRY_RESULT_RE = /(?:正确(?:值|结果)|一致|匹配|通过|成功|\b(?:the right value|matched|verified|confirmed|ok|success|passed)\b|\bHTTP(?:\/\d(?:\.\d)?)?\s+[1-5]\d{2}\b|[=:＝：]\s*[\x60"']?[^\s,;，。；|]+|\|\s*[\x60"']?[^|\s]+[^|]*\|\s*[\x60"']?[^|\s]+|(?:返回|输出|显示|\b(?:returned|returns|output|shows?|displayed)\b)\s*[:=：]?\s*(?:\d+|[\x60"'][^\x60"']+[\x60"']))/i;
 
 const NEGATIVE = {
@@ -35,6 +35,7 @@ export function matchRepairEvidence(field, value, sources) {
   const quote = normalize(value);
   if (quote.length < 6 || quote.length > 400 || NEGATIVE[field].test(quote)) return "";
   if (field === "readback" && /^(?:从)?正常(?:功能)?入口(?:读回|返回|输出|验证|核对)?(?:成功|通过|一致)?[。.!！]?$/i.test(quote)) return "";
+  if (field === "readback" && /(?:--test\b|\b(?:pytest|unittest|(?:npm|pnpm|yarn)\s+test)\b)/i.test(quote)) return "";
   for (const source of sources) {
     if (typeof source !== "string") continue;
     if (!normalize(source).includes(quote)) continue;
@@ -96,7 +97,21 @@ export function summarizeToolEvidence(text) {
   return [...commands.map((command) => "cmd=" + command), ...outputs.slice(-4)].join(" | ").slice(0, 900);
 }
 
+export function extractRepairEvidenceFromReply(field, workerReply) {
+  if (!Object.hasOwn(NEGATIVE, field)) return "";
+  const segments = String(workerReply || "").split(/\r?\n|[。；;]/).map((part) => part.trim().replace(/^[-*]\s+/, "")).filter(Boolean);
+  for (const segment of segments) {
+    if (field === "change" && !/:\d+\b/.test(segment) && !DIFF_RE.test(segment) && !OPERATION_RE.test(segment)) continue;
+    if (field === "readback" && /(?:--test\b|\b(?:pytest|unittest|(?:npm|pnpm|yarn)\s+test)\b)/i.test(segment)) continue;
+    const quote = segment.length <= 400 ? segment : segment.slice(0, 400);
+    if (matchRepairEvidence(field, quote, [quote])) return quote;
+  }
+  return "";
+}
+
 export function fallbackRepairEvidence(field, workerReply, toolSummary) {
+  const fromReply = extractRepairEvidenceFromReply(field, workerReply);
+  if (fromReply) return fromReply;
   if (!["test", "readback"].includes(field)) return "";
   const summary = String(toolSummary || "");
   if (!/exit[_ ]code\s*=\s*0|exit code 0/i.test(summary)) return "";
