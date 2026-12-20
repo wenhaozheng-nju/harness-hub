@@ -724,6 +724,8 @@ export function buildCodexRpcResponseFromUserBody(entry, body = {}) {
 export function parseCodexRollout(rawText, fileInfo) {
   const messages = [];
   const questionItemsByCallId = new Map();
+  const toolItemsByCallId = new Map();
+  let currentTurnId = "";
   let sessionId = path.basename(fileInfo.path).replace(/\.jsonl(?:\.zst)?$/i, "").replace(/^rollout-/, "");
   let cwd = "";
   let model = "gpt-5-codex";
@@ -750,10 +752,15 @@ export function parseCodexRollout(rawText, fileInfo) {
       if (obj.payload.id) sessionId = String(obj.payload.id);
       if (obj.payload.cwd) cwd = stripWinVerbatimPrefix(String(obj.payload.cwd));
     } else if (obj.type === "turn_context" && obj.payload) {
+      currentTurnId = String(obj.payload.turn_id || obj.payload.turnId || currentTurnId).trim();
       if (obj.payload.cwd) cwd = stripWinVerbatimPrefix(String(obj.payload.cwd));
       if (obj.payload.model) model = String(obj.payload.model);
       reasoningEffort = String(obj.payload.effort || obj.payload.reasoning_effort ||
         obj.payload.collaboration_mode?.settings?.reasoning_effort || reasoningEffort);
+    } else if (obj.type === "event_msg" && obj.payload?.type === "task_started") {
+      currentTurnId = String(obj.payload.turn_id || obj.payload.turnId || "").trim();
+    } else if (obj.type === "event_msg" && (obj.payload?.type === "task_complete" || obj.payload?.type === "turn_aborted")) {
+      currentTurnId = "";
     } else if (obj.type === "response_item" && obj.payload) {
       const p = obj.payload;
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
@@ -764,6 +771,7 @@ export function parseCodexRollout(rawText, fileInfo) {
             id: p.id || `msg_${messages.length + 1}`,
             role: p.role,
             text,
+            ...(currentTurnId ? { turnId: currentTurnId } : {}),
             status: "completed",
             createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs
           });
@@ -778,6 +786,7 @@ export function parseCodexRollout(rawText, fileInfo) {
             role: "reasoning",
             title: "Reasoning",
             text: summary,
+            ...(currentTurnId ? { turnId: currentTurnId } : {}),
             status: "completed",
             createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
             collapsible: true
@@ -798,6 +807,7 @@ export function parseCodexRollout(rawText, fileInfo) {
             role: "assistant",
             title: "Interactive Question",
             text: formatRequestUserInputMessage(parsedArgs, null),
+            ...(currentTurnId ? { turnId: currentTurnId } : {}),
             status: p.status === "failed" ? "error" : "completed",
             createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
             collapsible: false,
@@ -807,21 +817,31 @@ export function parseCodexRollout(rawText, fileInfo) {
             questionItemsByCallId.set(p.call_id, { item: qItem, parsedArgs });
           }
         } else {
-          messages.push({
+          const toolItem = {
             id: p.call_id || `tool_${messages.length + 1}`,
             role: "tool",
             title: String(p.name || "tool"),
             text: scrubSecrets(typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.input || {}, null, 2)),
+            ...(currentTurnId ? { turnId: currentTurnId } : {}),
             status: "completed",
             createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
             collapsible: true
-          });
+          };
+          messages.push(toolItem);
+          if (p.call_id) toolItemsByCallId.set(p.call_id, toolItem);
         }
       } else if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
         const callId = p.call_id || "";
         if (callId && questionItemsByCallId.has(callId)) {
           const recQ = questionItemsByCallId.get(callId);
           recQ.item.text = formatRequestUserInputMessage(recQ.parsedArgs, p.output);
+        } else if (callId && toolItemsByCallId.has(callId)) {
+          const toolItem = toolItemsByCallId.get(callId);
+          const output = typeof p.output === "string" ? p.output :
+            Array.isArray(p.output) ? p.output.map((part) => typeof part === "string" ? part : part?.text || "").join("\n") :
+            p.output == null ? "" : JSON.stringify(p.output, null, 2);
+          const clean = sanitizeToolText(scrubSecrets(output));
+          if (clean && !toolItem.text.endsWith(clean)) toolItem.text = [toolItem.text, clean].filter(Boolean).join("\n\n");
         }
       }
     }

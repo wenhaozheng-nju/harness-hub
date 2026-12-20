@@ -86,3 +86,13 @@ export function requestsRepairFollowup(prompt, previousPrompt) {
     /上(?:一|个)?轮|之前|先前|刚才|原(?:始)?(?:任务|需求|问题|会话)|同一(?:个)?(?:任务|会话)|这个问题|把它|\b(?:previous|earlier|same task|that issue|fix it)\b/i.test(request) ||
     /^(?:那你|你要|你得|继续|直接|请)\s*(?:修复|修好|落地)(?:[啊吧呀\s。！!？?，,]|$)/.test(request);
 }
+
+export function currentRepairCriteria(criteria, prompt) {
+  if (!Array.isArray(criteria) || !requestsImplementedFix(prompt)) return criteria || [];
+  return criteria.filter((criterion) => {
+    const text = String(criterion || "");
+    const diagnosisOnly = /只读|未修改|待执行|修复方案|仅(?:调查|诊断)|diagnos(?:is|e)|do not modify|proposed fix/i.test(text);
+    const currentVerification = /实际修复|落地|已修复|测试|入口|读回|implement|apply|verify|readback/i.test(text);
+    return !diagnosisOnly || currentVerification;
+  });
+}

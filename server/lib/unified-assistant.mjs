@@ -9,9 +9,9 @@ import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPr
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
-import { matchRepairEvidence, sanitizeRepairEvidence } from "./assistant-repair-evidence.mjs";
+import { matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence } from "./assistant-repair-evidence.mjs";
 import {
-  explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
+  currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
   requestsExactOutput, requestsImplementedFix, requestsRepairFollowup,
 } from "./assistant-task-intent.mjs";
 import {
@@ -1759,7 +1759,24 @@ function readDispatchEvidence(messages) {
   const reply = messages.findLast((m) => m.role === "assistant" &&
     m.status !== "running" && m.status !== "error" && String(m.text || "").trim());
   const toolSummary = messages.filter((m) => m.role === "tool").slice(-6)
-    .map((m) => toPlainPreview(m.title || m.text || "tool", 60)).join("; ");
+    .map((m) => {
+      const title = toPlainPreview(m.title || "tool", 60);
+      const patch = summarizePatchEvidence(m.text);
+      if (patch) return title + "(" + patch + ")";
+      const detail = String(m.text || "").split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /exit(?:[_\s-]*(?:code|status))?\s*[:=]?\s*\d+|pass(?:ed)?|fail(?:ed)?|\.mjs\b|\.py\b|http\s+\d{3}|^(?:\d+(?:\.\d+)?|true|false|null)$/i.test(line))
+        .slice(-3).map((line) => {
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed && typeof parsed === "object" && ("output" in parsed || "exit_code" in parsed)) {
+              return "exit_code=" + String(parsed.exit_code ?? "") + " output=" + toPlainPreview(parsed.output || "", 80);
+            }
+          } catch {}
+          return line;
+        }).join(" | ");
+      return title + (detail ? "(" + toPlainPreview(detail, 120) + ")" : "");
+    }).join("; ");
   return { reply: String(reply?.text || "").trim(), toolSummary };
 }
 
@@ -3503,6 +3520,7 @@ export function createUnifiedAssistantManager({
       if (repairSource) {
         rawDecision = {
           ...previousTurn.routing,
+          outcomeCriteria: currentRepairCriteria(previousTurn.routing?.outcomeCriteria, turn.userPrompt),
           action: "continue_session",
           targetSessionId: repairSource.sessionId,
           model: repairSource.model,

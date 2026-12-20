@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import zlib from "node:zlib";
-import { createCodexAdapter } from "../server/adapters/codex.mjs";
+import { createCodexAdapter, parseCodexRollout } from "../server/adapters/codex.mjs";
 
 async function createFixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-codex-rollouts-"));
@@ -39,6 +39,21 @@ function transcript(text) {
     payload: { id: "fixture-message", type: "message", role: "assistant", content: text }
   }) + "\n";
 }
+
+test("rollout tool calls and outputs retain the exact native turn", () => {
+  const rows = [
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-a" } },
+    { type: "response_item", payload: { type: "custom_tool_call", call_id: "call-a", name: "exec", input: "node widget.mjs" } },
+    { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "call-a", output: "7\nexit code 0" } },
+    { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-a" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn-b" } },
+    { type: "response_item", payload: { type: "function_call", call_id: "call-b", name: "exec", arguments: "node --test widget.test.mjs" } },
+  ];
+  const parsed = parseCodexRollout(rows.map((row) => JSON.stringify(row)).join("\n"), { path: "/fixture/rollout.jsonl" });
+  assert.equal(parsed.messages[0].turnId, "turn-a");
+  assert.match(parsed.messages[0].text, /7\nexit code 0/);
+  assert.equal(parsed.messages[1].turnId, "turn-b");
+});
 
 test("archived SQLite paths can be read through the native ID and Hub alias", async (t) => {
   const { archivedRoot, addThread, codex, stateDir } = await createFixture(t);

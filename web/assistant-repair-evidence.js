@@ -64,3 +64,12 @@ export function sanitizeRepairEvidence(evidence) {
   }
   return cleaned;
 }
+
+export function summarizePatchEvidence(text) {
+  const raw = String(text || "");
+  if (!/\*\*\* (?:Begin Patch|Update File)|diff --git/.test(raw)) return "";
+  const lines = raw.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\"/g, '"').split(/\r?\n/).map((line) => line.trim());
+  const files = lines.filter((line) => /^(?:\*\*\* Update File:|diff --git)/.test(line)).slice(-2);
+  const changes = lines.filter((line) => /^[+-](?![+-])/.test(line)).slice(-4);
+  return [...files, ...changes].join(" | ").slice(0, 400);
+}
