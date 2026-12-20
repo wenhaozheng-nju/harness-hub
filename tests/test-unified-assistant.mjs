@@ -1178,6 +1178,25 @@ await test("a model cannot mark an unchanged repair with a missing readback as p
   }
 });
 
+await test("legacy negative change evidence is hidden without deleting the native reply", () => {
+  const tmp = makeTempDir();
+  const stateFile = path.join(tmp, "assistant.json");
+  const reply = "No source changes were made.";
+  try {
+    fs.writeFileSync(stateFile, JSON.stringify({ threads: [{ id: "legacy", title: "Legacy", turns: [{
+      id: "turn", status: "partial", dispatches: [{ attempt: 1, status: "completed", replyPreview: reply,
+        acceptance: { verdict: "partial", repairEvidence: { change: reply, test: "12 tests passed" } } }],
+    }] }] }));
+    const manager = createUnifiedAssistantManager({ stateFile });
+    const dispatch = manager.getThread("legacy").turns[0].dispatches[0];
+    assert.deepEqual(dispatch.acceptance.repairEvidence, { test: "12 tests passed" });
+    assert.equal(dispatch.replyPreview, reply);
+    assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).threads[0].turns[0].dispatches[0].acceptance.repairEvidence, { test: "12 tests passed" });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log("Unified Assistant suite: " + (results.length - failed.length) + "/" + results.length + " passed");
 if (failed.length > 0) process.exit(1);
