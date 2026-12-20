@@ -6312,6 +6312,11 @@ function connectSSE() {
       const isInterrupted = evt.interrupted === true || evt.aborted === true || evt.status === "interrupted";
       const hasQueued = Boolean(followupQueue && (followupQueue.getQueue(key) || []).length > 0);
       if (hasQueued) queueSettlingKeys.add(key);
+      if (typeof evt.text === "string" && evt.text.trim()) {
+        if (!cur.text || evt.text.length >= cur.text.length || cur.text.includes("…[已截断")) {
+          cur.text = evt.text;
+        }
+      }
       cur.status = "idle";
       cur.turnId = terminalTurnId || cur.turnId;
       cur.error = "";

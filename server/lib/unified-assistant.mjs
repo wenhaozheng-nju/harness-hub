@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
+import { hasTruncationMarker, isUntruncatedExpansion } from "./transcript-integrity.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPromptDerivedTitle } from "./session-titles.mjs";
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
@@ -2010,6 +2011,7 @@ export function createUnifiedAssistantManager({
   const lastProgressBroadcastMs = new Map();
   const pendingVerifications = [];
   const pendingCopilotStops = [];
+  const pendingPreviewRepairs = [];
   let cachedProviders = null;
   let cachedProvidersAt = 0;
 
@@ -2073,6 +2075,10 @@ export function createUnifiedAssistantManager({
               (dispatch.status === "running" || dispatch.status === "waiting_input") &&
               !recoverableRunIds?.has(dispatch.runId)) {
               pendingCopilotStops.push({ thread: th, turn: t, dispatch, missingReceipt: dispatch === last && missingReceipt });
+            }
+            if (dispatch.harness && dispatch.sessionId && typeof dispatch.replyPreview === "string" &&
+              (dispatch.replyPreviewTruncated === true || hasTruncationMarker(dispatch.replyPreview))) {
+              pendingPreviewRepairs.push({ thread: th, dispatch });
             }
           }
           if (t.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last?.status)) {
@@ -2177,6 +2183,31 @@ export function createUnifiedAssistantManager({
   }
   for (const item of pendingCopilotStops) {
     Promise.resolve(startupReady).then(() => recoverCopilotStop(item)).catch(() => {});
+  }
+  if (pendingPreviewRepairs.length > 0 && typeof getSessionDetail === "function") {
+    Promise.resolve(startupReady).then(async () => {
+      let repaired = false;
+      for (const { thread, dispatch } of pendingPreviewRepairs) {
+        if (getThread(thread.id) !== thread) continue;
+        const detail = await loadDispatchDetail(dispatch);
+        if (!detail) continue;
+        const allMsgs = Array.isArray(detail.messages) ? detail.messages : [];
+        const sliced = getDispatchTranscript(detail, dispatch);
+        let cleanReply = readDispatchEvidence(sliced).reply;
+        if (!cleanReply && typeof dispatch.replyPreview === "string" && hasTruncationMarker(dispatch.replyPreview)) {
+          const expanded = [...allMsgs]
+            .reverse()
+            .find((m) => m?.role === "assistant" && typeof m.text === "string" && isUntruncatedExpansion(m.text, dispatch.replyPreview));
+          if (expanded) cleanReply = expanded.text;
+        }
+        if (cleanReply && !hasTruncationMarker(cleanReply) && cleanReply !== dispatch.replyPreview) {
+          updateReplyPreview(dispatch, cleanReply);
+          dispatch.progressText = toPlainPreview(dispatch.replyPreview, 120);
+          repaired = true;
+        }
+      }
+      if (repaired) saveStore();
+    }).catch(() => {});
   }
 
   async function recoverCopilotStop({ thread, turn, dispatch, missingReceipt }) {
@@ -2747,9 +2778,14 @@ export function createUnifiedAssistantManager({
     const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, dispatch));
     const streamedReply = typeof result?.reply === "string";
     let finalReply = String(streamedReply ? result.reply : dispatch.replyPreview || "").trim();
-    const canUseNative = nativeReply && (dispatch.status === "completed" || !finalReply);
+    const canUseNative =
+      nativeReply &&
+      !hasTruncationMarker(nativeReply) &&
+      (dispatch.status === "completed" || !finalReply || hasTruncationMarker(finalReply));
     if (canUseNative) finalReply = nativeReply;
-    const previewOnly = !canUseNative && !streamedReply && dispatch.replyPreviewTruncated === true;
+    const previewOnly =
+      !canUseNative &&
+      (hasTruncationMarker(finalReply) || (!streamedReply && dispatch.replyPreviewTruncated === true));
     if (dispatch.status === "completed" && !finalReply.trim() && !previewOnly) {
       dispatch.emptyOutput = true;
     } else {
@@ -3772,9 +3808,9 @@ export function createUnifiedAssistantManager({
       const detail = await loadDispatchDetail(lastDispatch);
       const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, lastDispatch));
       const preview = lastDispatch.replyPreview || "";
-      const reply = nativeReply || preview;
-      const previewOnly = !nativeReply &&
-        (lastDispatch.replyPreviewTruncated ?? (preview.length === MAX_REPLY_PREVIEW_CHARS));
+      const reply = (nativeReply && !hasTruncationMarker(nativeReply)) ? nativeReply : (preview || nativeReply);
+      const previewOnly = (!nativeReply || hasTruncationMarker(nativeReply)) &&
+        (hasTruncationMarker(reply) || (lastDispatch.replyPreviewTruncated ?? (preview.length === MAX_REPLY_PREVIEW_CHARS)));
       if (previewOnly) lastDispatch.replyPreviewTruncated = true;
       else updateReplyPreview(lastDispatch, reply, turn.lang);
       await verifyDispatch(th, turn, lastDispatch, reply, toolSummary, { allowAutoEscalate, previewOnly });

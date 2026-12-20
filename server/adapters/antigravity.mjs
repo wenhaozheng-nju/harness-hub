@@ -30,7 +30,8 @@ const AGY_PERMISSION_ENUMS = Object.freeze({
   auto: "AGENT_PERMISSION_PRESET_AUTO",
   turbo: "AGENT_PERMISSION_PRESET_TURBO",
 });
-const MAX_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const MAX_STEP_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_PROJECT_BYTES = 256 * 1024;
 const MAX_SWARM_BYTES = 256 * 1024;
 const POLL_INTERVAL_MS = 1500;
@@ -81,10 +82,28 @@ function workspaceFromSummary(summary) {
   }
 }
 
+function hasRawStepTruncation(raw) {
+  if (typeof raw !== "string" || !raw) return false;
+  return raw.includes("<truncated ") || raw.includes("The tool's output was truncated due to being too long");
+}
+
+function cleanAgyToolStepText(raw) {
+  const lines = String(raw || "")
+    .split(/\r?\n/)
+    .filter(
+      (line) =>
+        !/^Created At:\s/i.test(line) &&
+        !/^Completed At:\s/i.test(line) &&
+        !/^The tool's output was truncated due to being too long\b/i.test(line) &&
+        !/^Here is a preview with the middle of the output truncated:\s*$/i.test(line)
+    );
+  return sanitizeToolText(lines.join("\n"));
+}
+
 function messageFromStep(step) {
   const role = { USER_INPUT: "user", PLANNER_RESPONSE: "assistant", GENERIC: "tool" }[step.type];
   if (!role || typeof step.content !== "string") return null;
-  const text = role === "tool" ? sanitizeToolText(step.content) : sanitizeMessageText(step.content, { role });
+  const text = role === "tool" ? cleanAgyToolStepText(step.content) : sanitizeMessageText(step.content, { role });
   if (!text) return null;
   return {
     id: "antigravity-" + step.step_index,
@@ -232,21 +251,50 @@ export function createAntigravityAdapter({
     }
   }
 
+  function chooseRicherStep(primary, secondary) {
+    const pContent = String(primary?.content || "");
+    const sContent = String(secondary?.content || "");
+    const pTrunc = hasRawStepTruncation(pContent);
+    const sTrunc = hasRawStepTruncation(sContent);
+    if (pTrunc && !sTrunc) return secondary;
+    if (!pTrunc && sTrunc) return primary;
+    return sContent.length > pContent.length ? secondary : primary;
+  }
+
   async function readTranscript(id) {
     const brain = path.join(home, "brain");
-    const file = path.join(brain, id, ".system_generated", "logs", "transcript.jsonl");
-    const text = await readFileTail(file, brain, MAX_TRANSCRIPT_BYTES, true);
+    const sysGen = path.join(brain, id, ".system_generated");
+    const logsDir = path.join(sysGen, "logs");
+    const [fullText, shortText] = await Promise.all([
+      readFileTail(path.join(logsDir, "transcript_full.jsonl"), brain, MAX_TRANSCRIPT_BYTES, true),
+      readFileTail(path.join(logsDir, "transcript.jsonl"), brain, MAX_TRANSCRIPT_BYTES, true),
+    ]);
     const steps = new Map();
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const step = JSON.parse(line);
-        if (Number.isSafeInteger(step.step_index) && step.step_index >= 0) steps.set(step.step_index, step);
-      } catch {
-        // The desktop may be in the middle of appending one line.
+    for (const text of [fullText, shortText]) {
+      if (!text) continue;
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const step = JSON.parse(line);
+          if (Number.isSafeInteger(step.step_index) && step.step_index >= 0) {
+            const existing = steps.get(step.step_index);
+            steps.set(step.step_index, existing ? chooseRicherStep(existing, step) : step);
+          }
+        } catch {
+          // The desktop may be in the middle of appending one line.
+        }
       }
     }
-    return [...steps.values()].sort((a, b) => a.step_index - b.step_index);
+    const ordered = [...steps.values()].sort((a, b) => a.step_index - b.step_index);
+    await Promise.all(
+      ordered.map(async (step) => {
+        if (step.type !== "GENERIC" || !hasRawStepTruncation(step.content)) return;
+        const outputFile = path.join(sysGen, "steps", String(step.step_index), "output.txt");
+        const fullToolOut = await readFileTail(outputFile, brain, MAX_STEP_OUTPUT_BYTES, true);
+        if (fullToolOut.trim()) step.content = fullToolOut;
+      })
+    );
+    return ordered;
   }
 
   async function readSwarm(id) {
@@ -651,14 +699,14 @@ export function createAntigravityAdapter({
     }, steps);
     const active = [...watchers.values()].find((watcher) => watcher.sessionId === id);
     const allMessages = steps.map(messageFromStep).filter(Boolean);
-    const maxLimit = Math.min(5000, Math.max(1, Number(limit) || 2000));
+    const maxLimit = limit === Infinity || limit === 0 ? Infinity : Math.min(5000, Math.max(1, Number(limit) || 2000));
     return {
       session: {
         ...summary,
         stepCount: allMessages.length,
         totalMessageCount: allMessages.length,
       },
-      messages: allMessages.slice(-maxLimit),
+      messages: maxLimit === Infinity ? allMessages : allMessages.slice(-maxLimit),
       artifacts: [],
       canReply: Boolean(native),
       activeTurnId: active?.turnId || null,

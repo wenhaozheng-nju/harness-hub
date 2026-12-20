@@ -158,6 +158,7 @@ function cleanShellAndTruncationTags(str) {
   s = s.replace(/<shellId:\s*\d+\s+completed\s+with\s+exit\s+code\s+(-?\d+)\s*>/gi, "[exit code $1]");
   s = s.replace(/<shellId:\s*([^>\n]+?)\s*>/gi, "[shell $1]");
   s = s.replace(/<truncated\s+omitted_approx_tokens=["']?(\d+)["']?\s*\/?>/gi, "…[已省略约 $1 tokens]…");
+  s = s.replace(/<truncated\s+(\d+)\s+of\s+(\d+)\s+bytes[^>]*>/gi, "…[已截断 $1 / $2 bytes]…");
   s = s.replace(/<truncated\s+(\d+)\s+bytes\s*\/?>/gi, "…[已截断 $1 bytes]…");
   return s;
 }

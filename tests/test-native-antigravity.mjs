@@ -125,6 +125,14 @@ async function fixture(t) {
     async save(steps) {
       await writeFile(path.join(logs, "transcript.jsonl"), steps.map((row) => JSON.stringify(row) + "\n").join(""));
     },
+    async saveFull(steps) {
+      await writeFile(path.join(logs, "transcript_full.jsonl"), steps.map((row) => JSON.stringify(row) + "\n").join(""));
+    },
+    async saveStepOutput(stepIndex, text) {
+      const stepDir = path.join(path.dirname(logs), "steps", String(stepIndex));
+      await mkdir(stepDir, { recursive: true });
+      await writeFile(path.join(stepDir, "output.txt"), text);
+    },
     async poll() {
       while (!pendingPolls.length) await timeout(5);
       pendingPolls.shift()();
@@ -294,4 +302,29 @@ test("desktop resume and explicit stop respect the active swarm members", { time
   assert.deepEqual(await state.adapter.interruptTurn({ sessionId }), { ok: true });
   assert.deepEqual(state.calls.filter(({ rpcName }) => rpcName === "CancelCascadeInvocation")
     .map(({ body }) => body.cascadeId).sort(), [sessionId, "desktop-worker"]);
+});
+
+test("transcript_full.jsonl and steps/<idx>/output.txt prevent 4KB diagnostic truncation", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  const fullReply = "Opening analysis.\n\n" + "Detailed middle evidence.".repeat(220) + "\n\nFinal conclusion END_FULL";
+  const truncatedReply = fullReply.slice(0, 800) + "<truncated 2525 bytes>" + fullReply.slice(-800);
+  const fullToolOutput = "Command exited with code 0.\nOutput:\n" + "full-tool-line\n".repeat(600) + "TOOL_END_OK";
+  await state.save([
+    step(0, "USER_INPUT", userPrompt),
+    step(1, "GENERIC", "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\nHere is a preview with the middle of the output truncated:\n\nCommand exited with code 0.\n<truncated 8000 of 12000 bytes from the middle of the output>"),
+    step(2, "PLANNER_RESPONSE", truncatedReply),
+  ]);
+  await state.saveFull([
+    step(0, "USER_INPUT", userPrompt),
+    step(1, "GENERIC", "Created At: 2026-01-01T00:00:00Z\nCompleted At: 2026-01-01T00:00:01Z\n\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\nHere is a preview with the middle of the output truncated:\n\nCommand exited with code 0.\n<truncated 8000 of 12000 bytes from the middle of the output>"),
+    step(2, "PLANNER_RESPONSE", fullReply),
+  ]);
+  await state.saveStepOutput(1, fullToolOutput);
+
+  const detail = await state.adapter.getSessionDetail(sessionId);
+  const toolMsg = detail.messages.find((m) => m.id === "antigravity-1");
+  const assistantMsg = detail.messages.find((m) => m.id === "antigravity-2");
+  assert.equal(assistantMsg.text, fullReply);
+  assert.ok(!assistantMsg.text.includes("已截断"));
+  assert.ok(toolMsg.text.includes("TOOL_END_OK") && toolMsg.text.length > 9000);
 });
