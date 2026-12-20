@@ -1962,6 +1962,7 @@ export async function createHubServer(opts = {}) {
   }
 
   async function handleRequest(req, res) {
+    let releaseAdmission;
     try {
       const method = String(req.method || "GET").toUpperCase();
       const hostHeader = req.headers.host || "127.0.0.1:" + actualPort;
@@ -2142,12 +2143,13 @@ export async function createHubServer(opts = {}) {
 
         const nodeSendMatch = pathname.match(/^\/api\/node\/sessions\/([^/]+)\/send$/);
         if (method === "POST" && nodeSendMatch) {
-          const admission = maintenanceGate.checkAdmission({ method, pathname });
+          const admission = maintenanceGate.admit({ method, pathname });
           if (!admission.allowed) {
             res.setHeader("Retry-After", String(admission.retryAfterSec));
             sendJson(res, admission.status, admission.payload);
             return;
           }
+          releaseAdmission = admission.release;
           const harness = safeDecodeSegment(nodeSendMatch[1]);
           const body = await readJsonBody(req);
           const { started } = await runAdapterTurn(harness, body, {
@@ -2331,6 +2333,7 @@ export async function createHubServer(opts = {}) {
             activeRuns: countActiveRuns(),
           }),
           draining: maint.draining,
+          pendingAdmissions: maint.pendingAdmissions,
           bootDigest: maint.bootDigest,
         });
         return;
@@ -2357,12 +2360,13 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "POST" && !/^\/api\/sessions\/[^/]+\/send$/.test(pathname)) {
-        const admission = maintenanceGate.checkAdmission({ method, pathname });
+        const admission = maintenanceGate.admit({ method, pathname });
         if (!admission.allowed) {
           res.setHeader("Retry-After", String(admission.retryAfterSec));
           sendJson(res, admission.status, admission.payload);
           return;
         }
+        releaseAdmission = admission.release;
       }
 
       const inputImageMatch = pathname.match(INPUT_IMAGE_ROUTE);
@@ -2554,13 +2558,14 @@ export async function createHubServer(opts = {}) {
         const harness = safeHarnessId(safeDecodeSegment((sendMatch || steerMatch)[1]));
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
           if (!steerMatch && body.expectedTurnId === undefined) {
-            const admission = maintenanceGate.checkAdmission({ method, pathname });
+            const admission = maintenanceGate.admit({ method, pathname });
             if (!admission.allowed) {
               throw Object.assign(makeHttpError(admission.payload.error, admission.status), {
                 code: admission.payload.code,
                 retryAfterSec: admission.retryAfterSec,
               });
             }
+            releaseAdmission = admission.release;
             const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
             return { ok: true, ...started, ...(images ? { images } : {}) };
           }
@@ -3472,6 +3477,8 @@ export async function createHubServer(opts = {}) {
           ? { code: err.code }
           : {}),
       });
+    } finally {
+      releaseAdmission?.();
     }
   }
 

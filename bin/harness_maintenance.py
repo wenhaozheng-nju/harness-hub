@@ -49,6 +49,10 @@ class Blocked(RuntimeError):
     pass
 
 
+class GuardUnavailable(ValueError):
+    """A preflight check could not establish that the component is idle."""
+
+
 def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -355,6 +359,54 @@ def hub_activity(config, harnesses=None, ignore_run_ids=None):
     }
 
 
+@contextmanager
+def hub_maintenance_lease(config, reason, harnesses=None):
+    """Keep new Hub dispatches out until the supplied live operation finishes."""
+    token = ""
+    try:
+        gate = hub_get(config, "/api/maintenance")
+        if gate.get("draining") is True:
+            raise Blocked("Hub maintenance lease is already active")
+        if type(gate.get("pendingAdmissions")) is not int:
+            raise GuardUnavailable("Hub admission counter is unavailable")
+        response = hub_post(config, "/api/maintenance", {
+            "draining": True, "ttlSec": 180, "reason": reason,
+        })
+        token = response.get("token", "")
+        pid = gate.get("pid")
+        if not token or type(pid) is not int or response.get("pid") != pid:
+            raise GuardUnavailable("Hub maintenance lease identity changed")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if token:
+            try:
+                hub_post(config, "/api/maintenance", {"draining": False, "token": token})
+            except (OSError, ValueError):
+                pass
+        raise GuardUnavailable("Hub maintenance admission could not be established") from exc
+
+    def require_drained():
+        try:
+            activity = hub_activity(config, harnesses=harnesses)
+            gate = hub_get(config, "/api/maintenance")
+            if (activity["pid"] != pid or gate.get("pid") != pid or gate.get("draining") is not True
+                    or type(gate.get("remainingMs")) is not int or gate["remainingMs"] < 40_000
+                    or type(gate.get("pendingAdmissions")) is not int):
+                raise GuardUnavailable("Hub maintenance lease could not be verified")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise GuardUnavailable("Hub maintenance activity could not be verified") from exc
+        if gate["pendingAdmissions"] or any(value for name, value in activity.items() if name != "pid"):
+            raise Blocked("Hub still has work during maintenance admission drain")
+
+    try:
+        require_drained()
+        yield require_drained
+    finally:
+        try:
+            hub_post(config, "/api/maintenance", {"draining": False, "token": token})
+        except (OSError, ValueError):
+            print("Hub maintenance lease release failed; lease expires automatically", file=sys.stderr)
+
+
 def process_rows():
     output = invoke(["/bin/ps", "-ww", "-axo", "pid=,ppid=,command="])
     entries = []
@@ -466,7 +518,8 @@ def guard_report(cfg, item, ignore_run_ids=None):
             if res.returncode == 75:
                 custom_busy = True
             elif res.returncode != 0:
-                raise ValueError("custom guard failed exit " + str(res.returncode))
+                # The command may include paths, credentials, or request details in its output.
+                raise GuardUnavailable(f"custom activity check exited {res.returncode}")
 
     report = {
         "hub": activity,
@@ -481,7 +534,12 @@ def guard_report(cfg, item, ignore_run_ids=None):
 
 
 def require_idle(cfg, item, ignore_run_ids=None):
-    evidence = guard_report(cfg, item, ignore_run_ids=ignore_run_ids)
+    try:
+        evidence = guard_report(cfg, item, ignore_run_ids=ignore_run_ids)
+    except GuardUnavailable:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise GuardUnavailable(f"could not verify activity: {type(exc).__name__}") from exc
     if (
         evidence["matchingProcesses"]
         or evidence["descendantProcesses"]
@@ -490,7 +548,17 @@ def require_idle(cfg, item, ignore_run_ids=None):
         or any(evidence["establishedInbound"].values())
         or any(value for key, value in (evidence["hub"] or {}).items() if key != "pid")
     ):
-        raise Blocked("activity or locks detected: " + json.dumps(evidence, separators=(",", ":")))
+        hub = evidence["hub"] or {}
+        counts = {
+            "runs": max(hub.get("activeRuns", 0), hub.get("unsettledRuns", 0)),
+            "interactions": hub.get("pendingInteractions", 0),
+            "assistant": hub.get("assistantActive", 0),
+            "processes": evidence["matchingProcesses"] + evidence["descendantProcesses"],
+            "locks": evidence["lockFiles"],
+            "connections": sum(evidence["establishedInbound"].values()),
+            "customGuardBusy": evidence.get("customGuardBusy", False),
+        }
+        raise Blocked("active work: " + json.dumps(counts, separators=(",", ":")))
 
 
 def git_revision(folder):
@@ -505,9 +573,19 @@ def check(spec, cfg):
         return {"version": data["CFBundleShortVersionString"], "build": data.get("CFBundleVersion")}
     if kind == "json":
         return {"version": version(json.loads(path(spec["path"]).read_text())[spec["key"]])}
-    if kind == "command":
+    if kind in {"command", "status-command"}:
         argv = [str(path(arg)) if arg.startswith("~") else arg for arg in spec["argv"]]
         output = invoke(argv, timeout=spec.get("timeout", 15), env={**os.environ, **spec.get("env", {})})
+        if kind == "status-command":
+            result = json.loads(output)
+            if not isinstance(result, dict) or type(result.get("needsReload")) is not bool:
+                raise ValueError("status command must return a boolean needsReload")
+            return {
+                "needsReload": result["needsReload"],
+                **{key: result[key] for key in spec.get("fields", [])
+                   if type(result.get(key)) in (bool, int)
+                   or (isinstance(result.get(key), str) and VERSION.fullmatch(result[key]))},
+            }
         if spec.get("expect") == "integer":
             return {"count": int(output.strip() or "0")}
         return {"version": version(output)}
@@ -567,6 +645,7 @@ def check(spec, cfg):
                     "bootDigest": "legacy",
                     "diskDigest": "pending-reload",
                     "needsReload": True,
+                    "maintenanceGateAvailable": False,
                 }
             if code != 200:
                 raise ValueError("HTTP " + str(code))
@@ -578,6 +657,7 @@ def check(spec, cfg):
                 "bootDigest": str(data.get("bootDigest") or ""),
                 "diskDigest": str(data.get("diskDigest") or ""),
                 "needsReload": bool(data.get("needsReload")),
+                "maintenanceGateAvailable": True,
             }
     raise ValueError("unknown probe kind")
 
@@ -588,6 +668,14 @@ def probe_error(exc):
         if re.fullmatch(r"[a-zA-Z0-9 _.:/-]{1,140}", message) and not isinstance(exc, UnicodeError):
             return message
     return type(exc).__name__
+
+
+def candidate_quarantine(store, component):
+    entry = (store.read("quarantined.json", {}) or {}).get(component)
+    if entry and re.fullmatch(r"custom guard failed exit -?\d+", entry.get("reason", "")):
+        # Older runners recorded a preflight failure as a failure of the candidate itself.
+        return None
+    return entry
 
 
 def _extract_json_path(payload, dotted_path):
@@ -699,10 +787,12 @@ def inspect_item(item, cfg, store):
         managed = active_release(store, item["id"])
         if managed:
             result["managedVersion"] = managed["version"]
-    quarantined = (store.read("quarantined.json", {}) or {}).get(item["id"])
+    quarantined = candidate_quarantine(store, item["id"])
     if quarantined:
         result["quarantined"] = quarantined
     local = next((entry["version"] for entry in observations if entry.get("version")), None)
+    if local:
+        result["installed"] = local
     if item.get("npm") or item.get("github") or item.get("upstream"):
         try:
             latest = resolve_upstream_version(item, local)
@@ -998,10 +1088,14 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
     if scheduled and ext.get("scheduledFlag"):
         argv.append(ext["scheduledFlag"])
     timeout = int(ext.get("timeout", 600))
-    res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        raise GuardUnavailable(f"external upgrader could not start: {type(exc).__name__}") from exc
     if res.returncode == 75:
-        detail = (res.stderr or res.stdout or "component busy").strip().splitlines()[-1][:120]
-        raise Blocked(detail)
+        raise Blocked("external upgrader deferred because the component is busy")
+    if res.returncode == 74:
+        raise GuardUnavailable("external upgrader could not verify the preflight conditions")
     if res.returncode != 0:
         raise ValueError("external upgrader exit " + str(res.returncode))
 
@@ -1009,10 +1103,10 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
     failed = [a for a in post["alerts"] if a.get("state") == "probe_failed"]
     version_mismatch = bool(
         ext.get("verifyVersion", True)
-        and post.get("installed")
-        and post["installed"] != requested
+        and post.get("installed") != requested
     )
-    if failed or version_mismatch:
+    reload_failed = requested == "reload" and any(a.get("state") == "reload_needed" for a in post["alerts"])
+    if failed or version_mismatch or reload_failed:
         if rollback_argv := ext.get("rollbackArgv"):
             rb = [str(path(a)) if a.startswith("~") else a for a in rollback_argv]
             subprocess.run(rb, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
@@ -1081,14 +1175,16 @@ def upgrade(cfg, store, item, requested, ignore_run_ids=None, scheduled=False):
                 prune_old_releases(store, component)
                 status.update(result="published")
         except Exception as exc:
+            defer_check = isinstance(exc, GuardUnavailable)
+            busy = isinstance(exc, Blocked)
             status.update(
-                result="blocked" if isinstance(exc, Blocked) else "isolated",
-                reason=str(exc) if isinstance(exc, Blocked) else probe_error(exc),
+                result="deferred_check" if defer_check else "blocked" if busy else "isolated",
+                reason=str(exc) if busy else probe_error(exc),
             )
             if release:
                 status["isolatedRelease"] = release.name
             store.write("upgrade.json", status)
-            if not isinstance(exc, Blocked):
+            if not busy and not defer_check:
                 desktop_alert(cfg, "Harness Hub 升级已拦截隔离", component + " " + requested + " · 原服务保持可用")
             raise
 
@@ -1149,7 +1245,6 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
     with store.lock("maintain"):
         baseline = inspect(cfg, store, silent=True)
         by_id = {row["id"]: row for row in baseline["items"]}
-        quarantined = store.read("quarantined.json", {}) or {}
         actions = []
         upgraded_labels = []
 
@@ -1157,23 +1252,42 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
             cid = item["id"]
             if only_component and cid != only_component:
                 continue
-            if not item.get("autoUpgrade"):
-                continue
             obs = by_id.get(cid, {})
             alerts = obs.get("alerts") or []
-            if any(a.get("state") == "probe_failed" for a in alerts):
-                actions.append({"component": cid, "result": "skipped_unhealthy"})
+            versions = {key: obs[key] for key in ("installed", "latest") if obs.get(key)}
+            failed = [a for a in alerts if a.get("state") in {"probe_failed", "upstream_unavailable"}]
+            if not obs or failed:
+                actions.append({
+                    "component": cid, **versions, "result": "deferred_check",
+                    **({"checks": failed} if obs else {"reason": "inspection result unavailable"}),
+                })
+                continue
+            if not item.get("autoUpgrade"):
+                actions.append({"component": cid, **versions, "result": "monitor_only"})
+                continue
+            if obs.get("latest") and not obs.get("installed"):
+                actions.append({
+                    "component": cid, **versions, "result": "deferred_check",
+                    "reason": "installed version unavailable",
+                })
                 continue
 
             update_alert = next((a for a in alerts if a.get("state") == "update_available"), None)
             reload_alert = next((a for a in alerts if a.get("state") == "reload_needed"), None)
             if not update_alert and not (reload_alert and item.get("reloadOnDrift")):
+                actions.append({"component": cid, **versions, "result": "current"})
                 continue
 
+            if reload_alert and any(row.get("maintenanceGateAvailable") is False for row in obs.get("checks", [])):
+                actions.append({
+                    "component": cid, "result": "deferred_check",
+                    "reason": "Bridge admission gate is unavailable",
+                })
+                continue
             target = update_alert["latest"] if update_alert else "reload"
             prior_version = obs.get("installed")
-            q_entry = quarantined.get(cid)
-            if q_entry and q_entry.get("version") == target and not only_component:
+            q_entry = candidate_quarantine(store, cid)
+            if q_entry and q_entry.get("version") == target and (scheduled or not only_component):
                 actions.append({
                     "component": cid,
                     "version": target,
@@ -1201,6 +1315,14 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
                     "version": target,
                     "result": "deferred_busy",
                     "reason": str(exc)[:200],
+                })
+            except GuardUnavailable as exc:
+                actions.append({
+                    "component": cid,
+                    "from": prior_version,
+                    "version": target,
+                    "result": "deferred_check",
+                    "reason": probe_error(exc),
                 })
             except Exception as exc:
                 reason = probe_error(exc)
@@ -1256,49 +1378,53 @@ def run_cli(cfg, store, item, args):
 
 def reload_bridge_safely(cfg):
     if not cfg.get("hub"):
-        raise Blocked("Hub configuration required")
-    m_url, m_headers = hub_address(cfg["hub"], "/api/maintenance")
-    m_code, m_body = request(m_url, m_headers, follow_redirects=False)
-    legacy_bridge = m_code == 404
-    if legacy_bridge:
-        maint = {"needsReload": True, "bootDigest": "legacy"}
-    elif m_code == 200:
-        maint = json.loads(m_body)
-    else:
-        raise ValueError("HTTP " + str(m_code))
+        raise GuardUnavailable("Hub configuration required")
+    try:
+        maint = hub_get(cfg["hub"], "/api/maintenance")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise GuardUnavailable("Bridge admission gate is unavailable") from exc
+    if type(maint.get("needsReload")) is not bool or type(maint.get("draining")) is not bool:
+        raise GuardUnavailable("Bridge admission gate response is invalid")
     if not maint.get("needsReload"):
         print(json.dumps({"ok": True, "result": "already_current", "bootDigest": maint.get("bootDigest")}))
         return
-    activity = hub_activity(cfg["hub"])
-    if any(value for key, value in activity.items() if key != "pid"):
-        raise Blocked("Hub active work detected before drain")
-    old_pid = activity["pid"]
-    if legacy_bridge:
-        time.sleep(2.5)
-        recheck = hub_activity(cfg["hub"])
-        if any(value for key, value in recheck.items() if key != "pid") or recheck["pid"] != old_pid:
-            raise Blocked("Hub accepted work during legacy pre-reload check")
-    else:
+    if maint["draining"]:
+        raise Blocked("Bridge already has a maintenance lease")
+    token = ""
+    try:
+        activity = hub_activity(cfg["hub"])
+        if any(value for key, value in activity.items() if key != "pid"):
+            raise Blocked("Hub active work detected before drain")
+        old_pid = activity["pid"]
+        if maint.get("pid") != old_pid:
+            raise GuardUnavailable("Bridge changed process during preflight")
         lease = hub_post(cfg["hub"], "/api/maintenance", {
             "draining": True, "ttlSec": 60, "reason": "routine-bridge-reload",
         })
         token = lease.get("token", "")
-        try:
-            recheck = hub_activity(cfg["hub"])
-            if any(value for key, value in recheck.items() if key != "pid") or recheck["pid"] != old_pid:
-                hub_post(cfg["hub"], "/api/maintenance", {"draining": False, "token": token})
-                raise Blocked("Hub accepted work right before drain lock")
-        except Blocked:
-            raise
-        except Exception:
+        recheck = hub_activity(cfg["hub"])
+        status = hub_get(cfg["hub"], "/api/maintenance")
+        if (
+            not token or lease.get("pid") != old_pid or status.get("pid") != old_pid
+            or recheck["pid"] != old_pid or status.get("draining") is not True
+            or type(status.get("remainingMs")) is not int or status["remainingMs"] < 25_000
+            or type(status.get("pendingAdmissions")) is not int
+        ):
+            raise GuardUnavailable("Bridge maintenance lease could not be verified")
+        if status["pendingAdmissions"] or any(value for key, value in recheck.items() if key != "pid"):
+            raise Blocked("Hub accepted work before the drain lease")
+        label = cfg.get("bridgeLaunchdLabel", "local.harness-hub-bridge")
+        invoke(["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"], timeout=20)
+    except (OSError, ValueError, Blocked, subprocess.SubprocessError) as exc:
+        if token:
             try:
-                hub_post(cfg["hub"], "/api/maintenance", {"draining": False, "token": token, "force": True})
-            except Exception:
+                hub_post(cfg["hub"], "/api/maintenance", {"draining": False, "token": token})
+            except (OSError, ValueError):
                 pass
+        if isinstance(exc, (Blocked, GuardUnavailable)):
             raise
+        raise GuardUnavailable("Bridge activity or restart could not be verified") from exc
 
-    label = cfg.get("bridgeLaunchdLabel", "local.harness-hub-bridge")
-    invoke(["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{label}"], timeout=20)
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         time.sleep(0.6)
@@ -1371,6 +1497,9 @@ if __name__ == "__main__":
     except Blocked as error:
         print(error, file=sys.stderr)
         sys.exit(75)
+    except GuardUnavailable as error:
+        print(probe_error(error), file=sys.stderr)
+        sys.exit(74)
     except Exception as error:
         print(probe_error(error), file=sys.stderr)
         sys.exit(1)

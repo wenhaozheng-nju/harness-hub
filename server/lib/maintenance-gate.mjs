@@ -79,6 +79,7 @@ export function createMaintenanceGate({
   let drainUntilMs = 0;
   let drainReason = "";
   let leaseToken = "";
+  let pendingAdmissions = 0;
 
   function refreshClock() {
     const ts = now();
@@ -99,6 +100,7 @@ export function createMaintenanceGate({
       ok: true,
       pid: process.pid,
       draining,
+      pendingAdmissions,
       untilMs: draining ? drainUntilMs : 0,
       remainingMs,
       retryAfterSec: draining ? Math.max(1, Math.ceil(remainingMs / 1000)) : 0,
@@ -126,7 +128,7 @@ export function createMaintenanceGate({
       };
     }
     const providedToken = typeof body?.token === "string" ? body.token.trim() : "";
-    if (currentlyDraining && leaseToken && providedToken && providedToken !== leaseToken && body?.force !== true) {
+    if (currentlyDraining && providedToken !== leaseToken && (requested || body?.force !== true)) {
       return {
         ok: false,
         status: 409,
@@ -135,14 +137,6 @@ export function createMaintenanceGate({
       };
     }
     if (!requested) {
-      if (currentlyDraining && leaseToken && !providedToken && body?.force !== true) {
-        return {
-          ok: false,
-          status: 409,
-          code: "MAINTENANCE_LEASE_TOKEN_REQUIRED",
-          error: "Active maintenance lease requires matching token or force=true to clear",
-        };
-      }
       drainUntilMs = 0;
       drainReason = "";
       leaseToken = "";
@@ -174,11 +168,22 @@ export function createMaintenanceGate({
     return false;
   }
 
-  function checkAdmission({ method, pathname, isSteeringExistingTurn = false } = {}) {
-    const snap = status();
-    if (!snap.draining) return { allowed: true };
+  function admit({ method, pathname, isSteeringExistingTurn = false } = {}) {
     if (!isNewTurnRoute(String(method || "GET").toUpperCase(), String(pathname || ""), { isSteeringExistingTurn })) {
       return { allowed: true };
+    }
+    const snap = status();
+    if (!snap.draining) {
+      pendingAdmissions++;
+      let held = true;
+      return {
+        allowed: true,
+        release() {
+          if (!held) return;
+          held = false;
+          pendingAdmissions--;
+        },
+      };
     }
     return {
       allowed: false,
@@ -197,6 +202,6 @@ export function createMaintenanceGate({
     bootDigest,
     status,
     configure,
-    checkAdmission,
+    admit,
   };
 }

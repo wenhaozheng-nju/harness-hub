@@ -16,6 +16,19 @@ SPEC.loader.exec_module(maintenance)
 
 
 class MaintenanceTests(unittest.TestCase):
+    def test_service_lease_releases_without_cutover_when_dispatch_is_still_entering(self):
+        state = {"pid": 42, "draining": False, "pendingAdmissions": 0}
+        draining = {**state, "draining": True, "pendingAdmissions": 1, "remainingMs": 179000}
+        receipt = {"pid": 42, "token": "test-lease"}
+        cfg = {"url": "http://127.0.0.1:42"}
+        with patch.object(maintenance, "hub_get", side_effect=[state, draining]), \
+                patch.object(maintenance, "hub_activity", return_value={"pid": 42}), \
+                patch.object(maintenance, "hub_post", side_effect=[receipt, state]) as post:
+            with self.assertRaisesRegex(maintenance.Blocked, "still has work"):
+                with maintenance.hub_maintenance_lease(cfg, "test"):
+                    self.fail("admitted a service cutover")
+            self.assertEqual(post.call_args.args[-1], {"draining": False, "token": "test-lease"})
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -84,8 +97,65 @@ sys.stdin.read()
 
     def test_unknown_activity_blocks_publication(self):
         with patch.object(maintenance, "hub_activity", side_effect=ValueError("unavailable")):
-            with self.assertRaisesRegex(ValueError, "unavailable"):
+            with self.assertRaisesRegex(maintenance.GuardUnavailable, "could not verify activity"):
                 maintenance.require_idle({"hub": {"url": "http://127.0.0.1:42"}}, {})
+
+    def test_status_command_reports_reload_and_approved_counters_only(self):
+        spec = {"name": "drift", "kind": "status-command", "argv": ["/bin/false"],
+                "fields": ["activeSessions", "detail"]}
+        item = {"id": "test-bridge", "checks": [spec], "reloadOnDrift": True}
+        output = '{"needsReload":true,"activeSessions":2,"detail":"private session detail","extra":9}'
+        with patch.object(maintenance, "invoke", return_value=output):
+            report = maintenance.inspect_item(item, {}, self.store)
+        self.assertEqual(report["alerts"], [{"state": "reload_needed"}])
+        self.assertEqual(report["checks"], [
+            {"name": "drift", "ok": True, "needsReload": True, "activeSessions": 2},
+        ])
+        with patch.object(maintenance, "invoke", return_value='{"needsReload":"true"}'):
+            report = maintenance.inspect_item(item, {}, self.store)
+        self.assertEqual(report["alerts"][0]["state"], "probe_failed")
+
+    def test_legacy_bridge_can_never_trigger_unprotected_restart(self):
+        cfg = {"hub": {"url": "http://127.0.0.1:42"}}
+        with patch.object(maintenance, "request", return_value=(404, b"")), \
+             patch.object(maintenance, "invoke") as launch:
+            with self.assertRaisesRegex(maintenance.GuardUnavailable, "admission gate is unavailable"):
+                maintenance.reload_bridge_safely(cfg)
+        launch.assert_not_called()
+
+    def test_preflight_error_retries_without_quarantine_or_publishing(self):
+        config = {"items": [
+            {"id": "gateway", "autoUpgrade": True,
+             "guard": {"guardCommand": ["/bin/false"]},
+             "externalUpgrader": {"argv": ["/bin/echo"]}},
+            {"id": "pin", "autoUpgrade": True},
+            {"id": "desktop"},
+        ], "guard": {"isolated": True}}
+        existing = {
+            "gateway": {"version": "2.0.0", "reason": "custom guard failed exit 1"},
+            "unrelated": {"version": "2.0.0", "reason": "candidate version mismatch"},
+        }
+        self.store.write("quarantined.json", existing)
+        baseline = {"issues": [], "items": [
+            {"id": "gateway", "installed": "1.0.0", "latest": "2.0.0",
+             "alerts": [{"state": "update_available", "latest": "2.0.0"}]},
+            {"id": "pin", "installed": "1.0.0", "latest": "1.0.0", "alerts": []},
+            {"id": "desktop", "installed": "1.0.0", "latest": "2.0.0",
+             "alerts": [{"state": "update_available", "latest": "2.0.0"}]},
+        ]}
+        with patch.object(maintenance, "inspect", return_value=baseline), \
+             patch.object(maintenance, "process_rows", return_value=[]), \
+             patch.object(maintenance.subprocess, "run",
+                          return_value=subprocess.CompletedProcess([], 1, "", "sensitive output")) as child:
+            report = maintenance.maintain(config, self.store, scheduled=True)
+        actions = {a["component"]: a for a in report["actions"]}
+        self.assertEqual(actions["gateway"]["result"], "deferred_check")
+        self.assertEqual(actions["gateway"]["reason"], "custom activity check exited 1")
+        self.assertEqual(actions["pin"]["result"], "current")
+        self.assertEqual(actions["desktop"]["result"], "monitor_only")
+        self.assertEqual(self.store.read("quarantined.json"), existing)
+        self.assertEqual(self.store.read("maintenance-runs.json")[-1], report)
+        self.assertEqual(child.call_count, 1)
 
     def test_shared_runtime_lease_blocks_publication(self):
         child_code = '''
