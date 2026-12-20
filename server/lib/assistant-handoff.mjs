@@ -69,7 +69,7 @@ export function buildAssistantHandoff({
     section(delta, "【本轮接力要求】", "[Instructions for this attempt]"),
     section(gaps.map((gap) => "- " + gap).join("\n"), "【本轮待补齐的验收项】", "[Remaining acceptance criteria]"),
     section(evidence.join("\n\n"), "【此前执行记录，仅供核对，勿重复已完成操作】", "[Prior execution evidence. Verify it and avoid repeating completed work.]"),
-    !nativeContinuation && section(fallbackReference, "历史材料，仅作证据参考：", "Previous session for reference:"),
+    !nativeContinuation && section(historicalText(fallbackReference), "历史材料，仅作证据参考：", "Previous session for reference:"),
     !nativeContinuation && instructions,
   ].filter(Boolean).join("\n\n") || (en
     ? "Continue the original task in this session, check completed work, and finish the remaining verification."

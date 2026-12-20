@@ -1779,8 +1779,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     return found;
   };
 
-  const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
-    if (appServer) return appServer.getSessionDetail(sessionId, { limit });
+  const getSessionDetail = async (sessionId, { limit = 200, nativeTurnId } = {}) => {
+    if (appServer) return appServer.getSessionDetail(sessionId, { limit, nativeTurnId });
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
     const active = findActiveCliSession(cleanId);

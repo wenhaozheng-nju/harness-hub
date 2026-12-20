@@ -834,6 +834,7 @@ await test("acceptance reads the native final answer for the dispatched turn and
   const model = { id: "stub", provider: "openai-compat", baseUrl: "http://127.0.0.1:19999", model: "stub" };
   const acceptanceInputs = [];
   let returningEmpty = false;
+  let nativeFailed = false;
   const manager = createUnifiedAssistantManager({
     getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels() }),
     listSessions: async () => [],
@@ -842,6 +843,11 @@ await test("acceptance reads the native final answer for the dispatched turn and
       assert.equal(options.includeNativeMessages, true);
       return {
         session: { status: "idle" },
+        ...(nativeFailed && options.nativeTurnId === "fixture-native-turn" ? {
+          terminalTurnId: options.nativeTurnId,
+          terminalTurnStatus: "error",
+          terminalError: "Codex context window exceeded",
+        } : {}),
         messages: [{
           role: "assistant", text: "SYNTHETIC STREAM COPY", createdAtMs: finishedAtMs,
         }],
@@ -850,7 +856,7 @@ await test("acceptance reads the native final answer for the dispatched turn and
     },
     launchSessionTurn: async () => ({
       started: { runId: "fixture-run", harness: "codex", sessionId: "fixture-session" },
-      runRecord: { status: "completed", startedAtMs, completedAtMs: finishedAtMs,
+      runRecord: { status: "completed", turnId: "fixture-native-turn", startedAtMs, completedAtMs: finishedAtMs,
         reply: returningEmpty ? "" : "Early streamed progress " + ".".repeat(6000) },
     }),
     callMasterLlm: async ({ messages }) => {
@@ -882,6 +888,20 @@ await test("acceptance reads the native final answer for the dispatched turn and
   await empty.done;
   assert.equal(empty.turn.dispatches[0].replyPreview, "");
   assert.match(acceptanceInputs[2], /\(No text output\)/);
+
+  nativeFailed = true;
+  returningEmpty = false;
+  const failed = manager.submitUserMessage("", { prompt: "Verify the output after worker failure", lang: "en" });
+  await failed.done;
+  assert.equal(failed.turn.dispatches[0].status, "error");
+  assert.equal(failed.turn.dispatches[0].errorText, "Codex context window exceeded");
+  assert.equal(failed.turn.dispatches[0].replyPreview, "");
+  assert.equal(failed.turn.dispatches[0].acceptance.verdict, "failed");
+  await manager.reverifyTurn(thread.id, turn.id, { allowAutoEscalate: false });
+  assert.equal(dispatch.status, "error");
+  assert.equal(dispatch.replyPreview, "");
+  assert.equal(dispatch.acceptance.verdict, "failed");
+  assert.equal(acceptanceInputs.length, 3);
 });
 
 await test("startup rechecks pending acceptance and reconciles an authoritative native stop without launching work", async () => {
@@ -925,7 +945,7 @@ await test("startup rechecks pending acceptance and reconciles an authoritative 
       }),
       launchSessionTurn: async () => { launches += 1; },
       broadcastEvent(event) {
-        if (event.type === "assistant.acceptance.updated") accept(event);
+        if (event.type === "assistant.acceptance.updated" && event.turnId === "verify") accept(event);
         if (event.type === "assistant.turn.updated" && event.turn.id === "stopped") stop();
       },
       callMasterLlm: async () => ({
@@ -949,6 +969,7 @@ await test("startup rechecks pending acceptance and reconciles an authoritative 
     assert.equal(historical.status, "completed");
     assert.equal(historical.dispatches[0].status, "interrupted");
     assert.equal(historical.dispatches[0].finishedAtMs, startedAtMs + 1000);
+    assert.equal(historical.dispatches[0].acceptance.shouldEscalate, false);
     assert.equal(historical.dispatches[1].status, "running");
     assert.equal(historical.dispatches[2].acceptance.verdict, "passed");
   } finally {
@@ -1240,11 +1261,15 @@ await test("manual same-harness repair escalation resumes the partial native ses
     const initial = manager.submitUserMessage("", { prompt: original, dispatchMode: "auto" });
     await initial.done;
     assert.equal(initial.turn.status, "partial");
+    initial.turn.dispatches[0].acceptance.escalationPlan = {
+      harness: "codex", model: "some-other-model", reason: "Retry with a different model",
+    };
     const retry = await manager.escalateTurn(initial.thread.id, initial.turn.id, {
       harness: "codex", model: "gpt-5-codex",
       promptToWorker: original + "\n\nCheck the live return code too. https://example.test/readback",
     });
     assert.equal(retry.dispatch.repairContinuation, true);
+    assert.doesNotMatch(retry.dispatch.escalationReason, /Retry with a different model/);
     assert.equal(retry.dispatch.sessionId, "native-id");
     assert.equal(calls[1].sessionId, "native-id");
     assert.equal(calls[1].cwd, undefined);
@@ -1305,6 +1330,73 @@ await test("new upgrade rebuilds scoped context from the original, verifier, pri
       assert.equal(calls[2].prompt.split(text).length - 1, 1, text);
     }
     assert.equal(submitted.turn.dispatches[2].handoffOriginalDelivered, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("confirmed Codex repair continuation rolls over a full native context in the same scope", async () => {
+  const tmp = makeTempDir();
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const original = "Fix widget.mjs without renaming its public method.";
+  const evidence = {
+    change: "Patched widget.mjs line 1.",
+    test: "node --test widget.test.mjs: 1 passed.",
+    readback: "GET /widget returned 7.",
+  };
+  const calls = [];
+  try {
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => ({ modelUsed: model.id, text: JSON.stringify(
+        messages[0].content.includes("Outcome Acceptance Reviewer")
+          ? {
+              verdict: calls.length === 1 ? "partial" : "passed",
+              summary: calls.length === 1 ? evidence.change : "Widget fix is complete.",
+              unmetGaps: calls.length === 1 ? ["Need readback through the normal entry point."] : [],
+              repairEvidence: { ...evidence, readback: calls.length === 1 ? "" : evidence.readback },
+            }
+          : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }),
+      }),
+      launchSessionTurn: async (harness, body) => {
+        const n = calls.push({ harness, body });
+        return {
+          started: { sessionId: n < 3 ? "full-native" : "fresh-native", harness, runId: "run-" + n },
+          runRecord: n === 2 ? {
+            status: "error", error: "Codex ran out of room in the model's context window.",
+          } : {
+            status: "completed", reply: (n === 1 ? [evidence.change, evidence.test] : Object.values(evidence)).join(" "),
+          },
+        };
+      },
+    });
+    const submitted = manager.submitUserMessage("", { prompt: original, dispatchMode: "plan", lang: "en" });
+    const { thread, turn } = submitted;
+    await submitted.done;
+    await manager.confirmTurnDispatch(thread.id, turn.id);
+    assert.equal(turn.status, "partial");
+    await manager.escalateTurn(thread.id, turn.id, {
+      action: "continue_session", targetSessionId: "full-native", harness: "codex", model: "gpt-5-codex",
+    });
+    assert.equal(calls.length, 3);
+    assert.equal(turn.status, "completed");
+    assert.equal(turn.dispatches[1].repairContinuation, true);
+    assert.equal(turn.dispatches[2].infraRecoveryReason, "context_overflow_rollover");
+    assert.equal(calls[1].body.sessionId, "full-native");
+    assert.equal(calls[2].body.sessionId, undefined);
+    assert.equal(calls[2].body.cwd, tmp);
+    for (const field of ["model", "reasoningEffort", "mode", "networkAccess"]) {
+      assert.equal(calls[2].body[field], calls[1].body[field]);
+    }
+    assert.equal(calls[2].harness, "codex");
+    assert.ok(calls[2].body.prompt.includes(original));
+    assert.ok(calls[2].body.prompt.includes(evidence.change));
+    assert.match(calls[2].body.prompt, /codex:full-native/);
+    assert.doesNotMatch(calls[2].body.prompt, /@session:codex:full-native/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

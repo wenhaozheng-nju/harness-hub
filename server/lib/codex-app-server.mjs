@@ -526,7 +526,7 @@ export function createCodexAppServer({
     } finally { client.close(); }
   }
 
-  async function getSessionDetail(id, { limit = 200 } = {}) {
+  async function getSessionDetail(id, { limit = 200, nativeTurnId } = {}) {
     const threadId = await resolveNativeId(id);
     const client = await connectClient(config);
     try {
@@ -568,12 +568,20 @@ export function createCodexAppServer({
         }
       }
       const activeTurnId = live?.turnId || nativeActiveTurnId(thread);
+      const failedTurn = nativeTurnId && thread.turns?.find((turn) =>
+        turn.id === nativeTurnId && (turn.status === "failed" || Boolean(turn.error?.message))
+      );
       return {
         session,
         messages: [...messages.values()].slice(-Math.max(1, Math.min(200, Number(limit) || 200))),
         artifacts: [],
         canReply: !session.archived,
         activeTurnId: session.archived ? null : activeTurnId,
+        ...(failedTurn ? {
+          terminalTurnId: failedTurn.id,
+          terminalTurnStatus: "error",
+          terminalError: scrubSecrets(failedTurn.error?.message || "Codex turn failed"),
+        } : {}),
       };
     } finally { client.close(); }
   }

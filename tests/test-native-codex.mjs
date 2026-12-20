@@ -23,9 +23,10 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
   function broadcast(method, params) {
     for (const listener of clients) listener(method, params);
   }
-  function finish(status = "completed") {
+  function finish(status = "completed", error) {
     const turn = thread.turns.at(-1);
     turn.status = status;
+    if (error) turn.error = error;
     thread.status = { type: "idle" };
     broadcast("turn/completed", { threadId, turn: structuredClone(turn) });
   }
@@ -114,6 +115,24 @@ test("native Codex resume validates effort against its actual model before sendi
   }), { statusCode: 400 });
   assert.deepEqual(checked, [["fixture-native-model", "max"]]);
   assert.ok(!app.calls.some(({ method }) => method === "turn/start"));
+});
+
+test("native detail returns a persisted failure only for the requested turn", async () => {
+  const app = daemon();
+  const events = new EventEmitter();
+  const starting = once(events, "started");
+  const pending = app.service.startTurn({
+    cwd: workspace, prompt: "Read a fixture", mode: "read-only",
+    onEvent(event) { if (event.type === "turn.started") events.emit("started"); },
+  });
+  await starting;
+  app.finish("failed", { message: "Codex context window exceeded" });
+  await assert.rejects(pending, /context window exceeded/);
+  const detail = await app.service.getSessionDetail(threadId, { nativeTurnId: turnId });
+  assert.equal(detail.terminalTurnId, turnId);
+  assert.equal(detail.terminalTurnStatus, "error");
+  assert.equal(detail.terminalError, "Codex context window exceeded");
+  assert.equal((await app.service.getSessionDetail(threadId, { nativeTurnId: "unrelated-turn" })).terminalTurnStatus, undefined);
 });
 
 test("native Codex resume drops stale model reasoning effort when switching models in collaboration mode", async () => {

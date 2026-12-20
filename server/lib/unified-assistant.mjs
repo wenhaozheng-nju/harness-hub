@@ -10,7 +10,7 @@ import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
-import { buildAssistantHandoff } from "./assistant-handoff.mjs";
+import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
   requestsExactOutput, requestsImplementedFix, requestsRepairFollowup, requestsRepairVerificationOnly,
@@ -39,6 +39,12 @@ const TERMINAL_DISPATCH_STATUSES = new Set(["completed", "error", "interrupted"]
 
 function taskScopePrompt(turn) {
   return turn.repairSourcePrompt ? turn.repairSourcePrompt + "\n\n" + turn.userPrompt : turn.userPrompt;
+}
+
+function refusesContextRollover(prompt) {
+  const text = String(prompt || "").trim();
+  return /^(?:(?:请(?:你)?|麻烦(?:你)?|直接|务必|please)\s*)*(?:(?:继续|续接|恢复|接着|沿用)[^。！？；，,.!?\n]{0,20}会话|(?:continue|resume) (?:(?:the|this|my|same|existing|previous|native|worker) )*session\b)/i.test(text) ||
+    /(?:不要|禁止|请勿|不得|无需|别)\s*(?:再|自动)?\s*(?:重试|重跑|续跑|补跑)|\b(?:do not|don['’]t|never)\s+(?:automatically\s+)?(?:retry|rerun)\b/i.test(text);
 }
 
 function requiresRepairEvidence(turn, routing = turn.routing) {
@@ -1811,6 +1817,7 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
     "Evaluate strictly whether the worker session actually solved the user's request:",
+    "Limit gaps to the user's request and the expected outcome criteria. Accept equivalent evidence when the verification method is unspecified. Optional additional checks may be noted but must not become unmetGaps or trigger another run.",
     "If an excerpt omits part of the reply, treat that part as unavailable evidence. The Hub omission marker does not indicate that the worker stopped early.",
     "- passed: Core goal is substantively solved with no unresolved errors or material gaps.",
     "- partial: Only partial progress or advice without concrete completion/verification.",
@@ -2319,12 +2326,8 @@ export function createUnifiedAssistantManager({
       !store.threads.some((entry) => entry.turns?.some((otherTurn) => otherTurn.dispatches?.some((other) =>
         other.harness === "copilot" && other.sessionId === dispatch.sessionId &&
         Number(other.startedAtMs || 0) > startedAtMs && Number(other.startedAtMs || 0) <= interruptedAtMs)))) {
-      dispatch.status = "interrupted";
-      dispatch.finishedAtMs = interruptedAtMs;
-      dispatch.progressText = L(turn.lang, "Native session stopped", "原会话已停止");
-      if (last && (turn.status === "worker_running" || turn.status === "verifying")) {
-        turn.status = getAssistantDispatchOutcome(dispatch) || "interrupted";
-      }
+      finalizeInterruptedDispatch(thread, turn, dispatch, { finishedAtMs: interruptedAtMs });
+      return;
     } else if (missingReceipt && last && (turn.status === "worker_running" || turn.status === "verifying")) {
       applyRecoveredOutcome(turn, dispatch, { status: "error" });
     } else {
@@ -2358,6 +2361,10 @@ export function createUnifiedAssistantManager({
           !["worker_running", "verifying"].includes(turn.status)) continue;
         if (turn.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last.status)) return;
         if (last.sessionId !== result.sessionId) return;
+        if (result.status === "interrupted") {
+          finalizeInterruptedDispatch(th, turn, last, result);
+          return;
+        }
         applyRecoveredOutcome(turn, last, result);
         th.updatedAtMs = turn.updatedAtMs;
         saveStore();
@@ -2678,7 +2685,7 @@ export function createUnifiedAssistantManager({
     turn,
     routing,
     { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "", repairContinuation = false,
-      workerPromptOverride = "" } = {}
+      workerPromptOverride = "", infraRecoveryReason = "" } = {}
   ) {
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
@@ -2730,6 +2737,7 @@ export function createUnifiedAssistantManager({
         context: nativeContinuation ? nativeContext : handoffContext,
         nativeContinuation,
         originalDelivered,
+        fallbackReference: infraRecoveryReason ? handoffSessionRef(handoffContext.at(-1)) : "",
         instructions: [
           repairInstruction,
           criteria.length ? L(lang, "Acceptance criteria", "验收要点") + "\n" +
@@ -2831,8 +2839,10 @@ export function createUnifiedAssistantManager({
       repairRequired: requireRepair,
       handoffOriginalDelivered: originalDelivered || (composeHandoff ||
         (taskPrompt.includes(turn.userPrompt) && (!turn.repairSourcePrompt || taskPrompt.includes(turn.repairSourcePrompt)))),
+      workerPolicy: { mode: body.mode || "", networkAccess: body.networkAccess },
       ...(workerPromptOverride ? { handoffUserPrompt: workerPromptOverride } : {}),
       ...(repairContinuation ? { repairContinuation: true } : {}),
+      ...(infraRecoveryReason ? { infraRecoveryReason } : {}),
       ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
       action: escalatedFromAttempt
         ? "escalate_session"
@@ -2850,6 +2860,7 @@ export function createUnifiedAssistantManager({
       model: runRecord?.model || routing.model || "",
       reasoningEffort: runRecord?.reasoningEffort ?? routing.reasoningEffort ?? "",
       runId,
+      ...(runRecord?.turnId ? { nativeTurnId: runRecord.turnId } : {}),
       status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "running",
       startedAtMs: Number(runRecord?.startedAtMs || nowMs()),
       progressText: isContinue
@@ -2887,6 +2898,7 @@ export function createUnifiedAssistantManager({
             onTrackedRunFinished(runId, {
               status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "completed",
               sessionId: res?.sessionId || runRecord?.sessionId || dispatch.sessionId,
+              turnId: res?.turnId || runRecord?.turnId,
               finishedAtMs: runRecord?.completedAtMs,
               error: runRecord?.error,
               requiresNativeReview: runRecord?.requiresNativeReview,
@@ -2897,6 +2909,7 @@ export function createUnifiedAssistantManager({
             onTrackedRunFinished(runId, {
               status: "error",
               sessionId: runRecord?.sessionId || dispatch.sessionId,
+              turnId: runRecord?.turnId,
               error: err?.message || String(err),
               requiresNativeReview: err?.requiresNativeReview === true,
               finishedAtMs: runRecord?.completedAtMs,
@@ -2932,26 +2945,69 @@ export function createUnifiedAssistantManager({
     await withDispatchVerification(dispatch, () => completeDispatch(th, turn, dispatch, result));
   }
 
+  function finalizeInterruptedDispatch(th, turn, dispatch, result = {}) {
+    if (getThread(th.id) !== th || (dispatch.status === "interrupted" && dispatch.acceptance?.verdict === "failed")) return;
+    const lang = turn.lang || "en";
+    if (dispatch.runId) {
+      trackedRuns.delete(dispatch.runId);
+      lastProgressBroadcastMs.delete(dispatch.runId);
+    }
+    if (result.sessionId) dispatch.sessionId = String(result.sessionId);
+    dispatch.status = "interrupted";
+    dispatch.finishedAtMs = Number(result.finishedAtMs || dispatch.finishedAtMs || nowMs());
+    dispatch.progressText = L(lang, "Stopped by user", "已手动停止");
+    delete dispatch.emptyOutput;
+    if (String(result.reply || "").trim()) updateReplyPreview(dispatch, result.reply, lang);
+    dispatch.acceptance = {
+      verdict: "failed",
+      checkedAtMs: nowMs(),
+      verifierModel: "deterministic",
+      summary: L(lang, "Worker turn was stopped before completion.", "子任务已被手动停止，目标尚未完成。"),
+      unmetGaps: [L(lang, "Turn interrupted", "任务被中断")],
+      shouldEscalate: false,
+      escalationPlan: null,
+    };
+    if (turn.dispatches.at(-1) === dispatch) turn.status = "interrupted";
+    turn.updatedAtMs = nowMs();
+    th.updatedAtMs = nowMs();
+    saveStore();
+    emit("assistant.turn.updated", { threadId: th.id, turn });
+    emit("assistant.acceptance.updated", {
+      threadId: th.id, turnId: turn.id, attempt: dispatch.attempt, acceptance: dispatch.acceptance, turn,
+    });
+    emit("assistant.thread.updated", { thread: summarizeThread(th) });
+  }
+
   async function completeDispatch(th, turn, dispatch, result) {
+    if (result?.status === "interrupted") {
+      finalizeInterruptedDispatch(th, turn, dispatch, result);
+      return;
+    }
+    if (dispatch.acceptance) return;
     const lang = turn.lang || "en";
     if (result?.sessionId) dispatch.sessionId = String(result.sessionId);
+    if (result?.turnId) dispatch.nativeTurnId = String(result.turnId);
     dispatch.status = TERMINAL_DISPATCH_STATUSES.has(result?.status) ? result.status : "completed";
     dispatch.finishedAtMs = Number(result?.finishedAtMs || nowMs());
     if (result?.error) dispatch.errorText = String(result.error);
+    if (result?.errorCode) dispatch.errorCode = String(result.errorCode);
     if (result?.requiresNativeReview) dispatch.requiresNativeReview = true;
 
     const detail = await loadDispatchDetail(dispatch);
+    if (dispatch.acceptance || getThread(th.id) !== th) return;
+    const nativeError = reconcileNativeDispatchError(detail, dispatch);
     if (detail?.session?.title) dispatch.sessionTitle = detail.session.title;
     const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, dispatch));
     const streamedReply = typeof result?.reply === "string";
     let finalReply = String(streamedReply ? result.reply : dispatch.replyPreview || "").trim();
     const canUseNative =
-      nativeReply &&
+      !nativeError && nativeReply &&
       !hasTruncationMarker(nativeReply) &&
       (dispatch.status === "completed" || !finalReply || hasTruncationMarker(finalReply));
     if (canUseNative) finalReply = nativeReply;
+    if (nativeError) finalReply = "";
     const previewOnly =
-      !canUseNative &&
+      !nativeError && !canUseNative &&
       (hasTruncationMarker(finalReply) || (!streamedReply && dispatch.replyPreviewTruncated === true));
     if (dispatch.status === "completed" && !finalReply.trim() && !previewOnly) {
       dispatch.emptyOutput = true;
@@ -2962,8 +3018,6 @@ export function createUnifiedAssistantManager({
     dispatch.progressText =
       dispatch.status === "error"
         ? L(lang, "Error: ", "执行出错：") + (dispatch.errorText || "unknown")
-        : dispatch.status === "interrupted"
-        ? L(lang, "Stopped by user", "已手动停止")
         : finalReply
         ? toPlainPreview(finalReply, 120)
         : L(lang, "Completed without reply output", "子会话未输出有效回复");
@@ -2983,8 +3037,19 @@ export function createUnifiedAssistantManager({
 
   async function loadDispatchDetail(dispatch) {
     if (dispatch.requiresNativeReview || !dispatch.sessionId || typeof getSessionDetail !== "function") return null;
-    return getSessionDetail(dispatch.harness, dispatch.sessionId, { limit: Infinity, includeNativeMessages: true })
+    return getSessionDetail(dispatch.harness, dispatch.sessionId, {
+      limit: Infinity, includeNativeMessages: true, nativeTurnId: dispatch.nativeTurnId,
+    })
       .catch(() => null);
+  }
+
+  function reconcileNativeDispatchError(detail, dispatch) {
+    if (dispatch.status === "interrupted" || !dispatch.nativeTurnId ||
+        detail?.terminalTurnId !== dispatch.nativeTurnId || detail.terminalTurnStatus !== "error") return false;
+    dispatch.status = "error";
+    dispatch.errorText = detail.terminalError || "Native turn failed";
+    delete dispatch.emptyOutput;
+    return true;
   }
 
   async function withDispatchVerification(dispatch, verify) {
@@ -3009,6 +3074,10 @@ export function createUnifiedAssistantManager({
     allowRepairContinuation = false,
     previewOnly = false,
   } = {}) {
+    if (dispatch.status === "interrupted") {
+      finalizeInterruptedDispatch(th, turn, dispatch);
+      return;
+    }
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
     const requireRepair = dispatch.repairRequired ?? requiresRepairEvidence(turn);
@@ -3086,27 +3155,40 @@ export function createUnifiedAssistantManager({
       };
     };
 
-    if (dispatch.status === "error" || dispatch.status === "interrupted") {
-      const isInterrupted = dispatch.status === "interrupted";
-      const escalationPlan = isInterrupted ? null : buildEscalationPlan("", "");
+    const contextOverflowContinuation = dispatch.status === "error" && dispatch.harness === "codex" &&
+      (dispatch.action === "continue_session" || dispatch.repairContinuation === true) &&
+      (dispatch.errorCode === "CODEX_CONTEXT_WINDOW_EXCEEDED" ||
+        /context_window_exceeded|ran out of room in the model['’]s context window|(?:context length|context window) exceeded/i.test(dispatch.errorText));
+    const policy = dispatch.workerPolicy ?? (dispatch.harness === turn.routing?.harness ? turn.routing : null);
+    const contextRolloverPlan = contextOverflowContinuation && dispatch.runId && dispatch.cwd && policy &&
+      !intent.readOnly && !intent.planOnly && !["read-only", "plan"].includes(policy.mode) &&
+      !requestsExactOutput(taskScopePrompt(turn)) &&
+      ![turn.userPrompt, turn.repairSourcePrompt, dispatch.handoffUserPrompt].some(refusesContextRollover) &&
+      !turn.dispatches.some((entry) => entry.infraRecoveryReason === "context_overflow_rollover") &&
+      compatibleAdapters.some((adapter) => adapter.id === dispatch.harness && adapter.available)
+      ? {
+          harness: dispatch.harness, projectCwd: dispatch.cwd, projectName: dispatch.projectName,
+          model: dispatch.model, reasoningEffort: dispatch.reasoningEffort,
+          reason: L(lang, "The original session exceeded its context window. Continue in a fresh session in the same workspace.",
+            "原会话上下文窗口已满，在同一工作区新建会话接力。"),
+          handoffPrompt: retryInstruction(lang),
+        }
+      : null;
+
+    if (dispatch.status === "error") {
+      const escalationPlan = contextOverflowContinuation ? contextRolloverPlan : buildEscalationPlan("", "");
       dispatch.acceptance = {
         verdict: "failed",
         checkedAtMs: nowMs(),
         verifierModel: "deterministic",
-        summary: isInterrupted
-          ? L(lang, "Worker turn was stopped before completion.", "子任务已被手动停止，目标尚未完成。")
-          : L(
+        summary: L(
               lang,
               "Worker execution failed (" +
                 (dispatch.errorText || "unknown error") +
                 ") and did not meet acceptance criteria.",
               "子任务执行失败（" + (dispatch.errorText || "未知异常") + "），未达到验收标准。"
             ),
-        unmetGaps: [
-          isInterrupted
-            ? L(lang, "Turn interrupted", "任务被中断")
-            : L(lang, "Execution error: ", "执行报错：") + (dispatch.errorText || "error"),
-        ],
+        unmetGaps: [L(lang, "Execution error: ", "执行报错：") + (dispatch.errorText || "error")],
         shouldEscalate: Boolean(escalationPlan),
         escalationPlan,
       };
@@ -3344,8 +3426,12 @@ export function createUnifiedAssistantManager({
       }
     }
 
+    const canRollOver = contextRolloverPlan && allowAutoEscalate && allowRepairContinuation &&
+      !previewOnly && !dispatch.requiresNativeReview && getThread(th.id) === th &&
+      th.turns.at(-1) === turn && turn.dispatches.at(-1) === dispatch;
     const canAutoEscalate =
       allowAutoEscalate &&
+      !contextOverflowContinuation &&
       !turn.repairSourcePrompt &&
       !previewOnly &&
       !dispatch.requiresNativeReview &&
@@ -3359,12 +3445,12 @@ export function createUnifiedAssistantManager({
         adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
       dispatch.attempt <= MAX_AUTO_ESCALATIONS;
 
-    if (canAutoEscalate) {
+    if (canRollOver || canAutoEscalate) {
       const plan = dispatch.acceptance.escalationPlan;
       const crossHarness = Boolean(
         plan.harness && turn.routing?.harness && plan.harness !== turn.routing.harness
       );
-      const nextMode = offlineMode || (intent.readOnly
+      const nextMode = canRollOver ? policy.mode : offlineMode || (intent.readOnly
         ? "read-only"
         : crossHarness
         ? ""
@@ -3376,7 +3462,7 @@ export function createUnifiedAssistantManager({
         projectCwd: plan.projectCwd,
         projectName: plan.projectName,
         model: plan.model,
-        reasoningEffort: resolveWorkerEffort({
+        reasoningEffort: canRollOver ? plan.reasoningEffort : resolveWorkerEffort({
           requested: plan.reasoningEffort,
           model: normalizeModelList(ctx.models?.[plan.harness]).find(({ id }) => id === plan.model),
           adapter: compatibleAdapters.find(({ id }) => id === plan.harness),
@@ -3384,7 +3470,7 @@ export function createUnifiedAssistantManager({
           lang,
         }),
         mode: nextMode,
-        networkAccess: workerNetworkAccess(intent, plan.harness, nextMode),
+        networkAccess: canRollOver ? policy.networkAccess : workerNetworkAccess(intent, plan.harness, nextMode),
         promptToWorker: plan.handoffPrompt,
         titleForNewSession:
           L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
@@ -3405,6 +3491,7 @@ export function createUnifiedAssistantManager({
           actionOverride: "create_session",
           escalatedFromAttempt: dispatch.attempt,
           escalationReason: plan.reason,
+          ...(canRollOver ? { infraRecoveryReason: "context_overflow_rollover" } : {}),
         });
         return;
       } catch (err) {
@@ -4026,7 +4113,13 @@ export function createUnifiedAssistantManager({
       explicit: overrides.reasoningEffort !== undefined,
       lang,
     });
-    const reason = safeTrim(overrides.reason) || suggested?.reason || fallback.reason;
+    const reasonMatchesTarget = (plan) => plan?.harness === targetHarness &&
+      (!plan.model || plan.model === targetModel) &&
+      (!plan.reasoningEffort || plan.reasoningEffort === targetEffort);
+    const reason = safeTrim(overrides.reason) ||
+      (reasonMatchesTarget(suggested) && suggested.reason) ||
+      (reasonMatchesTarget(fallback) && fallback.reason) ||
+      L(lang, "Retried with the selected engine and model.", "按实际选择的引擎和模型重新派发");
     const workerPromptOverride = safeTrim(overrides.promptToWorker);
     const handoffPrompt = suggested?.handoffPrompt || suggestedPlan?.handoffPrompt || retryInstruction(lang);
 
@@ -4105,10 +4198,12 @@ export function createUnifiedAssistantManager({
     }
     await withDispatchVerification(lastDispatch, async () => {
       const detail = await loadDispatchDetail(lastDispatch);
+      const nativeError = reconcileNativeDispatchError(detail, lastDispatch);
+      if (nativeError) lastDispatch.progressText = L(turn.lang, "Error: ", "执行出错：") + lastDispatch.errorText;
       const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, lastDispatch));
       const preview = lastDispatch.replyPreview || "";
-      const reply = (nativeReply && !hasTruncationMarker(nativeReply)) ? nativeReply : (preview || nativeReply);
-      const previewOnly = (!nativeReply || hasTruncationMarker(nativeReply)) &&
+      const reply = nativeError ? "" : (nativeReply && !hasTruncationMarker(nativeReply)) ? nativeReply : (preview || nativeReply);
+      const previewOnly = !nativeError && (!nativeReply || hasTruncationMarker(nativeReply)) &&
         (hasTruncationMarker(reply) || (lastDispatch.replyPreviewTruncated ?? (preview.length === MAX_REPLY_PREVIEW_CHARS)));
       if (previewOnly) lastDispatch.replyPreviewTruncated = true;
       else updateReplyPreview(lastDispatch, reply, turn.lang);
@@ -4125,15 +4220,19 @@ export function createUnifiedAssistantManager({
       throw err;
     }
     const turn = (th.turns || []).find((t) => t.id === turnId);
-    const running = [...(turn?.dispatches || [])]
-      .reverse()
-      .find((d) => d.status === "running" || d.status === "waiting_input");
-    if (!running || !running.runId) {
+    const running = turn?.dispatches?.at(-1);
+    if (!running?.runId || running.acceptance || !["running", "waiting_input"].includes(running.status)) {
       const err = new Error("No active worker run to stop");
       err.statusCode = 409;
       throw err;
     }
     const result = await interruptRun(running.runId);
+    if (!result || result.ok === false) {
+      throw Object.assign(new Error(result?.error || "The harness did not accept the stop request"), { statusCode: 409 });
+    }
+    if (!running.acceptance && !["completed", "error"].includes(running.status)) {
+      finalizeInterruptedDispatch(th, turn, running);
+    }
     return { ok: true, result, thread: th, turn };
   }
 

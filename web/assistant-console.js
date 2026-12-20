@@ -1435,7 +1435,7 @@ function renderTurnHtml(turn, latestActiveDispatchBySession = null) {
       : "";
 
     const stopBtn =
-      d.status === "running" || d.status === "waiting_input"
+      d === turn.dispatches.at(-1) && !d.acceptance && (d.status === "running" || d.status === "waiting_input")
         ? '<button type="button" class="ast-btn-sm danger" data-ast-action="stop-worker" data-turn-id="' +
           esc(turn.id) +
           '">停止子任务</button>'
