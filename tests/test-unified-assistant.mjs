@@ -24,7 +24,7 @@ import {
   renderRepairEvidenceHtml,
 } from "../web/assistant-console.js";
 import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/assistant-status.js";
-import { matchRepairEvidence, summarizePatchEvidence } from "../server/lib/assistant-repair-evidence.mjs";
+import { fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
 import { currentRepairCriteria, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
@@ -1141,6 +1141,8 @@ await test("repair acceptance rejects negative evidence and the UI exposes concr
   assert.equal(matchRepairEvidence("test", "测试通过", ["测试通过"]), "");
   assert.equal(matchRepairEvidence("readback", "GET /widget returned 7", ["GET /widget returned 7"]), "GET /widget returned 7");
   assert.match(summarizePatchEvidence(["*** Begin Patch", "*** Update File: widget.mjs", "-old", "+new", "*** End Patch"].join("\\n")), /widget\.mjs \| -old \| \+new/);
+  assert.match(summarizeToolEvidence('tools.exec_command({cmd:"node widget.mjs"})\n' + JSON.stringify({ exit_code: 0, output: "7\n" })), /cmd=node widget\.mjs \| exit_code=0 output=7/);
+  assert.equal(fallbackRepairEvidence("test", "TEST: widget.test.mjs passed", "cmd=node --test widget.test.mjs | exit_code=0 output=# pass 1; # fail 0"), "TEST: widget.test.mjs passed");
   assert.equal(requestsRepairFollowup("Fix the task; do not just inspect it and stop.", "Fix the widget."), true);
   assert.equal(requestsRepairFollowup("修复一下派活，不要老是只读，然后就结束了", "请修复样例。"), true);
   assert.deepEqual(currentRepairCriteria(["只读诊断，未修改工作区", "给出待执行的修复方案", "实际修复并运行针对性测试"], "请修复样例。"), ["实际修复并运行针对性测试"]);

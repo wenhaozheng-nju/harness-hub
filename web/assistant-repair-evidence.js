@@ -73,3 +73,43 @@ export function summarizePatchEvidence(text) {
   const changes = lines.filter((line) => /^[+-](?![+-])/.test(line)).slice(-4);
   return [...files, ...changes].join(" | ").slice(0, 400);
 }
+
+export function summarizeToolEvidence(text) {
+  const raw = String(text || "");
+  const commands = [...raw.matchAll(/\bcmd\s*:\s*["']([^"']+)["']/g)]
+    .map((match) => match[1]).filter((command) => /\b(?:node|npm|pnpm|yarn|python3?|nl|cat|git|curl)\b/.test(command)).slice(-4);
+  const outputs = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      const value = parsed?.value && typeof parsed.value === "object" ? parsed.value : parsed;
+      if (!value || typeof value !== "object" || !("output" in value) && !("exit_code" in value)) continue;
+      const output = String(value.output || "").trim();
+      const lines = output.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+      const meaningful = lines.filter((item) => /^\d+\s+|^# (?:pass|fail|tests)|^ok \d|^not ok|^\d+(?:\.\d+)?$|^true$|^false$|^null$/i.test(item));
+      const compact = (meaningful.length ? meaningful.slice(0, 4) : lines.slice(0, 2)).join("; ").slice(0, 180);
+      outputs.push("exit_code=" + String(value.exit_code ?? "") + (compact ? " output=" + compact : ""));
+    } catch {}
+  }
+  return [...commands.map((command) => "cmd=" + command), ...outputs.slice(-4)].join(" | ").slice(0, 900);
+}
+
+export function fallbackRepairEvidence(field, workerReply, toolSummary) {
+  if (!["test", "readback"].includes(field)) return "";
+  const summary = String(toolSummary || "");
+  if (!/exit[_ ]code\s*=\s*0|exit code 0/i.test(summary)) return "";
+  const lines = String(workerReply || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (!matchRepairEvidence(field, line, [line])) continue;
+    const file = line.match(/[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b/i)?.[0];
+    if (field === "test") {
+      if (file && summary.includes(file) && /(?:#\s*pass\s+\d+|#\s*fail\s+0|\bok\s+\d+|passed|success|通过)/i.test(summary)) return line;
+    } else if (file && summary.includes(file)) {
+      const value = line.match(/(?:=|returned|输出|返回)\s*([^\s,;，。；]+)/i)?.[1];
+      if (value && summary.includes("output=" + value)) return line;
+    }
+  }
+  return "";
+}

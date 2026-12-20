@@ -9,10 +9,10 @@ import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPr
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
-import { matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence } from "./assistant-repair-evidence.mjs";
+import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
-  requestsExactOutput, requestsImplementedFix, requestsRepairFollowup,
+  requestsExactOutput, requestsImplementedFix, requestsRepairFollowup, requestsRepairVerificationOnly,
 } from "./assistant-task-intent.mjs";
 import {
   getAssistantDispatchOutcome,
@@ -1763,6 +1763,8 @@ function readDispatchEvidence(messages) {
       const title = toPlainPreview(m.title || "tool", 60);
       const patch = summarizePatchEvidence(m.text);
       if (patch) return title + "(" + patch + ")";
+      const tool = summarizeToolEvidence(m.text);
+      if (tool) return title + "(" + tool + ")";
       const detail = String(m.text || "").split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => /exit(?:[_\s-]*(?:code|status))?\s*[:=]?\s*\d+|pass(?:ed)?|fail(?:ed)?|\.mjs\b|\.py\b|http\s+\d{3}|^(?:\d+(?:\.\d+)?|true|false|null)$/i.test(line))
@@ -1780,7 +1782,24 @@ function readDispatchEvidence(messages) {
   return { reply: String(reply?.text || "").trim(), toolSummary };
 }
 
-function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, priorDispatch }) {
+function priorNativePatchEvidence(messages, dispatch) {
+  const start = Number(dispatch.startedAtMs || 0);
+  if (!start || !Array.isArray(messages)) return "";
+  const previousUser = messages.filter((message) => message?.role === "user" && !message.steering &&
+    Number(message.createdAtMs || 0) < start).at(-1);
+  const previousStart = Number(previousUser?.createdAtMs || 0);
+  for (const message of [...messages].reverse()) {
+    if (message?.role !== "tool" || Number(message.createdAtMs || 0) >= start ||
+        Number(message.createdAtMs || 0) < previousStart || message.turnId === dispatch.nativeTurnId) continue;
+    const summary = summarizePatchEvidence(message.text);
+    const file = summary.match(/\*\*\* Update File:\s*([^|]+)/)?.[1]?.trim();
+    if (summary && (!file || !path.isAbsolute(file) || !dispatch.cwd ||
+        normalizePathKey(file).startsWith(normalizePathKey(dispatch.cwd) + "/"))) return summary;
+  }
+  return "";
+}
+
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, priorDispatch, priorNativeChange = "" }) {
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
@@ -1797,6 +1816,7 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     ...(priorDispatch ? [
       "The previous attempt used the same native session. Previously verified evidence may be quoted exactly from repairEvidence; this turn must add a fresh targeted test or entry-point readback.",
     ] : []),
+    ...(priorNativeChange ? ["", "[Previously verified change in the same native session]", priorNativeChange] : []),
     "Write summary, unmetGaps, escalationReason, and handoffPrompt in " + responseLang + ".",
     "",
     "Output ONLY one valid JSON object:",
@@ -2958,6 +2978,13 @@ export function createUnifiedAssistantManager({
       turn.routing.outcomeCriteria = acceptanceRouting.outcomeCriteria;
       saveStore();
     }
+    let priorNativeChange = "";
+    if (requireRepair && dispatch.action === "continue_session" && requestsRepairVerificationOnly(turn.userPrompt) &&
+        typeof getSessionDetail === "function") {
+      const detail = await getSessionDetail(dispatch.harness, dispatch.sessionId, { limit: Infinity, includeNativeMessages: true }).catch(() => null);
+      const messages = detail?.nativeMessages?.length ? detail.nativeMessages : detail?.messages || [];
+      priorNativeChange = priorNativePatchEvidence(messages, dispatch);
+    }
     const previous = dispatch.repairContinuation && turn.dispatches[turn.dispatches.indexOf(dispatch) - 1];
     const priorDispatch = previous?.status === "completed" && previous.acceptance &&
       previous.harness === dispatch.harness && samePath(previous.cwd, dispatch.cwd) && previous.sessionId === dispatch.sessionId
@@ -3085,6 +3112,7 @@ export function createUnifiedAssistantManager({
               previewOnly,
               requireRepair,
               priorDispatch,
+              priorNativeChange,
             }),
             timeoutMs: 60_000,
           });
@@ -3110,8 +3138,14 @@ export function createUnifiedAssistantManager({
             for (const [field, label] of Object.entries(labels)) {
               const evidence = parsed.repairEvidence?.[field];
               const quote = matchRepairEvidence(field, evidence, sources);
-              if (quote) {
+              const fallback = !quote ? fallbackRepairEvidence(field, workerReply, toolSummary) : "";
+              if (field === "change" && priorNativeChange) {
+                repairEvidence[field] = priorNativeChange;
+              } else if (quote) {
                 repairEvidence[field] = quote;
+                currentEvidence.add(field);
+              } else if (fallback) {
+                repairEvidence[field] = fallback;
                 currentEvidence.add(field);
               } else if (typeof evidence === "string" && evidence.trim() === priorDispatch?.acceptance.repairEvidence?.[field] &&
                   matchRepairEvidence(field, evidence, [evidence, priorDispatch?.replyPreview])) {
@@ -3121,6 +3155,9 @@ export function createUnifiedAssistantManager({
               }
             }
             if (priorDispatch && !currentEvidence.has("test") && !currentEvidence.has("readback")) {
+              repairGaps.push(L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
+            }
+            if (priorNativeChange && !currentEvidence.has("test") && !currentEvidence.has("readback")) {
               repairGaps.push(L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
             }
           }
@@ -3175,7 +3212,8 @@ export function createUnifiedAssistantManager({
               ),
             unmetGaps: [...new Set([
               ...repairGaps,
-              ...(Array.isArray(parsed?.unmetGaps) ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean) : []),
+              ...(Array.isArray(parsed?.unmetGaps) ? parsed.unmetGaps.map((g) => safeTrim(g, 160)).filter(Boolean)
+                .filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)) : []),
             ])].slice(0, 5),
             ...(requireRepair ? { repairEvidence } : {}),
             shouldEscalate,

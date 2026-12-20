@@ -96,3 +96,9 @@ export function currentRepairCriteria(criteria, prompt) {
     return !diagnosisOnly || currentVerification;
   });
 }
+
+export function requestsRepairVerificationOnly(prompt) {
+  const text = String(prompt || "");
+  return /(?:已(?:完成|落地|应用).{0,30}(?:改动|修复)|already (?:fixed|applied|implemented))/i.test(text) &&
+    /(?:保留现状|不再修改|无需再改|不修改任何文件|仅(?:复核|验证|核对)|只(?:复核|验证)|keep (?:the )?current state|verify only|do not modify)/i.test(text);
+}
