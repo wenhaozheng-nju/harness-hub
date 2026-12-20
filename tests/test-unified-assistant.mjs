@@ -1105,7 +1105,10 @@ await test("repair feedback keeps the original session and completes only with m
       discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
       callMasterLlm: async ({ messages }) => ({
         modelUsed: model.id, text: JSON.stringify(messages[0].content.includes("Outcome Acceptance Reviewer")
-          ? { verdict: "passed", repairEvidence: evidence, continueInSession: calls.length > 1 }
+          ? {
+              verdict: "passed", repairEvidence: evidence, continueInSession: calls.length > 1,
+              handoffPrompt: "Read back the effective configuration from the consumer.",
+            }
           : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }),
       }),
       launchSessionTurn: async (harness, body) => {
@@ -1115,7 +1118,8 @@ await test("repair feedback keeps the original session and completes only with m
         } };
       },
     });
-    const original = manager.submitUserMessage("", { prompt: "Fix the widget. Only change widget.mjs.", dispatchMode: "auto" });
+    const source = "Fix the widget. Only change widget.mjs. https://example.test/widget";
+    const original = manager.submitUserMessage("", { prompt: source, dispatchMode: "auto" });
     await original.done;
     assert.equal(original.turn.status, "partial");
     const fix = manager.submitUserMessage(original.thread.id, { prompt: "Please fix the previous issue.", dispatchMode: "auto" });
@@ -1125,7 +1129,9 @@ await test("repair feedback keeps the original session and completes only with m
     assert.deepEqual(fix.turn.dispatches[1].acceptance.repairEvidence, evidence);
     assert.equal(fix.turn.status, "completed");
     assert.deepEqual(calls.map((body) => body.sessionId), [undefined, "native-id", "native-id"]);
-    assert.ok(calls.slice(1).every(({ prompt }) => prompt.includes("Only change widget.mjs.")));
+    assert.match(calls[1].prompt, /Only change widget\.mjs\./);
+    assert.doesNotMatch(calls[2].prompt, /Only change widget\.mjs\.|https:\/\/example\.test\/widget/);
+    assert.match(calls[2].prompt, /Read back the effective configuration from the consumer\./);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -1230,16 +1236,75 @@ await test("manual same-harness repair escalation resumes the partial native ses
         } };
       },
     });
-    const initial = manager.submitUserMessage("", { prompt: "Fix the widget.", dispatchMode: "auto" });
+    const original = "Fix the widget. https://example.test/widget";
+    const initial = manager.submitUserMessage("", { prompt: original, dispatchMode: "auto" });
     await initial.done;
     assert.equal(initial.turn.status, "partial");
-    const retry = await manager.escalateTurn(initial.thread.id, initial.turn.id, { harness: "codex", model: "gpt-5-codex" });
+    const retry = await manager.escalateTurn(initial.thread.id, initial.turn.id, {
+      harness: "codex", model: "gpt-5-codex",
+      promptToWorker: original + "\n\nCheck the live return code too. https://example.test/readback",
+    });
     assert.equal(retry.dispatch.repairContinuation, true);
     assert.equal(retry.dispatch.sessionId, "native-id");
     assert.equal(calls[1].sessionId, "native-id");
     assert.equal(calls[1].cwd, undefined);
     assert.match(calls[1].prompt, /entry readback/);
+    assert.match(calls[1].prompt, /Check the live return code too\. https:\/\/example\.test\/readback/);
+    assert.doesNotMatch(calls[1].prompt, /Fix the widget\.|@session:|https:\/\/example\.test\/widget/);
     assert.equal(retry.dispatch.acceptance.verdict, "passed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("new upgrade rebuilds scoped context from the original, verifier, prior worker, and failed launch", async () => {
+  const tmp = makeTempDir();
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const original = "Fix the widget without renaming its public method. https://example.test/widget?case=original";
+  const diagnostic = "The trigger is an empty cache entry in widget.mjs.";
+  const finish = "Read the refreshed value through GET /widget.";
+  const confirmedConstraint = "Keep the public response format stable.";
+  const supplement = "Use the fixture with a zero-length payload.";
+  const calls = [];
+  try {
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => ({ modelUsed: model.id, text: JSON.stringify(
+        messages[0].content.includes("Outcome Acceptance Reviewer")
+          ? { verdict: "partial", summary: diagnostic, unmetGaps: [finish], shouldEscalate: true,
+              handoffPrompt: original + "\n\n" + finish + "\n\nPrior run: @session:codex:native-1." }
+          : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }),
+      }),
+      launchSessionTurn: async (harness, body) => {
+        calls.push(body);
+        if (calls.length === 2) throw new Error("Synthetic launch failure");
+        return { started: { sessionId: "native-" + calls.length, harness, runId: "run-" + calls.length },
+          runRecord: { status: "completed", reply: diagnostic } };
+      },
+    });
+    const submitted = manager.submitUserMessage("", { prompt: original, dispatchMode: "plan", lang: "en" });
+    await submitted.done;
+    await manager.confirmTurnDispatch(submitted.thread.id, submitted.turn.id, { promptToWorker: confirmedConstraint });
+    assert.ok(calls[0].prompt.includes(confirmedConstraint));
+    await manager.escalateTurn(submitted.thread.id, submitted.turn.id, {
+      action: "create_session", harness: "codex", model: "gpt-5-codex", promptToWorker: supplement,
+    });
+    assert.equal(submitted.turn.dispatches[1].status, "error");
+    for (const text of [original, diagnostic, finish, confirmedConstraint, supplement]) {
+      assert.equal(calls[1].prompt.split(text).length - 1, 1, text);
+    }
+    assert.doesNotMatch(calls[1].prompt, /@session:codex:native-1/);
+    await manager.escalateTurn(submitted.thread.id, submitted.turn.id, {
+      action: "create_session", harness: "codex", model: "gpt-5-codex",
+    });
+    for (const text of [original, diagnostic, finish, confirmedConstraint, supplement, "Synthetic launch failure"]) {
+      assert.equal(calls[2].prompt.split(text).length - 1, 1, text);
+    }
+    assert.equal(submitted.turn.dispatches[2].handoffOriginalDelivered, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

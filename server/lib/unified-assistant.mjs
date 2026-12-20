@@ -10,6 +10,7 @@ import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
+import { buildAssistantHandoff } from "./assistant-handoff.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
   requestsExactOutput, requestsImplementedFix, requestsRepairFollowup, requestsRepairVerificationOnly,
@@ -54,8 +55,14 @@ function addRepairCriterion(turn, routing) {
   routing.outcomeCriteria = [...new Set([...routing.outcomeCriteria, criterion])];
 }
 
-function workerPromptWithLinks(text, userPrompt, lang) {
-  return preservePromptUrls(text, userPrompt, L(lang, "Original URLs from this request", "本次请求中的原始链接"));
+function workerPromptWithLinks(text, userPrompt, lang, options) {
+  return preservePromptUrls(text, userPrompt, L(lang, "Original URLs from this request", "本次请求中的原始链接"), options);
+}
+
+function retryInstruction(lang) {
+  return L(lang,
+    "Continue the original task and verify the remaining acceptance criteria.",
+    "继续完成原任务并验证尚未满足的验收要点。");
 }
 
 function promptTitle(text, limit) {
@@ -2670,7 +2677,8 @@ export function createUnifiedAssistantManager({
     th,
     turn,
     routing,
-    { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "", repairContinuation = false } = {}
+    { actionOverride = "", escalatedFromAttempt = 0, escalationReason = "", repairContinuation = false,
+      workerPromptOverride = "" } = {}
   ) {
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
@@ -2694,22 +2702,51 @@ export function createUnifiedAssistantManager({
     }
 
     const requireRepair = requiresRepairEvidence(turn, routing);
+    const isHandoff = Boolean(escalatedFromAttempt || repairContinuation);
+    const handoffContext = isHandoff
+      ? turn.dispatches.filter((dispatch) => samePath(dispatch.cwd, routing.projectCwd)) : [];
+    const previous = handoffContext.at(-1);
+    const nativeContinuation = Boolean(isContinue && previous?.harness === routing.harness &&
+      previous.sessionId === routing.targetSessionId && !previous.sessionId.startsWith("pending"));
+    const nativeContext = nativeContinuation ? handoffContext.filter((dispatch) =>
+      dispatch.status === "completed" && dispatch.harness === routing.harness &&
+      dispatch.sessionId === routing.targetSessionId) : [];
+    const originalDelivered = nativeContext.some((dispatch) =>
+      dispatch.handoffOriginalDelivered ?? (dispatch.attempt === 1 && dispatch.repairRequired));
+    const repairInstruction = requireRepair ? L(lang,
+      "Apply the fix within the authorized scope, run targeted tests and read back the result through the normal entry point. Report any specific blocker and missing evidence.",
+      "在已授权范围内实际修复、运行针对性测试，并从正常功能入口读回结果。若确有阻塞，报告具体阻塞和仍缺的证据。") : "";
     let taskPrompt = routing.promptToWorker || turn.userPrompt;
-    if (requireRepair || turn.repairSourcePrompt) {
-      const gaps = repairContinuation ? turn.dispatches.at(-1)?.acceptance?.unmetGaps || [] : [];
+    const composeHandoff = isHandoff || Boolean(workerPromptOverride && (requireRepair || turn.repairSourcePrompt));
+    if (composeHandoff) {
+      const criteria = (routing.outcomeCriteria || []).filter(Boolean);
+      taskPrompt = buildAssistantHandoff({
+        lang,
+        userPrompt: turn.userPrompt,
+        repairSourcePrompt: turn.repairSourcePrompt,
+        guidance: [workerPromptOverride, isHandoff && workerPromptWithLinks(taskPrompt, taskScopePrompt(turn), lang, {
+          appendMissing: false,
+        })].filter(Boolean).join("\n\n"),
+        context: nativeContinuation ? nativeContext : handoffContext,
+        nativeContinuation,
+        originalDelivered,
+        instructions: [
+          repairInstruction,
+          criteria.length ? L(lang, "Acceptance criteria", "验收要点") + "\n" +
+            criteria.map((criterion) => "- " + criterion).join("\n") : "",
+        ].filter(Boolean).join("\n\n"),
+      });
+    } else if (requireRepair || turn.repairSourcePrompt) {
       taskPrompt = [
         turn.userPrompt,
         turn.repairSourcePrompt
           ? L(lang, "Original task and authorization", "同一任务的原始目标与授权") + "\n" + turn.repairSourcePrompt : "",
-        requireRepair ? L(lang,
-          "Apply the fix within the authorized scope, run targeted tests and read back the result through the normal entry point. Report any specific blocker and missing evidence.",
-          "在已授权范围内实际修复、运行针对性测试，并从正常功能入口读回结果。若确有阻塞，报告具体阻塞和仍缺的证据。") : "",
-        gaps.length ? L(lang, "Evidence still needed", "上次未满足项") + "\n" + gaps.join("\n") : "",
+        repairInstruction,
       ].filter(Boolean).join("\n\n");
     }
 
     const body = {
-      prompt: workerPromptWithLinks(taskPrompt, turn.userPrompt, lang),
+      prompt: originalDelivered ? taskPrompt : workerPromptWithLinks(taskPrompt, turn.userPrompt, lang),
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
       ...(typeof routing.networkAccess === "boolean" ? { networkAccess: routing.networkAccess } : {}),
@@ -2750,6 +2787,7 @@ export function createUnifiedAssistantManager({
       const failedDispatch = {
         attempt,
         repairRequired: requireRepair,
+        ...(workerPromptOverride ? { handoffUserPrompt: workerPromptOverride } : {}),
         ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
         action: escalatedFromAttempt
           ? "escalate_session"
@@ -2791,6 +2829,9 @@ export function createUnifiedAssistantManager({
     const dispatch = {
       attempt,
       repairRequired: requireRepair,
+      handoffOriginalDelivered: originalDelivered || (composeHandoff ||
+        (taskPrompt.includes(turn.userPrompt) && (!turn.repairSourcePrompt || taskPrompt.includes(turn.repairSourcePrompt)))),
+      ...(workerPromptOverride ? { handoffUserPrompt: workerPromptOverride } : {}),
       ...(repairContinuation ? { repairContinuation: true } : {}),
       ...(escalatedFromAttempt ? { escalatedFromAttempt, escalationReason } : {}),
       action: escalatedFromAttempt
@@ -2990,6 +3031,7 @@ export function createUnifiedAssistantManager({
       previous.harness === dispatch.harness && samePath(previous.cwd, dispatch.cwd) && previous.sessionId === dispatch.sessionId
       ? previous : null;
     let continueRepair = false;
+    let repairContinuationPrompt = "";
     turn.status = "verifying";
     turn.updatedAtMs = nowMs();
     saveStore();
@@ -3038,33 +3080,9 @@ export function createUnifiedAssistantManager({
         model: backup.model,
         reasoningEffort: backup.reasoningEffort || "",
         reason: reason || backup.reason,
-        handoffPrompt:
-          (handoffPrompt && workerPromptWithLinks(handoffPrompt, turn.userPrompt, lang)) ||
-          L(
-            lang,
-            "The previous attempt on " +
-              dispatch.harness +
-              " (" +
-              (dispatch.model || "default") +
-              ") did not satisfy acceptance criteria" +
-              (dispatch.errorText ? " (error: " + dispatch.errorText + ")" : "") +
-              (dispatch.sessionId
-                ? " (see @session:" + dispatch.harness + ":" + dispatch.sessionId + ")"
-                : "") +
-              ". Please solve the original request completely and verify the result:\n\n" +
-              turn.userPrompt,
-            "上一轮由 " +
-              dispatch.harness +
-              "（" +
-              (dispatch.model || "默认模型") +
-              "）执行未达到验收" +
-              (dispatch.errorText ? "，报错：" + dispatch.errorText : "") +
-              (dispatch.sessionId
-                ? "（可参考 @session:" + dispatch.harness + ":" + dispatch.sessionId + "）"
-                : "") +
-              "。请直接彻底解决原始需求并验证结果：\n\n" +
-              turn.userPrompt
-          ),
+        handoffPrompt: handoffPrompt ? workerPromptWithLinks(handoffPrompt, taskScopePrompt(turn), lang, {
+          appendMissing: false,
+        }) : retryInstruction(lang),
       };
     };
 
@@ -3165,6 +3183,7 @@ export function createUnifiedAssistantManager({
           const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed"
             : incompleteRepair && rawVerdict === "passed" ? "partial" : rawVerdict;
           continueRepair = requireRepair && verdict !== "passed" && parsed?.continueInSession === true;
+          if (continueRepair) repairContinuationPrompt = safeTrim(parsed?.handoffPrompt);
           const wantsEscalation =
             continueRepair ? false : isEmptyCompleted
               ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
@@ -3181,7 +3200,7 @@ export function createUnifiedAssistantManager({
                         "上一轮子会话空输出提前结束，切换更稳妥的引擎或旗舰模型接力解决"
                       )
                     : ""),
-                safeTrim(parsed?.handoffPrompt, 3000)
+                safeTrim(parsed?.handoffPrompt)
               )
             : null;
           const shouldEscalate = Boolean(escalationPlan);
@@ -3317,6 +3336,7 @@ export function createUnifiedAssistantManager({
           action: "continue_session",
           targetSessionId: dispatch.sessionId,
           targetSessionTitle: dispatch.sessionTitle,
+          promptToWorker: repairContinuationPrompt || retryInstruction(lang),
         }, { repairContinuation: true });
         return;
       } catch (error) {
@@ -3881,7 +3901,7 @@ export function createUnifiedAssistantManager({
     }
     addRepairCriterion(turn, normalized);
     turn.routing = normalized;
-    const dispatch = await executeDispatch(th, turn, normalized);
+    const dispatch = await executeDispatch(th, turn, normalized, { workerPromptOverride: safeTrim(overrides.promptToWorker) });
     return { thread: th, turn, dispatch };
     } finally {
       confirmingTurns.delete(turnId);
@@ -3902,7 +3922,7 @@ export function createUnifiedAssistantManager({
       throw err;
     }
     const lang = turn.lang || "en";
-    const intent = inspectTaskIntent(turn.userPrompt);
+    const intent = inspectTaskIntent(taskScopePrompt(turn));
     const lastDispatch = Array.isArray(turn.dispatches) ? turn.dispatches.at(-1) || null : null;
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
     let escalationAdapters = assistantImageAdapters(ctx.adapters || [], turn, overrides.harness || turn.requestedHarness);
@@ -4007,29 +4027,8 @@ export function createUnifiedAssistantManager({
       lang,
     });
     const reason = safeTrim(overrides.reason) || suggested?.reason || fallback.reason;
-    const handoffPrompt =
-      safeTrim(overrides.promptToWorker) ||
-      suggested?.handoffPrompt ||
-      suggestedPlan?.handoffPrompt ||
-      L(
-        lang,
-        "Previous attempt on " +
-          (lastDispatch?.harness || "worker") +
-          " did not fully solve the task" +
-          (lastDispatch?.sessionId
-            ? " (ref @session:" + lastDispatch.harness + ":" + lastDispatch.sessionId + ")"
-            : "") +
-          ". Solve the original request completely and verify:\n\n" +
-          turn.userPrompt,
-        "上一轮由 " +
-          (lastDispatch?.harness || "子会话") +
-          " 执行未达预期" +
-          (lastDispatch?.sessionId
-            ? "（参考 @session:" + lastDispatch.harness + ":" + lastDispatch.sessionId + "）"
-            : "") +
-          "。请彻底解决原始需求并验证结果：\n\n" +
-          turn.userPrompt
-      );
+    const workerPromptOverride = safeTrim(overrides.promptToWorker);
+    const handoffPrompt = suggested?.handoffPrompt || suggestedPlan?.handoffPrompt || retryInstruction(lang);
 
     const nextMode = offlineMode || (intent.readOnly
       ? "read-only"
@@ -4072,6 +4071,7 @@ export function createUnifiedAssistantManager({
         actionOverride: reuseNative ? "continue_session" : "create_session",
         escalatedFromAttempt: lastDispatch?.attempt || 1,
         escalationReason: reason,
+        workerPromptOverride,
         repairContinuation: reuseNative,
       }
     );

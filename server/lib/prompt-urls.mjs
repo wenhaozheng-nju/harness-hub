@@ -16,7 +16,8 @@ function readLinks(text) {
     .filter((link) => URL.canParse(link));
 }
 
-export function preservePromptUrls(target, sourcePrompt, heading = "Original URLs from this request") {
+export function preservePromptUrls(target, sourcePrompt, heading = "Original URLs from this request",
+  { appendMissing = true } = {}) {
   const originals = [...new Set(readLinks(sourcePrompt))];
   let text = String(target ?? "");
   if (!originals.length) return text;
@@ -40,7 +41,7 @@ export function preservePromptUrls(target, sourcePrompt, heading = "Original URL
     present = new Set(readLinks(text));
   }
   const omitted = originals.filter((link) => !present.has(link));
-  if (!omitted.length) return text;
+  if (!appendMissing || !omitted.length) return text;
   return [text.trim(), heading, ...omitted].filter(Boolean).join("\n");
 }
 
