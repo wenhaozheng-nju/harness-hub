@@ -1,17 +1,79 @@
 {
+  "id": "/",
   "name": "Harness Hub · 多端统一工作台",
   "short_name": "Harness Hub",
   "description": "秒开管理并启动本机、远端节点与云端上的 Codex、OpenClaw、GitHub Copilot、反重力、Muse、Claude Code 与 Gemini 会话",
-  "start_url": "/",
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "start_url": "/?source=pwa",
+  "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone"],
+  "orientation": "any",
   "background_color": "#090B10",
   "theme_color": "#090B10",
+  "categories": ["developer", "productivity", "utilities"],
+  "prefer_related_applications": false,
   "icons": [
+    {
+      "src": "/icons/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
     {
       "src": "/favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "统一助手",
+      "short_name": "统一助手",
+      "description": "进入主 Agent 统一调度与验收对话",
+      "url": "/#assistant",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "新开工作台",
+      "short_name": "新建任务",
+      "description": "选择引擎、目录与模型立即发起任务",
+      "url": "/#launchpad",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "运行与订阅",
+      "short_name": "运行监控",
+      "description": "查看实时在线状态与配额订阅",
+      "url": "/#runtime",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "统一记忆",
+      "short_name": "统一记忆",
+      "description": "检索跨端演进经验与常驻红线",
+      "url": "/#kb",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

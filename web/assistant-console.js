@@ -1,5 +1,6 @@
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
+import { mountComposerQuotes } from "./quote-reply.js";
 import { renderMessageImagesHtml, renderUserMessageContent, buildClampedUserHtml } from "./rich-render.js";
 import { formatAssistantAcceptance, getAssistantDispatchOutcome, getAssistantRepairEvidence, getAssistantThreadStatus } from "./assistant-status.js";
 
@@ -68,6 +69,7 @@ const ast = {
   activeThread: null,
   threadSelection: 0,
   composerImages: null,
+  composerQuotes: null,
   composerDrafts: new Map(),
   expandedCustomEscalate: new Set(),
   overrideDrafts: new Map(),
@@ -180,12 +182,29 @@ export function toggleAssistantDrawer(force) {
   else setDrawerOpen(!ast.drawerOpen);
 }
 
+export function isAssistantDrawerOpen() {
+  return Boolean(ast.drawerOpen);
+}
+
+export function addAssistantQuote({ text, roleLabel = "" } = {}) {
+  if (!ast.mounted) mountScaffold();
+  return Boolean(ast.composerQuotes?.addQuote?.({ text, roleLabel }));
+}
+
+export function getAssistantQuoteCount() {
+  return Number(ast.composerQuotes?.count?.() || 0);
+}
+
 function composerKey() {
   return ast.activeThreadId || "new";
 }
 
 function hasComposerDraft() {
-  return Boolean(ast.composerDrafts.get(composerKey())?.trim() || ast.composerImages?.snapshot().entries.length);
+  return Boolean(
+    ast.composerDrafts.get(composerKey())?.trim() ||
+      ast.composerImages?.snapshot().entries.length ||
+      ast.composerQuotes?.count?.()
+  );
 }
 
 function resizeComposer(input) {
@@ -205,6 +224,7 @@ function renderComposerDraft() {
     resizeComposer(input);
   }
   ast.composerImages?.update();
+  ast.composerQuotes?.update?.();
 }
 
 function selectAssistantThread(threadId, thread) {
@@ -224,12 +244,14 @@ function selectAssistantThread(threadId, thread) {
 function clearThreadDraft(threadId) {
   ast.composerDrafts.delete(threadId);
   ast.composerImages?.clearKey?.(threadId);
+  ast.composerQuotes?.clearKey?.(threadId);
 }
 
 export function clearAssistantComposerDrafts() {
   ast.threadSelection += 1;
   ast.composerDrafts.clear();
   ast.composerImages?.clearAll();
+  ast.composerQuotes?.clearAll?.();
   renderComposerDraft();
 }
 
@@ -278,6 +300,7 @@ function mountScaffold() {
     '  </div>',
     '  <div class="ast-composer-wrap">',
     '    <form class="ast-composer-form" id="astComposerForm">',
+    '      <div class="composer-quote-previews" id="astQuotePreviews" hidden></div>',
     '      <div class="composer-image-previews" id="astImagePreviews" hidden></div>',
     '      <input type="file" id="astImageInput" multiple hidden>',
     '      <div class="ast-composer-box">',
@@ -298,6 +321,7 @@ function mountScaffold() {
 
   bindStaticEvents();
   ast.mounted = true;
+  if (typeof window !== "undefined") window.__hhEnhanceSelects?.(pane);
 }
 
 function applyAssistantPreferences({ preferences, preferencesRevision = 0 } = {}) {
@@ -403,6 +427,12 @@ function bindStaticEvents() {
     unsupportedMessage: () => "当前没有可接收图片的在线执行引擎",
     notify: (message) => ast.deps.toast?.(message),
   });
+  ast.composerQuotes = mountComposerQuotes({
+    previews: document.getElementById("astQuotePreviews"),
+    textarea: ta,
+    getKey: composerKey,
+    notify: (message) => ast.deps.toast?.(message),
+  });
   ta?.addEventListener("input", () => {
     resizeComposer(ta);
     if (ta.value) ast.composerDrafts.set(composerKey(), ta.value);
@@ -500,30 +530,42 @@ async function submitComposerPrompt(overrideText = "") {
   const draft = ta?.value || "";
   const prompt = String(overrideText || draft).trim();
   const pending = ast.composerImages.snapshot();
+  const pendingQuotes = ast.composerQuotes?.snapshot?.() || { key: pending.key, entries: [] };
   if (ast.sending) return;
-  if (overrideText && (draft.trim() || pending.entries.length)) {
+  if (overrideText && (draft.trim() || pending.entries.length || pendingQuotes.entries.length)) {
     ast.deps.toast?.("输入框已有待发送内容，请先发送或清空草稿");
     ta?.focus();
     return;
   }
-  if (!prompt && !pending.entries.length) return;
+  if (!prompt && !pending.entries.length) {
+    if (!overrideText && pendingQuotes.entries.length) {
+      ast.deps.toast?.("请输入针对引用内容的追问或指令");
+      ta?.focus();
+    }
+    return;
+  }
   if (!overrideText && pending.entries.length && ast.loaded && !hasOnlineImageHarness()) {
     ast.deps.toast?.("当前没有可接收图片的在线执行引擎");
     return;
   }
+  const finalPrompt =
+    !overrideText && pendingQuotes.entries.length && ast.composerQuotes
+      ? ast.composerQuotes.composePrompt(prompt, pendingQuotes)
+      : prompt;
   const selection = ast.threadSelection;
   const { masterModel, dispatchMode, autoEscalate } = ast.preferences;
   ast.sending = true;
   const sendBtn = document.getElementById("astBtnSend");
   if (sendBtn) sendBtn.disabled = true;
   ast.composerImages.setBusy(true);
+  ast.composerQuotes?.setBusy?.(true);
 
   try {
     const images = overrideText ? [] : await ast.composerImages.encode(pending);
     const res = await ast.deps.api("/api/assistant/threads/" + encodeURIComponent(pending.key) + "/messages", {
       method: "POST",
       body: JSON.stringify({
-        prompt,
+        prompt: finalPrompt,
         masterModel,
         dispatchMode,
         autoEscalate,
@@ -532,6 +574,7 @@ async function submitComposerPrompt(overrideText = "") {
     });
     if (!overrideText) {
       ast.composerImages.clear(pending);
+      ast.composerQuotes?.clear?.(pendingQuotes);
       if ((ast.composerDrafts.get(pending.key) || "") === draft) {
         ast.composerDrafts.delete(pending.key);
       }
@@ -557,6 +600,7 @@ async function submitComposerPrompt(overrideText = "") {
     ast.sending = false;
     if (sendBtn) sendBtn.disabled = false;
     ast.composerImages.setBusy(false);
+    ast.composerQuotes?.setBusy?.(false);
   }
 }
 
@@ -689,6 +733,7 @@ function onStreamChange(e) {
       effSel.innerHTML = buildEffortOptionsHtml(h, sel.value, curEff);
     }
   }
+  if (typeof window !== "undefined") window.__hhEnhanceSelects?.(formBox);
   const button = formBox.querySelector("[data-ast-action][data-turn-id]");
   if (button) {
     ast.overrideDrafts.set(overrideDraftKey(button.dataset.turnId, button.dataset.astAction), {
@@ -1068,6 +1113,7 @@ function renderHeaderControls() {
       ? ast.preferences.masterModel
       : ast.effectiveMasterModel || ast.masterModels[0]?.id || "";
     if (effectiveVal && sel.value !== effectiveVal) sel.value = effectiveVal;
+    if (typeof window !== "undefined") window.__hhEnhanceSelects?.(sel.parentElement || document);
   }
 
   document.querySelectorAll("[data-dispatch-mode]").forEach((btn) => {
@@ -1697,6 +1743,7 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
     stream.innerHTML = html;
     ast.renderedConversationHtml = html;
     if (turns.length) ast.deps?.hydrateMermaidBlocks?.(stream);
+    if (typeof window !== "undefined") window.__hhEnhanceSelects?.(stream);
   }
 
   if (scrollBottom || (!unchanged && wasBottom && !preserveScroll)) {
@@ -1712,6 +1759,7 @@ function renderAll({ scrollBottom = false, preserveScroll = false } = {}) {
   renderHeaderControls();
   renderConversation({ scrollBottom, preserveScroll });
   ast.composerImages?.update?.();
+  ast.composerQuotes?.update?.();
   updateTopbarBadge();
 }
 
@@ -1911,6 +1959,7 @@ export function initUnifiedAssistant(deps) {
     ast.activeThread = null;
     ast.threadSelection = 0;
     ast.composerImages = null;
+    ast.composerQuotes = null;
     ast.composerDrafts.clear();
     ast.expandedCustomEscalate.clear();
     ast.overrideDrafts.clear();

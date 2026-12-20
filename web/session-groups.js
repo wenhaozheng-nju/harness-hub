@@ -310,7 +310,18 @@ export function buildSessionGroups(
 
 let activeSharedSheetCleanup = null;
 
+if (typeof window !== "undefined") {
+  window.__hhReleaseSharedSheet = ({ keepDom = false } = {}) => {
+    if (typeof activeSharedSheetCleanup === "function") {
+      activeSharedSheetCleanup({ keepDom });
+    }
+  };
+}
+
 function claimSharedOptionSheet(backdrop, sheet) {
+  if (typeof window !== "undefined" && typeof window.__hhCloseOptionPicker === "function") {
+    window.__hhCloseOptionPicker({ keepDom: true });
+  }
   if (typeof activeSharedSheetCleanup === "function") {
     activeSharedSheetCleanup({ keepDom: false });
   }

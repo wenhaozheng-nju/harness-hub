@@ -556,6 +556,7 @@ export function createDiffDrawer(opts = {}) {
   function render() {
     if (!mountEl) return;
     if (!openState) {
+      if (typeof window !== "undefined") window.__hhCloseOptionPicker?.();
       mountEl.classList.add("hidden");
       mountEl.innerHTML = "";
       return;
@@ -717,6 +718,7 @@ export function createDiffDrawer(opts = {}) {
       "</div>";
 
     bindEvents();
+    if (typeof window !== "undefined") window.__hhEnhanceSelects?.(mountEl);
 
     if (activeComposer) {
       const ta = mountEl.querySelector("#ddAnnotateInput");

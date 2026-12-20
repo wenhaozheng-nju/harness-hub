@@ -375,10 +375,10 @@ html[data-theme="light"] .jp-att-tag.is-error { color: #b91c1c; }
 .act-popover {
   position: fixed;
   z-index: 130;
-  top: calc(var(--topbar-h, 56px) + 6px);
-  right: 16px;
-  width: min(392px, calc(100vw - 24px));
-  max-height: min(74dvh, 580px);
+  top: calc(var(--vv-top, 0px) + var(--topbar-actual-h, calc(var(--topbar-h, 56px) + var(--safe-top, 0px))) + 6px);
+  right: max(16px, calc(12px + var(--safe-right, 0px)));
+  width: min(392px, calc(100vw - 24px - var(--safe-left, 0px) - var(--safe-right, 0px)));
+  max-height: min(74dvh, calc(var(--app-h, 100dvh) - var(--topbar-actual-h, 76px) - var(--safe-bottom, 0px) - 18px));
   display: flex;
   flex-direction: column;
   border-radius: 15px;
@@ -388,6 +388,8 @@ html[data-theme="light"] .jp-att-tag.is-error { color: #b91c1c; }
   box-shadow: var(--shadow-lg);
   overflow: hidden;
   animation: orcaPopIn 0.12s ease;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 .act-head {
   display: flex;

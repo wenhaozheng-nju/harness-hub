@@ -6,6 +6,9 @@ import {
   openAssistantThread,
   handleAssistantSseEvent,
   toggleAssistantDrawer,
+  isAssistantDrawerOpen,
+  addAssistantQuote,
+  getAssistantQuoteCount,
   syncAssistantLiveSessions,
   clearAssistantComposerDrafts,
 } from "./assistant-console.js";
@@ -21,6 +24,17 @@ import {
 import { createComposerAssist } from "./composer-assist.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
+import {
+  shouldAutoFocusPickerSearch,
+  triggerHaptic,
+  syncStandaloneRootAttributes,
+  mountTopbarHeightObserver,
+  mountSheetSwipeToDismiss,
+  mountEdgeSwipeDrawer,
+  mountAppLifecycle,
+  registerPwaServiceWorker,
+} from "./pwa-experience.js";
+import { mountComposerQuotes, mountSelectionQuotePopover } from "./quote-reply.js";
 import {
   renderMarkdown,
   renderUserMessageContent,
@@ -282,6 +296,8 @@ const state = {
 let composerAssist = null;
 let launchImages = null;
 let followupImages = null;
+let followupQuotes = null;
+let selectionQuotePopover = null;
 let attentionTracker = null;
 let followupQueue = null;
 let followupSubmitInFlight = false;
@@ -341,6 +357,8 @@ function clearSensitiveUiAndCache() {
   state.activeSession = null;
   launchImages?.clearAll();
   followupImages?.clearAll();
+  followupQuotes?.clearAll?.();
+  selectionQuotePopover?.hide?.();
   followupQueue?.clearImages();
   pendingQueueCompletions.clear();
   clearAssistantComposerDrafts();
@@ -596,6 +614,8 @@ function setTheme(theme) {
 let activePickerSelect = null;
 let activePickerTrigger = null;
 let renderActivePickerOptions = null;
+let pickerOpenedAtWidth = 0;
+let detachPickerSwipe = null;
 
 function syncSelectTrigger(sel) {
   if (!sel || !sel._uiTriggerBtn) return;
@@ -608,21 +628,33 @@ function syncSelectTrigger(sel) {
   btn.disabled = Boolean(sel.disabled);
   const capWrap = sel.closest(".cap-field");
   if (capWrap) capWrap.classList.toggle("is-disabled", Boolean(sel.disabled));
+  const astWrap = sel.closest(".ast-field");
+  if (astWrap) astWrap.classList.toggle("is-disabled", Boolean(sel.disabled));
 }
 
-function closeOptionPicker() {
+function closeOptionPicker({ keepDom = false } = {}) {
   const backdrop = $("optionPickerBackdrop");
   const sheet = $("optionPickerSheet");
+  if (typeof detachPickerSwipe === "function") {
+    detachPickerSwipe();
+    detachPickerSwipe = null;
+  }
   if (activePickerTrigger) {
     activePickerTrigger.setAttribute("aria-expanded", "false");
   }
   activePickerSelect = null;
   activePickerTrigger = null;
   renderActivePickerOptions = null;
-  if (backdrop) backdrop.classList.add("hidden");
-  if (sheet) {
-    sheet.innerHTML = "";
-    sheet.removeAttribute("style");
+  pickerOpenedAtWidth = 0;
+  if (backdrop && backdrop.dataset.sheetOwner === "option-picker") {
+    delete backdrop.dataset.sheetOwner;
+  }
+  if (!keepDom) {
+    if (backdrop) backdrop.classList.add("hidden");
+    if (sheet) {
+      sheet.innerHTML = "";
+      sheet.removeAttribute("style");
+    }
   }
 }
 
@@ -632,17 +664,24 @@ function openOptionPicker(sel, triggerBtn) {
     closeOptionPicker();
     return;
   }
+  if (typeof window !== "undefined" && typeof window.__hhReleaseSharedSheet === "function") {
+    window.__hhReleaseSharedSheet({ keepDom: true });
+  }
   closeOptionPicker();
   const backdrop = $("optionPickerBackdrop");
   const sheet = $("optionPickerSheet");
   if (!backdrop || !sheet) return;
 
+  backdrop.dataset.sheetOwner = "option-picker";
   activePickerSelect = sel;
   activePickerTrigger = triggerBtn;
+  pickerOpenedAtWidth = window.innerWidth || 0;
   triggerBtn.setAttribute("aria-expanded", "true");
 
   const fieldLabel =
     sel.closest(".cap-field")?.querySelector("label")?.textContent?.trim() ||
+    sel.closest(".ast-field")?.querySelector("label")?.textContent?.trim() ||
+    sel.closest("label.ch-field")?.querySelector("span")?.textContent?.trim() ||
     sel.getAttribute("aria-label") ||
     "选择选项";
 
@@ -684,6 +723,7 @@ function openOptionPicker(sel, triggerBtn) {
 
   const showSearch = totalOptions >= 8;
   sheet.innerHTML =
+    '<div class="op-sheet-handle" aria-hidden="true"></div>' +
     '<div class="op-head">' +
     '<span class="op-title">选择 · ' +
     esc(fieldLabel) +
@@ -739,10 +779,12 @@ function openOptionPicker(sel, triggerBtn) {
   renderList("");
 
   backdrop.classList.remove("hidden");
+  detachPickerSwipe = mountSheetSwipeToDismiss(sheet, { onClose: () => closeOptionPicker() });
 
   if (window.innerWidth > 680) {
     const anchor = sel.closest(".cap-field") || triggerBtn;
     const rect = anchor.getBoundingClientRect();
+    const topbarH = Math.ceil(document.querySelector(".topbar")?.getBoundingClientRect?.().height || 56);
     const minW = Math.min(Math.max(290, Math.round(rect.width)), window.innerWidth - 24);
     sheet.style.minWidth = minW + "px";
     const sheetRect = sheet.getBoundingClientRect();
@@ -753,9 +795,9 @@ function openOptionPicker(sel, triggerBtn) {
     }
     sheet.style.left = left + "px";
     const spaceBelow = window.innerHeight - rect.bottom - 14;
-    const spaceAbove = rect.top - 14;
+    const spaceAbove = Math.max(0, rect.top - topbarH - 8);
     if (spaceBelow >= 250 || spaceBelow >= spaceAbove) {
-      sheet.style.top = Math.round(rect.bottom + 6) + "px";
+      sheet.style.top = Math.max(topbarH + 6, Math.round(rect.bottom + 6)) + "px";
       sheet.style.maxHeight = Math.min(430, Math.max(180, Math.floor(spaceBelow))) + "px";
     } else {
       sheet.style.bottom = Math.round(window.innerHeight - rect.top + 6) + "px";
@@ -770,7 +812,7 @@ function openOptionPicker(sel, triggerBtn) {
 
   const searchInput = sheet.querySelector(".op-search");
   renderActivePickerOptions = () => renderList(searchInput?.value || "");
-  if (searchInput && window.innerWidth > 680) {
+  if (searchInput && shouldAutoFocusPickerSearch(window)) {
     setTimeout(() => searchInput.focus(), 20);
   }
   searchInput?.addEventListener("input", (ev) => {
@@ -791,6 +833,7 @@ function openOptionPicker(sel, triggerBtn) {
       sel.value = sel.options[idx].value;
       syncSelectTrigger(sel);
       sel.dispatchEvent(new Event("change", { bubbles: true }));
+      triggerHaptic("light");
     }
     closeOptionPicker();
   });
@@ -798,7 +841,9 @@ function openOptionPicker(sel, triggerBtn) {
 
 function enhanceSelects(root = document) {
   if (!root || typeof root.querySelectorAll !== "function") return;
-  const selects = root.querySelectorAll(".cap-field select, select.select-pill");
+  const selects = root.querySelectorAll(
+    ".cap-field select, select.select-pill, select.ast-control-select, .ast-field select, select.ch-select, select.qc-select, select.dd-mobile-select"
+  );
   for (const sel of selects) {
     if (sel.dataset.enhanced === "1") {
       syncSelectTrigger(sel);
@@ -809,9 +854,21 @@ function enhanceSelects(root = document) {
     sel.tabIndex = -1;
 
     const isPill = sel.classList.contains("select-pill");
+    const isAstHeader = sel.classList.contains("ast-control-select");
+    const isBlock =
+      Boolean(sel.closest(".ast-field")) ||
+      sel.classList.contains("ch-select") ||
+      sel.classList.contains("qc-select") ||
+      sel.classList.contains("dd-mobile-select");
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = isPill ? "ui-select-trigger ui-select-pill-btn" : "ui-select-trigger";
+    btn.className = isPill
+      ? "ui-select-trigger ui-select-pill-btn"
+      : isAstHeader
+      ? "ui-select-trigger ui-select-ast-btn"
+      : isBlock
+      ? "ui-select-trigger ui-select-block-btn"
+      : "ui-select-trigger";
     btn.setAttribute("aria-haspopup", "listbox");
     btn.setAttribute("aria-expanded", "false");
     btn.innerHTML =
@@ -3331,6 +3388,10 @@ function switchToView(view, { syncHash = true } = {}) {
   const target = ["assistant", "launchpad", "runtime", "skills", "kb"].includes(view) ? view : "launchpad";
   closeOptionPicker();
   crossHarnessCtrl?.close?.();
+  selectionQuotePopover?.hide?.();
+  $("sessionRail")?.classList.remove("is-open");
+  $("drawerBackdrop")?.classList.remove("is-open");
+  toggleAssistantDrawer(false);
   state.activeView = target;
   for (const t of document.querySelectorAll(".nav-tab")) {
     t.classList.toggle("is-active", t.dataset.view === target);
@@ -4344,6 +4405,8 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   const interactionRevision = state.interactionRevision;
   state.activeSession = { harness, id };
   followupImages?.update();
+  followupQuotes?.update?.();
+  selectionQuotePopover?.hide?.();
   attentionTracker?.markRead?.(nextKey);
   refreshActivityUi();
   sendSseFocus();
@@ -5327,6 +5390,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   renderChatControlsBar();
   renderComposerPermissionNotice("followup");
   followupImages?.update?.();
+  followupQuotes?.update?.();
 
   const diffBtn = $("btnOpenDiff");
   if (diffBtn) {
@@ -6087,6 +6151,7 @@ function connectSSE() {
 
     if (evt.type === "session.deleted") {
       followupImages?.clearKey?.(key);
+      followupQuotes?.clearKey?.(key);
       followupQueue?.clear?.(key);
       pendingQueueCompletions.delete(key);
       draftHistoryStore?.clearDraft?.(key);
@@ -6990,6 +7055,7 @@ function applyBootstrap(data, { fromCache = false, interactionRevision = state.i
   syncDynamicHarnessUi();
   launchImages?.update();
   followupImages?.update();
+  followupQuotes?.update?.();
   composerAssist?.invalidateCaches();
   renderProbeBadges();
   const capSig = JSON.stringify({
@@ -7012,6 +7078,7 @@ function applyBootstrap(data, { fromCache = false, interactionRevision = state.i
     renderInteractionDock();
     renderChatControlsBar();
     followupImages?.update?.();
+    followupQuotes?.update?.();
   }
   if (state.activeView === "runtime") renderRuntimeView();
 }
@@ -7327,7 +7394,11 @@ function bindEvents() {
     }
   });
   window.addEventListener("resize", () => {
-    if (activePickerSelect && window.innerWidth > 680) {
+    if (
+      activePickerSelect &&
+      window.innerWidth > 680 &&
+      Math.abs((window.innerWidth || 0) - pickerOpenedAtWidth) > 24
+    ) {
       closeOptionPicker();
     }
   });
@@ -7452,6 +7523,62 @@ function bindEvents() {
         return "当前会话为只读或已归档，暂不支持发送图片";
       }
       return "当前引擎暂不支持发送图片";
+    },
+    notify: toast,
+  });
+  followupQuotes = mountComposerQuotes({
+    previews: $("followupQuotePreviews"),
+    textarea: $("followupInput"),
+    getKey: () => (state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : ""),
+    notify: toast,
+  });
+  selectionQuotePopover = mountSelectionQuotePopover({
+    root: $("quoteSelectionPopover"),
+    targets: [
+      {
+        id: "session",
+        containerSelector: "#messagesViewport",
+        itemSelector: ".msg-row",
+        isActive: () =>
+          state.activeView === "launchpad" &&
+          Boolean(state.activeSession && !$("chatStage")?.classList.contains("hidden")) &&
+          !(
+            state.chatDetail?.canReply === false ||
+            state.chatDetail?.session?.canReply === false ||
+            state.chatDetail?.session?.archived
+          ),
+        canAppend: () => (followupQuotes?.count?.() || 0) > 0,
+        getRoleLabel: (itemEl) => {
+          if (!itemEl) return "";
+          if (itemEl.classList.contains("user")) return "我的消息";
+          if (itemEl.classList.contains("assistant")) return "助手回复";
+          if (itemEl.classList.contains("tool")) return "工具输出";
+          if (itemEl.classList.contains("system")) return "系统消息";
+          return "";
+        },
+      },
+      {
+        id: "assistant",
+        containerSelector: "#astViewport",
+        itemSelector: ".ast-user-bubble, .ast-dispatch-card, .ast-accept-card, .ast-assistant-bubble, .ast-turn",
+        isActive: () => state.activeView === "assistant",
+        canAppend: () => getAssistantQuoteCount() > 0,
+        getRoleLabel: (itemEl) => {
+          if (!itemEl) return "";
+          if (itemEl.classList.contains("ast-user-bubble")) return "我的消息";
+          if (itemEl.classList.contains("ast-accept-card")) return "验收评审";
+          if (itemEl.classList.contains("ast-dispatch-card")) return "子会话回复";
+          if (itemEl.classList.contains("ast-assistant-bubble")) return "主助手回复";
+          return "统一助手";
+        },
+      },
+    ],
+    onQuote: ({ targetId, text, roleLabel }) => {
+      if (targetId === "assistant") {
+        addAssistantQuote({ text, roleLabel });
+      } else {
+        followupQuotes?.addQuote?.({ text, roleLabel });
+      }
     },
     notify: toast,
   });
@@ -7684,6 +7811,7 @@ function bindEvents() {
       try {
         const result = await api("/api/sessions/" + encodeURIComponent(h) + "/" + encodeURIComponent(id), { method: "DELETE" });
         followupImages?.clearKey?.(key);
+        followupQuotes?.clearKey?.(key);
         followupQueue?.clear?.(key);
         pendingQueueCompletions.delete(key);
         draftHistoryStore?.clearDraft?.(key);
@@ -7765,7 +7893,18 @@ function bindEvents() {
     const draft = input.value;
     const prompt = draft.trim();
     const pending = followupImages.snapshot();
-    if (!prompt && !pending.entries.length) return;
+    const pendingQuotes = followupQuotes?.snapshot?.() || { key: "", entries: [] };
+    if (!prompt && !pending.entries.length) {
+      if (pendingQuotes.entries.length) {
+        toast("请输入针对引用内容的追问或指令");
+        input.focus();
+      }
+      return;
+    }
+    const finalPrompt =
+      pendingQuotes.entries.length && followupQuotes
+        ? followupQuotes.composePrompt(prompt, pendingQuotes)
+        : prompt;
     const { harness, id } = state.activeSession;
     const s = state.chatDetail?.session || {};
     const key = harness + ":" + id;
@@ -7797,13 +7936,14 @@ function bindEvents() {
       toast("正在发送队列消息，请稍后再引导");
       return;
     }
-    const params = steer ? { harness, id, prompt, expectedTurnId: activeTurnId } : collectFollowupSubmissionParams(prompt);
+    const params = steer ? { harness, id, prompt: finalPrompt, expectedTurnId: activeTurnId } : collectFollowupSubmissionParams(finalPrompt);
     followupSubmitInFlight = true;
     if (steer) followupSteeringKey = key;
     btn.disabled = true;
     if (queueBtn) queueBtn.disabled = true;
     if (steerBtn) steerBtn.disabled = true;
     followupImages.setBusy(true);
+    followupQuotes?.setBusy?.(true);
     try {
       if (pending.entries.length) params.images = await followupImages.encode(pending);
       const latestSession =
@@ -7833,6 +7973,7 @@ function bindEvents() {
         return;
       }
       followupImages.clear(pending);
+      followupQuotes?.clear?.(pendingQuotes);
       if (state.activeSession?.harness === harness && state.activeSession.id === id && input.value === draft) {
         input.value = "";
         input.style.height = "";
@@ -7846,6 +7987,7 @@ function bindEvents() {
       if (queueBtn) queueBtn.disabled = Boolean(queueBtn.hidden);
       if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
       followupImages.setBusy(false);
+      followupQuotes?.setBusy?.(false);
       if (steer) {
         followupSteeringKey = "";
         await flushQueueCompletion(harness, id);
@@ -8727,6 +8869,9 @@ function bindEvents() {
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.__harnessHubRenderMarkdown = renderMarkdown;
   window.__harnessHubToPlainSummary = toPlainSummary;
+  window.__hhEnhanceSelects = enhanceSelects;
+  window.__hhCloseOptionPicker = closeOptionPicker;
+  window.__hhGetActivePickerSelect = () => activePickerSelect;
 
   (function boot() {
     let blurCloseTimer = null;
@@ -8847,6 +8992,41 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     window.addEventListener("resize", syncViewportHeight);
     window.visualViewport?.addEventListener("resize", syncViewportHeight);
     window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+    syncStandaloneRootAttributes();
+    mountTopbarHeightObserver();
+    mountEdgeSwipeDrawer({
+      getActiveView: () => state.activeView,
+      isDrawerOpen: (view) =>
+        view === "assistant" ? isAssistantDrawerOpen() : Boolean($("sessionRail")?.classList.contains("is-open")),
+      setDrawerOpen: (view, open) => {
+        if (view === "assistant") {
+          toggleAssistantDrawer(open);
+        } else {
+          $("sessionRail")?.classList.toggle("is-open", Boolean(open));
+          $("drawerBackdrop")?.classList.toggle("is-open", Boolean(open));
+        }
+      },
+      isBlocked: () =>
+        Boolean(
+          activePickerSelect ||
+            !$("optionPickerBackdrop")?.classList.contains("hidden") ||
+            crossHarnessCtrl?.isOpen?.() ||
+            diffDrawer?.isOpen?.() ||
+            quickCommandsCtrl?.isOpen?.() ||
+            !$("skillModal")?.classList.contains("hidden")
+        ),
+    });
+    mountAppLifecycle({
+      onForegroundWake: () => {
+        if (!state.authenticated) return;
+        if (!state.es || state.es.readyState !== EventSource.OPEN) connectSSE();
+        void refreshBootstrapSilent();
+        if (state.activeView === "assistant") {
+          void ensureAssistantLoaded({ force: false, probe: false });
+        }
+      },
+    });
+    registerPwaServiceWorker();
 
     try {
       for (const oldKey of LEGACY_CACHE_KEYS) localStorage.removeItem(oldKey);

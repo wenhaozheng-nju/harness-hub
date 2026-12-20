@@ -110,6 +110,7 @@ const MIME_TYPES = {
   ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -121,6 +122,39 @@ const MIME_TYPES = {
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
 };
+const SW_VERSION_PLACEHOLDER = "__HH_ASSET_VERSION__";
+
+function computeWebAssetVersion(rootDir) {
+  try {
+    const files = [];
+    const walk = (dir) => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.name.startsWith(".")) continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          files.push({
+            full,
+            rel: path.relative(rootDir, full).split(path.sep).join("/"),
+          });
+        }
+      }
+    };
+    walk(rootDir);
+    files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+    const hasher = crypto.createHash("sha256");
+    for (const item of files) {
+      hasher.update(item.rel, "utf8");
+      hasher.update("\0");
+      hasher.update(fs.readFileSync(item.full));
+    }
+    return hasher.digest("hex").slice(0, 10);
+  } catch {
+    return crypto.randomBytes(5).toString("hex");
+  }
+}
 
 function makeHttpError(message, statusCode = 400) {
   const err = new Error(message);
@@ -1852,8 +1886,9 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  const STATIC_COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".svg"]);
+  const STATIC_COMPRESSIBLE_EXTS = new Set([".html", ".css", ".js", ".mjs", ".json", ".svg", ".webmanifest"]);
   const staticAssetCache = new Map();
+  const WEB_ASSET_VERSION = computeWebAssetVersion(config.webDir);
 
   function serveStaticAsset(req, res, pathname) {
     if (pathname.includes("\0") || pathname.includes("\\")) {
@@ -1903,20 +1938,33 @@ export async function createHubServer(opts = {}) {
     }
 
     const ext = path.extname(resolved).toLowerCase();
-    const contentType = MIME_TYPES[ext] || "application/octet-stream";
+    const normalizedRel = segments.join("/");
+    const isManifest = normalizedRel === "manifest.json";
+    const isServiceWorker = normalizedRel === "sw.js";
+    const contentType = isManifest
+      ? "application/manifest+json; charset=utf-8"
+      : isServiceWorker
+      ? "application/javascript; charset=utf-8"
+      : MIME_TYPES[ext] || "application/octet-stream";
     const isHtml = ext === ".html";
     const isVendor = segments[0] === "vendor";
-    const cacheControl = isHtml
+    const cacheControl = isServiceWorker
+      ? "no-store, no-cache, must-revalidate"
+      : isManifest
+      ? "no-cache"
+      : isHtml
       ? "no-store"
       : isVendor
       ? "public, max-age=86400, stale-while-revalidate=604800"
       : "no-cache";
     const mtimeKey = Math.trunc(stat.mtimeMs);
-    const etag = `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}"`;
+    const etag = isServiceWorker
+      ? `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}-${WEB_ASSET_VERSION}"`
+      : `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}"`;
 
     applySecurityHeaders(res, { isHtml });
 
-    if (!isHtml) {
+    if (!isHtml && !isServiceWorker) {
       const inm = String(req.headers["if-none-match"] || "");
       if (inm && inm.split(",").some((part) => part.trim() === etag)) {
         res.writeHead(304, {
@@ -1930,11 +1978,14 @@ export async function createHubServer(opts = {}) {
     }
 
     let entry = staticAssetCache.get(resolved);
-    if (!entry || entry.mtimeKey !== mtimeKey || entry.size !== stat.size) {
-      const raw = fs.readFileSync(resolved);
+    if (!entry || entry.mtimeKey !== mtimeKey || entry.size !== stat.size || (isServiceWorker && entry.version !== WEB_ASSET_VERSION)) {
+      const rawFile = fs.readFileSync(resolved);
+      const raw = isServiceWorker
+        ? Buffer.from(rawFile.toString("utf8").replaceAll(SW_VERSION_PLACEHOLDER, WEB_ASSET_VERSION), "utf8")
+        : rawFile;
       const gzip =
         STATIC_COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
-      entry = { mtimeKey, size: stat.size, raw, gzip };
+      entry = { mtimeKey, size: stat.size, version: isServiceWorker ? WEB_ASSET_VERSION : "", raw, gzip };
       if (staticAssetCache.size >= 96) {
         const oldestKey = staticAssetCache.keys().next().value;
         if (oldestKey) staticAssetCache.delete(oldestKey);
@@ -1949,7 +2000,8 @@ export async function createHubServer(opts = {}) {
       "Content-Type": contentType,
       "Content-Length": String(body.length),
       "Cache-Control": cacheControl,
-      ...(isHtml ? {} : { ETag: etag }),
+      ...(isServiceWorker ? { "Service-Worker-Allowed": "/" } : {}),
+      ...(isHtml || isServiceWorker ? {} : { ETag: etag }),
       ...(entry.gzip ? { Vary: "Accept-Encoding" } : {}),
       ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
     };

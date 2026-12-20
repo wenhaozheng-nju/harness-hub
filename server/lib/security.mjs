@@ -505,6 +505,8 @@ export function applySecurityHeaders(res, { isHtml = false } = {}) {
         "base-uri 'self'",
         "form-action 'self'",
         "object-src 'none'",
+        "manifest-src 'self'",
+        "worker-src 'self'",
       ].join("; ")
     );
   }

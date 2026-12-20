@@ -180,8 +180,8 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
     const data = evt.data || {};
+    desktopTurnState = advanceCopilotDesktopTurn(desktopTurnState, evt, ts);
     if (!evt.agentId && !data.parentToolCallId) {
-      desktopTurnState = advanceCopilotDesktopTurn(desktopTurnState, evt, ts);
       const promptId = evt.type === "user.message" && data.delivery !== "steering"
         ? data.interactionId || evt.id
         : evt.type === "assistant.turn_start" ? data.interactionId : "";
@@ -197,11 +197,22 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       } else if (evt.type === "session.shutdown" && Number.isFinite(ts) && interruptedAtMs && ts >= interruptedAtMs) {
         nativeInterruptedAtMs = interruptedAtMs;
       }
-      if (desktopTurn && desktopTurnState) {
+    }
+    if (desktopTurnState) {
+      if (!desktopTurn && desktopTurnState.id) {
+        desktopTurn = { id: desktopTurnState.id, endedAtMs: 0, interrupted: false };
+      }
+      if (desktopTurn) {
         desktopTurn.startedAtMs = desktopTurnState.startedAtMs || 0;
         desktopTurn.settledAtMs = desktopTurnState.settledAtMs || 0;
         desktopTurn.waitingInput = Boolean(desktopTurnState.waitingInput);
         desktopTurn.fusionActive = Boolean(desktopTurnState.fusionActive);
+        desktopTurn.shutdownConfirmed = Boolean(desktopTurnState.shutdownConfirmed);
+        desktopTurn.interrupted = Boolean(desktopTurn.interrupted || desktopTurnState.interrupted);
+        desktopTurn.errored = Boolean(desktopTurnState.errored);
+        desktopTurn.errorText = desktopTurnState.errorText || "";
+        desktopTurn.activeSubagents = Array.isArray(desktopTurnState.activeSubagents) ? desktopTurnState.activeSubagents.slice() : [];
+        desktopTurn.activeAttachedShells = Array.isArray(desktopTurnState.activeAttachedShells) ? desktopTurnState.activeAttachedShells.slice() : [];
       }
     }
     if (evt.type === "session.start" || evt.type === "session.resume" ||
@@ -346,7 +357,17 @@ function cloneParsedEvents(parsed, { deepCloneMessages = true } = {}) {
   return {
     session: { ...parsed.session },
     messages: deepCloneMessages ? parsed.messages.map((msg) => ({ ...msg })) : parsed.messages,
-    desktopTurn: parsed.desktopTurn ? { ...parsed.desktopTurn } : null,
+    desktopTurn: parsed.desktopTurn
+      ? {
+          ...parsed.desktopTurn,
+          ...(Array.isArray(parsed.desktopTurn.activeSubagents)
+            ? { activeSubagents: parsed.desktopTurn.activeSubagents.slice() }
+            : {}),
+          ...(Array.isArray(parsed.desktopTurn.activeAttachedShells)
+            ? { activeAttachedShells: parsed.desktopTurn.activeAttachedShells.slice() }
+            : {}),
+        }
+      : null,
     nativeInterruptedAtMs: parsed.nativeInterruptedAtMs,
   };
 }
@@ -1449,6 +1470,58 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
   let desktopSyncBridge = null;
 
+  function getLiveDesktopStreamEntry(sessionId) {
+    const raw = String(sessionId || "").trim();
+    if (!raw) return null;
+    return liveDesktopStreams.get(raw.toLowerCase()) || liveDesktopStreams.get(raw) || null;
+  }
+
+  function getLiveDesktopStreamStatus(sessionId) {
+    const st = getLiveDesktopStreamEntry(sessionId);
+    if (!st || !st.connected || typeof st.turnActive !== "boolean") return null;
+    const turnId = typeof st.activeTurnId === "string" && st.activeTurnId.startsWith("desktop:")
+      ? st.activeTurnId
+      : "";
+    return {
+      connected: true,
+      turnActive: st.turnActive,
+      hasBackgroundWork: Boolean(st.hasBackgroundWork),
+      updatedAtMs: Number(st.liveUpdatedAtMs || 0),
+      turnId,
+    };
+  }
+
+  function isOwnDesktopTurnRunning(liveTurnId, turn) {
+    if (!liveTurnId) return false;
+    const diskSettled = Boolean(turn?.settledAtMs && turn.settledAtMs >= Number(turn.startedAtMs || 0));
+    return !diskSettled || liveTurnId !== turn?.id;
+  }
+
+  function syncDesktopStopNow(sid, cwdFallback = "", opts = {}) {
+    if (!sid || !canSyncDesktopDb()) return;
+    try {
+      const cleanSid = safeSessionId(sid);
+      const syncRes = syncSessionToDesktopDb({
+        copilotHome: copilotDbRoot,
+        copilotStateDir,
+        sessionId: cleanSid,
+        workDir: cwdFallback,
+        title: opts.title || "",
+        prompt: opts.prompt || "",
+        model: opts.model || "",
+        reasoningEffort: opts.reasoningEffort || "",
+        isRunning: false,
+        titleSource: opts.titleSource || "",
+        publishToDesktop: true,
+        ensureStateDir: false,
+      });
+      if (syncRes.synced) {
+        desktopDbSessionsCache = { allSig: "", allMap: null, runningSig: "", runningMap: null };
+        desktopSyncBridge?.requestDesktopSidebarRefresh(syncRes);
+      }
+    } catch {}
+  }
+
   const publishSessionToDesktop = async (sid, cwdFallback = "", opts = {}) => {
     if (!canSyncDesktopDb()) return;
     try {
@@ -1497,13 +1570,17 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   };
 
   function getRunningDesktopTurnId(desktop, turn, nativeSid = "") {
-    const liveTurn = nativeSid ? liveDesktopStreams.get(nativeSid)?.activeTurnId : "";
+    const liveEntry = nativeSid ? getLiveDesktopStreamEntry(nativeSid) : null;
+    const liveTurn = liveEntry?.activeTurnId || "";
+    const liveStream = nativeSid ? getLiveDesktopStreamStatus(nativeSid) : null;
     const diskSettled = turn?.settledAtMs && turn.settledAtMs >= Number(turn.startedAtMs || 0);
     if (diskSettled && (!liveTurn || liveTurn === turn.id)) return null;
-    if (liveTurn) return liveTurn;
+    if (liveTurn && liveStream?.turnActive !== false) return liveTurn;
     const isRunning = resolveCopilotDesktopRunning({
       nativeRunning: Boolean(desktop?.is_running),
+      nativeUpdatedAtMs: desktop?.updated_at ? nativeTimeMs(desktop.updated_at, 0) : 0,
       activity: nativeSid ? desktopSyncBridge?.getWsSessionActivity(nativeSid) : null,
+      liveStream,
       turn,
     });
     // The App updates its running flag before the new prompt reaches the transcript.
@@ -1524,15 +1601,19 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   function applyDesktopStatus(data, desktop, wsMeta = null, steerCheck = desktopSteeringAvailable) {
     const nativeId = data?.session?.nativeSessionId || data?.session?.id || "";
     const activity = nativeId ? desktopSyncBridge?.getWsSessionActivity(nativeId) : null;
-    const liveTurn = nativeId ? liveDesktopStreams.get(nativeId)?.activeTurnId : "";
+    const liveEntry = nativeId ? getLiveDesktopStreamEntry(nativeId) : null;
+    const liveTurn = liveEntry?.activeTurnId || "";
+    const liveStream = nativeId ? getLiveDesktopStreamStatus(nativeId) : null;
     const turn = data?.desktopTurn;
     const running = resolveCopilotDesktopRunning({
       nativeRunning: Boolean(desktop?.is_running),
+      nativeUpdatedAtMs: desktop?.updated_at ? nativeTimeMs(desktop.updated_at, 0) : 0,
       activity,
+      liveStream,
       turn,
-      ownRunning: Boolean(liveTurn && liveTurn !== turn?.id),
+      ownRunning: isOwnDesktopTurnRunning(liveTurn, turn),
     });
-    if (!desktop && !wsMeta && !activity && !liveTurn) return data;
+    if (!desktop && !wsMeta && !activity && !liveTurn && !liveStream?.turnActive && !liveStream?.hasBackgroundWork) return data;
     const nextSession = { ...data.session };
     if (desktop || wsMeta?.clientName) nextSession.desktopRegistered = true;
     const liveBridge = steerCheck(nextSession.nativeSessionId || nextSession.id);
@@ -1582,7 +1663,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         nextSession.createdAtMs = desktopCreatedMs;
       }
     }
-    if (desktop || activity || liveTurn) nextSession.status = running ? "running" : "idle";
+    if (desktop || activity || liveTurn || liveStream?.turnActive || liveStream?.hasBackgroundWork) {
+      nextSession.status = running ? "running" : "idle";
+    }
     return { ...data, session: nextSession };
   }
 
@@ -1904,16 +1987,19 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const active = activeForSession(cleanId);
     const { desktop, wsMeta, desktopTurn, nativeData } = found;
     const nativeSessionId = found.data.cliSessionId || found.data.session.nativeSessionId || cleanId;
-    const liveStream = liveDesktopStreams.get(nativeSessionId);
+    const liveEntry = getLiveDesktopStreamEntry(nativeSessionId);
+    const liveStream = getLiveDesktopStreamStatus(nativeSessionId);
     const externalRunning = !active && resolveCopilotDesktopRunning({
       nativeRunning: Boolean(desktop?.is_running),
+      nativeUpdatedAtMs: desktop?.updated_at ? nativeTimeMs(desktop.updated_at, 0) : 0,
       activity: desktopSyncBridge?.getWsSessionActivity(nativeSessionId),
+      liveStream,
       turn: desktopTurn,
-      ownRunning: Boolean(liveStream?.activeTurnId && liveStream.activeTurnId !== desktopTurn?.id),
+      ownRunning: isOwnDesktopTurnRunning(liveEntry?.activeTurnId || "", desktopTurn),
     });
     const activeDesktopTurnId = externalRunning ? getRunningDesktopTurnId(desktop, desktopTurn, nativeSessionId) : null;
     const liveBridge = desktopSteeringAvailable(nativeSessionId);
-    const canSteerDesktop = desktopCanSteer({ turn: desktopTurn, model: found.data.session.model, live: liveStream });
+    const canSteerDesktop = desktopCanSteer({ turn: desktopTurn, model: found.data.session.model, live: liveEntry });
     const wsAbortAvailable = Boolean(!config.demo && config.mode !== "node" && desktopSyncBridge?.hasWsEndpoint());
     const desktopRegistered = Boolean(desktop || wsMeta?.clientName === "github/cli" || liveBridge);
     const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
@@ -2034,7 +2120,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (!active && !desktopCanSteer({
       turn: found?.desktopTurn,
       model: found?.data.session.model,
-      live: liveDesktopStreams.get(nativeSessionId),
+      live: getLiveDesktopStreamEntry(nativeSessionId),
     })) {
       throw acpSteerError(409, "COPILOT_DESKTOP_STEER_REQUIRES_QUEUE", "Use queued delivery for this Copilot Desktop turn.");
     }
@@ -2123,10 +2209,16 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sid });
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
+      const busyTarget = found?.data?.cliSessionId || found?.data?.session?.nativeSessionId || sid;
+      const busyLiveEntry = getLiveDesktopStreamEntry(busyTarget);
+      const busyLiveStream = getLiveDesktopStreamStatus(busyTarget);
       if (resolveCopilotDesktopRunning({
         nativeRunning: Boolean(found?.desktop?.is_running),
-        activity: desktopSyncBridge?.getWsSessionActivity(sid),
+        nativeUpdatedAtMs: found?.desktop?.updated_at ? nativeTimeMs(found.desktop.updated_at, 0) : 0,
+        activity: desktopSyncBridge?.getWsSessionActivity(busyTarget),
+        liveStream: busyLiveStream,
         turn: found?.desktopTurn,
+        ownRunning: isOwnDesktopTurnRunning(busyLiveEntry?.activeTurnId || "", found?.desktopTurn),
       })) {
         const nativeTarget = found.data?.cliSessionId || found.data?.session?.nativeSessionId || sid;
         throw Object.assign(new Error("Copilot Desktop is still running this turn."), {
@@ -2437,10 +2529,16 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 idleTimer = setInterval(async () => {
                   const latest = await readDesktopSession(nativeSid).catch(() => null);
                   const activity = desktopSyncBridge?.getWsSessionActivity(nativeSid);
-                  const native = latest?.is_running || activity?.running ? await readNativeSessionById(nativeSid).catch(() => null) : null;
+                  const liveStream = getLiveDesktopStreamStatus(nativeSid);
+                  const native =
+                    latest?.is_running || activity?.running || liveStream?.turnActive || liveStream?.hasBackgroundWork
+                      ? await readNativeSessionById(nativeSid).catch(() => null)
+                      : null;
                   if (!resolveCopilotDesktopRunning({
                     nativeRunning: Boolean(latest?.is_running),
+                    nativeUpdatedAtMs: latest?.updated_at ? nativeTimeMs(latest.updated_at, 0) : 0,
                     activity,
+                    liveStream,
                     turn: native?.data?.desktopTurn,
                   })) {
                     void finishDesktopTurn({ ok: true, aborted: active.interrupted });
@@ -2760,7 +2858,18 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           nativeSessionId: record.cliSessionId,
           record,
           turnId,
-          interrupted: false
+          interrupted: false,
+          syncDesktopStop: () => {
+            const targetSid = active.nativeSessionId || record.cliSessionId || newNativeId;
+            if (!targetSid) return;
+            syncDesktopStopNow(targetSid, resolvedCwd, {
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
+              prompt: cleanPrompt,
+              model: record.session.model,
+              reasoningEffort: record.session.reasoningEffort,
+            });
+          },
         };
         activeProcs.set(activeKey, active);
         if (!announcedStart && (newNativeId || record.cliSessionId)) {
@@ -3179,6 +3288,17 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             if (acpSessionId) {
               writeJson({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: acpSessionId } }).catch(() => {});
             }
+          },
+          syncDesktopStop: () => {
+            const targetSid = acpSessionId || active.nativeSessionId || record.cliSessionId;
+            if (!targetSid) return;
+            syncDesktopStopNow(targetSid, resolvedCwd, {
+              title: desktopTitleArg,
+              titleSource: desktopTitleSource,
+              prompt: cleanPrompt,
+              model: record.session.model,
+              reasoningEffort: record.session.reasoningEffort,
+            });
           },
         };
         activeProcs.set(activeKey, active);
@@ -3857,12 +3977,25 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     }
     const desktop = await readDesktopSession(cleanId).catch(() => null);
     const activity = desktopSyncBridge?.getWsSessionActivity(cleanId);
-    if (!desktop?.is_running && !activity?.running) return true;
+    const liveEntry = getLiveDesktopStreamEntry(cleanId);
+    const liveStream = getLiveDesktopStreamStatus(cleanId);
+    if (
+      !desktop?.is_running &&
+      !activity?.running &&
+      !liveEntry?.activeTurnId &&
+      !liveStream?.turnActive &&
+      !liveStream?.hasBackgroundWork
+    ) {
+      return true;
+    }
     const native = await readNativeSessionById(cleanId).catch(() => null);
     return !resolveCopilotDesktopRunning({
       nativeRunning: Boolean(desktop?.is_running),
+      nativeUpdatedAtMs: desktop?.updated_at ? nativeTimeMs(desktop.updated_at, 0) : 0,
       activity,
+      liveStream,
       turn: native?.data?.desktopTurn,
+      ownRunning: isOwnDesktopTurnRunning(liveEntry?.activeTurnId || "", native?.data?.desktopTurn),
     });
   };
 
@@ -3878,6 +4011,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const liveIds = new Set(listLiveDesktopSessionIds(copilotDbRoot));
     for (const [nativeSid, st] of Array.from(liveDesktopStreams.entries())) {
       if (!liveIds.has(nativeSid)) {
+        st.connected = false;
         liveDesktopStreams.delete(nativeSid);
         try { st.unsubscribe?.(); } catch {}
       }
@@ -3893,6 +4027,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const st = {
         nativeSid,
         canonicalSid,
+        connected: false,
+        turnActive: null,
+        hasBackgroundWork: false,
+        liveUpdatedAtMs: 0,
         activeTurnId: "",
         runId: "",
         assistantMsgId: "",
@@ -3996,11 +4134,37 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         copilotHome: copilotDbRoot,
         onPacket: (packet) => {
           if (packet?.type === "subscribed") {
+            st.connected = true;
+            st.liveUpdatedAtMs = Date.now();
             if (packet.model) st.model = String(packet.model);
             if (typeof packet.canSteer === "boolean") st.canSteer = packet.canSteer;
-            if (packet.turnActive && packet.activeTurnId) st.activeTurnId = String(packet.activeTurnId);
-            if (packet.turnActive === false) st.activeTurnId = "";
+            st.hasBackgroundWork = Boolean(packet.hasBackgroundWork);
+            st.turnActive =
+              typeof packet.turnActive === "boolean"
+                ? packet.turnActive
+                : Boolean(packet.activeTurnId || st.hasBackgroundWork);
+            if (st.turnActive === false) {
+              st.activeTurnId = "";
+              st.runId = "";
+            } else if (st.turnActive && packet.activeTurnId) {
+              st.activeTurnId = String(packet.activeTurnId);
+            }
             if (st.activeTurnId) st.turnState = { id: st.activeTurnId };
+            return;
+          }
+          if (packet?.type === "session.event_oversized") {
+            st.connected = true;
+            st.liveUpdatedAtMs = Date.now();
+            if (typeof packet.hasBackgroundWork === "boolean") {
+              st.hasBackgroundWork = packet.hasBackgroundWork;
+            }
+            if (typeof packet.turnActive === "boolean") {
+              st.turnActive = Boolean(packet.turnActive || st.hasBackgroundWork);
+            } else if (packet.activeTurnId || st.hasBackgroundWork) {
+              st.turnActive = true;
+            } else if (["session.idle", "abort", "session.shutdown", "session.error"].includes(String(packet.eventType || ""))) {
+              st.turnActive = false;
+            }
             return;
           }
           if (packet?.type !== "session.event") return;
@@ -4010,7 +4174,50 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           const isRoot = !evt.agentId && !data.parentToolCallId && !String(data.source || "").startsWith("agent-");
           const previousSettled = Number(st.turnState?.settledAtMs || 0);
           const previousCanSteer = isRoot ? desktopCanSteer({ live: st }) : false;
-          if (isRoot) st.turnState = advanceCopilotDesktopTurn(st.turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
+          if (isRoot || evtType === "subagent.started" || evtType === "subagent.completed" || evtType === "subagent.failed") {
+            st.turnState = advanceCopilotDesktopTurn(st.turnState, evt, nativeTimeMs(evt.timestamp, Date.now()));
+          }
+          st.connected = true;
+          st.liveUpdatedAtMs = Date.now();
+          const isHardTerminalRoot = isRoot && ["session.idle", "abort", "session.shutdown", "session.error"].includes(evtType);
+          const isTerminalRoot = isHardTerminalRoot || Boolean(isRoot && st.turnState?.settledAtMs && !previousSettled);
+          const turnStateBgWork = Boolean(
+            !st.turnState?.shutdownConfirmed &&
+            !st.turnState?.interrupted &&
+            !st.turnState?.errored &&
+            ((st.turnState?.activeSubagents?.length || 0) > 0 || (st.turnState?.activeAttachedShells?.length || 0) > 0)
+          );
+          if (isHardTerminalRoot) {
+            st.hasBackgroundWork = false;
+          } else if (typeof packet.hasBackgroundWork === "boolean") {
+            st.hasBackgroundWork = Boolean(packet.hasBackgroundWork || turnStateBgWork);
+          } else {
+            st.hasBackgroundWork = turnStateBgWork;
+          }
+          if (isTerminalRoot) {
+            st.turnActive = Boolean(st.hasBackgroundWork);
+          } else if (typeof packet.turnActive === "boolean") {
+            st.turnActive = Boolean(packet.turnActive || st.hasBackgroundWork);
+          } else if (Object.prototype.hasOwnProperty.call(packet, "activeTurnId")) {
+            st.turnActive = Boolean(packet.activeTurnId || st.hasBackgroundWork);
+          } else if (
+            isRoot &&
+            [
+              "user.message",
+              "assistant.turn_start",
+              "assistant.message_delta",
+              "assistant.delta",
+              "content.delta",
+              "assistant.reasoning_delta",
+              "tool.execution_start",
+              "session.compaction_start",
+            ].includes(evtType) &&
+            !(evtType === "assistant.turn_start" && st.turnState?.abortedInteractionId && data.interactionId === st.turnState.abortedInteractionId)
+          ) {
+            st.turnActive = true;
+          } else if (st.hasBackgroundWork) {
+            st.turnActive = true;
+          }
           if (isRoot) {
             if (typeof packet.canSteer === "boolean") st.canSteer = packet.canSteer;
             else if (evtType === "session.fusion_completed" || evtType === "session.model_change") st.canSteer = undefined;
@@ -4117,6 +4324,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           }
         },
         onClose: ({ reason } = {}) => {
+          st.connected = false;
           if (liveDesktopStreams.get(nativeSid) === st) {
             liveDesktopStreams.delete(nativeSid);
           }
@@ -4295,6 +4503,24 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   };
 
   const stopObserver = () => {
+    for (const active of Array.from(activeProcs.values())) {
+      if (!active || active.transport === "desktop") continue;
+      active.interrupted = true;
+      try { active.cancelAcp?.(); } catch {}
+      try {
+        if (active.child?.stdin && !active.child.stdin.destroyed) active.child.stdin.end();
+      } catch {}
+      if (active.child && active.child.exitCode === null && !active.child.killed) {
+        try { terminateChildProcessTree(active.child); } catch {}
+      }
+      try {
+        const targetSid = active.nativeSessionId || active.sessionId || "";
+        const liveStream = getLiveDesktopStreamStatus(targetSid);
+        if (!liveStream?.turnActive && !liveStream?.hasBackgroundWork) {
+          active.syncDesktopStop?.();
+        }
+      } catch {}
+    }
     if (observerTimer) {
       clearInterval(observerTimer);
       observerTimer = null;
@@ -4306,6 +4532,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     desktopSyncBridge?.stop();
     knownDesktopCatalogDigests.clear();
     for (const st of liveDesktopStreams.values()) {
+      st.connected = false;
       try { st.unsubscribe?.(); } catch {}
     }
     liveDesktopStreams.clear();

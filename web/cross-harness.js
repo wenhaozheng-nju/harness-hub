@@ -1628,6 +1628,7 @@ export function createCrossHarnessController({
     const bodyEl = mountEl.querySelector(".ch-body");
     if (bodyEl && prevScroll > 0) bodyEl.scrollTop = prevScroll;
     bindEvents();
+    if (typeof window !== "undefined") window.__hhEnhanceSelects?.(mountEl);
   }
 
   function onKeydown(e) {
@@ -1688,6 +1689,7 @@ export function createCrossHarnessController({
     if (typeof document !== "undefined") {
       document.removeEventListener("keydown", onKeydown);
     }
+    if (typeof window !== "undefined") window.__hhCloseOptionPicker?.();
     if (mountEl) mountEl.innerHTML = "";
   }
 

@@ -1549,11 +1549,81 @@ export function buildClampedUserHtml(bodyHtml, rawText, clampId, isExpanded = fa
   );
 }
 
+const USER_QUOTE_LINE_RE = /^\s*>\s?(.*)$/;
+const USER_QUOTE_ROLE_HEADER_RE = /^引用（([^）]+)）[：:]?\s*$/;
+const USER_QUOTE_PLAIN_HEADER_RE = /^引用\s*[：:]\s*$/;
+
+export function parseLeadingUserQuotes(rawText) {
+  const cleaned = stripRawProtocolNoise(rawText);
+  if (!cleaned) return { quotes: [], body: "" };
+  const lines = cleaned.split("\n");
+  if (!USER_QUOTE_LINE_RE.test(lines[0])) {
+    return { quotes: [], body: cleaned };
+  }
+
+  const quotes = [];
+  let i = 0;
+  while (i < lines.length) {
+    let j = i;
+    while (j < lines.length && lines[j].trim() === "") j += 1;
+    if (j >= lines.length || !USER_QUOTE_LINE_RE.test(lines[j])) {
+      i = j;
+      break;
+    }
+    const blockLines = [];
+    while (j < lines.length && USER_QUOTE_LINE_RE.test(lines[j])) {
+      const match = lines[j].match(USER_QUOTE_LINE_RE);
+      blockLines.push(match ? match[1] : "");
+      j += 1;
+    }
+    let roleLabel = "";
+    let contentLines = blockLines;
+    if (blockLines.length > 0) {
+      const firstTrimmed = blockLines[0].trim();
+      const roleMatch = firstTrimmed.match(USER_QUOTE_ROLE_HEADER_RE);
+      if (roleMatch) {
+        roleLabel = roleMatch[1].trim();
+        contentLines = blockLines.slice(1);
+      } else if (USER_QUOTE_PLAIN_HEADER_RE.test(firstTrimmed)) {
+        contentLines = blockLines.slice(1);
+      }
+    }
+    const text = contentLines.join("\n").trim();
+    if (text) {
+      quotes.push({ roleLabel, text });
+    }
+    i = j;
+  }
+
+  const body = lines.slice(i).join("\n").trim();
+  if (quotes.length === 0 || !body) {
+    return { quotes: [], body: cleaned };
+  }
+  return { quotes, body };
+}
+
 export function renderUserMessageContent(rawText, images = [], ctx = {}) {
   const cleaned = stripRawProtocolNoise(rawText);
   const parts = [];
   if (cleaned) {
-    parts.push('<div class="markdown-body user-markdown-body">' + renderMarkdown(cleaned, ctx) + "</div>");
+    const { quotes, body } = parseLeadingUserQuotes(cleaned);
+    if (quotes.length > 0) {
+      const cardsHtml = quotes
+        .map((q) => {
+          const label = q.roleLabel || "引用";
+          return (
+            '<blockquote class="user-quote-card">' +
+            `<div class="user-quote-label">${escHtml(label)}</div>` +
+            `<div class="user-quote-body">${escHtml(q.text)}</div>` +
+            "</blockquote>"
+          );
+        })
+        .join("");
+      parts.push(`<div class="user-quote-list">${cardsHtml}</div>`);
+    }
+    if (body) {
+      parts.push('<div class="markdown-body user-markdown-body">' + renderMarkdown(body, ctx) + "</div>");
+    }
   }
   const mediaHtml = renderMessageImagesHtml(images, ctx);
   if (mediaHtml) {

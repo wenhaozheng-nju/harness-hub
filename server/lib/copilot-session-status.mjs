@@ -55,12 +55,22 @@ function hasPendingWork(state) {
   );
 }
 
-function extractShellIdFromEvent(data) {
-  const direct = data?.shellId || data?.kind?.shellId || data?.result?.shellId;
+function extractShellIdFromEvent(data, { allowStoppedWrapper = false } = {}) {
+  const direct =
+    data?.shellId ||
+    data?.kind?.shellId ||
+    data?.result?.shellId ||
+    data?.result?.structuredContent?.shellId ||
+    data?.arguments?.shellId;
   if (direct != null && String(direct).trim()) return String(direct).trim();
   const content = typeof data?.result?.content === "string" ? data.result.content : "";
-  const match = content.match(/\bshell(?:[_\s-]?id)?["'\s:=]+([a-zA-Z0-9_-]+)/i);
-  return match ? match[1] : "";
+  const match = content.match(/\bshell[_\s-]?id["'\s:=]+([a-zA-Z0-9_-]+)/i);
+  if (match) return match[1];
+  if (allowStoppedWrapper) {
+    const stopMatch = content.match(/<command with id:\s*([a-zA-Z0-9_-]+)\s+stopped>/i);
+    if (stopMatch) return stopMatch[1];
+  }
+  return "";
 }
 
 function waitingKeyFor(prefix, data, event) {
@@ -76,10 +86,18 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
   const ts = Number.isFinite(timestampMs) ? timestampMs : 0;
 
   if (type === "subagent.started") {
-    const subKey = data.agentId || event.agentId || data.toolCallId || "";
+    const keys = [data.agentId, event.agentId, data.toolCallId]
+      .map((value) => String(value || "").trim())
+      .filter(Boolean);
+    const subKey = keys[0] || "";
+    const aliases = { ...(state.subagentAliases || {}) };
+    if (subKey) {
+      for (const key of keys) aliases[key] = subKey;
+    }
     const next = {
       ...state,
       activeSubagents: addUnique(state.activeSubagents, subKey),
+      ...(Object.keys(aliases).length ? { subagentAliases: aliases } : {}),
       settledAtMs: 0,
       endedAtMs: 0,
       shutdownConfirmed: false,
@@ -87,18 +105,39 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     return next;
   }
   if (type === "subagent.completed" || type === "subagent.failed") {
-    const subKey = data.agentId || event.agentId || data.toolCallId || "";
-    let nextSubs = removeValue(state.activeSubagents, subKey);
-    if (data.toolCallId && data.toolCallId !== subKey) {
-      nextSubs = removeValue(nextSubs, data.toolCallId);
+    const aliases = { ...(state.subagentAliases || {}) };
+    const rawKeys = [data.agentId, event.agentId, data.toolCallId, data.parentToolCallId]
+      .map((value) => String(value || "").trim())
+      .filter(Boolean);
+    const toRemove = new Set();
+    for (const key of rawKeys) {
+      toRemove.add(key);
+      if (aliases[key]) toRemove.add(aliases[key]);
     }
-    if (event.agentId && event.agentId !== subKey) {
-      nextSubs = removeValue(nextSubs, event.agentId);
+    let nextSubs = Array.isArray(state.activeSubagents) ? state.activeSubagents.slice() : [];
+    for (const target of toRemove) {
+      nextSubs = removeValue(nextSubs, target);
     }
-    return { ...state, activeSubagents: nextSubs };
+    for (const [alias, canonical] of Object.entries(aliases)) {
+      if (toRemove.has(alias) || toRemove.has(canonical)) {
+        delete aliases[alias];
+      }
+    }
+    return { ...state, activeSubagents: nextSubs, subagentAliases: aliases };
   }
 
-  if (event.agentId || data.parentToolCallId || String(data.source || "").startsWith("agent-")) {
+  if (event.agentId || data.agentId || data.parentToolCallId || String(data.source || "").startsWith("agent-")) {
+    const agentKey = String(data.agentId || event.agentId || "").trim();
+    const parentCallKey = String(data.parentToolCallId || "").trim();
+    if (agentKey && parentCallKey && state.subagentAliases?.[parentCallKey] && !state.subagentAliases[agentKey]) {
+      return {
+        ...state,
+        subagentAliases: {
+          ...state.subagentAliases,
+          [agentKey]: state.subagentAliases[parentCallKey],
+        },
+      };
+    }
     return state;
   }
 
@@ -125,6 +164,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
         next.settledAtMs = 0;
         next.endedAtMs = 0;
         next.interrupted = false;
+        next.errored = false;
+        next.errorText = "";
         next.finalAssistantTurn = "";
       }
     } else if (interactionId) {
@@ -137,6 +178,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
         next.pendingWaitingIds = [];
         next.activeRootTools = [];
       }
+      next.errored = false;
+      next.errorText = "";
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
@@ -156,6 +199,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
         next.pendingWaitingIds = [];
         next.abortedInteractionId = "";
       }
+      next.errored = false;
+      next.errorText = "";
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
@@ -167,6 +212,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
+      next.errored = false;
+      next.errorText = "";
       next.shutdownConfirmed = false;
     }
     if (isCopilotFinalAssistantMessage(data)) next.finalAssistantTurn = turnId || "__no_turn__";
@@ -174,14 +221,22 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
   } else if (type === "tool.execution_start") {
     const callId = data.toolCallId || event.id || "";
     if (callId) next.activeRootTools = addUnique(next.activeRootTools, callId);
-    if (data.toolName === "bash" && data.arguments?.mode === "async") {
+    if (data.toolName === "bash" && data.arguments?.mode === "async" && data.arguments?.detach !== true) {
       const shId = extractShellIdFromEvent(data);
+      if (callId) {
+        next.pendingAsyncShellCalls = { ...(state.pendingAsyncShellCalls || {}), [callId]: shId || true };
+      }
       if (shId) next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
+    } else if (data.toolName === "stop_bash" && callId) {
+      const shId = extractShellIdFromEvent(data);
+      next.pendingStopShellCalls = { ...(state.pendingStopShellCalls || {}), [callId]: shId || true };
     }
     if (state.settledAtMs) {
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
+      next.errored = false;
+      next.errorText = "";
       next.finalAssistantTurn = "";
       next.shutdownConfirmed = false;
     }
@@ -189,22 +244,59 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     const callId = data.toolCallId || event.id || "";
     if (callId) next.activeRootTools = removeValue(next.activeRootTools, callId);
     const resultContent = typeof data.result?.content === "string" ? data.result.content : "";
-    if (data.toolName === "bash" || /shell.*(?:started|running).*(?:background|async)/i.test(resultContent)) {
-      if (data.arguments?.mode === "async" || /started.*background|running.*in background|detached\s*:\s*false/i.test(resultContent)) {
-        const shId = extractShellIdFromEvent(data);
-        if (shId && !/detached\s*:\s*true/i.test(resultContent)) {
-          next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
-        }
+    const trimmedResult = resultContent.trim();
+    const pendingAsyncMap = state.pendingAsyncShellCalls;
+    const pendingStopMap = state.pendingStopShellCalls;
+    const wasPendingAsyncBash = Boolean(callId && pendingAsyncMap && Object.prototype.hasOwnProperty.call(pendingAsyncMap, callId));
+    const wasPendingStopBash = Boolean(callId && pendingStopMap && Object.prototype.hasOwnProperty.call(pendingStopMap, callId));
+    const pendingAsyncShellId = wasPendingAsyncBash && typeof pendingAsyncMap[callId] === "string" ? pendingAsyncMap[callId] : "";
+    const pendingStopShellId = wasPendingStopBash && typeof pendingStopMap[callId] === "string" ? pendingStopMap[callId] : "";
+    if (wasPendingAsyncBash) {
+      const copy = { ...pendingAsyncMap };
+      delete copy[callId];
+      next.pendingAsyncShellCalls = copy;
+    }
+    if (wasPendingStopBash) {
+      const copy = { ...pendingStopMap };
+      delete copy[callId];
+      next.pendingStopShellCalls = copy;
+    }
+    const isDetachedResult =
+      data.arguments?.detach === true ||
+      /detached\s*:\s*true|started in detached background/i.test(resultContent);
+    const isCopilotBgWrapper = /^<command started in background with shellId:\s*[a-zA-Z0-9_-]+>/i.test(trimmedResult);
+    const hasDirectShellId = Boolean(
+      data?.shellId || data?.result?.shellId || data?.result?.structuredContent?.shellId
+    );
+    const isExplicitAsyncBash = data.toolName === "bash" && data.arguments?.mode === "async";
+    if (wasPendingAsyncBash && data.success === false && pendingAsyncShellId) {
+      next.activeAttachedShells = removeValue(next.activeAttachedShells, pendingAsyncShellId);
+    } else if (
+      data.success !== false &&
+      !isDetachedResult &&
+      (wasPendingAsyncBash ||
+        isExplicitAsyncBash ||
+        isCopilotBgWrapper ||
+        (hasDirectShellId &&
+          (!data.toolName || data.toolName === "bash") &&
+          data.arguments?.mode !== "sync" &&
+          /started.*background|running.*in background|detached\s*:\s*false/i.test(resultContent)))
+    ) {
+      const shId = extractShellIdFromEvent(data);
+      if (shId) {
+        next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
       }
     }
-    if (data.toolName === "stop_bash") {
-      const shId = extractShellIdFromEvent(data);
+    if (data.toolName === "stop_bash" || wasPendingStopBash || /^<command with id:\s*[a-zA-Z0-9_-]+\s+stopped>/i.test(trimmedResult)) {
+      const shId = extractShellIdFromEvent(data, { allowStoppedWrapper: true }) || pendingStopShellId;
       if (shId) next.activeAttachedShells = removeValue(next.activeAttachedShells, shId);
     }
     if (state.settledAtMs) {
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
+      next.errored = false;
+      next.errorText = "";
       next.finalAssistantTurn = "";
       next.shutdownConfirmed = false;
     }
@@ -217,6 +309,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       next.startedAtMs = ts;
       next.settledAtMs = 0;
       next.endedAtMs = 0;
+      next.errored = false;
+      next.errorText = "";
       next.finalAssistantTurn = "";
       next.shutdownConfirmed = false;
     }
@@ -232,6 +326,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     next.startedAtMs = ts;
     next.settledAtMs = 0;
     next.endedAtMs = 0;
+    next.errored = false;
+    next.errorText = "";
     next.finalAssistantTurn = "";
     next.shutdownConfirmed = false;
   } else if (type === "assistant.turn_end") {
@@ -261,17 +357,29 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     next.waitingInput = next.pendingWaitingIds.length > 0;
   } else if (type === "abort" || type === "session.error" || type === "session.shutdown") {
     next.fusionActive = false;
-    if (state.id || type === "session.shutdown") {
+    if (state.id || type === "session.shutdown" || type === "session.error") {
+      if (!state.id && type === "session.error" && interactionId) {
+        next.id = "desktop:" + interactionId;
+      }
       if (type === "abort") {
         next.interrupted = true;
+        next.errored = false;
+        next.errorText = "";
         const rawInteraction = state.id ? state.id.replace(/^desktop:/, "") : "";
         next.abortedInteractionId = data.interactionId || rawInteraction;
+      }
+      if (type === "session.error") {
+        next.errored = true;
+        next.errorText = String(data.message || data.error?.message || data.error || data.reason || "Copilot session error").trim();
       }
       if (type === "session.shutdown") next.shutdownConfirmed = true;
       next.settledAtMs = ts || Date.now();
       next.activeSubagents = [];
+      next.subagentAliases = {};
       next.activeRootTools = [];
       next.activeAttachedShells = [];
+      next.pendingAsyncShellCalls = {};
+      next.pendingStopShellCalls = {};
       next.pendingWaitingIds = [];
       next.waitingInput = false;
     }
@@ -279,8 +387,11 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
     if (state.id) {
       next.settledAtMs = ts || Date.now();
       next.activeSubagents = [];
+      next.subagentAliases = {};
       next.activeRootTools = [];
       next.activeAttachedShells = [];
+      next.pendingAsyncShellCalls = {};
+      next.pendingStopShellCalls = {};
       next.pendingWaitingIds = [];
       next.waitingInput = false;
     }
@@ -297,21 +408,75 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
   return next;
 }
 
-export function resolveCopilotDesktopRunning({ nativeRunning = false, activity = null, turn = null, ownRunning = false, nowMs = Date.now() } = {}) {
+export function resolveCopilotDesktopRunning({
+  nativeRunning = false,
+  nativeUpdatedAtMs = 0,
+  activity = null,
+  liveStream = null,
+  turn = null,
+  ownRunning = false,
+  nowMs = Date.now(),
+} = {}) {
   if (ownRunning) return true;
   const started = Number(turn?.startedAtMs || 0);
   const settled = Number(turn?.settledAtMs || 0);
+  const diskSettled = Boolean(settled && settled >= started);
+  const shutdownSettled = Boolean(diskSettled && turn?.shutdownConfirmed);
+  const nativeUpdated = Number(nativeUpdatedAtMs || 0);
+  const hasLiveStream = Boolean(
+    liveStream &&
+    typeof liveStream === "object" &&
+    liveStream.connected !== false &&
+    typeof liveStream.turnActive === "boolean"
+  );
+  const liveTurnActive = hasLiveStream ? liveStream.turnActive : null;
+  const liveHasBackgroundWork = hasLiveStream ? Boolean(liveStream.hasBackgroundWork) : false;
+  const liveUpdatedAtMs = hasLiveStream ? Number(liveStream.updatedAtMs || 0) : 0;
+  const liveAtOrAfterSettled = !settled || !liveUpdatedAtMs || liveUpdatedAtMs >= settled;
+  const liveSameSettledTurn = Boolean(
+    diskSettled &&
+    liveStream?.turnId &&
+    turn?.id &&
+    liveStream.turnId === turn.id
+  );
   const hasTurnPendingWork = Boolean(
     !turn?.shutdownConfirmed &&
     !turn?.interrupted &&
+    !turn?.errored &&
     ((turn?.activeSubagents?.length || 0) > 0 ||
       (turn?.activeAttachedShells?.length || 0) > 0 ||
       turn?.waitingInput)
   );
   if (hasTurnPendingWork) return true;
+  if (
+    hasLiveStream &&
+    (liveTurnActive === true || liveHasBackgroundWork) &&
+    (!diskSettled || (!liveSameSettledTurn && liveAtOrAfterSettled))
+  ) {
+    return true;
+  }
+  const liveConfirmedIdle = Boolean(
+    hasLiveStream &&
+    liveTurnActive === false &&
+    !liveHasBackgroundWork &&
+    liveAtOrAfterSettled
+  );
+  if (shutdownSettled && liveConfirmedIdle) {
+    return false;
+  }
   if (activity && typeof activity.running === "boolean") {
     const activityAt = Number(activity.updatedAtMs || 0);
     if (activity.running) {
+      const stalePostShutdownActivity = Boolean(
+        shutdownSettled &&
+        activity.phase !== "awaiting_idle" &&
+        activity.hasBackgroundWork !== true &&
+        nativeUpdated > 0 &&
+        nativeUpdated <= settled
+      );
+      if (stalePostShutdownActivity) {
+        return false;
+      }
       if (
         activity.phase === "awaiting_idle" ||
         activity.hasBackgroundWork === true ||
@@ -320,13 +485,13 @@ export function resolveCopilotDesktopRunning({ nativeRunning = false, activity =
       ) {
         return true;
       }
-    } else if (settled && settled >= started) {
+    } else if (diskSettled) {
       return false;
     }
-    if (settled && settled >= started) return false;
+    if (diskSettled) return false;
     if (started && started > activityAt) return Boolean(nativeRunning) || Boolean(turn?.id && nowMs - started < 60_000);
     return false;
   }
-  if (settled && settled >= started) return false;
+  if (diskSettled) return false;
   return Boolean(nativeRunning);
 }

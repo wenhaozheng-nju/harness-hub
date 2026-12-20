@@ -4,11 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="theme-color" content="#090B10" id="metaThemeColor" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Harness Hub" />
+  <meta name="application-name" content="Harness Hub" />
+  <meta name="format-detection" content="telephone=no" />
   <title>Harness Hub · 统一指挥台</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/kb-console.css" />
@@ -326,6 +332,7 @@
             <div class="chat-controls-bar hidden" id="chatControlsBar"></div>
             <div class="followup-mode-chips hidden" id="followupModeChips"></div>
             <div id="followupPermissionNotice" class="composer-permission-notice" aria-live="polite" hidden></div>
+            <div id="followupQuotePreviews" class="composer-quote-previews" hidden></div>
             <div id="followupImagePreviews" class="composer-image-previews" hidden></div>
             <input id="followupImageInput" type="file" multiple hidden />
             <div class="followup-input-row">
@@ -504,6 +511,7 @@
   <div id="jumpPaletteMount"></div>
   <div id="quickCmdModalMount"></div>
   <div id="handoffModalMount"></div>
+  <div id="quoteSelectionPopover" class="quote-selection-popover" hidden role="toolbar" aria-label="引用回复操作"></div>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
