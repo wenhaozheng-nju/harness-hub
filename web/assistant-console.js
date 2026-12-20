@@ -1,7 +1,7 @@
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import { renderMessageImagesHtml, renderUserMessageContent, buildClampedUserHtml } from "./rich-render.js";
-import { getAssistantDispatchOutcome, getAssistantThreadStatus } from "./assistant-status.js";
+import { formatAssistantAcceptance, getAssistantDispatchOutcome, getAssistantRepairEvidence, getAssistantThreadStatus } from "./assistant-status.js";
 
 const HARNESS_LABELS = {
   codex: "Codex",
@@ -84,6 +84,15 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+export function renderRepairEvidenceHtml(evidence, lang = "zh") {
+  if (!evidence || typeof evidence !== "object") return "";
+  const entries = getAssistantRepairEvidence(evidence, lang);
+  if (!entries.length) return "";
+  return '<ul class="ast-gaps-list ast-repair-evidence">' + entries.map((item) =>
+    '<li data-repair-field="' + esc(item.field) + '"><strong>' + esc(item.label) + (lang === "en" ? ': ' : '：') + '</strong><span>' +
+    esc(item.value) + '</span></li>').join("") + '</ul>';
 }
 
 function fmtRelTime(ms) {
@@ -731,7 +740,7 @@ async function onStreamClick(e) {
     const text = copyField === "prompt" ? turn?.userPrompt :
       copyField === "reply" ? turn?.assistantReply :
       copyField === "preview" ? dispatch?.replyPreview :
-      [dispatch?.acceptance?.summary, ...(dispatch?.acceptance?.unmetGaps || [])].filter(Boolean).join("\n");
+      formatAssistantAcceptance(dispatch?.acceptance, turn?.lang || "zh");
     const copied = text && await ast.deps.copyTextToClipboard?.(text);
     ast.deps.toast?.(copied ? "已复制文字" : "复制失败，可选中文字后使用系统菜单复制");
     return;
@@ -1418,6 +1427,7 @@ function renderTurnHtml(turn, latestActiveDispatchBySession = null) {
         Array.isArray(a.unmetGaps) && a.unmetGaps.length
           ? '<ul class="ast-gaps-list">' + a.unmetGaps.map((g) => "<li>" + esc(g) + "</li>").join("") + "</ul>"
           : "";
+      const repairEvidenceHtml = renderRepairEvidenceHtml(a.repairEvidence, turn.lang || "zh");
       const isLastDispatch = d === turn.dispatches[turn.dispatches.length - 1];
       let escHtml = "";
       if (isLastDispatch && outcome !== "completed") {
@@ -1507,6 +1517,7 @@ function renderTurnHtml(turn, latestActiveDispatchBySession = null) {
         esc(a.summary) +
         "</div>" +
         gapsHtml +
+        repairEvidenceHtml +
         '<div class="ast-copy-actions">' + renderCopyButton("acceptance", "复制验收", d.attempt) + "</div>" +
         escHtml +
         "</div>";

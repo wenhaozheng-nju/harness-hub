@@ -21,7 +21,11 @@ import {
   ensureAssistantLoaded,
   openAssistantThread,
   handleAssistantSseEvent,
+  renderRepairEvidenceHtml,
 } from "../web/assistant-console.js";
+import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/assistant-status.js";
+import { matchRepairEvidence } from "../server/lib/assistant-repair-evidence.mjs";
+import { requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
 const results = [];
@@ -1019,7 +1023,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
         }
         return {
           modelUsed: "gemini-web",
-          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []repairEvidence: {change: "Updated parser.mjs"test: "Parser tests passed"readback: "GET /parse returned the parsed value"}shouldEscalate: false',
+          text: '代码段\n\nJSON{verdict: "passed"summary: "Verified cleanly."unmetGaps: []repairEvidence: {change: "Updated parser.mjs"test: "Parser tests passed"readback: "GET /parse returned 7"}shouldEscalate: false',
         };
       }
       if (mode === "prose_only") {
@@ -1040,7 +1044,7 @@ await test("Gemini rendered JSON viewer output, localized code labels, prose exa
           status: "completed",
           startedAtMs: now,
           completedAtMs: now + 5,
-          reply: mode === "empty_worker" ? "" : "Updated parser.mjs. Parser tests passed. GET /parse returned the parsed value.",
+          reply: mode === "empty_worker" ? "" : "Updated parser.mjs. Parser tests passed. GET /parse returned 7.",
         },
       };
     },
@@ -1122,6 +1126,53 @@ await test("repair feedback keeps the original session and completes only with m
     assert.equal(fix.turn.status, "completed");
     assert.deepEqual(calls.map((body) => body.sessionId), [undefined, "native-id", "native-id"]);
     assert.ok(calls.slice(1).every(({ prompt }) => prompt.includes("Only change widget.mjs.")));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("repair acceptance rejects negative evidence and the UI exposes concrete evidence", () => {
+  const reply = "No source changes were made.\nThe entry point was not verified.\nnode --test widget.test.mjs: 1 passed, exit 0";
+  assert.equal(matchRepairEvidence("change", "No source changes were made", [reply]), "");
+  assert.equal(matchRepairEvidence("readback", "entry point was not verified", [reply]), "");
+  assert.equal(matchRepairEvidence("test", "node --test widget.test.mjs: 1 passed, exit 0", [reply]), "node --test widget.test.mjs: 1 passed, exit 0");
+  assert.equal(matchRepairEvidence("change", "Changed widget.mjs", ["Changed widget.mjs"]), "Changed widget.mjs");
+  assert.equal(matchRepairEvidence("readback", "GET /widget returned 7", ["GET /widget returned 7"]), "GET /widget returned 7");
+  assert.equal(requestsRepairFollowup("Fix the task; do not just inspect it and stop.", "Fix the widget."), true);
+  assert.equal(requestsRepairFollowup("修复一下派活，不要老是只读，然后就结束了", "请修复样例。"), true);
+  const evidence = { change: "widget.mjs:42", test: "3 passed", readback: "GET /widget = <7>", extra: "ignored" };
+  assert.deepEqual(getAssistantRepairEvidence(evidence, "en").map((item) => item.field), ["change", "test", "readback"]);
+  assert.match(renderRepairEvidenceHtml(evidence, "en"), /Entry-point readback/);
+  assert.match(renderRepairEvidenceHtml(evidence), /&lt;7&gt;/);
+  assert.doesNotMatch(renderRepairEvidenceHtml(evidence), /ignored/);
+  assert.equal(renderRepairEvidenceHtml({ change: "", test: null }), "");
+  assert.match(formatAssistantAcceptance({ summary: "partial", unmetGaps: ["missing"], repairEvidence: evidence }, "en"), /Applied change: widget\.mjs:42/);
+  assert.doesNotMatch(renderRepairEvidenceHtml({ change: "No source changes were made." }, "en"), /Applied change/);
+});
+
+await test("a model cannot mark an unchanged repair with a missing readback as passed", async () => {
+  const tmp = makeTempDir();
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const testResult = "node --test widget.test.mjs: 1 passed, exit 0";
+  const reply = "No source changes were made.\nThe entry point was not verified.\n" + testResult;
+  try {
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => ({ modelUsed: model.id, text: JSON.stringify(
+        messages[0].content.includes("Outcome Acceptance Reviewer")
+          ? { verdict: "passed", summary: "Done", repairEvidence: { change: "No source changes were made", test: testResult, readback: "entry point was not verified" }, continueInSession: false }
+          : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }) }),
+      launchSessionTurn: async (harness) => ({ started: { sessionId: "native-id", harness, runId: "run-1" }, runRecord: { status: "completed", reply } }),
+    });
+    const task = manager.submitUserMessage("", { prompt: "Fix the widget.", dispatchMode: "auto", lang: "en" });
+    await task.done;
+    assert.equal(task.turn.status, "partial");
+    assert.deepEqual(task.turn.dispatches[0].acceptance.repairEvidence, { test: testResult });
+    assert.deepEqual(task.turn.dispatches[0].acceptance.unmetGaps, ["Missing evidence of an applied change", "Missing evidence of normal entry-point readback"]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

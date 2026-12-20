@@ -1,0 +1,63 @@
+const FILE_RE = /(?:^|[\s/\\\x60"'(:])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh|json|ya?ml|toml|md|html|css|swift|go|rs|java|kt|sql|conf|plist|xml|ini|env|service)\b/i;
+const DIFF_RE = /(?:^|\s)[+-]\s*(?:export|import|const|let|var|function|class|return|if|for|def|async|await|from|package|struct|enum)\b/;
+const CHANGE_RE = /(?:修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
+const TEST_RE = /(?:测试|回归|断言|针对性|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?)\b)/i;
+const TEST_RESULT_RE = /(?:通过|全绿|成功|无失败|\b(?:passed|pass|ok|success|succeeded|green)\b|\b(?:exit(?:\s+(?:code|status))?|退出码|退出状态)\s*[:=：]?\s*0\b|\b0\s*(?:failed|errors|failures)|[✓✔])/i;
+const ENTRY_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|入口|界面|页面|前端|\b(?:API|CLI|UI|Mac|NAS)\b|网关|原生会话)/i;
+const ENTRY_TARGET_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|(?:网关|Mac|NAS|统一助手|Harness Hub|工作台|浏览器|原生会话)(?:入口|界面|页面|会话)?)/i;
+const ENTRY_RESULT_RE = /(?:正确(?:值|结果)|一致|匹配|通过|成功|\b(?:the right value|matched|verified|confirmed|ok|success|passed)\b|\bHTTP(?:\/\d(?:\.\d)?)?\s+[1-5]\d{2}\b|[=:＝：]\s*[\x60"']?[^\s,;，。；|]+|\|\s*[\x60"']?[^|\s]+[^|]*\|\s*[\x60"']?[^|\s]+|(?:返回|输出|显示|\b(?:returned|returns|output|shows?|displayed)\b)\s*[:=：]?\s*(?:\d+|[\x60"'][^\x60"']+[\x60"']))/i;
+
+const NEGATIVE = {
+  change: /(?:未再|尚未|仍未|没有|未曾|未能|不曾|不再|无需|不能|禁止|没|未)\s*(?:再|做|进行|完成|任何|实际|真正|直接)?\s*(?:修改|修正|更改|改(?:动|变|源码|代码|文件|了)?|修复|修好|落地|应用|实施|编辑|写入|提交|推送|部署|重启|切换)|(?:只(?:做了|进行|是)?(?:只读|调查|诊断)|仅(?:做了|进行)?(?:调查|诊断))|\b(?:no (?:source |code )?changes?|unchanged|not (?:yet )?(?:changed|modified|patched|fixed|applied|deployed)|did not (?:change|modify|patch|fix|apply|deploy)|only (?:inspected|diagnosed|reviewed)|read-only)\b/i,
+  test: /(?:未|尚未|仍未|没有|未能|没|待|仍需|需要)\s*(?:再|实际|运行|执行|做|进行|完成)?\s*(?:跑|运行|执行|通过|测|验证)|(?:测试|回归|断言|检查)\s*(?:失败|未通过|未跑|未执行|跳过|仍待)|(?:未通过|待跑|未测|未运行|未执行)|\b(?:not (?:yet )?(?:run|executed|passed)|did not (?:run|execute|pass)|haven't (?:run|executed|passed)|(?:tests?|regression|suite|checks?)\s+(?:failed|skipped|pending|not run)|pending|skipped)\b/i,
+  readback: /(?:缺少|未|尚未|仍未|没有|未能|待|仍需|需要|没).{0,14}(?:读回|入口|验证|核对|回读|界面|页面)|(?:入口|读回|验证|核对|回读|界面|页面).{0,8}(?:未|失败|待|不完整|仍需)|\b(?:not (?:yet )?(?:verified|checked|read back)|(?:missing|pending|unverified|not run|not checked|failed)\s+(?:(?:the|normal|actual|entry|point|live)\s+)*(?:readback|entry point|endpoint|ui|verification))\b/i,
+};
+
+function normalize(value) {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+}
+
+function evidenceContext(source, quote) {
+  const text = String(source || "");
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (!normalize(line).includes(quote)) continue;
+    const segment = line.split(/[；;。]/).find((part) => normalize(part).includes(quote));
+    return normalize(segment ?? line);
+  }
+  return normalize(text);
+}
+
+export function matchRepairEvidence(field, value, sources) {
+  if (!Object.hasOwn(NEGATIVE, field)) return "";
+  const quote = normalize(value);
+  if (quote.length < 6 || quote.length > 400 || NEGATIVE[field].test(quote)) return "";
+  for (const source of sources) {
+    if (typeof source !== "string") continue;
+    if (!normalize(source).includes(quote)) continue;
+    const context = evidenceContext(source, quote);
+    if (NEGATIVE[field].test(context)) continue;
+    const evidence = context.includes(quote) ? context : quote;
+    const positive = field === "change"
+      ? (FILE_RE.test(quote) && CHANGE_RE.test(evidence)) || DIFF_RE.test(quote) ||
+        (CHANGE_RE.test(quote) && /(?:已|已完成|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b)/i.test(quote))
+      : field === "test"
+      ? TEST_RE.test(quote) && TEST_RESULT_RE.test(quote)
+      : ENTRY_RE.test(quote) && ENTRY_TARGET_RE.test(quote) && ENTRY_RESULT_RE.test(quote);
+    if (positive) return quote;
+  }
+  return "";
+}
+
+export function sanitizeRepairEvidence(evidence) {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return evidence;
+  const cleaned = { ...evidence };
+  for (const field of Object.keys(NEGATIVE)) {
+    const value = typeof evidence[field] === "string" ? evidence[field].trim() : "";
+    if (!value) continue;
+    const historical = field === "change" && FILE_RE.test(value) && /:\d+\b/.test(value) && !NEGATIVE.change.test(value) ||
+      field === "test" && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value);
+    if (!historical && !matchRepairEvidence(field, value, [value])) delete cleaned[field];
+  }
+  return cleaned;
+}

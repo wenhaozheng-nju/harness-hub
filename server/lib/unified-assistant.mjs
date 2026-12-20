@@ -9,6 +9,7 @@ import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPr
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
+import { matchRepairEvidence, sanitizeRepairEvidence } from "./assistant-repair-evidence.mjs";
 import {
   explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
   requestsExactOutput, requestsImplementedFix, requestsRepairFollowup,
@@ -1762,7 +1763,7 @@ function readDispatchEvidence(messages) {
   return { reply: String(reply?.text || "").trim(), toolSummary };
 }
 
-function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair }) {
+function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, priorDispatch }) {
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
@@ -1774,6 +1775,10 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     ...(requireRepair ? [
       "A repair requires an applied fix, targeted test results and readback through the normal entry point. Diagnosis, suggested changes and health checks alone leave the repair incomplete.",
       "For each repairEvidence field, quote a concrete result verbatim from the worker reply or tool records. Use an empty string for evidence that is missing, failed, or still pending. Set continueInSession=true only when the original session can safely finish the remaining work without additional authorization, manual intervention, or an external dependency.",
+      "The change must identify the changed file and location, a diff, or an executed operation. The test must have an actual result; readback must identify the normal entry point and the observed output. Negative or generic claims are not evidence.",
+    ] : []),
+    ...(priorDispatch ? [
+      "The previous attempt used the same native session. Previously verified evidence may be quoted exactly from repairEvidence; this turn must add a fresh targeted test or entry-point readback.",
     ] : []),
     "Write summary, unmetGaps, escalationReason, and handoffPrompt in " + responseLang + ".",
     "",
@@ -1813,6 +1818,13 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
       dispatch.status +
       (dispatch.errorText ? " | Error: " + dispatch.errorText : ""),
     toolSummary ? "Tool calls: " + toolSummary : "",
+    ...(priorDispatch ? [
+      "",
+      "[Previous acceptance in the same native session]",
+      priorDispatch.acceptance.summary,
+      "Previous gaps: " + (priorDispatch.acceptance.unmetGaps || []).join("; "),
+      ...(priorDispatch.acceptance.repairEvidence ? ["Previous verified evidence: " + JSON.stringify(priorDispatch.acceptance.repairEvidence)] : []),
+    ] : []),
     "",
     previewOnly ? "[Worker Reply (only a historical preview is available)]" : "[Worker Final Reply]",
     String(workerReply || "(No text output)"),
@@ -2102,6 +2114,14 @@ export function createUnifiedAssistantManager({
           const missingReceipt = recoverableRunIds && last && !last.acceptance &&
             ["worker_running", "verifying"].includes(t.status) && !recoverableRunIds.has(last.runId);
           for (const dispatch of t.dispatches || []) {
+            const evidence = dispatch.acceptance?.repairEvidence;
+            if (evidence && typeof evidence === "object") {
+              const cleaned = sanitizeRepairEvidence(evidence);
+              if (JSON.stringify(cleaned) !== JSON.stringify(evidence)) {
+                dispatch.acceptance.repairEvidence = cleaned;
+                dirty = true;
+              }
+            }
             if (dispatch.harness === "copilot" && dispatch.sessionId &&
               (dispatch.status === "running" || dispatch.status === "waiting_input") &&
               !recoverableRunIds?.has(dispatch.runId)) {
@@ -2914,6 +2934,10 @@ export function createUnifiedAssistantManager({
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
     const requireRepair = dispatch.repairRequired ?? requiresRepairEvidence(turn);
+    const previous = dispatch.repairContinuation && turn.dispatches[turn.dispatches.indexOf(dispatch) - 1];
+    const priorDispatch = previous?.status === "completed" && previous.acceptance &&
+      previous.harness === dispatch.harness && samePath(previous.cwd, dispatch.cwd) && previous.sessionId === dispatch.sessionId
+      ? previous : null;
     let continueRepair = false;
     turn.status = "verifying";
     turn.updatedAtMs = nowMs();
@@ -3036,6 +3060,7 @@ export function createUnifiedAssistantManager({
               lang,
               previewOnly,
               requireRepair,
+              priorDispatch,
             }),
             timeoutMs: 60_000,
           });
@@ -3051,16 +3076,28 @@ export function createUnifiedAssistantManager({
           const repairEvidence = {};
           const repairGaps = [];
           if (requireRepair) {
-            const sources = [workerReply, toolSummary].map((source) => String(source || "").replace(/\s+/g, " "));
+            const sources = [workerReply, toolSummary];
+            const currentEvidence = new Set();
             const labels = {
               change: L(lang, "an applied change", "实际改动"),
               test: L(lang, "targeted test results", "针对性测试结果"),
               readback: L(lang, "normal entry-point readback", "正常功能入口读回"),
             };
             for (const [field, label] of Object.entries(labels)) {
-              const quote = safeTrim(parsed.repairEvidence?.[field], 400).replace(/\s+/g, " ");
-              if (quote && sources.some((source) => source.includes(quote))) repairEvidence[field] = quote;
-              else repairGaps.push(L(lang, "Missing evidence of ", "缺少") + label);
+              const evidence = parsed.repairEvidence?.[field];
+              const quote = matchRepairEvidence(field, evidence, sources);
+              if (quote) {
+                repairEvidence[field] = quote;
+                currentEvidence.add(field);
+              } else if (typeof evidence === "string" && evidence.trim() === priorDispatch?.acceptance.repairEvidence?.[field] &&
+                  matchRepairEvidence(field, evidence, [evidence, priorDispatch?.replyPreview])) {
+                repairEvidence[field] = evidence.trim();
+              } else {
+                repairGaps.push(L(lang, "Missing evidence of ", "缺少") + label);
+              }
+            }
+            if (priorDispatch && !currentEvidence.has("test") && !currentEvidence.has("readback")) {
+              repairGaps.push(L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
             }
           }
           const incompleteRepair = requireRepair && repairGaps.length > 0;

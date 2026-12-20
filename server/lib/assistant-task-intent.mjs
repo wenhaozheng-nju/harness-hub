@@ -76,12 +76,13 @@ export function requestsImplementedFix(prompt) {
 
 export function requestsRepairFollowup(prompt, previousPrompt) {
   const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim();
+  const correction = /不要(?:老是|一直|总是)?只读|别只读|只读就结束|还没(?:实际)?修|修复没落地|\b(?:(?:don't|do not)\s+just\s+(?:inspect|review|diagnose|check)|still not fixed)\b/i.test(request);
   if (!requestsImplementedFix(request)) {
     const intent = inspectTaskIntent(request);
     if (intent.readOnly || intent.planOnly || requestsExactOutput(request)) return false;
-    return requestsImplementedFix(previousPrompt) &&
-      /不要(?:老是)?只读|别只读|只读就结束|还没(?:实际)?修|修复没落地|\b(?:don't just inspect|still not fixed)\b/i.test(request);
+    return requestsImplementedFix(previousPrompt) && correction;
   }
-  return /上(?:一|个)?轮|之前|先前|刚才|原(?:始)?(?:任务|需求|问题|会话)|同一(?:个)?(?:任务|会话)|这个问题|把它|\b(?:previous|earlier|same task|that issue|fix it)\b/i.test(request) ||
+  return (correction && requestsImplementedFix(previousPrompt)) ||
+    /上(?:一|个)?轮|之前|先前|刚才|原(?:始)?(?:任务|需求|问题|会话)|同一(?:个)?(?:任务|会话)|这个问题|把它|\b(?:previous|earlier|same task|that issue|fix it)\b/i.test(request) ||
     /^(?:那你|你要|你得|继续|直接|请)\s*(?:修复|修好|落地)(?:[啊吧呀\s。！!？?，,]|$)/.test(request);
 }

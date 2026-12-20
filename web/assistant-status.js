@@ -1,5 +1,28 @@
+import { sanitizeRepairEvidence } from "./assistant-repair-evidence.js";
+
 export function isActiveDispatch(dispatch) {
   return !dispatch?.acceptance && ["running", "waiting_input"].includes(dispatch?.status);
+}
+
+export function getAssistantRepairEvidence(evidence, lang = "zh") {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return [];
+  evidence = sanitizeRepairEvidence(evidence);
+  const labels = lang === "en"
+    ? { change: "Applied change", test: "Targeted test", readback: "Entry-point readback" }
+    : { change: "实际改动", test: "针对性测试", readback: "正常入口读回" };
+  return Object.entries(labels).flatMap(([field, label]) => {
+    const value = typeof evidence[field] === "string" ? evidence[field].trim() : "";
+    return value ? [{ field, label, value }] : [];
+  });
+}
+
+export function formatAssistantAcceptance(acceptance, lang = "zh") {
+  if (!acceptance) return "";
+  return [
+    acceptance.summary,
+    ...(Array.isArray(acceptance.unmetGaps) ? acceptance.unmetGaps : []),
+    ...getAssistantRepairEvidence(acceptance.repairEvidence, lang).map((item) => item.label + (lang === "en" ? ": " : "：") + item.value),
+  ].filter(Boolean).join("\n");
 }
 
 export function getAssistantDispatchOutcome(dispatch) {

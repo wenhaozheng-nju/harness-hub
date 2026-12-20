@@ -1091,6 +1091,14 @@ html[data-theme="light"] .ast-accept-card.verdict-partial {
   gap: 2px;
 }
 
+.ast-repair-evidence {
+  overflow-wrap: anywhere;
+}
+
+.ast-repair-evidence strong {
+  color: var(--text);
+}
+
 .ast-escalate-box {
   padding: 9px 11px;
   border-radius: 9px;
