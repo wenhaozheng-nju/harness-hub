@@ -814,3 +814,18 @@ test("readback evidence retains endpoint results and a digest observed across tw
     assert.deepEqual(sanitizeRepairEvidence({ readback: quote }), { readback: quote });
   }
 });
+
+test("stored test evidence retains explicit passing counts without accepting command exits as tests", () => {
+  for (const quote of ["3 passed", "12 passed, 0 failed."]) {
+    assert.deepEqual(sanitizeRepairEvidence({ test: quote }), { test: quote });
+    assert.equal(matchRepairEvidence("test", quote, [quote]), "");
+  }
+  const named = "node --test widget.test.mjs: 3 passed, 0 failed.";
+  assert.equal(matchRepairEvidence("test", named, [named]), named);
+  assert.deepEqual(sanitizeRepairEvidence({ test: named }), { test: named });
+  for (const quote of ["node runner.mjs: exit code 0", "npm run migrate: exit code 0", "0 passed", "3 passed, 1 failed"]) {
+    assert.equal(matchRepairEvidence("test", quote, [quote]), "");
+    assert.equal(extractRepairEvidenceFromReply("test", quote), "");
+    assert.deepEqual(sanitizeRepairEvidence({ test: quote }), {});
+  }
+});

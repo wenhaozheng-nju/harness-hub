@@ -2,7 +2,8 @@ const FILE_RE = /(?:^|[\s/\\\x60"'(:\[])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|j
 const DIFF_RE = /(?:^|\s)[+-]\s*(?:export|import|const|let|var|function|class|return|if|for|def|async|await|from|package|struct|enum)\b/;
 const CHANGE_RE = /(?:新增|接入|补充|移除|修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:added|removed|integrated|changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
 const OPERATION_RE = /(?:\b(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose)|已(?:部署|重启|切换|更新|配置|应用|实施|落地|修复|修好)\s*(?:到|在|至|服务|进程|配置|版本|PID|端口|系统|实例|网关|桥接)|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b.{1,60}\b(?:to|on|in|service|process|config|version|pid|port|instance|gateway|bridge)\b)/i;
-const TEST_RE = /(?:测试|单测|单元测试|集成测试|端到端|回归|断言|针对性|专项|冒烟|视口|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?|smoke)\b)/i;
+const TEST_RE = /(?:测试|单测|单元测试|集成测试|端到端|回归|断言|针对性|专项|冒烟|视口|\b(?:tests?|pytest|unittest|regression|suite|checks?|smoke)\b)/i;
+const COUNTED_TEST_PASS_RE = /^\b[1-9]\d*\s+passed(?:,\s*0\s+failed)?[.!]?$/i;
 const TEST_TARGET_RE = /(?:\b(?:node|npm|pnpm|yarn|pytest|unittest|cargo|go)\s+|[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b|[\x60"']?\d+[\x60"']?\s*\/\s*[\x60"']?\d+[\x60"']?|[\x60"']?\d+[\x60"']?\s*(?:项|个|条|套|组|档|前端|后端|扫描|单测|单元测试|回归|测试|视口|Rust|Node|Swift)|\b\d+\s*(?:tests?|checks?|passed|pass)\b|\b[\w.-]+\s+(?:tests?|suite|regression)\b|\b[\w.-]+\s+(?:回归|测试|断言|单测))/i;
 const TEST_RESULT_RE = /(?:通过|全绿|成功|无失败|\b(?:passed|pass|ok|success|succeeded|green)\b|\b(?:exit(?:\s+(?:code|status))?|退出码|退出状态)\s*[:=：]?\s*0\b|\b0\s*(?:failed|errors|failures)|\|\s*[^|]+\|\s*[\x60"']?0[\x60"']?\s*\||[✓✔])/i;
 const ENTRY_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|入口|界面|页面|前端|\b(?:API|CLI|UI|Mac|NAS)\b|网关|原生会话)/i;
@@ -87,7 +88,8 @@ export function sanitizeRepairEvidence(evidence) {
     if (!value) continue;
     const historical = field === "change" && !value.startsWith("|") && FILE_RE.test(value) && /:\d+\b/.test(value) &&
       !NEGATIVE.change.test(value) && !PENDING_CHANGE_RE.test(value) ||
-      field === "test" && TEST_TARGET_RE.test(value) && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value);
+      field === "test" && (COUNTED_TEST_PASS_RE.test(value) ||
+        (TEST_RE.test(value) && TEST_TARGET_RE.test(value) && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value)));
     if (!historical && !matchRepairEvidence(field, value, [value])) delete cleaned[field];
   }
   return cleaned;
