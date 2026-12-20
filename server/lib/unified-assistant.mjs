@@ -3971,10 +3971,21 @@ export function createUnifiedAssistantManager({
     const nextMode = offlineMode || (intent.readOnly
       ? "read-only"
       : requestedMode || (crossHarness ? "" : turn.routing?.mode || ""));
+    const reuseNative = Boolean(
+      requiresRepairEvidence(turn) && lastDispatch?.status === "completed" &&
+      lastDispatch.acceptance?.verdict === "partial" && lastDispatch.harness === targetHarness &&
+      lastDispatch.sessionId && samePath(lastDispatch.cwd, ws.cwd) &&
+      (!overrides.targetSessionId || overrides.targetSessionId === lastDispatch.sessionId) &&
+      overrides.action !== "create_session"
+    );
     const nextRouting = {
       ...(turn.routing || {}),
-      action: "create_session",
+      action: reuseNative ? "continue_session" : "create_session",
       harness: targetHarness,
+      ...(reuseNative ? {
+        targetSessionId: lastDispatch.sessionId,
+        targetSessionTitle: lastDispatch.sessionTitle || "",
+      } : {}),
       projectCwd: ws.cwd,
       projectName: ws.projectName,
       model: targetModel,
@@ -3995,9 +4006,10 @@ export function createUnifiedAssistantManager({
       turn,
       nextRouting,
       {
-        actionOverride: "create_session",
+        actionOverride: reuseNative ? "continue_session" : "create_session",
         escalatedFromAttempt: lastDispatch?.attempt || 1,
         escalationReason: reason,
+        repairContinuation: reuseNative,
       }
     );
     return { thread: th, turn, dispatch };

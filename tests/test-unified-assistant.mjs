@@ -1197,6 +1197,45 @@ await test("legacy negative change evidence is hidden without deleting the nativ
   }
 });
 
+await test("manual same-harness repair escalation resumes the partial native session", async () => {
+  const tmp = makeTempDir();
+  const model = { id: "fixture-master", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-master" };
+  const evidence = { change: "Changed widget.mjs", test: "widget.test.mjs passed", readback: "GET /widget returned 7" };
+  const calls = [];
+  try {
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [tmp] }),
+      listSessions: async () => [],
+      getSessionDetail: async () => ({ session: { cwd: tmp, status: "idle" }, messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async ({ messages }) => ({ modelUsed: model.id, text: JSON.stringify(
+        messages[0].content.includes("Outcome Acceptance Reviewer")
+          ? calls.length === 1 ? { verdict: "partial", unmetGaps: ["entry readback"], continueInSession: false }
+            : { verdict: "passed", repairEvidence: evidence }
+          : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: tmp }) }),
+      launchSessionTurn: async (harness, body) => {
+        calls.push(body);
+        return { started: { sessionId: "native-id", harness, runId: "run-" + calls.length }, runRecord: {
+          status: "completed", reply: calls.length === 1 ? "Only inspected the issue." : Object.values(evidence).join("\n"),
+        } };
+      },
+    });
+    const initial = manager.submitUserMessage("", { prompt: "Fix the widget.", dispatchMode: "auto" });
+    await initial.done;
+    assert.equal(initial.turn.status, "partial");
+    const retry = await manager.escalateTurn(initial.thread.id, initial.turn.id, { harness: "codex", model: "gpt-5-codex" });
+    assert.equal(retry.dispatch.repairContinuation, true);
+    assert.equal(retry.dispatch.sessionId, "native-id");
+    assert.equal(calls[1].sessionId, "native-id");
+    assert.equal(calls[1].cwd, undefined);
+    assert.match(calls[1].prompt, /entry readback/);
+    assert.equal(retry.dispatch.acceptance.verdict, "passed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log("Unified Assistant suite: " + (results.length - failed.length) + "/" + results.length + " passed");
 if (failed.length > 0) process.exit(1);
