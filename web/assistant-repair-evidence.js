@@ -1,8 +1,10 @@
 const FILE_RE = /(?:^|[\s/\\\x60"'(:])(?:[\w@.-]+[/\\])*[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh|json|ya?ml|toml|md|html|css|swift|go|rs|java|kt|sql|conf|plist|xml|ini|env|service)\b/i;
 const DIFF_RE = /(?:^|\s)[+-]\s*(?:export|import|const|let|var|function|class|return|if|for|def|async|await|from|package|struct|enum)\b/;
 const CHANGE_RE = /(?:修改|更改|改动|改了|修复|修好|修正|应用|实施|落地|部署|重启|切换|更新|配置|变更|写入|提交|推送|补丁|(?:\b(?:changed|updated|modified|patched|fixed|applied|implemented|deployed|restarted|switched|configured|committed|pushed)\b)|\b(?:FIX|diff)\s*:|(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose))/i;
+const OPERATION_RE = /(?:\b(?:launchctl|systemctl|kubectl|docker)\s+(?:kickstart|restart|apply|rollout|compose)|已(?:部署|重启|切换|更新|配置|应用|实施|落地|修复|修好)\s*(?:到|在|至|服务|进程|配置|版本|PID|端口|系统|实例|网关|桥接)|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b.{1,60}\b(?:to|on|in|service|process|config|version|pid|port|instance|gateway|bridge)\b)/i;
 const TEST_RE = /(?:测试|回归|断言|针对性|\b(?:tests?|pytest|unittest|regression|suite|npm|node|pnpm|yarn|checks?)\b)/i;
-const TEST_RESULT_RE = /(?:通过|全绿|成功|无失败|\b(?:passed|pass|ok|success|succeeded|green)\b|\b(?:exit(?:\s+(?:code|status))?|退出码|退出状态)\s*[:=：]?\s*0\b|\b0\s*(?:failed|errors|failures)|[✓✔])/i;
+const TEST_TARGET_RE = /(?:\b(?:node|npm|pnpm|yarn|pytest|unittest|cargo|go)\s+|[\w@.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh)\b|\d+\s*(?:项|个|条)|\b\d+\s*(?:tests?|checks?|passed|pass)\b|\b[\w.-]+\s+(?:tests?|suite|regression)\b|\b[\w.-]+\s+(?:回归|测试|断言))/i;
+const TEST_RESULT_RE = /(?:通过|全绿|成功|无失败|\b(?:passed|pass|ok|success|succeeded|green)\b|\b(?:exit(?:\s+(?:code|status))?|退出码|退出状态)\s*[:=：]?\s*0\b|\b0\s*(?:failed|errors|failures)|\|\s*[^|]+\|\s*[\x60"']?0[\x60"']?\s*\||[✓✔])/i;
 const ENTRY_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|入口|界面|页面|前端|\b(?:API|CLI|UI|Mac|NAS)\b|网关|原生会话)/i;
 const ENTRY_TARGET_RE = /(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/|\/)|https?:\/\/|\b(?:node|npm|pnpm|yarn|python3?|curl|hub-ask)\s+|(?:网关|Mac|NAS|统一助手|Harness Hub|工作台|浏览器|原生会话)(?:入口|界面|页面|会话)?)/i;
 const ENTRY_RESULT_RE = /(?:正确(?:值|结果)|一致|匹配|通过|成功|\b(?:the right value|matched|verified|confirmed|ok|success|passed)\b|\bHTTP(?:\/\d(?:\.\d)?)?\s+[1-5]\d{2}\b|[=:＝：]\s*[\x60"']?[^\s,;，。；|]+|\|\s*[\x60"']?[^|\s]+[^|]*\|\s*[\x60"']?[^|\s]+|(?:返回|输出|显示|\b(?:returned|returns|output|shows?|displayed)\b)\s*[:=：]?\s*(?:\d+|[\x60"'][^\x60"']+[\x60"']))/i;
@@ -32,6 +34,7 @@ export function matchRepairEvidence(field, value, sources) {
   if (!Object.hasOwn(NEGATIVE, field)) return "";
   const quote = normalize(value);
   if (quote.length < 6 || quote.length > 400 || NEGATIVE[field].test(quote)) return "";
+  if (field === "readback" && /^(?:从)?正常(?:功能)?入口(?:读回|返回|输出|验证|核对)?(?:成功|通过|一致)?[。.!！]?$/i.test(quote)) return "";
   for (const source of sources) {
     if (typeof source !== "string") continue;
     if (!normalize(source).includes(quote)) continue;
@@ -40,9 +43,9 @@ export function matchRepairEvidence(field, value, sources) {
     const evidence = context.includes(quote) ? context : quote;
     const positive = field === "change"
       ? (FILE_RE.test(quote) && CHANGE_RE.test(evidence)) || DIFF_RE.test(quote) ||
-        (CHANGE_RE.test(quote) && /(?:已|已完成|\b(?:applied|deployed|restarted|switched|configured|committed|pushed)\b)/i.test(quote))
+        OPERATION_RE.test(quote)
       : field === "test"
-      ? TEST_RE.test(quote) && TEST_RESULT_RE.test(quote)
+      ? TEST_RE.test(quote) && TEST_TARGET_RE.test(quote) && TEST_RESULT_RE.test(quote)
       : ENTRY_RE.test(quote) && ENTRY_TARGET_RE.test(quote) && ENTRY_RESULT_RE.test(quote);
     if (positive) return quote;
   }
@@ -56,7 +59,7 @@ export function sanitizeRepairEvidence(evidence) {
     const value = typeof evidence[field] === "string" ? evidence[field].trim() : "";
     if (!value) continue;
     const historical = field === "change" && FILE_RE.test(value) && /:\d+\b/.test(value) && !NEGATIVE.change.test(value) ||
-      field === "test" && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value);
+      field === "test" && TEST_TARGET_RE.test(value) && TEST_RESULT_RE.test(value) && !NEGATIVE.test.test(value);
     if (!historical && !matchRepairEvidence(field, value, [value])) delete cleaned[field];
   }
   return cleaned;

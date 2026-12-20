@@ -1137,6 +1137,8 @@ await test("repair acceptance rejects negative evidence and the UI exposes concr
   assert.equal(matchRepairEvidence("readback", "entry point was not verified", [reply]), "");
   assert.equal(matchRepairEvidence("test", "node --test widget.test.mjs: 1 passed, exit 0", [reply]), "node --test widget.test.mjs: 1 passed, exit 0");
   assert.equal(matchRepairEvidence("change", "Changed widget.mjs", ["Changed widget.mjs"]), "Changed widget.mjs");
+  assert.equal(matchRepairEvidence("change", "已修复", ["已修复"]), "");
+  assert.equal(matchRepairEvidence("test", "测试通过", ["测试通过"]), "");
   assert.equal(matchRepairEvidence("readback", "GET /widget returned 7", ["GET /widget returned 7"]), "GET /widget returned 7");
   assert.equal(requestsRepairFollowup("Fix the task; do not just inspect it and stop.", "Fix the widget."), true);
   assert.equal(requestsRepairFollowup("修复一下派活，不要老是只读，然后就结束了", "请修复样例。"), true);
