@@ -70,7 +70,9 @@ export function requestsExactOutput(prompt) {
 export function requestsImplementedFix(prompt) {
   const intent = inspectTaskIntent(prompt);
   if (intent.readOnly || intent.planOnly || requestsExactOutput(prompt)) return false;
-  const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim();
+  const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim()
+    .replace(/^(?:(?:请你?|麻烦|直接|帮我)\s*)?(?:派发给?|交给|委派给?|让)\s*(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|Gemini|OpenClaw)\s*[，,：:]?\s*/i, "")
+    .replace(/^(?:please\s+)?(?:delegate|assign|dispatch)(?:\s+(?:this|the task))?\s+to\s+(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|Gemini|OpenClaw)\s+(?:to\s+)?/i, "");
   return /(?:^|[\n。！？；，,.!?;])\s*(?:(?:那你|你要|你得|请你?|帮我|直接|立即|继续|实际|彻底|最终|需要|把|将|排查并|please\b|(?:can|could) you\b)\s*)*(?:修复|修一下|修好|修掉|修正|解决(?:这个|该|原始|上一轮|问题)|落地(?:修复|修改|改动)|(?:fix|repair|patch)\b)|(?:需要|应该|请|务必)(?:实际|真正|最终|直接)?(?:落地)?修复/i.test(request);
 }
 

@@ -25,7 +25,7 @@ import {
 } from "../web/assistant-console.js";
 import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/assistant-status.js";
 import { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
-import { currentRepairCriteria, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
+import { currentRepairCriteria, requestsImplementedFix, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 
 const results = [];
@@ -1185,6 +1185,14 @@ await test("repair acceptance rejects negative evidence and the UI exposes concr
   assert.match(formatAssistantAcceptance({ summary: "partial", unmetGaps: ["missing"], repairEvidence: evidence }, "en"), /Applied change: widget\.mjs:42/);
   assert.doesNotMatch(renderRepairEvidenceHtml({ change: "No source changes were made." }, "en"), /Applied change/);
 });
+
+await test("explicit delegation is a repair request without overriding read-only or exact output", () => {
+  assert.equal(requestsImplementedFix("Please delegate to Codex to fix widget.mjs. No network access."), true);
+  assert.equal(requestsImplementedFix("请派发给 Codex 实际修复 widget.mjs。"), true);
+  assert.equal(requestsImplementedFix("Please delegate to Codex to fix widget.mjs. Do not edit files."), false);
+  assert.equal(requestsImplementedFix("请派发给 Codex 修复 widget.mjs，任务结束仅回复 OK。"), false);
+});
+
 
 for (const scenario of [
   { dispatchMode: "auto", expected: "completed", continuation: "related" },
