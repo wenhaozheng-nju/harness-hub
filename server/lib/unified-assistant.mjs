@@ -2951,6 +2951,13 @@ export function createUnifiedAssistantManager({
     const lang = turn.lang || "en";
     const intent = inspectTaskIntent(taskScopePrompt(turn));
     const requireRepair = dispatch.repairRequired ?? requiresRepairEvidence(turn);
+    const acceptanceRouting = turn.routing && (turn.repairSourcePrompt || dispatch.repairContinuation)
+      ? { ...turn.routing, outcomeCriteria: currentRepairCriteria(turn.routing.outcomeCriteria, turn.userPrompt) }
+      : turn.routing;
+    if (acceptanceRouting && JSON.stringify(acceptanceRouting.outcomeCriteria) !== JSON.stringify(turn.routing?.outcomeCriteria)) {
+      turn.routing.outcomeCriteria = acceptanceRouting.outcomeCriteria;
+      saveStore();
+    }
     const previous = dispatch.repairContinuation && turn.dispatches[turn.dispatches.indexOf(dispatch) - 1];
     const priorDispatch = previous?.status === "completed" && previous.acceptance &&
       previous.harness === dispatch.harness && samePath(previous.cwd, dispatch.cwd) && previous.sessionId === dispatch.sessionId
@@ -3070,7 +3077,7 @@ export function createUnifiedAssistantManager({
             spec,
             messages: buildAcceptanceMessages({
               userPrompt: taskScopePrompt(turn),
-              routing: turn.routing,
+              routing: acceptanceRouting,
               dispatch,
               workerReply,
               toolSummary,
