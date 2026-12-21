@@ -20,6 +20,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { mergeAssistantText, transcriptMessageLimit } from "./transcript.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCopilotDesktopSteerer } from "../lib/copilot-desktop-steering.mjs";
@@ -113,6 +114,7 @@ async function readBoundedText(filePath, maxBytes = MAX_EVENTS_BYTES) {
   const handle = await fs.open(filePath, "r");
   try {
     const stat = await handle.stat();
+    if (maxBytes === Infinity) return handle.readFile("utf8");
     const size = Math.min(stat.size, maxBytes);
     const offset = Math.max(0, stat.size - size);
     let headPrefix = "";
@@ -149,9 +151,18 @@ function formatCopilotToolArgs(rawArgs) {
   }
 }
 
+function copilotMessageContent(data) {
+  if (typeof data?.content === 'string') return data.content;
+  if (Array.isArray(data?.content)) return data.content.map((block) => typeof block === 'string' ? block : block?.text || '').filter(Boolean).join(String.fromCharCode(10));
+  return typeof data?.text === 'string' ? data.text : '';
+}
+
 function parseCopilotEvents(rawText, sessionId, stat) {
   const messages = [];
   const toolItemsByCallId = new Map();
+  const assistantIndexById = new Map();
+  const seenReasoning = new Set();
+  let rootInteractionId = '';
   let title = "";
   let cwd = "";
   let model = "claude-sonnet-4.5";
@@ -180,6 +191,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     if (evt.data?.cwd) cwd = stripWinVerbatimPrefix(String(evt.data.cwd));
     if (evt.data?.model) model = String(evt.data.model);
     const data = evt.data || {};
+    const interactionId = String(data.interactionId || evt.interactionId || '').trim();
     desktopTurnState = advanceCopilotDesktopTurn(desktopTurnState, evt, ts);
     if (!evt.agentId && !data.parentToolCallId) {
       const promptId = evt.type === "user.message" && data.delivery !== "steering"
@@ -188,8 +200,10 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       if (promptId) {
         const nextId = "desktop:" + promptId;
         if (desktopTurn?.id !== nextId) desktopTurn = { id: nextId, endedAtMs: 0, interrupted: false };
+        rootInteractionId = interactionId || String(promptId);
         interruptedAtMs = 0;
         nativeInterruptedAtMs = 0;
+        seenReasoning.clear();
       } else if (desktopTurn && (evt.type === "assistant.turn_end" || evt.type === "abort")) {
         desktopTurn.endedAtMs = Number.isFinite(ts) ? ts : updatedAtMs;
         desktopTurn.interrupted ||= evt.type === "abort";
@@ -210,7 +224,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
         desktopTurn.shutdownConfirmed = Boolean(desktopTurnState.shutdownConfirmed);
         desktopTurn.interrupted = Boolean(desktopTurn.interrupted || desktopTurnState.interrupted);
         desktopTurn.errored = Boolean(desktopTurnState.errored);
-        desktopTurn.errorText = desktopTurnState.errorText || "";
+        desktopTurn.errorText = desktopTurnState.errorText ? scrubSecrets(desktopTurnState.errorText) : "";
         desktopTurn.activeSubagents = Array.isArray(desktopTurnState.activeSubagents) ? desktopTurnState.activeSubagents.slice() : [];
         desktopTurn.activeAttachedShells = Array.isArray(desktopTurnState.activeAttachedShells) ? desktopTurnState.activeAttachedShells.slice() : [];
       }
@@ -229,30 +243,41 @@ function parseCopilotEvents(rawText, sessionId, stat) {
     if (data.parentToolCallId) continue;
     const msgTs = Number.isFinite(ts) ? ts : updatedAtMs;
 
-    if (evt.type === "user.message" && data.content) {
-      const text = sanitizeMessageText(String(data.content), { role: "user" }).trim();
+    if (evt.type === "user.message") {
+      const text = sanitizeMessageText(copilotMessageContent(data), { role: "user" }).trim();
       if (!text) continue;
       if (!title) title = text.slice(0, 72);
       messages.push({
         id: evt.id || `u_${messages.length + 1}`,
         role: "user",
         text,
-        ...(data.delivery === "steering" ? { steering: true } : {}),
+        ...((interactionId || (data.delivery === 'steering' && rootInteractionId)) ? { turnId: 'desktop:' + (interactionId || rootInteractionId) } : {}),
+        ...(data.delivery === "steering" ? { delivery: 'steering', steering: true } : {}),
         status: "completed",
         createdAtMs: msgTs
       });
+    } else if (evt.type === 'assistant.reasoning') {
+      const text = sanitizeMessageText(String(data.content || data.reasoningText || data.text || ''), { role: 'reasoning' }).trim();
+      if (text && !seenReasoning.has(text)) {
+        seenReasoning.add(text);
+        messages.push({ id: data.reasoningId || evt.id || `reason_${messages.length + 1}`, role: 'reasoning', title: 'Reasoning', text, status: 'completed', createdAtMs: msgTs, collapsible: true });
+      }
     } else if (evt.type === "assistant.message") {
       const baseId = evt.id || `a_${messages.length + 1}`;
       if (typeof data.reasoningText === "string" && data.reasoningText.trim()) {
-        messages.push({
+        const reason = scrubSecrets(data.reasoningText.trim());
+        if (!seenReasoning.has(reason)) {
+          seenReasoning.add(reason);
+          messages.push({
           id: `${baseId}:reasoning`,
           role: "reasoning",
           title: "Reasoning",
-          text: scrubSecrets(data.reasoningText.trim()),
+          text: reason,
           status: "completed",
           createdAtMs: msgTs,
           collapsible: true
         });
+        }
       }
       if (Array.isArray(data.toolRequests) && data.toolRequests.length > 0) {
         for (let idx = 0; idx < data.toolRequests.length; idx += 1) {
@@ -274,16 +299,28 @@ function parseCopilotEvents(rawText, sessionId, stat) {
           if (callId) toolItemsByCallId.set(callId, item);
         }
       }
-      if (data.content) {
-        const text = sanitizeMessageText(String(data.content), { role: "assistant" }).trim();
+      const content = copilotMessageContent(data);
+      if (content) {
+        const text = sanitizeMessageText(content, { role: "assistant" }).trim();
         if (text) {
+          const id = data.messageId || baseId;
+          const existing = assistantIndexById.get(id);
+          const turnId = interactionId || rootInteractionId;
+          if (existing !== undefined && messages[existing]) {
+            messages[existing].text = mergeAssistantText(messages[existing].text, text);
+            if (turnId) messages[existing].turnId = 'desktop:' + turnId;
+          } else {
+          assistantIndexById.set(id, messages.length);
           messages.push({
-            id: baseId,
+            id,
             role: "assistant",
             text,
+            ...(turnId ? { turnId: 'desktop:' + turnId } : {}),
+            ...(data.phase ? { phase: String(data.phase) } : {}),
             status: "completed",
             createdAtMs: msgTs
           });
+          }
         }
       }
     } else if (evt.type === "tool.execution_start") {
@@ -1441,20 +1478,20 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     }
   };
 
-  const readCachedParsedEvents = async (eventsPath, sessionId, stat, { deepCloneMessages = true } = {}) => {
+  const readCachedParsedEvents = async (eventsPath, sessionId, stat, { deepCloneMessages = true, full = false } = {}) => {
     const mtimeMs = typeof stat.mtimeNs === "bigint" ? Number(stat.mtimeNs) / 1e6 : stat.mtimeMs;
     const mtimeNs = typeof stat.mtimeNs === "bigint" ? stat.mtimeNs : null;
     const size = Number(stat.size);
     const cached = sessionFileCache.get(sessionId);
     if (
-      cached?.parsed &&
+      (full ? cached?.parsedFull : cached?.parsed) &&
       cached.evSize === size &&
       (mtimeNs !== null ? cached.evMtimeNs === mtimeNs : cached.evMtimeMs === mtimeMs)
     ) {
       upsertSessionFileCache(sessionId, {});
-      return cloneParsedEvents(cached.parsed, { deepCloneMessages });
+      return cloneParsedEvents(full ? cached.parsedFull : cached.parsed, { deepCloneMessages });
     }
-    const text = await readBoundedText(eventsPath);
+    const text = await readBoundedText(eventsPath, full ? Infinity : MAX_EVENTS_BYTES);
     const parsed = parseCopilotEvents(text, sessionId, {
       mtimeMs,
       birthtimeMs: typeof stat.birthtimeNs === "bigint" ? Number(stat.birthtimeNs || stat.mtimeNs) / 1e6 : (stat.birthtimeMs || mtimeMs),
@@ -1463,7 +1500,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       evMtimeMs: mtimeMs,
       evMtimeNs: mtimeNs,
       evSize: size,
-      parsed,
+      ...(full ? { parsedFull: parsed } : { parsed }),
     });
     return cloneParsedEvents(parsed, { deepCloneMessages });
   };
@@ -1675,7 +1712,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       sid = safeSessionId(nativeId);
       const eventsPath = assertPathUnderRoots(path.join(copilotStateDir, sid, "events.jsonl"), allowedRoots);
       const stat = await fs.stat(eventsPath);
-      const data = await readCachedParsedEvents(eventsPath, sid, stat);
+      const data = await readCachedParsedEvents(eventsPath, sid, stat, { full: true });
       if (data.messages.length || data.desktopTurn) return { sid, eventsPath, data };
     } catch {}
     if (!sid) return null;
@@ -1973,9 +2010,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     return list.slice(0, Math.max(1, Number(limit) || 80));
   };
 
-  const getSessionDetail = async (sessionId, { limit = 2000, includeNativeMessages = false } = {}) => {
+  const getSessionDetail = async (sessionId, { limit = Infinity, includeNativeMessages = false } = {}) => {
     const cleanId = safeSessionId(sessionId);
-    const maxLimit = Math.min(5000, Math.max(1, Number(limit) || 2000));
+    const maxLimit = transcriptMessageLimit(limit, Infinity);
     const { map, aliasToCanonical } = await scanLocalSessions({ targetId: cleanId });
     const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
     const found = canonicalId ? map.get(canonicalId) : null;
@@ -2044,9 +2081,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         ),
         canInterrupt: true,
       } : {}),
-      ...(!active && desktop && !externalRunning && desktopTurn && (desktopTurn.settledAtMs || endedAtMs) ? {
+      ...(!active && !externalRunning && desktopTurn && (desktopTurn.settledAtMs || endedAtMs || desktopTurn.errored) ? {
         terminalTurnId: desktopTurn.id,
-        terminalTurnStatus: desktop.was_interrupted || desktopTurn.interrupted ? "interrupted" : "completed",
+        terminalTurnStatus: desktopTurn.errored ? "error" : desktop?.was_interrupted || desktopTurn.interrupted ? "interrupted" : "completed",
+        ...(desktopTurn.errored && desktopTurn.errorText ? { terminalError: desktopTurn.errorText } : {}),
         terminalTurnEndedAtMs: desktopTurn.settledAtMs || endedAtMs,
       } : {}),
     };

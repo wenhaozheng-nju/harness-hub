@@ -409,8 +409,30 @@ await test("demo registry and HTTP only expose fake sessions even when a real na
     assert.ok(listed.sessions.length > 0 && listed.sessions.every((session) => session.harness === "demo"));
     assert.deepEqual((await (await fetch(hub.url + "/api/sessions?harness=codex")).json()).sessions, []);
     assert.equal((await fetch(hub.url + "/api/sessions/codex/" + nativeId)).status, 404);
+    const skills = await (await fetch(hub.url + "/api/skills")).json();
+    assert.deepEqual(skills.skills, []);
+    const kb = await (await fetch(hub.url + "/api/kb")).json();
+    assert.deepEqual(kb.nativeMemories, []);
+    assert.ok(!JSON.stringify(kb).includes(nativeId));
   } finally {
     await hub.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+await test("demo discovery masks host and never scans native harnesses or LAN peers", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hh-demo-discovery-"));
+  const svc = createDiscoveryService({ demo: true, dataDir: root, mdns: false });
+  try {
+    await svc.start();
+    const snapshot = svc.getSnapshot();
+    assert.equal(snapshot.host.hostname, "studio-hub");
+    assert.equal(snapshot.host.instanceName, "studio-hub");
+    assert.deepEqual(snapshot.lanPeers, []);
+    assert.deepEqual(snapshot.localHarnesses.map((entry) => entry.id), ["demo"]);
+    assert.deepEqual(snapshot.apps, []);
+  } finally {
+    await svc.stop();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

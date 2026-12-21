@@ -27,6 +27,8 @@ import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/as
 import { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
 import { currentRepairCriteria, requestsImplementedFix, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
+import { extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
+import { classifyDispatchFailure, createModelHealthTracker } from "../server/lib/assistant-model-health.mjs";
 
 const results = [];
 async function test(name, fn) {
@@ -74,6 +76,51 @@ function fixtureModels() {
     ],
   };
 }
+
+await test("assistant routing resilience handles explicit workspaces, models and missing native sessions", () => {
+  assert.equal(extractExplicitWorkspacePath("Use workspace: /fixture/project"), "/fixture/project");
+  assert.equal(extractExplicitWorkspacePath("Do not use workspace: /fixture/project"), "");
+  assert.equal(matchRequestedModel("Use gpt-5-codex for this task", fixtureModels().codex), "gpt-5-codex");
+  assert.equal(matchRequestedModel("Do not use gpt-5-codex", fixtureModels().codex), "");
+  const routing = { action: "continue_session", harness: "codex", targetSessionId: "native-id", projectCwd: process.cwd() };
+  assert.equal(isMissingCodexResume({ statusCode: 404, message: "No rollout found for thread native-id" }, "native-id"), true);
+  assert.equal(isMissingCodexResume({ statusCode: 404, message: "No rollout found for thread native-id", requiresNativeReview: true }, "native-id"), false);
+  assert.equal(replacementForMissingSession(routing, "Fix this issue")?.action, "create_session");
+  assert.equal(replacementForMissingSession(routing, "Continue the same session"), null);
+  assert.equal(replacementForMissingSession(routing, "Fix this issue, do not retry"), null);
+});
+
+await test("assistant model health separates rate limits, interruption and empty output", () => {
+  assert.equal(classifyDispatchFailure({ errorText: '429 Too Many Requests' }).category, 'rate_limit');
+  assert.equal(classifyDispatchFailure({ status: 'interrupted' }).cooldownMs, 0);
+  assert.equal(classifyDispatchFailure({ isEmptyCompleted: true }).category, 'empty_output');
+  let time = 1000;
+  const tracker = createModelHealthTracker({ now: () => time });
+  tracker.recordFailure({ harness: 'codex', modelId: 'model-a', errorText: '429 rate limit' });
+  assert.equal(tracker.snapshot().models['codex:model-a'].cooldownBlocked, true);
+  tracker.recordSuccess({ harness: 'codex', modelId: 'model-a' });
+  assert.deepEqual(tracker.snapshot().models, {});
+});
+
+await test("assistant message receipt is durable and rejects a reused ID with different content", async () => {
+  const tmp = makeTempDir();
+  const stateFile = path.join(tmp, "assistant.json");
+  const requestId = "a".repeat(32);
+  const options = { stateFile, getRuntimeContext: async () => ({ adapters: [], models: {}, workspaces: [] }),
+    listSessions: async () => [], discoverProviders: async () => ({ models: [], publicModels: [], health: {} }) };
+  try {
+    const manager = createUnifiedAssistantManager(options);
+    const first = manager.submitUserMessage("", { prompt: "Explain this fixture", clientRequestId: requestId, dispatchMode: "plan", lang: "en" });
+    await first.done;
+    const duplicate = manager.submitUserMessage("", { prompt: "Explain this fixture", clientRequestId: requestId, dispatchMode: "plan", lang: "en" });
+    assert.equal(duplicate.turn.id, first.turn.id);
+    assert.equal(manager.getThread(first.thread.id).turns.length, 1);
+    assert.throws(() => manager.submitUserMessage("", { prompt: "Different", clientRequestId: requestId, lang: "en" }), { statusCode: 409 });
+    assert.equal(createUnifiedAssistantManager(options).getMessageReceipt(requestId).turn.id, first.turn.id);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 await test("extractJsonObjectFromText parses raw, fenced, and prose-wrapped JSON", () => {
   const fence = "\x60\x60\x60";

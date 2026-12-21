@@ -306,6 +306,8 @@ function bindKbEvents() {
 function populateDomainOptions(domains = []) {
   const sel = document.getElementById("kbDomainFilter");
   if (!sel) return;
+  if (!Array.isArray(domains)) domains = domains && typeof domains === "object"
+    ? Object.entries(domains).map(([domain, count]) => ({ domain, count })) : [];
   const esc = kbState.deps?.esc || defaultEsc;
   const current = sel.value || "all";
   const opts = ['<option value="all">全部领域</option>'];

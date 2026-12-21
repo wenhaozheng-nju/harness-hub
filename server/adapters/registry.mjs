@@ -277,6 +277,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
         terminalTurnId: detail.terminalTurnId,
         terminalTurnStatus: detail.terminalTurnStatus,
         terminalTurnEndedAtMs: detail.terminalTurnEndedAtMs,
+        ...(typeof detail.terminalError === "string" && detail.terminalError ? { terminalError: detail.terminalError } : {}),
       } : {}),
     };
   };

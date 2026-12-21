@@ -744,6 +744,7 @@ export function openLocalWsClient({
   let recvBuf = Buffer.alloc(0);
   let fragOpcode = 0;
   let fragChunks = [];
+  let expectedAccept = '';
 
   const socket = net.createConnection({ host, port });
   socket.setNoDelay(true);
@@ -834,6 +835,8 @@ export function openLocalWsClient({
 
   socket.once("connect", () => {
     const wsKey = crypto.randomBytes(16).toString("base64");
+    expectedAccept = crypto.createHash("sha1")
+      .update(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     const reqLines = [
       `GET ${pathWithQuery} HTTP/1.1`,
       `Host: ${host}:${port}`,
@@ -859,6 +862,12 @@ export function openLocalWsClient({
       const statusLine = recvBuf.subarray(0, headerEnd).toString("utf8").split("\r\n")[0] || "";
       if (!/^HTTP\/1\.1\s+101\b/i.test(statusLine)) {
         closeCleanly("handshake_rejected");
+        return;
+      }
+      const headers = recvBuf.subarray(0, headerEnd).toString('utf8').split(String.fromCharCode(13, 10)).slice(1);
+      const accept = headers.find((line) => line.toLowerCase().startsWith('sec-websocket-accept:'))?.split(':', 2)[1]?.trim();
+      if (!expectedAccept || accept !== expectedAccept) {
+        closeCleanly('handshake_rejected');
         return;
       }
       upgraded = true;
@@ -934,6 +943,7 @@ export function createCopilotDesktopSyncBridge({
   let sweepTimer = null;
   let fsWatchers = [];
   let diskSweepScheduled = false;
+  const sessionWorkspaceSigMap = new Map();
   let selfRefreshIgnoreUntilMs = 0;
 
   const fileSigMap = new Map();
@@ -942,8 +952,8 @@ export function createCopilotDesktopSyncBridge({
 
   const statSig = (filePath) => {
     try {
-      const st = fs.statSync(filePath);
-      return `${st.size}:${Math.round(st.mtimeMs)}`;
+      const st = fs.statSync(filePath, { bigint: true });
+      return `${st.size}:${st.mtimeNs}`;
     } catch {
       return "";
     }
@@ -962,6 +972,8 @@ export function createCopilotDesktopSyncBridge({
         for (const name of knownSessionDirNames) {
           const evSig = statSig(path.join(stateDir, name, "events.jsonl"));
           if (evSig) sessionEventsSigMap.set(name, evSig);
+          const wsSig = statSig(path.join(stateDir, name, "workspace.yaml"));
+          if (wsSig) sessionWorkspaceSigMap.set(name, wsSig);
         }
       }
     } catch {}
@@ -984,6 +996,7 @@ export function createCopilotDesktopSyncBridge({
     }
 
     const touchedSessions = [];
+    const touchedMetadata = [];
     let newDirDetected = false;
     try {
       if (stateDir && fs.existsSync(stateDir)) {
@@ -999,11 +1012,18 @@ export function createCopilotDesktopSyncBridge({
             touchedSessions.push(sid);
           }
           const evPath = path.join(stateDir, sid, "events.jsonl");
+          const wsSig = statSig(path.join(stateDir, sid, "workspace.yaml"));
+          const prevWsSig = sessionWorkspaceSigMap.get(sid) || "";
+          if (wsSig !== prevWsSig) {
+            if (wsSig) sessionWorkspaceSigMap.set(sid, wsSig);
+            else sessionWorkspaceSigMap.delete(sid);
+            if (wsSig || prevWsSig) touchedMetadata.push(sid);
+          }
           let st = null;
           try {
             st = fs.statSync(evPath);
           } catch {}
-          const nextEvSig = st ? `${st.size}:${Math.round(st.mtimeMs)}` : "";
+          const nextEvSig = st ? statSig(evPath) : "";
           const prevEvSig = sessionEventsSigMap.get(sid) || "";
           if (nextEvSig !== prevEvSig) {
             if (nextEvSig) sessionEventsSigMap.set(sid, nextEvSig);
@@ -1025,6 +1045,9 @@ export function createCopilotDesktopSyncBridge({
         source: "disk_watch",
         createdAtMs: Date.now(),
       });
+    }
+    for (const sid of new Set(touchedMetadata)) {
+      emit({ type: "desktop.metadata_changed", harness: "copilot", sessionId: sid, source: "disk_watch", createdAtMs: Date.now() });
     }
     if (dbChanged || newDirDetected) {
       emit({
@@ -1082,7 +1105,7 @@ export function createCopilotDesktopSyncBridge({
       if (msg.type === "session_interrupted" && sid) {
         liveActivityBySession.set(sid, { running: false, hasBackgroundWork: false, updatedAtMs: Date.now(), phase: "interrupted" });
       } else if (msg.type === "session_runtime_retired" && sid) {
-        liveActivityBySession.delete(sid);
+        liveActivityBySession.set(sid, { running: false, hasBackgroundWork: false, updatedAtMs: Date.now(), phase: "retired" });
       }
       emit({
         type: msg.type === "session_interrupted" ? "desktop.turn_completed" : "desktop.metadata_changed",

@@ -11,6 +11,8 @@ import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./maste
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
+import { extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "./assistant-routing-resilience.mjs";
+import { createModelHealthTracker } from "./assistant-model-health.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
   requestsExactOutput, requestsImplementedFix, requestsRepairFollowup, requestsRepairVerificationOnly,
@@ -762,7 +764,8 @@ function pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScor
     };
   }
   const eligible = models.filter((model) => !isModelQuotaExhausted(model));
-  const pool = eligible.length ? eligible : models;
+  const healthy = eligible.filter((model) => model.healthBlocked !== true);
+  const pool = healthy.length ? healthy : eligible.length ? eligible : models;
   const ranked = rankModelsByCapability(harness, pool, difficulty, modelScoring);
   const preferredTiers = difficulty === "simple" ? ["tier3", "tier2"] : ["tier1", "tier2"];
   const chosen = ranked[0]?.modelScore.score != null
@@ -1266,12 +1269,25 @@ export function validateAndNormalizeRoutingDecision({
             targetSession.projectName || (targetSession.cwd ? path.basename(targetSession.cwd) : ""),
         }
       : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt, explicitWorkspace);
+  const explicitCwd = extractExplicitWorkspacePath(prompt);
+  if (explicitCwd && action === "create_session") {
+    if (!fs.statSync(explicitCwd, { throwIfNoEntry: false })?.isDirectory()) {
+      throw Object.assign(new Error(L(lang, "Requested workspace does not exist or is unavailable.", "指定工作区不存在或不可用，任务尚未提交。")), { statusCode: 422 });
+    }
+    if (isBlockedSystemPath(explicitCwd)) {
+      throw Object.assign(new Error(L(lang, "Requested workspace is a protected system path.", "指定工作区属于受保护的系统路径。")), { statusCode: 403 });
+    }
+    ws.cwd = explicitCwd;
+    ws.projectName = path.basename(explicitCwd) || explicitCwd;
+  }
 
   const availModels = normalizeModelList(modelsByHarness?.[harness]);
   const reqModel = safeTrim(d.model ?? targetSession?.model);
+  const requestedModel = matchRequestedModel(prompt, availModels);
+  if (requestedModel) explicitModel = true;
   let matchedModel =
-    availModels.find((m) => m.id.toLowerCase() === reqModel.toLowerCase()) ||
-    availModels.find((m) => m.name.toLowerCase() === reqModel.toLowerCase()) ||
+    availModels.find((m) => m.id.toLowerCase() === (requestedModel || reqModel).toLowerCase()) ||
+    availModels.find((m) => m.name.toLowerCase() === (requestedModel || reqModel).toLowerCase()) ||
     null;
 
   const quotaFallback = !explicitModel && !targetSession && isModelQuotaExhausted(matchedModel) &&
@@ -1297,7 +1313,7 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
-  let finalModel = matchedModel?.id || reqModel || "";
+  let finalModel = matchedModel?.id || requestedModel || reqModel || "";
   const tier = classifyModelTier(harness, finalModel, modelScoring);
   if (!explicitModel && !targetSession && (difficulty === "hard" || difficulty === "expert") && tier !== "tier1" && availModels.length > 0) {
     const upgraded = pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring);
@@ -2112,6 +2128,7 @@ export function createUnifiedAssistantManager({
   };
 
   const trackedRuns = new Map();
+  const modelHealth = createModelHealthTracker({ filePath: stateFile ? path.join(path.dirname(stateFile), "assistant-model-health.json") : "" });
   const startingSessions = new Set();
   const confirmingTurns = new Set();
   const verifyingDispatches = new WeakMap();
@@ -2485,6 +2502,15 @@ export function createUnifiedAssistantManager({
     return th ? overlayLiveSessionStates(th) : null;
   }
 
+  function getMessageReceipt(clientRequestId) {
+    if (typeof clientRequestId !== "string" || !/^[a-f0-9]{32}$/i.test(clientRequestId)) return null;
+    for (const thread of store.threads) {
+      const turn = (thread.turns || []).find((entry) => entry.clientRequestId === clientRequestId);
+      if (turn) return { thread, turn };
+    }
+    return null;
+  }
+
   function newThreadRecord(title) {
     const now = nowMs();
     return {
@@ -2613,6 +2639,7 @@ export function createUnifiedAssistantManager({
       masterModels: providers.publicModels,
       masterHealth: providers.health,
       modelScores: summarizeModelScores(ctx.models, assistantConfig.modelScoring),
+      modelHealth: modelHealth.snapshot(),
       telemetry,
       adapters: (ctx.adapters || []).map((a) => ({
         id: a.id,
@@ -2806,6 +2833,7 @@ export function createUnifiedAssistantManager({
     try {
       launched = await launchSessionTurn(routing.harness, body);
     } catch (err) {
+      const replacement = isMissingCodexResume(err, routing.targetSessionId) && replacementForMissingSession(routing, turn.userPrompt);
       const failedDispatch = {
         attempt,
         repairRequired: requireRepair,
@@ -2838,6 +2866,15 @@ export function createUnifiedAssistantManager({
         acceptance: null,
       };
       turn.dispatches.push(failedDispatch);
+      if (replacement) {
+        failedDispatch.submissionNotStarted = true;
+        failedDispatch.acceptance = { verdict: 'failed', checkedAtMs: nowMs(), verifierModel: 'deterministic',
+          summary: L(lang, 'The native session no longer exists; the request was not submitted.', '原生会话已不存在，本次请求未提交。'),
+          unmetGaps: [], shouldEscalate: false, escalationPlan: null };
+        turn.routing = replacement;
+        turn.assistantReply = replacement.assistantReply;
+        return executeDispatch(th, turn, replacement, { workerPromptOverride });
+      }
       await finalizeAndVerifyDispatch(th, turn, failedDispatch, "");
       return failedDispatch;
     } finally {
@@ -3142,6 +3179,13 @@ export function createUnifiedAssistantManager({
     }
     const isEmptyCompleted =
       dispatch.status === "completed" && !previewOnly && !String(workerReply || "").trim();
+    if (dispatch.harness && dispatch.model && !dispatch.submissionNotStarted) {
+      if (dispatch.status === "error" || isEmptyCompleted) {
+        modelHealth.recordFailure({ harness: dispatch.harness, modelId: dispatch.model, errorText: dispatch.errorText, status: dispatch.status, isEmptyCompleted });
+      } else if (dispatch.status === "completed" && !previewOnly && String(workerReply || "").trim()) {
+        modelHealth.recordSuccess({ harness: dispatch.harness, modelId: dispatch.model });
+      }
+    }
     const backup = buildDefaultEscalationBackup({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
@@ -3662,7 +3706,13 @@ export function createUnifiedAssistantManager({
         ensureProviders({ force: false }),
       ]);
       const adapters = assistantImageAdapters(ctx.adapters || [], turn);
-      const modelsByHarness = ctx.models || {};
+      const health = modelHealth.snapshot().models;
+      const modelsByHarness = Object.fromEntries(Object.entries(ctx.models || {}).map(([harness, models]) => [harness,
+        (Array.isArray(models) ? models : []).map((model) => {
+          const entry = health[modelHealth.keyFor(harness, model.id)];
+          return entry?.cooldownBlocked ? { ...model, healthBlocked: true } : model;
+        }),
+      ]));
       const workspaces = ctx.workspaces || [];
       const telemetry = extractTelemetrySnapshot(ctx);
       turn.telemetrySnapshot = telemetry;
@@ -3858,6 +3908,24 @@ export function createUnifiedAssistantManager({
       throw Object.assign(new Error("Invalid image attachments / 图片数据无效"), { statusCode: 400 });
     }
     const hasImages = Boolean(body.images?.length);
+    const clientRequestId = body.clientRequestId;
+    let requestDigest = "";
+    if (clientRequestId !== undefined) {
+      if (typeof clientRequestId !== "string" || !/^[a-f0-9]{32}$/i.test(clientRequestId)) {
+        throw Object.assign(new Error("Invalid message request ID / 消息请求标识无效"), { statusCode: 400 });
+      }
+      const lang = isZh(body.lang) ? "zh" : "en";
+      requestDigest = crypto.createHash("sha256").update(JSON.stringify([
+        threadId, prompt, body.images, body.harness, body.masterModel, body.dispatchMode, body.autoEscalate, lang,
+      ])).digest("hex");
+      const prior = getMessageReceipt(clientRequestId);
+      if (prior) {
+        if (prior.turn.requestDigest !== requestDigest) {
+          throw Object.assign(new Error("Message request ID already used for different content / 消息请求标识已用于不同内容"), { statusCode: 409 });
+        }
+        return { ...prior, done: Promise.resolve() };
+      }
+    }
     if (!prompt && !hasImages) {
       const err = new Error("Prompt is required");
       err.statusCode = 400;
@@ -3891,6 +3959,7 @@ export function createUnifiedAssistantManager({
       createdAtMs: now,
       updatedAtMs: now,
       userPrompt: prompt,
+      ...(clientRequestId ? { clientRequestId, requestDigest } : {}),
       dispatchMode,
       ...(hasImages ? {
         images: images.map(({ url, mimeType, bytes, alt }) => ({ url, mimeType, bytes, alt })),
@@ -3914,7 +3983,7 @@ export function createUnifiedAssistantManager({
     }
     th.updatedAtMs = now;
     try {
-      saveStore({ requirePersistence: hasImages });
+      saveStore({ requirePersistence: hasImages || Boolean(clientRequestId) });
     } catch (error) {
       th.turns.pop();
       th.title = previousTitle;
@@ -4292,6 +4361,8 @@ export function createUnifiedAssistantManager({
     suggestConversationTitle,
     updateLinkedSessionTitle,
     getThread,
+    getMessageReceipt,
+    getModelHealthSnapshot: modelHealth.snapshot,
     createThread,
     renameThread,
     deleteThread,

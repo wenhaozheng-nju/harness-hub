@@ -2308,6 +2308,7 @@ export async function createHubServer(opts = {}) {
           adapters: adaptersList,
           models,
           modelScores: summarizeModelScores(models, config.assistant?.modelScoring),
+          modelHealth: unifiedAssistant.getModelHealthSnapshot(),
           openClawAgents: openClawAgents.filter((agent) => agent.interactive).map(({ id, name, model, thinkingDefault }) => ({
             id, name, model, thinkingDefault,
           })),
@@ -2884,6 +2885,15 @@ export async function createHubServer(opts = {}) {
         const body = await readJsonBody(req);
         const thread = unifiedAssistant.createThread({ title: body?.title || "" });
         sendJson(res, 200, { ok: true, thread });
+        return;
+      }
+
+      const astReceiptMatch = pathname.match(/^\/api\/assistant\/receipts\/([a-f0-9]{32})$/i);
+      if (method === "GET" && astReceiptMatch) {
+        const receipt = unifiedAssistant.getMessageReceipt(astReceiptMatch[1]);
+        sendJson(res, 200, receipt
+          ? { ok: true, accepted: true, threadId: receipt.thread.id, ...receipt }
+          : { ok: true, accepted: false });
         return;
       }
 
@@ -3600,6 +3610,7 @@ export async function createHubServer(opts = {}) {
       memory = factories.createMemoryService({
         memoryDir: config.memoryDir,
         workspaces: config.workspaces,
+        demo: config.demo,
       });
     }
   }

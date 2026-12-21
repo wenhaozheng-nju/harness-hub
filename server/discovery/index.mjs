@@ -20,14 +20,16 @@ export function createDiscoveryService(config = {}) {
     return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 18788;
   };
   const mode = config.mode === "node" ? "node" : "hub";
-  const localOnly = config.localOnly === true;
-  const instanceName = String(config.instanceName || config.name || os.hostname()).trim() || "harness-hub";
-  const mdnsEnabled = config.mdns !== false && config.noMdns !== true;
+  const demo = config.demo === true;
+  const localOnly = config.localOnly === true || demo;
+  const manualAllowed = !config.localOnly;
+  const instanceName = demo ? "studio-hub" : String(config.instanceName || config.name || os.hostname()).trim() || "harness-hub";
+  const mdnsEnabled = !demo && config.mdns !== false && config.noMdns !== true;
 
   const listeners = new Set();
   const lan = createLanRegistry({
     ...config,
-    stateDir,
+    stateDir: demo ? path.join(stateDir, "demo-lan") : stateDir,
     onAsyncChange: () => emitChange(),
   });
 
@@ -41,7 +43,7 @@ export function createDiscoveryService(config = {}) {
   let mdns = null;
 
   const buildHostInfo = () => ({
-    hostname: os.hostname(),
+    hostname: demo ? "studio-hub" : os.hostname(),
     platform: process.platform,
     arch: process.arch,
     nodeVersion: process.version,
@@ -70,7 +72,7 @@ export function createDiscoveryService(config = {}) {
       description: { ...(a.description || {}) },
       capabilities: [...(a.capabilities || [])]
     })),
-    lanPeers: localOnly ? [] : lan.getLanPeers(),
+    lanPeers: localOnly ? (demo && manualAllowed ? lan.getLanPeers().filter((peer) => peer.source === "manual") : []) : lan.getLanPeers(),
     mdns: mdns ? mdns.getStatus() : { enabled: mdnsEnabled, available: false, fallbackReason: null }
   });
 
@@ -89,6 +91,7 @@ export function createDiscoveryService(config = {}) {
   const ensureInit = async () => {
     if (initialized) return;
     initialized = true;
+    if (demo) return;
     await lan.init();
     customApps = await loadCustomApps(stateDir);
   };
@@ -98,8 +101,8 @@ export function createDiscoveryService(config = {}) {
     inFlightScan = (async () => {
       try {
         const [nextHarnesses, nextApps] = await Promise.all([
-          discoverLocalHarnesses(config),
-          discoverApps(config, customApps),
+          demo ? Promise.resolve([{ id: "demo", name: "Demo Playground", available: true, running: true, models: ["demo-balanced"], source: "local" }]) : discoverLocalHarnesses(config),
+          demo ? Promise.resolve([]) : discoverApps(config, customApps),
           localOnly ? Promise.resolve() : lan.refreshNodesHealth()
         ]);
         localHarnesses = nextHarnesses;
@@ -173,16 +176,18 @@ export function createDiscoveryService(config = {}) {
   };
 
   const connectLanNode = async (opts) => {
-    if (localOnly) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
+    if (localOnly && !(demo && manualAllowed)) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
     await ensureInit();
+    if (demo) await lan.init();
     const res = await lan.connectLanNode(opts);
     if (res.ok) emitChange();
     return res;
   };
 
   const addManualNode = async (opts) => {
-    if (localOnly) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
+    if (localOnly && !(demo && manualAllowed)) return { ok: false, status: 403, error: "LAN nodes are disabled in local-only mode" };
     await ensureInit();
+    if (demo) await lan.init();
     const res = await lan.addManualNode(opts);
     if (res.ok) emitChange();
     return res;
@@ -238,8 +243,8 @@ export function createDiscoveryService(config = {}) {
     discoverAll,
     getSnapshot,
     getBeacon,
-    getConnectedNodes: () => localOnly ? [] : lan.getConnectedNodes(),
-    getLanNodes: () => localOnly ? [] : lan.getLanPeers(),
+    getConnectedNodes: () => localOnly ? (demo && manualAllowed ? lan.getConnectedNodes().filter((peer) => peer.source === "manual") : []) : lan.getConnectedNodes(),
+    getLanNodes: () => localOnly ? (demo && manualAllowed ? lan.getLanPeers().filter((peer) => peer.source === "manual") : []) : lan.getLanPeers(),
     getLanNodeSecret: (nodeId) => lan.getLanNodeSecret(nodeId),
     connectLanNode,
     removeLanNode,

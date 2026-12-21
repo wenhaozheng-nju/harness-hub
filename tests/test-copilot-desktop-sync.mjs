@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 import { createAdapterRegistry } from "../server/adapters/registry.mjs";
 import { createHubServer } from "../server/index.mjs";
+import { openLocalWsClient } from "../server/lib/copilot-desktop-sync.mjs";
 import {
   backfillRecentSessionsToDesktopDb,
   createCopilotDesktopSyncBridge,
@@ -74,6 +75,91 @@ function initDesktopDbFixture(dbPath) {
     db.close();
   }
 }
+
+test('Copilot App WebSocket rejects an invalid handshake accept key', async () => {
+  const server = http.createServer();
+  server.on('upgrade', (_request, socket) => socket.end('HTTP/1.1 101 Switching Protocols' + String.fromCharCode(13, 10) + 'Sec-WebSocket-Accept: invalid' + String.fromCharCode(13, 10, 13, 10)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const closed = await new Promise((resolve) => {
+      openLocalWsClient({ port: server.address().port, onOpen: () => resolve('opened'), onClose: (event) => resolve(event.reason) });
+    });
+    assert.equal(closed, 'handshake_rejected');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Copilot App native detail preserves over 5000 events, steering IDs and terminal errors through HTTP', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-copilot-full-'));
+  const home = path.join(root, 'copilot');
+  const sid = '11111111-2222-4333-8444-555555555555';
+  const dir = path.join(home, 'session-state', sid);
+  fs.mkdirSync(dir, { recursive: true });
+  const events = [];
+  for (let i = 0; i < 5100; i++) events.push(JSON.stringify({ type: 'user.message', id: 'u-' + i, timestamp: new Date(1700000000000 + i).toISOString(), data: { interactionId: 'turn-' + i, content: 'fixture-' + i } }));
+  events.push(JSON.stringify({ type: 'user.message', id: 'steer', timestamp: new Date(1700000052000).toISOString(), data: { delivery: 'steering', content: 'mid-turn fixture' } }));
+  events.push(JSON.stringify({ type: 'assistant.reasoning', id: 'reason', timestamp: new Date(1700000052050).toISOString(), data: { content: 'fixture reasoning' } }));
+  events.push(JSON.stringify({ type: 'assistant.message', id: 'answer', timestamp: new Date(1700000052100).toISOString(), data: { interactionId: 'turn-5099', messageId: 'answer', reasoningText: 'fixture reasoning', content: [{ type: 'text', text: 'final fixture' }] } }));
+  events.push(JSON.stringify({ type: 'assistant.message', id: 'answer-repeat', timestamp: new Date(1700000052150).toISOString(), data: { interactionId: 'turn-5099', messageId: 'answer', content: 'final fixture' } }));
+  events.push(JSON.stringify({ type: 'session.error', timestamp: new Date(1700000052200).toISOString(), data: { interactionId: 'turn-5099', message: 'fixture terminal failure' } }));
+  fs.writeFileSync(path.join(dir, 'events.jsonl'), events.join(String.fromCharCode(10)));
+  const config = { copilotHome: home, copilotStateDir: path.join(home, 'session-state'), stateDir: path.join(root, 'hub') };
+  let hub;
+  try {
+    hub = await createHubServer({ host: '127.0.0.1', port: 0, noMdns: true, localOnly: true, dataDir: path.join(root, 'data'), memoryDir: path.join(root, 'memory'), workspaces: [root], memory: {}, discovery: {}, adapters: createAdapterRegistry({ config, discovery: {} }) });
+    const response = await fetch(hub.url + '/api/sessions/copilot/' + sid + '?limit=all');
+    assert.equal(response.status, 200);
+    const detail = await response.json();
+    assert.equal(detail.messages.length, 5103);
+    assert.equal(detail.messages[0].text, 'fixture-0');
+    assert.equal(detail.messages[5100].delivery, 'steering');
+    assert.equal(detail.messages[5100].turnId, 'desktop:turn-5099');
+    assert.equal(detail.messages[5101].role, 'reasoning');
+    assert.equal(detail.messages[5101].text, 'fixture reasoning');
+    assert.equal(detail.messages[5102].text, 'final fixture');
+    assert.equal(detail.messages[5102].turnId, 'desktop:turn-5099');
+    assert.equal(detail.terminalTurnStatus, 'error');
+    assert.equal(detail.terminalError, 'fixture terminal failure');
+  } finally {
+    if (hub) await hub.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Copilot Desktop disk watcher emits metadata changes for workspace.yaml without a transcript change', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-copilot-metadata-'));
+  const home = path.join(root, 'copilot');
+  const sid = '11111111-2222-4333-8444-555555555555';
+  const stateDir = path.join(home, 'session-state');
+  const sessionDir = path.join(stateDir, sid);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), 'name: initial\n');
+  fs.writeFileSync(path.join(sessionDir, 'events.jsonl'), '');
+  const events = [];
+  const bridge = createCopilotDesktopSyncBridge({ copilotHome: home, copilotStateDir: stateDir, onEvent: (event) => events.push(event) });
+  try {
+    bridge.start();
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), 'name: updated metadata\n');
+    const deadline = Date.now() + 2500;
+    while (!events.some((event) => event.type === 'desktop.metadata_changed' && event.sessionId === sid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const metadata = events.filter((event) => event.type === 'desktop.metadata_changed' && event.sessionId === sid);
+    assert.equal(metadata.length, 1);
+    assert.equal(metadata[0].source, 'disk_watch');
+    assert.equal(events.some((event) => event.type === 'desktop.turn_activity' && event.sessionId === sid), false);
+    fs.unlinkSync(path.join(sessionDir, 'workspace.yaml'));
+    const deletedDeadline = Date.now() + 2500;
+    while (events.filter((event) => event.type === 'desktop.metadata_changed' && event.sessionId === sid).length < 2 && Date.now() < deletedDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(events.filter((event) => event.type === 'desktop.metadata_changed' && event.sessionId === sid).length, 2);
+  } finally {
+    bridge.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function initSessionStoreFixture(dbPath) {
   const db = new DatabaseSync(dbPath);
@@ -469,6 +555,24 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     const runningDetail = await adapter.getSessionDetail(longSessionId, { limit: 5 });
     assert.equal(runningDetail.externalTurn, true);
     assert.equal(runningDetail.canInterrupt, true);
+    const retiredEvents = observedEvents.length;
+    for (const sock of sockets) {
+      sock.write(encodeServerWsTextFrame(JSON.stringify({ type: 'session_runtime_retired', session_id: longSessionId })));
+    }
+    const retiredDeadline = Date.now() + 2000;
+    while (!observedEvents.slice(retiredEvents).some((event) => event.type === 'session.updated' && event.sessionId === longSessionId && event.session?.status === 'idle') && Date.now() < retiredDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(observedEvents.slice(retiredEvents).some((event) => event.type === 'session.updated' && event.sessionId === longSessionId && event.session?.status === 'idle'));
+    assert.notEqual((await adapter.getSessionDetail(longSessionId, { limit: 5 })).externalTurn, true);
+    for (const sock of sockets) {
+      sock.write(encodeServerWsTextFrame(JSON.stringify({ type: 'session_activity', session_id: longSessionId, activity: { phase: 'running' } })));
+    }
+    const resumedDeadline = Date.now() + 2000;
+    while (!(await adapter.getSessionDetail(longSessionId, { limit: 5 })).externalTurn && Date.now() < resumedDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal((await adapter.getSessionDetail(longSessionId, { limit: 5 })).externalTurn, true);
 
     // Interrupt external Desktop session via native App WS fallback (without extension socket)
     const abortRes = await adapter.interruptTurn({ sessionId: longSessionId });

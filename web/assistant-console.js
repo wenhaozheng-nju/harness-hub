@@ -71,6 +71,7 @@ const ast = {
   composerImages: null,
   composerQuotes: null,
   composerDrafts: new Map(),
+  pendingMessage: null,
   expandedCustomEscalate: new Set(),
   overrideDrafts: new Map(),
   renderedThreadId: "",
@@ -86,6 +87,25 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+const PENDING_MESSAGE_KEY = "hh_ast_pending_message";
+
+function getPendingMessage() {
+  if (ast.pendingMessage) return ast.pendingMessage;
+  try {
+    const entry = JSON.parse(sessionStorage.getItem(PENDING_MESSAGE_KEY) || "null");
+    if (entry && typeof entry.identity === "string" && typeof entry.requestId === "string") ast.pendingMessage = entry;
+  } catch {}
+  return ast.pendingMessage;
+}
+
+function setPendingMessage(entry) {
+  ast.pendingMessage = entry;
+  try {
+    if (entry) sessionStorage.setItem(PENDING_MESSAGE_KEY, JSON.stringify(entry));
+    else sessionStorage.removeItem(PENDING_MESSAGE_KEY);
+  } catch {}
 }
 
 export function renderRepairEvidenceHtml(evidence, lang = "zh") {
@@ -248,6 +268,7 @@ function clearThreadDraft(threadId) {
 }
 
 export function clearAssistantComposerDrafts() {
+  setPendingMessage(null);
   ast.threadSelection += 1;
   ast.composerDrafts.clear();
   ast.composerImages?.clearAll();
@@ -562,16 +583,41 @@ async function submitComposerPrompt(overrideText = "") {
 
   try {
     const images = overrideText ? [] : await ast.composerImages.encode(pending);
-    const res = await ast.deps.api("/api/assistant/threads/" + encodeURIComponent(pending.key) + "/messages", {
+    const identity = JSON.stringify([pending.key, finalPrompt, masterModel, dispatchMode, autoEscalate,
+      pending.entries.map((entry) => entry.previewUrl)]);
+    let request = getPendingMessage();
+    if (request?.identity !== identity) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      request = { identity, requestId: Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("") };
+      setPendingMessage(request);
+    }
+    const send = () => ast.deps.api("/api/assistant/threads/" + encodeURIComponent(pending.key) + "/messages", {
       method: "POST",
       body: JSON.stringify({
         prompt: finalPrompt,
+        clientRequestId: request.requestId,
         masterModel,
         dispatchMode,
         autoEscalate,
         ...(images.length ? { images } : {}),
       }),
     });
+    let res;
+    try {
+      res = await send();
+    } catch (error) {
+      if (!(error instanceof TypeError || [502, 503, 504].includes(error?.status))) throw error;
+      if (error?.code === "MAINTENANCE_DRAINING" || (error?.status === 503 && Number(error?.retryAfterSec) > 0)) {
+        const wait = Math.min(Math.max(1, Number(error.retryAfterSec) || 3), 15);
+        ast.deps.toast?.("桥接正在排空切换，约 " + wait + " 秒后自动重发…");
+        await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+      }
+      const receipt = await ast.deps.api("/api/assistant/receipts/" + request.requestId).catch(() => null);
+      if (receipt?.accepted === true) res = receipt;
+      else if (receipt?.accepted === false) res = await send();
+      else throw error;
+    }
+    setPendingMessage(null);
     if (!overrideText) {
       ast.composerImages.clear(pending);
       ast.composerQuotes?.clear?.(pendingQuotes);

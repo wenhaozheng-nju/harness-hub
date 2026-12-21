@@ -566,11 +566,19 @@ async function api(path, opts = {}) {
   if (res.status === 503 && data?.macOffline) {
     setMacOffline(true, data.error || "统一桥接服务暂未响应，当前展示已缓存的会话与内容。");
     const err = new Error(data.error || "桥接服务暂未响应 (503)");
+    err.status = res.status;
+    if (data.code) err.code = data.code;
+    const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
+    if (retryAfter > 0) err.retryAfterSec = retryAfter;
     err.macOffline = true;
     throw err;
   }
   if (!res.ok || data.ok === false) {
     const error = new Error(data.error || "请求失败 (" + res.status + ")");
+    error.status = res.status;
+    if (data.code) error.code = data.code;
+    const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
+    if (retryAfter > 0) error.retryAfterSec = retryAfter;
     if (res.status === 409 && data.code === "COPILOT_SESSION_BUSY") {
       error.code = data.code;
       error.activeTurnId = data.activeTurnId;
@@ -6747,9 +6755,11 @@ function renderSkillsView() {
           : scoreEntry?.source === "unrated"
           ? " · 能力未评分"
           : "";
+      const health = state.modelHealth?.models?.[String(m.harness || "").toLowerCase() + ":" + String(mid || "").toLowerCase()];
+      const healthText = health?.cooldownBlocked ? " · 运行冷却" : health ? " · 最近运行异常" : "";
       return `<div class="model-card">
         <div class="mn">${esc(mid)}</div>
-        <div class="mm">上下文 ${ctxText} · ${labelText}${quotaText}${scoreText}</div>
+        <div class="mm">上下文 ${ctxText} · ${labelText}${quotaText}${scoreText}${esc(healthText)}</div>
       </div>`;
     })
     .join("");
@@ -7045,6 +7055,7 @@ function applyBootstrap(data, { fromCache = false, interactionRevision = state.i
   state.capabilities = data.capabilities || state.capabilities;
   state.models = data.models || state.models;
   if (data.modelScores) state.modelScores = data.modelScores;
+  if (data.modelHealth) state.modelHealth = data.modelHealth;
   state.openclawAgents = data.openclawAgents || data.openClawAgents || [];
   state.codexProjects = data.codexProjects || [];
   state.workspaces = data.workspaces || [];

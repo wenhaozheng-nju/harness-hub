@@ -152,6 +152,7 @@ export function createMemoryService(opts = {}) {
   const env = opts.env || process.env;
   const workspaces = Array.isArray(opts.workspaces) ? [...opts.workspaces] : [];
   const overrideSkillRoots = Array.isArray(opts.skillRoots) ? opts.skillRoots : null;
+  const demo = opts.demo === true;
   const memoryDir = resolveMemoryDir({
     memoryDir: opts.memoryDir,
     workspaces,
@@ -176,7 +177,7 @@ export function createMemoryService(opts = {}) {
       homeDir,
       workspaces,
       configuredRoots: config?.skillRoots || [],
-      overrideRoots: overrideSkillRoots,
+      overrideRoots: demo ? (overrideSkillRoots || []) : overrideSkillRoots,
       env,
       platform,
     });
@@ -303,6 +304,7 @@ export function createMemoryService(opts = {}) {
   }
 
   async function getNativeBundleCached({ force = false, config = null } = {}) {
+    if (demo) return { items: [], detailed: null };
     const now = Date.now();
     if (!force && nativeCache.items && nativeCache.detailed && now - nativeCache.at < 15_000) {
       return { items: nativeCache.items, detailed: nativeCache.detailed };
