@@ -10,6 +10,7 @@ import {
   findAntigravityModelQuota,
   findAntigravityModelQuotaDetail,
   indexAntigravityQuotaDetails,
+  readAntigravityAiCredits,
 } from "./antigravity-quota.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -692,6 +693,7 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
       const effectiveReset = windowSummary?.limitingReset || grouped.limitingReset;
       const resetText = formatResetLabel(effectiveReset, nowMs, lang);
       const hasDailyWindow = Boolean(windowSummary?.hasDailyWindow);
+      const aiCredits = readAntigravityAiCredits(us);
       return {
         id: "antigravity_google",
         harness: "antigravity",
@@ -728,6 +730,11 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
         bars: windowSummary?.bars || grouped.bars,
         metrics: [
           { label: zh ? "订阅等级" : "Tier", value: tierName },
+          ...(aiCredits != null ? [{
+            label: zh ? "Google AI 积分" : "Google AI credits",
+            value: aiCredits.toLocaleString("en-US"),
+            sub: zh ? "可用余额" : "Available balance",
+          }] : []),
           ...(windowSummary
             ? [{
                 label: zh ? "限额机制" : "Windows",

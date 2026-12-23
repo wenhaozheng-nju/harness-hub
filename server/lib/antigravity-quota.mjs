@@ -1,6 +1,21 @@
 const MODEL_LIST_PREFIX = /^Models within this group:\s*/i;
 const EFFORT_SUFFIX = /(?:\s*\((?:low|medium|high|xhigh|thinking)\)|-(?:low|medium|high|xhigh))$/i;
 
+export function readAntigravityAiCredits(userStatus) {
+  const credits = userStatus?.userTier?.availableCredits;
+  if (!Array.isArray(credits)) return null;
+  const records = credits.filter((credit) => credit?.creditType === "GOOGLE_ONE_AI");
+  if (records.length !== 1) return null;
+
+  // Proto3 omits a zero creditAmount on an existing balance record.
+  const { creditAmount } = records[0];
+  if (creditAmount === undefined) return 0;
+  if (typeof creditAmount !== "number" &&
+      !(typeof creditAmount === "string" && /^\d+$/.test(creditAmount))) return null;
+  const amount = Number(creditAmount);
+  return Number.isSafeInteger(amount) && amount >= 0 ? amount : null;
+}
+
 export async function readAntigravityModelQuotas(callRpc) {
   const details = await readAntigravityQuotaDetails(callRpc);
   return details.quotas;
