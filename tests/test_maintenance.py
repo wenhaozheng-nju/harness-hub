@@ -295,6 +295,60 @@ with open(sys.argv[1]) as stream:
             self.assertEqual(by_comp2["busy-cli"]["result"], "deferred_busy")
             self.assertEqual(by_comp2["broken-cli"]["result"], "quarantined_skip")
 
+    def test_failed_cli_upgrade_cleans_unpromoted_release_dir(self):
+        bin_dir = self.store.root / "fake-bin"
+        bin_dir.mkdir()
+        for tool in ("node", "npm"):
+            p = bin_dir / tool
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
+        cfg = {"stateDir": str(self.store.root), "nodeBinDir": str(bin_dir), "guard": {"isolated": True}}
+        item = {
+            "id": "copilot-cli",
+            "npm": "@github/copilot",
+            "managed": {"kind": "npm", "bin": "copilot"},
+        }
+        with patch.object(maintenance, "require_idle", return_value=None), patch.object(
+            maintenance, "invoke", side_effect=RuntimeError("npm tar failed")
+        ):
+            with self.assertRaises(RuntimeError):
+                maintenance.upgrade(cfg, self.store, item, "1.0.99")
+        releases = self.store.root / "releases"
+        self.assertEqual(list(releases.glob("copilot-cli-1.0.99-*")), [])
+
+    def test_reload_quarantine_keys_on_drift_digest_not_literal_reload(self):
+        cfg = {
+            "stateDir": str(self.store.root),
+            "items": [{"id": "harness-hub", "autoUpgrade": True, "reloadOnDrift": True}],
+        }
+        first_obs = {
+            "items": [{
+                "id": "harness-hub",
+                "checks": [],
+                "alerts": [{"state": "reload_needed", "targetDigest": "aaaa1111aaaa1111"}],
+            }],
+            "issues": [],
+        }
+        second_obs = {
+            "items": [{
+                "id": "harness-hub",
+                "checks": [],
+                "alerts": [{"state": "reload_needed", "targetDigest": "bbbb2222bbbb2222"}],
+            }],
+            "issues": [],
+        }
+        with patch.object(maintenance, "inspect", return_value=first_obs), \
+                patch.object(maintenance, "upgrade", side_effect=ValueError("reload timeout")):
+            summary1 = maintenance.maintain(cfg, self.store, scheduled=True)
+        self.assertEqual(summary1["actions"][0]["result"], "quarantined_failed")
+        self.assertEqual(self.store.read("quarantined.json")["harness-hub"]["version"], "reload:aaaa1111aaaa1111")
+
+        with patch.object(maintenance, "inspect", return_value=second_obs), \
+                patch.object(maintenance, "upgrade", return_value={"result": "published"}) as upg:
+            summary2 = maintenance.maintain(cfg, self.store, scheduled=True)
+        self.assertEqual(summary2["actions"][0]["result"], "upgraded")
+        upg.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

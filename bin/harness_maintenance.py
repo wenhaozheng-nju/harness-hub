@@ -231,7 +231,18 @@ def hub_address(config, endpoint):
 
 def hub_get(config, endpoint):
     url, headers = hub_address(config, endpoint)
-    status, body = request(url, headers, follow_redirects=False)
+    last_exc = None
+    for attempt in range(2):
+        try:
+            status, body = request(url, headers, follow_redirects=False, timeout=20)
+            last_exc = None
+            break
+        except (OSError, URLError, TimeoutError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    if last_exc is not None:
+        raise last_exc
     if status != 200:
         raise ValueError("HTTP " + str(status))
     data = json.loads(body)
@@ -263,16 +274,24 @@ def rows(data, key):
 def hub_connected(config):
     endpoint, headers = hub_address(config, "/api/events")
     opener = build_opener(NoRedirect(), ProxyHandler({}))
-    with opener.open(Request(endpoint, headers=headers), timeout=12) as stream:
-        for _ in range(12):
-            line = stream.readline(HTTP_LIMIT + 1)
-            if not line or len(line) > HTTP_LIMIT:
-                break
-            if line.startswith(b"data: "):
-                frame = json.loads(line[6:])
-                if frame.get("type") == "connected":
-                    return frame
-                break
+    for attempt in range(2):
+        try:
+            with opener.open(Request(endpoint, headers=headers), timeout=20) as stream:
+                for _ in range(12):
+                    line = stream.readline(HTTP_LIMIT + 1)
+                    if not line or len(line) > HTTP_LIMIT:
+                        break
+                    if line.startswith(b"data: "):
+                        frame = json.loads(line[6:])
+                        if frame.get("type") == "connected":
+                            return frame
+                        break
+            break
+        except (OSError, URLError, TimeoutError):
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise
     raise ValueError("Hub connected event unavailable")
 
 
@@ -376,6 +395,13 @@ def hub_maintenance_lease(config, reason, harnesses=None):
         pid = gate.get("pid")
         if not token or type(pid) is not int or response.get("pid") != pid:
             raise GuardUnavailable("Hub maintenance lease identity changed")
+    except GuardUnavailable:
+        if token:
+            try:
+                hub_post(config, "/api/maintenance", {"draining": False, "token": token})
+            except (OSError, ValueError):
+                pass
+        raise
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         if token:
             try:
@@ -392,6 +418,8 @@ def hub_maintenance_lease(config, reason, harnesses=None):
                     or type(gate.get("remainingMs")) is not int or gate["remainingMs"] < 40_000
                     or type(gate.get("pendingAdmissions")) is not int):
                 raise GuardUnavailable("Hub maintenance lease could not be verified")
+        except GuardUnavailable:
+            raise
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise GuardUnavailable("Hub maintenance activity could not be verified") from exc
         if gate["pendingAdmissions"] or any(value for name, value in activity.items() if name != "pid"):
@@ -518,7 +546,7 @@ def guard_report(cfg, item, ignore_run_ids=None):
             if res.returncode == 75:
                 custom_busy = True
             elif res.returncode != 0:
-                # The command may include paths, credentials, or request details in its output.
+                _record_subprocess_diag(cfg, f"guard:{Path(argv[1]).name if len(argv) > 1 else argv[0]}", res.returncode, res.stderr, res.stdout)
                 raise GuardUnavailable(f"custom activity check exited {res.returncode}")
 
     report = {
@@ -570,7 +598,12 @@ def check(spec, cfg):
     if kind == "plist":
         with path(spec["path"]).open("rb") as stream:
             data = plistlib.load(stream)
-        return {"version": data["CFBundleShortVersionString"], "build": data.get("CFBundleVersion")}
+        raw_ver = str(data["CFBundleShortVersionString"])
+        try:
+            norm_ver = version(raw_ver)
+        except ValueError:
+            norm_ver = raw_ver
+        return {"version": norm_ver, "build": data.get("CFBundleVersion")}
     if kind == "json":
         return {"version": version(json.loads(path(spec["path"]).read_text())[spec["key"]])}
     if kind in {"command", "status-command"}:
@@ -632,6 +665,9 @@ def check(spec, cfg):
             for key in spec.get("fields", []):
                 if type(data.get(key)) in (int, bool, str):
                     values[key] = data[key]
+            for key in spec.get("expectTrue", []):
+                if data.get(key) is not True:
+                    raise ValueError(f"expected {key} to be true")
         return values
     if kind == "hub":
         if spec["field"] == "activity":
@@ -668,6 +704,48 @@ def probe_error(exc):
         if re.fullmatch(r"[a-zA-Z0-9 _.:/-]{1,140}", message) and not isinstance(exc, UnicodeError):
             return message
     return type(exc).__name__
+
+
+def _record_subprocess_diag(cfg, label, returncode, stderr="", stdout=""):
+    state_dir = cfg.get("stateDir") if isinstance(cfg, dict) else None
+    if not state_dir:
+        return
+    raw = ""
+    for stream in (stderr or "", stdout or ""):
+        for line in stream.splitlines():
+            stripped = line.strip()
+            if stripped:
+                raw = stripped
+                break
+        if raw:
+            break
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                raw = parsed["error"]
+        except ValueError:
+            pass
+    redacted = re.sub(r"(?:token|key|secret|password|authorization)\s*[:=]\s*\S+", "<redacted>", raw, flags=re.I)
+    summary = re.sub(r"\s+", " ", redacted).strip()[:240]
+    try:
+        root = path(state_dir)
+        if root.is_dir() and not root.is_symlink():
+            log_file = root / "upgrader-errors.log"
+            fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as stream:
+                stream.write(f"{now()} {label} exit={returncode} {summary}\n")
+    except OSError:
+        pass
+
+
+def _cmp_os_version(a, b):
+    pa = [int(x) for x in a.split(".")]
+    pb = [int(x) for x in b.split(".")]
+    n = max(len(pa), len(pb))
+    pa += [0] * (n - len(pa))
+    pb += [0] * (n - len(pb))
+    return (pa > pb) - (pa < pb)
 
 
 def candidate_quarantine(store, component):
@@ -716,12 +794,31 @@ def resolve_upstream_version(item, local_version):
         if status != 200:
             raise ValueError("HTTP " + str(status))
         root = ET.fromstring(body)
+        try:
+            host_arch = invoke(["/usr/bin/uname", "-m"]).strip()
+            host_os = invoke(["/usr/bin/sw_vers", "-productVersion"]).strip()
+        except Exception:
+            host_arch, host_os = "", ""
         candidates = []
         for elem in root.findall(".//item"):
-            short = elem.findtext(SPARKLE_NS + "shortVersionString") or elem.findtext("title") or ""
+            req_arch = [v.strip() for v in (elem.findtext(SPARKLE_NS + "hardwareRequirements") or "").split(",") if v.strip()]
+            if host_arch and req_arch and host_arch not in req_arch:
+                continue
+            min_os = (elem.findtext(SPARKLE_NS + "minimumSystemVersion") or "").strip()
+            max_os = (elem.findtext(SPARKLE_NS + "maximumSystemVersion") or "").strip()
+            if host_os:
+                try:
+                    if (min_os and _cmp_os_version(host_os, min_os) < 0) or (max_os and _cmp_os_version(host_os, max_os) > 0):
+                        continue
+                except ValueError:
+                    pass
             enclosure = elem.find("enclosure")
-            if enclosure is not None and not short:
-                short = enclosure.attrib.get(SPARKLE_NS + "shortVersionString", "")
+            short = (
+                elem.findtext(SPARKLE_NS + "shortVersionString")
+                or (enclosure.attrib.get(SPARKLE_NS + "shortVersionString", "") if enclosure is not None else "")
+                or elem.findtext("title")
+                or ""
+            )
             if short:
                 try:
                     candidates.append(version(short))
@@ -790,7 +887,14 @@ def inspect_item(item, cfg, store):
     quarantined = candidate_quarantine(store, item["id"])
     if quarantined:
         result["quarantined"] = quarantined
-    local = next((entry["version"] for entry in observations if entry.get("version")), None)
+    primary_checks = [
+        entry for entry in observations
+        if entry.get("name") in ("app", "installed-cli", "installed-package", "windows-live-version", "bridge-runtime")
+    ]
+    if primary_checks:
+        local = next((entry["version"] for entry in primary_checks if entry.get("ok") and entry.get("version")), None)
+    else:
+        local = next((entry["version"] for entry in observations if entry.get("ok") and entry.get("version")), None)
     if local:
         result["installed"] = local
     if item.get("npm") or item.get("github") or item.get("upstream"):
@@ -806,7 +910,12 @@ def inspect_item(item, cfg, store):
         except Exception as exc:
             alerts.append({"state": "upstream_unavailable", "reason": probe_error(exc)})
     if any(entry.get("needsReload") is True for entry in observations if entry.get("ok")):
-        alerts.append({"state": "reload_needed"})
+        reload_entry = next((entry for entry in observations if entry.get("ok") and entry.get("needsReload") is True), {})
+        drift_id = reload_entry.get("diskDigest") or reload_entry.get("diskVersion") or ""
+        alert = {"state": "reload_needed"}
+        if drift_id:
+            alert["targetDigest"] = str(drift_id)
+        alerts.append(alert)
     return result
 
 
@@ -1093,10 +1202,13 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
     except OSError as exc:
         raise GuardUnavailable(f"external upgrader could not start: {type(exc).__name__}") from exc
     if res.returncode == 75:
+        _record_subprocess_diag(cfg, f"upgrade:{component}", res.returncode, res.stderr, res.stdout)
         raise Blocked("external upgrader deferred because the component is busy")
     if res.returncode == 74:
+        _record_subprocess_diag(cfg, f"upgrade:{component}", res.returncode, res.stderr, res.stdout)
         raise GuardUnavailable("external upgrader could not verify the preflight conditions")
     if res.returncode != 0:
+        _record_subprocess_diag(cfg, f"upgrade:{component}", res.returncode, res.stderr, res.stdout)
         raise ValueError("external upgrader exit " + str(res.returncode))
 
     post = inspect_item(item, cfg, store)
@@ -1107,9 +1219,13 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
     )
     reload_failed = requested == "reload" and any(a.get("state") == "reload_needed" for a in post["alerts"])
     if failed or version_mismatch or reload_failed:
+        rollback_ok = True
         if rollback_argv := ext.get("rollbackArgv"):
             rb = [str(path(a)) if a.startswith("~") else a for a in rollback_argv]
-            subprocess.run(rb, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+            rb_res = subprocess.run(rb, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+            rollback_ok = rb_res.returncode == 0
+        if not rollback_ok:
+            raise ValueError("post-upgrade verification failed and rollback exited non-zero")
         raise ValueError("post-upgrade health or version verification failed")
 
 
@@ -1122,6 +1238,7 @@ def upgrade(cfg, store, item, requested, ignore_run_ids=None, scheduled=False):
 
     with store.lock("upgrade"):
         release = None
+        promoted = False
         try:
             if item.get("externalUpgrader"):
                 _run_external_upgrader(
@@ -1172,6 +1289,7 @@ def upgrade(cfg, store, item, requested, ignore_run_ids=None, scheduled=False):
                         {"version": requested},
                         fallback=managed.get("fallback"),
                     )
+                    promoted = True
                 prune_old_releases(store, component)
                 status.update(result="published")
         except Exception as exc:
@@ -1182,7 +1300,11 @@ def upgrade(cfg, store, item, requested, ignore_run_ids=None, scheduled=False):
                 reason=str(exc) if busy else probe_error(exc),
             )
             if release:
-                status["isolatedRelease"] = release.name
+                if not promoted:
+                    shutil.rmtree(release, ignore_errors=True)
+                else:
+                    status["isolatedRelease"] = release.name
+                prune_old_releases(store, component)
             store.write("upgrade.json", status)
             if not busy and not defer_check:
                 desktop_alert(cfg, "Harness Hub 升级已拦截隔离", component + " " + requested + " · 原服务保持可用")
@@ -1285,9 +1407,12 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
                 })
                 continue
             target = update_alert["latest"] if update_alert else "reload"
+            quarantine_key = target
+            if target == "reload" and reload_alert and reload_alert.get("targetDigest"):
+                quarantine_key = "reload:" + str(reload_alert["targetDigest"])
             prior_version = obs.get("installed")
             q_entry = candidate_quarantine(store, cid)
-            if q_entry and q_entry.get("version") == target and (scheduled or not only_component):
+            if q_entry and q_entry.get("version") == quarantine_key and (scheduled or not only_component):
                 actions.append({
                     "component": cid,
                     "version": target,
@@ -1327,7 +1452,7 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
             except Exception as exc:
                 reason = probe_error(exc)
                 quarantined = store.read("quarantined.json", {}) or {}
-                quarantined[cid] = {"version": target, "at": now(), "reason": reason}
+                quarantined[cid] = {"version": quarantine_key, "at": now(), "reason": reason}
                 store.write("quarantined.json", quarantined)
                 actions.append({
                     "component": cid,
@@ -1425,13 +1550,15 @@ def reload_bridge_safely(cfg):
             raise
         raise GuardUnavailable("Bridge activity or restart could not be verified") from exc
 
+    expected_digest = status.get("diskDigest")
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         time.sleep(0.6)
         try:
             post_act = hub_activity(cfg["hub"])
             post_maint = hub_get(cfg["hub"], "/api/maintenance")
-            if post_act["pid"] != old_pid and not post_maint.get("needsReload") and not post_maint.get("draining"):
+            digest_ok = (not expected_digest) or (post_maint.get("bootDigest") == post_maint.get("diskDigest") == expected_digest)
+            if post_act["pid"] != old_pid and not post_maint.get("needsReload") and not post_maint.get("draining") and digest_ok:
                 print(json.dumps({"ok": True, "oldPid": old_pid, "newPid": post_act["pid"], "bootDigest": post_maint.get("bootDigest")}))
                 return
         except Exception:
@@ -1476,7 +1603,8 @@ def main():
         maintain(cfg, store, only_component=args.component, ignore_run_ids=ignore_ids, scheduled=args.scheduled)
         return
     if args.action == "reload-bridge":
-        reload_bridge_safely(cfg)
+        with store.lock("bridge-reload"):
+            reload_bridge_safely(cfg)
         return
     if args.component not in ids:
         parser.error("unknown component")
