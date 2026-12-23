@@ -390,6 +390,9 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
 
   const isSessionIdle = async (harness, sessionId, opts = {}) => {
     const adapter = getAdapter(harness);
+    if (typeof adapter?.isSessionActuallyIdle === "function") {
+      return adapter.isSessionActuallyIdle(sessionId, opts);
+    }
     if (typeof adapter?.isSessionIdle === "function") {
       return adapter.isSessionIdle(sessionId, opts);
     }

@@ -16,6 +16,7 @@ import {
   readAntigravityModelCatalog,
   readCascadeTrajectorySteps,
 } from "../lib/antigravity-desktop.mjs";
+import { activeAntigravityWorkerIds, isAntigravityNativeIdle } from "../lib/antigravity-swarm-status.mjs";
 import { expandUserPath, samePath, stripWinVerbatimPrefix } from "../lib/platform.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertPathUnderRoots, canUseFullAccess, safeSessionId, scrubSecrets } from "../lib/security.mjs";
@@ -301,34 +302,34 @@ export function createAntigravityAdapter({
     const brain = path.join(home, "brain");
     const file = path.join(brain, id, ".system_generated", "swarm", "members.json");
     const raw = await readFileTail(file, brain, MAX_SWARM_BYTES);
-    if (!raw) return null;
+    let members;
+    try { members = raw ? JSON.parse(raw)?.members : null; } catch { /* The manifest may be mid-write. */ }
+    const db = await openNativeSummaryDb();
     try {
-      const { members } = JSON.parse(raw);
-      if (!members || typeof members !== "object") return null;
-      const activeWorkers = new Set();
-      for (const member of Object.values(members)) {
-        if (member?.role !== "worker" || member.killed || member.desired_state === "KILLED" ||
-            (member.phase || member.desired_state) !== "RUNNING") continue;
-        try {
-          const workerId = safeSessionId(member.conversation_id);
-          if (workerId !== id) activeWorkers.add(workerId);
-        } catch { /* Skip invalid desktop member IDs. */ }
-      }
-      return activeWorkers;
+      const workers = activeAntigravityWorkerIds(db, id, members, safeSessionId, hasPendingInteractionForConversation);
+      return workers.size || (members && typeof members === "object") ? workers : null;
+    } finally {
+      db?.close();
+    }
+  }
+
+  async function openNativeSummaryDb() {
+    const file = path.join(home, "conversation_summaries.db");
+    try {
+      const confined = assertPathUnderRoots(file, [home]);
+      const stat = await fs.lstat(confined);
+      if (!stat.isFile() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) return null;
+      const { DatabaseSync } = await import("node:sqlite");
+      return new DatabaseSync(confined, { readOnly: true });
     } catch {
-      return null; // The desktop may be in the middle of updating the manifest.
+      return null;
     }
   }
 
   async function hasPendingNativeWork(id) {
-    const file = path.join(home, "conversation_summaries.db");
-    let db;
+    const db = await openNativeSummaryDb();
+    if (!db) return false;
     try {
-      const confined = assertPathUnderRoots(file, [home]);
-      const stat = await fs.lstat(confined);
-      if (!stat.isFile() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) return false;
-      const { DatabaseSync } = await import("node:sqlite");
-      db = new DatabaseSync(confined, { readOnly: true });
       const row = db.prepare(
         "SELECT not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?"
       ).get(id);
@@ -346,7 +347,7 @@ export function createAntigravityAdapter({
       [...watchers.values()].some((watcher) => watcher.sessionId === id) ||
       hasPendingInteractionForConversation(id) ||
       (native.status
-        ? !["CASCADE_RUN_STATUS_IDLE", "RUN_STATE_IDLE", "IDLE"].includes(native.status)
+        ? !isAntigravityNativeIdle(native.status)
         : Boolean(prior?.status === "running"));
     const raw = steps.at(-1)?.content || native.summary || prior?.preview;
     return {
@@ -591,11 +592,7 @@ export function createAntigravityAdapter({
           continue;
         }
         const status = String(info?.status || "");
-        const isIdleStatus =
-          !status ||
-          status === "CASCADE_RUN_STATUS_IDLE" ||
-          status === "RUN_STATE_IDLE" ||
-          status === "IDLE";
+        const isIdleStatus = !status || isAntigravityNativeIdle(status);
         if (!isIdleStatus) nextRunning.add(cid);
         if (hasOutstandingCascadeInteraction(cid) || !isIdleStatus) {
           active.push([cid, info]);
@@ -675,10 +672,15 @@ export function createAntigravityAdapter({
       } catch {}
     }
     const query = String(search).trim().toLowerCase();
-    return [...merged.values()]
+    const visible = [...merged.values()]
       .filter((session) => !query || [session.id, session.title, session.preview].some((value) => value.toLowerCase().includes(query)))
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
       .slice(0, Math.min(300, Math.max(1, Number(limit) || 80)));
+    return Promise.all(visible.map(async (session) => {
+      if (session.status === "running") return session;
+      const workers = await readSwarm(session.id);
+      return workers?.size ? { ...session, status: "running" } : session;
+    }));
   }
 
   async function getSessionDetail(id, { limit = 2000 } = {}) {
@@ -1229,6 +1231,14 @@ export function createAntigravityAdapter({
     return true;
   }
 
+  async function isSessionActuallyIdle(sessionId) {
+    if (!isSessionIdle(sessionId)) return false;
+    let id;
+    try { id = safeSessionId(sessionId); } catch { return true; }
+    const [workers, pending] = await Promise.all([readSwarm(id), hasPendingNativeWork(id)]);
+    return !workers?.size && !pending;
+  }
+
   function getDescriptor() {
     const detected = discovery?.getSnapshot?.()?.localHarnesses?.find((item) => item.id === "antigravity");
     return {
@@ -1258,6 +1268,7 @@ export function createAntigravityAdapter({
     stopObserver,
     ensureObservingThread,
     isSessionIdle,
+    isSessionActuallyIdle,
     async interruptTurn({ runId, sessionId, reason } = {}) {
       let watcher = runId ? watchers.get(runId) : null;
       if (!watcher && sessionId) {

@@ -100,6 +100,7 @@ async function fixture(t) {
     adapter,
     calls,
     cwd,
+    set created(value) { created = value; },
     set runState(value) { runState = value; },
     set rejectSends(value) { rejectSends = value; },
     set canCancel(value) { canCancel = value; },
@@ -113,11 +114,11 @@ async function fixture(t) {
         },
       }));
     },
-    setPending(value) {
+    setPending(value, { id = sessionId, status = "RUN_STATE_IDLE", parentId = "" } = {}) {
       const db = new DatabaseSync(path.join(home, "conversation_summaries.db"));
       try {
-        db.exec("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, not_fully_idle INTEGER, killed INTEGER)");
-        db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0)").run(sessionId, Number(value));
+        db.exec("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, not_fully_idle INTEGER, killed INTEGER, status TEXT, parent_conversation_id TEXT)");
+        db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, ?, ?)").run(id, Number(value), status, parentId);
       } finally {
         db.close();
       }
@@ -139,6 +140,29 @@ async function fixture(t) {
     },
   };
 }
+
+test("native swarm activity converges across list, detail and idle checks", async (t) => {
+  const state = await fixture(t);
+  const { adapter } = state;
+  const worker = { id: "desktop-worker", parentId: sessionId };
+  state.created = true;
+  await state.save([step(1, "USER_INPUT", userPrompt)]);
+  await state.saveSwarm("RUNNING");
+  state.setPending(false, worker);
+  assert.equal((await adapter.listSessions())[0].status, "idle");
+  assert.equal((await adapter.getSessionDetail(sessionId)).session.status, "idle");
+  assert.equal(await adapter.isSessionActuallyIdle(sessionId), true);
+
+  state.setPending(true, worker);
+  assert.equal((await adapter.listSessions())[0].status, "running");
+  assert.equal((await adapter.getSessionDetail(sessionId)).session.status, "running");
+  assert.equal(await adapter.isSessionActuallyIdle(sessionId), false);
+  state.setPending(false, worker);
+  await state.saveSwarm("QUEUED");
+  assert.equal(await adapter.isSessionActuallyIdle(sessionId), false);
+  await state.saveSwarm("RUNNING");
+  assert.equal(await adapter.isSessionActuallyIdle(sessionId), true);
+});
 
 test("native ID is available while running and a desktop reply stays on the same thread", { timeout: 5000 }, async (t) => {
   const state = await fixture(t);
