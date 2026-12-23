@@ -2,10 +2,15 @@ const MODEL_LIST_PREFIX = /^Models within this group:\s*/i;
 const EFFORT_SUFFIX = /(?:\s*\((?:low|medium|high|xhigh|thinking)\)|-(?:low|medium|high|xhigh))$/i;
 
 export async function readAntigravityModelQuotas(callRpc) {
+  const details = await readAntigravityQuotaDetails(callRpc);
+  return details.quotas;
+}
+
+export async function readAntigravityQuotaDetails(callRpc) {
   const payload = await callRpc("/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary", {
     metadata: { ideName: "antigravity", extensionName: "antigravity", locale: "en" },
   }, 3000);
-  return indexAntigravityModelQuotas(payload);
+  return indexAntigravityQuotaDetails(payload);
 }
 
 function modelKey(label) {
@@ -13,44 +18,161 @@ function modelKey(label) {
     .replace(/[^a-z0-9]+/g, " ").trim();
 }
 
+export function normalizeQuotaWindow(bucket = {}) {
+  const win = String(bucket?.window || "").trim().toLowerCase();
+  const id = String(bucket?.bucketId || "").trim().toLowerCase();
+  const name = String(bucket?.displayName || "").trim().toLowerCase();
+  if (win === "weekly" || win === "week" || win === "7d" || id.includes("weekly") || name.includes("weekly")) {
+    return "weekly";
+  }
+  if (win === "5h" || win === "five_hour" || id.includes("5h") || name.includes("five hour") || name.includes("5-hour") || name.includes("5 hour")) {
+    return "5h";
+  }
+  if (win === "daily" || win === "day" || win === "24h" || id.includes("daily") || id.includes("24h") || name.includes("daily") || name.includes("24 hour")) {
+    return "daily";
+  }
+  return win || "";
+}
+
+function validResetTime(value) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function pickMoreRestrictive(current, candidate) {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  if (candidate.remainingFraction < current.remainingFraction) return candidate;
+  if (candidate.remainingFraction === current.remainingFraction && candidate.resetTime &&
+      (!current.resetTime || Date.parse(candidate.resetTime) > Date.parse(current.resetTime))) {
+    return candidate;
+  }
+  return current;
+}
+
 // The desktop summary describes group membership and all active windows.
 // A model can use only the quota remaining in its most restrictive window.
-export function indexAntigravityModelQuotas(payload) {
+export function indexAntigravityQuotaDetails(payload) {
   const quotas = new Map();
-  const groups = payload?.response?.groups;
-  if (!Array.isArray(groups)) return quotas;
+  const modelDetails = new Map();
+  const groupSummaries = [];
+  const rawGroups = payload?.response?.groups;
+  if (!Array.isArray(rawGroups)) {
+    return {
+      quotas,
+      modelDetails,
+      groups: groupSummaries,
+      hasDailyWindow: false,
+      windows: [],
+      description: String(payload?.response?.description || ""),
+    };
+  }
 
-  for (const group of groups) {
+  const seenWindows = new Set();
+  for (const group of rawGroups) {
     const description = group?.description;
     if (typeof description !== "string" || !MODEL_LIST_PREFIX.test(description)) continue;
     if (!Array.isArray(group.buckets) || !group.buckets.length) continue;
 
-    let quota = null;
+    const groupName = String(group?.displayName || "").trim() || "Antigravity";
+    const models = description
+      .replace(MODEL_LIST_PREFIX, "")
+      .split(",")
+      .map((name) => name.trim())
+      .filter(Boolean);
+    const buckets = [];
+    let weekly = null;
+    let fiveHour = null;
+    let daily = null;
+    let effective = null;
+    let limitingWindow = null;
     let complete = true;
+
     for (const bucket of group.buckets) {
       const fraction = bucket?.remainingFraction;
       if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
         complete = false;
         continue;
       }
-      const resetTime = typeof bucket.resetTime === "string" && Number.isFinite(Date.parse(bucket.resetTime))
-        ? bucket.resetTime : null;
-      const sameFractionResetsLater = quota && fraction === quota.remainingFraction && resetTime &&
-        (!quota.resetTime || Date.parse(resetTime) > Date.parse(quota.resetTime));
-      if (!quota || fraction < quota.remainingFraction || sameFractionResetsLater) {
-        quota = { remainingFraction: fraction, resetTime };
+      const window = normalizeQuotaWindow(bucket);
+      if (window) seenWindows.add(window);
+      const resetTime = validResetTime(bucket?.resetTime);
+      const entry = {
+        bucketId: String(bucket?.bucketId || "").trim(),
+        displayName: String(bucket?.displayName || "").trim(),
+        description: String(bucket?.description || "").trim(),
+        window: window || null,
+        remainingFraction: fraction,
+        resetTime,
+      };
+      buckets.push(entry);
+      if (window === "weekly") weekly = pickMoreRestrictive(weekly, entry);
+      else if (window === "5h") fiveHour = pickMoreRestrictive(fiveHour, entry);
+      else if (window === "daily") daily = pickMoreRestrictive(daily, entry);
+
+      const nextEffective = pickMoreRestrictive(effective, entry);
+      if (nextEffective !== effective) {
+        effective = nextEffective;
+        limitingWindow = entry.window;
       }
     }
-    if (!quota || (!complete && quota.remainingFraction !== 0)) continue;
+    if (!effective || (!complete && effective.remainingFraction !== 0)) continue;
 
-    for (const name of description.replace(MODEL_LIST_PREFIX, "").split(",")) {
+    const quota = { remainingFraction: effective.remainingFraction, resetTime: effective.resetTime };
+    groupSummaries.push({
+      groupName,
+      description,
+      models,
+      buckets,
+      weekly,
+      fiveHour,
+      daily,
+      effective: quota,
+      limitingWindow,
+    });
+
+    const detail = {
+      remainingFraction: effective.remainingFraction,
+      resetTime: effective.resetTime,
+      limitingWindow,
+      groupName,
+      models,
+      weekly,
+      fiveHour,
+      daily,
+      buckets,
+    };
+
+    for (const name of models) {
       const key = modelKey(name);
-      if (key) quotas.set(key, quota);
+      if (!key) continue;
+      quotas.set(key, quota);
+      modelDetails.set(key, detail);
     }
   }
-  return quotas;
+
+  return {
+    quotas,
+    modelDetails,
+    groups: groupSummaries,
+    hasDailyWindow: seenWindows.has("daily"),
+    windows: Array.from(seenWindows),
+    description: String(payload?.response?.description || ""),
+  };
+}
+
+export function indexAntigravityModelQuotas(payload) {
+  return indexAntigravityQuotaDetails(payload).quotas;
 }
 
 export function findAntigravityModelQuota(quotas, label, modelId) {
+  if (!quotas || typeof quotas.get !== "function") return null;
   return quotas.get(modelKey(label)) ?? quotas.get(modelKey(modelId)) ?? null;
+}
+
+export function findAntigravityModelQuotaDetail(detailsOrMap, label, modelId) {
+  const map = detailsOrMap?.modelDetails && typeof detailsOrMap.modelDetails.get === "function"
+    ? detailsOrMap.modelDetails
+    : detailsOrMap;
+  if (!map || typeof map.get !== "function") return null;
+  return map.get(modelKey(label)) ?? map.get(modelKey(modelId)) ?? null;
 }

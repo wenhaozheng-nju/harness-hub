@@ -974,10 +974,18 @@ function renderQuotaPulse() {
   const tone = (pct) =>
     pct == null ? "" : pct <= 15 ? "tone-err" : pct <= 35 ? "tone-warn" : "tone-ok";
   const agyGroups = Array.isArray(q.antigravityGroups) ? q.antigravityGroups : [];
-  const agyTitle = agyGroups
-    .map((g) => (g.label || "分组") + ": " + (g.remainingPct != null ? g.remainingPct + "%" : "--"))
-    .join(" · ");
-  const geminiGroup = agyGroups.find((g) => /gemini/i.test(String(g.label || "")) && Number.isFinite(Number(g.remainingPct)));
+  const hasDualWindows = q.antigravityWeeklyMinPct != null && q.antigravityFiveHourMinPct != null;
+  const agyTitleParts = agyGroups.map((g) => {
+    const label = g.label || g.groupName || "分组";
+    const pct = g.remainingPct != null ? g.remainingPct + "%" : "--";
+    const extra = g.subtext ? "（" + g.subtext + "）" : "";
+    return label + ": " + pct + extra;
+  });
+  if (hasDualWindows && !q.antigravityHasDailyWindow) {
+    agyTitleParts.push("机制：周额度 + 5h 滚动窗口（无单独日额度）");
+  }
+  const agyTitle = agyTitleParts.join(" · ");
+  const geminiGroup = agyGroups.find((g) => /gemini/i.test(String(g.label || g.groupName || "")) && Number.isFinite(Number(g.remainingPct)));
   const maxGroup = agyGroups
     .filter((g) => Number.isFinite(Number(g.remainingPct)))
     .sort((a, b) => Number(b.remainingPct) - Number(a.remainingPct))[0];
@@ -985,12 +993,14 @@ function renderQuotaPulse() {
   const agyHasMixedZero = Boolean(
     agyPrimary && Number(agyPrimary.remainingPct) > 0 && q.antigravityMinPct === 0
   );
-  const agyVal = agyHasMixedZero
+  const agyVal = hasDualWindows
+    ? "周" + q.antigravityWeeklyMinPct + "% · 5h" + q.antigravityFiveHourMinPct + "%"
+    : agyHasMixedZero
     ? "G4 " + Number(agyPrimary.remainingPct) + "%"
     : q.antigravityMinPct != null
     ? q.antigravityMinPct + "%"
     : "--";
-  const agyCls = agyHasMixedZero ? tone(Number(agyPrimary.remainingPct)) : tone(q.antigravityMinPct);
+  const agyCls = agyHasMixedZero && !hasDualWindows ? tone(Number(agyPrimary.remainingPct)) : tone(q.antigravityMinPct);
   const onlineValues = Object.values(ast.harnessOnline || {});
   const onlineCount = onlineValues.filter(Boolean).length;
   const thirdItem =

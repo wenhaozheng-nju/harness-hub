@@ -71,9 +71,17 @@ export function requestsImplementedFix(prompt) {
   const intent = inspectTaskIntent(prompt);
   if (intent.readOnly || intent.planOnly || requestsExactOutput(prompt)) return false;
   const request = String(prompt || "").split(/\n【执行与验收补充】/u, 1)[0].trim()
-    .replace(/^(?:(?:请你?|麻烦|直接|帮我)\s*)?(?:派发给?|交给|委派给?|让)\s*(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|Gemini|OpenClaw)\s*[，,：:]?\s*/i, "")
+    .replace(/(?:(?:请你?|麻烦|直接|帮我|那你|你)\s*)?(?:派发?给?|交给|委派给?|叫|让)\s*(?:个|一下)?\s*(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|反重力|Gemini|OpenClaw)(?:\s*(?:或|或者|还是|\/)\s*(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|反重力|Gemini|OpenClaw))?\s*(?:来|去)?[，,：:]?\s*/gi, "，")
     .replace(/^(?:please\s+)?(?:delegate|assign|dispatch)(?:\s+(?:this|the task))?\s+to\s+(?:Codex|GitHub Copilot|Copilot|Claude(?: Code)?|Antigravity|Gemini|OpenClaw)\s+(?:to\s+)?/i, "");
-  return /(?:^|[\n。！？；，,.!?;])\s*(?:(?:那你|你要|你得|请你?|帮我|直接|立即|继续|实际|彻底|最终|需要|把|将|排查并|please\b|(?:can|could) you\b)\s*)*(?:修复|修一下|修好|修掉|修正|解决(?:这个|该|原始|上一轮|问题)|落地(?:修复|修改|改动)|(?:fix|repair|patch)\b)|(?:需要|应该|请|务必)(?:实际|真正|最终|直接)?(?:落地)?修复/i.test(request);
+  const explicitImperative = /(?:^|[\n。！？；，,.!?;])\s*(?:(?:那你|你要|你得|你|请你?|帮我|给我|直接|立即|继续|实际|彻底|最终|好好|需要|应该|必须|务必|把|将|排查并|你能|可否|可以|please\b|(?:can|could) you\b)\s*)*(?:修复|修一下|修好|修掉|修正|整体修复|解决(?:这个|该|原始|上一轮|问题)?|优化(?:整体|一下|这个|派活|流程)?|落地(?:修复|修改|改动|(?:一下|这个|该|上述|这些|这次)?\s*(?:改动|修改|修复|方案))?|(?:fix|repair|patch)\b)|(?:需要|应该|请|务必|必须)(?:实际|真正|最终|直接|好好)?(?:落地)?(?:修复|解决|优化|验证|验收)|(?:我需要|你要|必须|直接)落地(?:[啊吧呀！!。，,]|$)/i.test(request);
+  if (explicitImperative) return true;
+  const isPureQuestion = /(?:修复了吗|修好了吗|上线了吗|解决了吗|正常了吗|保持最新了吗|是不是.{0,12}(?:卡死|有问题|坏了|正常)|明显卡死了吧|什么原因|为什么(?:不派|老是|总是|会)|为啥(?:不派|老是|总是|会)|怎么回事|解释一下|说明怎么修复)(?:\s*[？?吗么呢啊]*$)/i.test(request);
+  if (isPureQuestion) return false;
+  const problemRegression = /(?:明显没修好|还是(?:没修好|没好|有(?:这个)?(?:bug|问题|报错)|在(?:反反复复)?(?:出问题|报错|失败|卡住))|反反复复.{0,10}(?:出问题|报错|失败|崩溃|异常)|一堆(?:bug|问题)|一直(?:报错|失败|卡住|崩溃|不工作)|老是(?:报错|失败|卡住|崩溃)|(?:走势|数据|状态|页面)(?:没|不)更新|体验不佳|崩了|挂了)/i.test(request);
+  if (problemRegression && !/(?:^|[，,。；;\s])(?:为什么|为啥|怎么会)\b/.test(request)) {
+    return true;
+  }
+  return false;
 }
 
 export function requestsRepairFollowup(prompt, previousPrompt) {

@@ -5,7 +5,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { findAntigravityModelQuota, readAntigravityModelQuotas } from "./antigravity-quota.mjs";
+import {
+  findAntigravityModelQuota,
+  findAntigravityModelQuotaDetail,
+  readAntigravityQuotaDetails,
+} from "./antigravity-quota.mjs";
 import { normalizeInteraction } from "./interactions.mjs";
 import { expandUserPath, samePath } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
@@ -202,18 +206,29 @@ export async function readAntigravityModelCatalog(callRpc) {
   return parseAntigravityModelCatalog(status);
 }
 
-function modelsFromStatus(configs, quotas) {
+function modelsFromStatus(configs, quotaDetails) {
+  const quotas = quotaDetails?.quotas || quotaDetails || new Map();
   const models = new Map();
+  const pct = (b) => (b && Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null);
   for (const config of configs) {
     const id = config?.modelId;
     const rawLabel = typeof config.label === "string" ? config.label.trim() : "";
     const label = rawLabel && rawLabel.length <= 100 && /^[\p{L}\p{N} ._()+-]+$/u.test(rawLabel) ? rawLabel : id;
     const quota = findAntigravityModelQuota(quotas, label, id);
+    const detail = findAntigravityModelQuotaDetail(quotaDetails, label, id);
+    const hasWindowMeta = Boolean(detail && (detail.weekly || detail.fiveHour || detail.daily));
     models.set(id, {
       id,
       label,
       provider: "antigravity",
       quotaPct: quota ? Math.round(quota.remainingFraction * 100) : null,
+      ...(hasWindowMeta ? {
+        weeklyQuotaPct: pct(detail.weekly),
+        fiveHourQuotaPct: pct(detail.fiveHour),
+        dailyQuotaPct: pct(detail.daily),
+        limitingWindow: detail.limitingWindow || null,
+        quotaGroupName: detail.groupName || "",
+      } : {}),
     });
   }
   return Array.from(models.values());
@@ -228,13 +243,14 @@ export function createAntigravityDesktopCatalog({
     const daemon = await resolveDaemon(daemonDir);
     if (!daemon) return [];
     const callRpc = (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
-    const [status, quota] = await Promise.all([
+    const empty = { quotas: new Map(), modelDetails: new Map(), groups: [], hasDailyWindow: false, windows: [] };
+    const [status, quotaDetails] = await Promise.all([
       daemon.prefetchedStatus
         ? Promise.resolve(parseAntigravityModelCatalog(daemon.prefetchedStatus))
         : readAntigravityModelCatalog(callRpc).catch(() => ({ configs: [] })),
-      includeQuota ? readAntigravityModelQuotas(callRpc).catch(() => new Map()) : Promise.resolve(new Map()),
+      includeQuota ? readAntigravityQuotaDetails(callRpc).catch(() => empty) : Promise.resolve(empty),
     ]);
-    return modelsFromStatus(status.configs, quota);
+    return modelsFromStatus(status.configs, quotaDetails);
   }
   return function listAntigravityModels() {
     if (!inFlight) inFlight = collect().finally(() => { inFlight = null; });

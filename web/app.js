@@ -1861,22 +1861,36 @@ function renderAntigravityModelQuotaLabels() {
   const select = $("capModel");
   if (!select) return;
   const models = state.capabilities?.antigravity?.models || state.models.antigravity || [];
-  const modelQuotas = state.subscriptions?.items.find((item) => item.id === "antigravity_google")?.modelQuotas;
-  if (modelQuotas && updateAntigravityModelOptions(select.options, models, modelQuotas)) {
+  const agyCard = state.subscriptions?.items.find((item) => item.id === "antigravity_google");
+  const modelQuotas = agyCard?.modelQuotas;
+  const modelQuotaDetails = agyCard?.modelQuotaDetails || null;
+  if (modelQuotas && updateAntigravityModelOptions(select.options, models, modelQuotas, modelQuotaDetails)) {
     syncSelectTrigger(select);
     if (activePickerSelect === select) renderActivePickerOptions?.();
   }
 }
 
-function updateAntigravityModelOptions(options, models, modelQuotas) {
+function formatAgyOptionQuotaLabel(pct, detail) {
+  if (detail && (Number.isFinite(detail.weeklyPct) || Number.isFinite(detail.fiveHourPct) || Number.isFinite(detail.dailyPct))) {
+    const parts = [];
+    if (Number.isFinite(detail.weeklyPct)) parts.push("周" + detail.weeklyPct + "%");
+    if (Number.isFinite(detail.dailyPct)) parts.push("日" + detail.dailyPct + "%");
+    if (Number.isFinite(detail.fiveHourPct)) parts.push("5h" + detail.fiveHourPct + "%");
+    if (parts.length) return " · " + parts.join("/");
+  }
+  return Number.isFinite(pct) ? " · " + pct + "% 配额" : "";
+}
+
+function updateAntigravityModelOptions(options, models, modelQuotas, modelQuotaDetails = null) {
   const modelsById = new Map(models.map((model) => [model.id, model]));
   let changed = false;
   for (const option of options) {
     const model = modelsById.get(option.value);
     if (!model) continue;
     const pct = modelQuotas[model.id];
+    const detail = modelQuotaDetails?.[model.id] || null;
     const name = model.rawLabel || model.id;
-    const quotaLabel = Number.isFinite(pct) ? " · " + pct + "% 配额" : "";
+    const quotaLabel = formatAgyOptionQuotaLabel(pct, detail);
     const availabilityLabel = model.leavingSoon ? " · 即将下线" : "";
     const label = name + quotaLabel + availabilityLabel;
     if (option.textContent !== label) {
@@ -1940,9 +1954,16 @@ function renderSubscriptionsSection() {
     },
     {
       k: "Google AI Pro (反重力)",
-      v: s.antigravityMinPct != null ? (s.antigravityMinPct === 100 ? "满额 100%" : "最低 " + s.antigravityMinPct + "%") : agyItem?.statusLabel || "-",
+      v:
+        s.antigravityWeeklyMinPct != null && s.antigravityFiveHourMinPct != null
+          ? "周" + s.antigravityWeeklyMinPct + "% · 5h" + s.antigravityFiveHourMinPct + "%"
+          : s.antigravityMinPct != null
+          ? (s.antigravityMinPct === 100 ? "满额 100%" : "最低 " + s.antigravityMinPct + "%")
+          : agyItem?.statusLabel || "-",
       cls: toneFromPct(s.antigravityMinPct),
-      s: agyItem?.resetLabel || "按模型池滑动窗口重置",
+      s:
+        (s.antigravityHasDailyWindow ? "周/日/5h 多窗口 · " : "周额度 + 5h 窗口（无日额度）· ") +
+        (agyItem?.resetLabel || "按模型组重置"),
     },
     {
       k: "ChatGPT / Codex 账号",
@@ -3703,12 +3724,20 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     renderActiveFollowupQueue();
     return true;
   } catch (err) {
-    if (harness === "copilot" && !expectedTurnId && err.code === "COPILOT_SESSION_BUSY" && followupQueue) {
+    const isBusy409 = !expectedTurnId && followupQueue && (
+      (harness === "copilot" && err.code === "COPILOT_SESSION_BUSY") ||
+      (harness === "openclaw" && err.code === "OPENCLAW_SESSION_BUSY") ||
+      (err.status === 409 && /_SESSION_BUSY$/.test(String(err.code || "")))
+    );
+    if (isBusy409) {
       const key = harness + ":" + id;
-      if (fromQueue) followupQueue.bindPendingTurn(key, err.activeTurnId, { replace: true, clearUnknown: true });
-      else if (!enqueueFollowup(params, { afterTurnId: err.activeTurnId })) return false;
+      if (fromQueue && err.activeTurnId) followupQueue.bindPendingTurn(key, err.activeTurnId, { replace: true, clearUnknown: true });
+      else if (!fromQueue && !enqueueFollowup(params, { afterTurnId: err.activeTurnId })) return false;
       renderActiveFollowupQueue();
-      if (!fromQueue) toast("Copilot 当前轮次仍在执行，消息已排队");
+      if (!fromQueue) {
+        const label = harness === "copilot" ? "Copilot" : harness === "openclaw" ? "OpenClaw" : harness;
+        toast(label + " 当前轮次仍在执行，消息已排队");
+      }
       void refreshActiveSessionInPlace(harness, id);
       return fromQueue ? "deferred" : true;
     }
@@ -3817,20 +3846,32 @@ async function flushQueueCompletion(harness, id) {
 }
 
 function reconcileNativeQueue(harness, id, detail) {
-  if ((harness !== "codex" && harness !== "copilot") || !id || !detail?.session) return;
+  if ((harness !== "codex" && harness !== "copilot" && harness !== "openclaw") || !id || !detail?.session) return;
   const key = harness + ":" + id;
   if (detail.session.status === "running" || detail.session.status === "waiting_input") {
     followupQueue?.bindPendingTurn(key, detail.activeTurnId);
-  } else if (detail.session.status === "idle" && detail.terminalTurnId &&
-      ["completed", "interrupted"].includes(detail.terminalTurnStatus)) {
+  } else if (detail.session.status === "idle" &&
+      (!detail.terminalTurnStatus || ["completed", "interrupted"].includes(detail.terminalTurnStatus))) {
     const live = state.liveStream.get(key);
-    if (live?.status === "running" && live.turnId && live.turnId !== detail.terminalTurnId) return;
+    if (live?.status === "running" && live.turnId && detail.terminalTurnId && live.turnId !== detail.terminalTurnId) return;
+    if (!detail.terminalTurnId) {
+      if (harness === "openclaw" && followupQueue?.peekNext(key) && !followupQueue.isPaused(key) && !isFollowupQueueSendLocked(key)) {
+        return dispatchNextQueuedFollowup(harness, id);
+      }
+      return;
+    }
     const next = followupQueue?.peekNext(key);
-    if (next && !next.afterTurnId) {
+    const openclawRunMismatch =
+      harness === "openclaw" &&
+      next?.afterTurnId &&
+      !String(next.afterTurnId).includes(":seq:") &&
+      detail.terminalTurnId &&
+      live?.status !== "running";
+    if (next && (!next.afterTurnId || openclawRunMismatch)) {
       const endedAt = Number(detail.terminalTurnEndedAtMs || detail.mtimeMs || 0);
       const createdAt = Number(next.createdAtMs || 0);
       if (endedAt ? endedAt + 2000 >= createdAt : harness === "codex") {
-        followupQueue.bindPendingTurn(key, detail.terminalTurnId);
+        followupQueue.bindPendingTurn(key, detail.terminalTurnId, { replace: openclawRunMismatch });
       }
     }
     return settleFollowupQueue(harness, id, detail.terminalTurnId, {
@@ -3857,7 +3898,7 @@ function renderActiveFollowupQueue() {
   const isRunning = isSessionRunning(s);
   const firstBtn = $("btnFollowupQueueFirst");
   if (firstBtn) {
-    const showFirst = harness === "copilot" && queue.length > 0 && (isRunning || sending);
+    const showFirst = queue.length > 0 && (isRunning || sending);
     firstBtn.hidden = !showFirst;
     firstBtn.disabled = !showFirst || followupSubmitInFlight;
   }
@@ -7919,12 +7960,12 @@ function bindEvents() {
     const { harness, id } = state.activeSession;
     const s = state.chatDetail?.session || {};
     const key = harness + ":" + id;
-    if (harness !== "copilot" && followupQueue?.isSending(key)) return;
     const explicitSteer = e.submitter?.id === "btnFollowupSteer";
     const queueExplicit = e.submitter?.id === "btnFollowupQueue";
-    const queueFirst = harness === "copilot" && e.submitter?.id === "btnFollowupQueueFirst";
+    const queueFirst = e.submitter?.id === "btnFollowupQueueFirst";
     const activeTurnId = getFollowupSteeringTurn(harness, id);
     const queueSendLocked = isFollowupQueueSendLocked(key);
+    if (harness !== "copilot" && followupQueue?.isSending(key) && (explicitSteer || !followupQueue)) return;
     const settlingQueue = typeof queueSettlingKeys !== "undefined" && queueSettlingKeys.has(key);
     const autoDirectSteer =
       !explicitSteer &&
@@ -7964,7 +8005,7 @@ function bindEvents() {
       const shouldQueue = isSessionRunning(latestSession) &&
         (harness === "codex" || harness === "copilot" || !isSessionWaitingInput(latestSession));
       if (!params.expectedTurnId && followupQueue &&
-          (queueExplicit || queueFirst || shouldQueue || settlingQueue || (harness === "copilot" && followupQueue.isSending(key)))) {
+          (queueExplicit || queueFirst || shouldQueue || settlingQueue || followupQueue.isSending(key))) {
         if (!enqueueFollowup(params, { first: queueFirst })) return;
         if (state.activeSession?.harness === harness && state.activeSession.id === id) {
           state.followupOverrides = {};

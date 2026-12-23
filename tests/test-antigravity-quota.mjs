@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { findAntigravityModelQuota, readAntigravityModelQuotas } from "harness-hub/antigravity-quota";
+import {
+  findAntigravityModelQuota,
+  findAntigravityModelQuotaDetail,
+  readAntigravityModelQuotas,
+  readAntigravityQuotaDetails,
+} from "harness-hub/antigravity-quota";
 
 const shortReset = "2026-12-14T04:00:00Z";
 const weeklyReset = "2026-12-20T04:00:00Z";
@@ -45,5 +50,23 @@ const tiedWindows = {
 };
 const tied = await readAntigravityModelQuotas(async () => ({ response: { groups: [tiedWindows] } }));
 assert.equal(findAntigravityModelQuota(tied, "Claude Opus 5.5").resetTime, weeklyReset);
+
+const dual = await readAntigravityQuotaDetails(async () => ({
+  response: {
+    groups: [{
+      displayName: "Gemini Models",
+      description: "Models within this group: Gemini Neon, Orchestrator (Neon)",
+      buckets: [
+        { bucketId: "gemini-weekly", displayName: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.6, resetTime: weeklyReset },
+        { bucketId: "gemini-5h", displayName: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: shortReset },
+      ],
+    }],
+  },
+}));
+assert.equal(dual.hasDailyWindow, false);
+const geminiDetail = findAntigravityModelQuotaDetail(dual, "Gemini Neon (High)");
+assert.equal(geminiDetail.limitingWindow, "weekly");
+assert.equal(geminiDetail.weekly.remainingFraction, 0.6);
+assert.equal(geminiDetail.fiveHour.remainingFraction, 1);
 
 console.log("PASS test-antigravity-quota.mjs");

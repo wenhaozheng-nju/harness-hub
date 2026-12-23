@@ -6,7 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { findAntigravityModelQuota, indexAntigravityModelQuotas } from "./antigravity-quota.mjs";
+import {
+  findAntigravityModelQuota,
+  findAntigravityModelQuotaDetail,
+  indexAntigravityQuotaDetails,
+} from "./antigravity-quota.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -269,6 +273,120 @@ export function groupAntigravityModels(configs, nowMs = Date.now(), lang = "zh")
   return { bars, minPct, limitingLabel, limitingReset, modelQuotas };
 }
 
+function formatAgyGroupLabel(rawName, zh) {
+  const name = String(rawName || "").trim();
+  if (!zh) return name || "Antigravity";
+  if (/^gemini models$/i.test(name)) return "Gemini 模型";
+  if (/^claude and gpt models$/i.test(name)) return "Claude / GPT 模型";
+  return name || "Antigravity";
+}
+
+function agyWindowLabel(win, zh) {
+  if (win === "weekly") return zh ? "周额度" : "Weekly";
+  if (win === "5h") return zh ? "5h 滚动窗口" : "5h Window";
+  if (win === "daily") return zh ? "日额度" : "Daily";
+  return win || (zh ? "限额窗口" : "Window");
+}
+
+export function buildAntigravityWindowBars(quotaDetails, nowMs = Date.now(), lang = "zh") {
+  const zh = lang !== "en";
+  const groups = Array.isArray(quotaDetails?.groups) ? quotaDetails.groups : [];
+  if (!groups.length) return null;
+
+  const bars = [];
+  const windows = [];
+  let minPct = null;
+  let weeklyMinPct = null;
+  let fiveHourMinPct = null;
+  let dailyMinPct = null;
+  let limitingReset = "";
+
+  const pctOf = (b) =>
+    b && Number.isFinite(b.remainingFraction) ? Math.max(0, Math.min(100, Math.round(b.remainingFraction * 100))) : null;
+
+  for (const g of groups) {
+    const displayName = formatAgyGroupLabel(g.groupName, zh);
+    const weeklyPct = pctOf(g.weekly);
+    const fiveHourPct = pctOf(g.fiveHour);
+    const dailyPct = pctOf(g.daily);
+    const effectivePct = pctOf(g.effective);
+    const modelSummary = Array.isArray(g.models) ? g.models.join(" / ") : "";
+
+    windows.push({
+      groupName: g.groupName,
+      displayName,
+      models: g.models || [],
+      effectivePct,
+      limitingWindow: g.limitingWindow || null,
+      weeklyPct,
+      weeklyResetAt: g.weekly?.resetTime || null,
+      fiveHourPct,
+      fiveHourResetAt: g.fiveHour?.resetTime || null,
+      dailyPct,
+      dailyResetAt: g.daily?.resetTime || null,
+    });
+
+    if (weeklyPct != null && (weeklyMinPct == null || weeklyPct < weeklyMinPct)) weeklyMinPct = weeklyPct;
+    if (fiveHourPct != null && (fiveHourMinPct == null || fiveHourPct < fiveHourMinPct)) fiveHourMinPct = fiveHourPct;
+    if (dailyPct != null && (dailyMinPct == null || dailyPct < dailyMinPct)) dailyMinPct = dailyPct;
+    if (effectivePct != null && (minPct == null || effectivePct < minPct)) {
+      minPct = effectivePct;
+      limitingReset = g.effective?.resetTime || "";
+    } else if (effectivePct != null && effectivePct === minPct && g.effective?.resetTime &&
+        (!limitingReset || Date.parse(g.effective.resetTime) > Date.parse(limitingReset))) {
+      limitingReset = g.effective.resetTime;
+    }
+
+    const orderedBuckets = [];
+    if (g.weekly) orderedBuckets.push({ ...g.weekly, window: "weekly" });
+    if (g.daily) orderedBuckets.push({ ...g.daily, window: "daily" });
+    if (g.fiveHour) orderedBuckets.push({ ...g.fiveHour, window: "5h" });
+    for (const b of g.buckets || []) {
+      if (!["weekly", "daily", "5h"].includes(b.window)) orderedBuckets.push(b);
+    }
+
+    for (const b of orderedBuckets) {
+      const pct = pctOf(b);
+      if (pct == null) continue;
+      const winLabel = agyWindowLabel(b.window, zh);
+      const isLimiting = Boolean(g.limitingWindow && b.window === g.limitingWindow && pct === effectivePct);
+      const subtext = b.resetTime
+        ? formatResetLabel(b.resetTime, nowMs, lang)
+        : pct === 100
+        ? (zh ? "满额未触发重置" : "Full / unstarted")
+        : "";
+      bars.push({
+        label: `${displayName} · ${winLabel}`,
+        remainingPct: pct,
+        usedPct: clampPct(100 - pct),
+        detail: `${zh ? "剩余 " + pct + "%" : pct + "% left"}${isLimiting ? (zh ? "（当前瓶颈）" : " (limiting)") : ""}${modelSummary ? " · " + modelSummary : ""}`,
+        subtext,
+        resetAt: b.resetTime || null,
+        window: b.window || null,
+        groupName: g.groupName,
+        models: g.models || [],
+        weeklyPct,
+        fiveHourPct,
+        dailyPct,
+        limitingWindow: g.limitingWindow || null,
+        tone: toneFromRemainingPct(pct),
+      });
+    }
+  }
+
+  if (!bars.length) return null;
+  return {
+    bars,
+    windows,
+    minPct,
+    weeklyMinPct,
+    fiveHourMinPct,
+    dailyMinPct,
+    hasDailyWindow: Boolean(quotaDetails?.hasDailyWindow),
+    limitingReset,
+  };
+}
+
 function resolveHomes(config = {}, opts = {}) {
   const homeDir = config?.homeDir || opts?.homeDir || os.homedir();
   const stateDir = config?.stateDir || config?.dataDir || path.join(homeDir, ".harness-hub");
@@ -524,7 +642,9 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
       const planInfo = us.planStatus?.planInfo || {};
       const tierName = us.userTier?.name || planInfo.planName || "Google AI";
       const rawConfigs = us.cascadeModelConfigData?.clientModelConfigs || [];
-      const indexedQuotas = indexAntigravityModelQuotas(quotaSummaryRes);
+      const quotaDetails = indexAntigravityQuotaDetails(quotaSummaryRes);
+      const indexedQuotas = quotaDetails.quotas;
+      const pctOf = (b) => (b && Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null);
 
       const enrichedConfigs = rawConfigs.length
         ? rawConfigs.map((cfg) => {
@@ -542,17 +662,36 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
           });
 
       const grouped = groupAntigravityModels(enrichedConfigs, nowMs, lang);
+      const modelQuotaDetails = {};
       for (const m of catalogModels) {
         if (!m?.id) continue;
         const matched = findAntigravityModelQuota(indexedQuotas, m.label || m.name, m.id);
+        const detail = findAntigravityModelQuotaDetail(quotaDetails, m.label || m.name, m.id);
         if (matched && Number.isFinite(matched.remainingFraction)) {
           grouped.modelQuotas[m.id] = Math.round(matched.remainingFraction * 100);
         } else if (Number.isFinite(m.quotaPct) && grouped.modelQuotas[m.id] === undefined) {
           grouped.modelQuotas[m.id] = Math.round(m.quotaPct);
         }
+        if (detail) {
+          modelQuotaDetails[m.id] = {
+            effectivePct: Math.round(detail.remainingFraction * 100),
+            weeklyPct: pctOf(detail.weekly),
+            weeklyResetAt: detail.weekly?.resetTime || null,
+            fiveHourPct: pctOf(detail.fiveHour),
+            fiveHourResetAt: detail.fiveHour?.resetTime || null,
+            dailyPct: pctOf(detail.daily),
+            dailyResetAt: detail.daily?.resetTime || null,
+            limitingWindow: detail.limitingWindow || null,
+            groupName: detail.groupName || "",
+          };
+        }
       }
 
-      const resetText = formatResetLabel(grouped.limitingReset, nowMs, lang);
+      const windowSummary = buildAntigravityWindowBars(quotaDetails, nowMs, lang);
+      const effectiveMinPct = windowSummary?.minPct ?? grouped.minPct;
+      const effectiveReset = windowSummary?.limitingReset || grouped.limitingReset;
+      const resetText = formatResetLabel(effectiveReset, nowMs, lang);
+      const hasDailyWindow = Boolean(windowSummary?.hasDailyWindow);
       return {
         id: "antigravity_google",
         harness: "antigravity",
@@ -560,18 +699,48 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
         name: "Google Antigravity",
         plan: tierName,
         account: maskEmail(us.email) || (zh ? "Antigravity 桌面端" : "Antigravity Desktop"),
-        status: toneFromRemainingPct(grouped.minPct),
-        statusLabel: grouped.minPct != null ? `${zh ? "最低池" : "Min pool"} ${grouped.minPct}%` : zh ? "在线" : "Online",
+        status: toneFromRemainingPct(effectiveMinPct),
+        statusLabel:
+          windowSummary && windowSummary.weeklyMinPct != null && windowSummary.fiveHourMinPct != null
+            ? (zh
+                ? `周${windowSummary.weeklyMinPct}% · 5h${windowSummary.fiveHourMinPct}%`
+                : `W ${windowSummary.weeklyMinPct}% · 5h ${windowSummary.fiveHourMinPct}%`)
+            : effectiveMinPct != null
+            ? `${zh ? "最低池" : "Min pool"} ${effectiveMinPct}%`
+            : zh
+            ? "在线"
+            : "Online",
         accent: "antigravity",
-        primaryPct: grouped.minPct,
+        primaryPct: effectiveMinPct,
         resetText,
         modelQuotas: grouped.modelQuotas,
-        bars: grouped.bars,
+        modelQuotaDetails,
+        quotaSummary: windowSummary
+          ? {
+              hasDailyWindow,
+              windows: quotaDetails.windows || [],
+              weeklyMinPct: windowSummary.weeklyMinPct,
+              fiveHourMinPct: windowSummary.fiveHourMinPct,
+              dailyMinPct: windowSummary.dailyMinPct,
+              groups: windowSummary.windows,
+            }
+          : null,
+        bars: windowSummary?.bars || grouped.bars,
         metrics: [
           { label: zh ? "订阅等级" : "Tier", value: tierName },
+          ...(windowSummary
+            ? [{
+                label: zh ? "限额机制" : "Windows",
+                value: hasDailyWindow ? (zh ? "周 / 日 / 5h" : "Weekly / Daily / 5h") : (zh ? "周额度 + 5h 窗口（无日额度）" : "Weekly + 5h (no daily)"),
+              }]
+            : []),
           { label: zh ? "模型数" : "Models", value: String(rawConfigs.length || catalogModels.length || 0) },
         ],
-        note: "",
+        note: windowSummary
+          ? (hasDailyWindow
+              ? (zh ? "同组模型共享多窗口额度，可用余量取各窗口最低值。" : "Models in a group share multiple quota windows.")
+              : (zh ? "反重力采用双窗口共享限额：周额度与 5h 滚动窗口（无单独日额度），有效余量取两窗口最低值。" : "Antigravity enforces shared weekly and 5-hour rolling windows (no separate daily bucket)."))
+          : "",
       };
     } catch {
       // Fall through to catalog fallback
@@ -2084,6 +2253,11 @@ function buildSnapshotPayload({ items, nowMs, startedMs, cached = false, lang = 
     lowestPct,
     copilotPremiumRemainingPct: copilot?.primaryPct ?? null,
     antigravityMinPct: antigravity?.primaryPct ?? null,
+    antigravityWeeklyMinPct: antigravity?.quotaSummary?.weeklyMinPct ?? null,
+    antigravityFiveHourMinPct: antigravity?.quotaSummary?.fiveHourMinPct ?? null,
+    antigravityDailyMinPct: antigravity?.quotaSummary?.dailyMinPct ?? null,
+    antigravityHasDailyWindow: Boolean(antigravity?.quotaSummary?.hasDailyWindow),
+    antigravityWindows: antigravity?.quotaSummary?.groups || [],
     codexPrimaryRemainingPct: codex?.primaryPct ?? null,
     museRemainingPct: muse?.primaryPct ?? null,
     codexTokens7d: parseMetricNum(codex, /7\s*天\s*Tokens|7d\s*Tokens/i),

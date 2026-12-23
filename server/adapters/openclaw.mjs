@@ -660,20 +660,25 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       }
     }
 
-    // Also include primary + fallback model IDs if not already in providers
+    // Also include primary + fallback + configured agents.defaults.models / allowList IDs if not already in providers
     const fallbacks = Array.isArray(cfg?.agents?.defaults?.model?.fallbacks)
       ? cfg.agents.defaults.model.fallbacks
       : [];
-    for (const rawId of [defaultModel, ...fallbacks]) {
+    const defaultsModels = cfg?.agents?.defaults?.models && typeof cfg.agents.defaults.models === "object"
+      ? cfg.agents.defaults.models
+      : {};
+    for (const rawId of [defaultModel, ...fallbacks, ...Object.keys(defaultsModels), ...allowList]) {
       const fullId = normalizeSafeModelId(rawId);
       if (!fullId) continue;
       const provider = fullId.includes("/") ? fullId.split("/")[0] : "openclaw";
-      const shortName = fullId.includes("/") ? fullId.split("/").slice(1).join("/") : fullId;
+      const meta = defaultsModels[fullId] || {};
+      const shortName = meta.name || meta.alias || (fullId.includes("/") ? fullId.split("/").slice(1).join("/") : fullId);
       addModel({
         id: fullId,
         label: provider !== "openclaw" ? `${shortName} (${provider})` : shortName,
         provider,
         default: Boolean(defaultModel && fullId === defaultModel),
+        ...(meta.reasoning === false ? { reasoning: false, efforts: ["off"] } : {}),
       });
     }
 
