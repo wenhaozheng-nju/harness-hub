@@ -322,10 +322,18 @@ test("desktop resume and explicit stop respect the active swarm members", { time
   state.rejectSends = false;
   state.canCancel = true;
   await state.saveSwarm("RUNNING");
+  const worker = { id: "desktop-worker", parentId: sessionId };
+  state.setPending(true, worker);
+  const sendsBefore = state.calls.filter(({ rpcName }) => rpcName === "SendUserCascadeMessage").length;
   await assert.rejects(state.adapter.startTurn({ sessionId, prompt: followupPrompt }), { statusCode: 409 });
+  assert.equal(state.calls.filter(({ rpcName }) => rpcName === "SendUserCascadeMessage").length, sendsBefore);
   assert.deepEqual(await state.adapter.interruptTurn({ sessionId }), { ok: true });
   assert.deepEqual(state.calls.filter(({ rpcName }) => rpcName === "CancelCascadeInvocation")
     .map(({ body }) => body.cascadeId).sort(), [sessionId, "desktop-worker"]);
+  state.setPending(false, worker);
+  assert.deepEqual(await state.adapter.interruptTurn({ sessionId }), { ok: true });
+  assert.deepEqual(state.calls.filter(({ rpcName }) => rpcName === "CancelCascadeInvocation")
+    .slice(2).map(({ body }) => body.cascadeId), [sessionId]);
 });
 
 test("transcript_full.jsonl and steps/<idx>/output.txt prevent 4KB diagnostic truncation", { timeout: 5000 }, async (t) => {
