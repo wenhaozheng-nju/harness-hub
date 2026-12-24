@@ -1258,13 +1258,21 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
         _record_subprocess_diag(cfg, f"upgrade:{component}", res.returncode, res.stderr, res.stdout)
         raise ValueError("external upgrader exit " + str(res.returncode))
 
-    post = inspect_item(item, cfg, store)
-    failed = [a for a in post["alerts"] if a.get("state") == "probe_failed"]
-    version_mismatch = bool(
-        ext.get("verifyVersion", True)
-        and post.get("installed") != requested
-    )
-    reload_failed = requested == "reload" and any(a.get("state") == "reload_needed" for a in post["alerts"])
+    post = None
+    failed = []
+    version_mismatch = False
+    reload_failed = False
+    for attempt in range(3):
+        post = inspect_item(item, cfg, store)
+        failed = [a for a in post["alerts"] if a.get("state") == "probe_failed"]
+        version_mismatch = bool(
+            ext.get("verifyVersion", True)
+            and post.get("installed") != requested
+        )
+        reload_failed = requested == "reload" and any(a.get("state") == "reload_needed" for a in post["alerts"])
+        if not failed or version_mismatch or reload_failed or attempt == 2:
+            break
+        time.sleep(5)
     if failed or version_mismatch or reload_failed:
         rollback_ok = True
         if rollback_argv := ext.get("rollbackArgv"):
@@ -1525,6 +1533,44 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
         return summary
 
 
+def maintain_until_idle(
+    cfg,
+    store,
+    only_component=None,
+    ignore_run_ids=None,
+    scheduled=False,
+    wait_idle_sec=0,
+    poll_sec=60,
+):
+    summary = maintain(
+        cfg,
+        store,
+        only_component=only_component,
+        ignore_run_ids=ignore_run_ids,
+        scheduled=scheduled,
+    )
+    if wait_idle_sec <= 0:
+        return summary
+    deadline = time.monotonic() + max(0, wait_idle_sec)
+    interval = max(1, poll_sec)
+    while time.monotonic() < deadline:
+        actions = summary.get("actions") or []
+        if not any(a.get("result") in {"deferred_busy", "deferred_check"} for a in actions):
+            return summary
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return summary
+        time.sleep(min(interval, remaining))
+        summary = maintain(
+            cfg,
+            store,
+            only_component=only_component,
+            ignore_run_ids=ignore_run_ids,
+            scheduled=scheduled,
+        )
+    return summary
+
+
 def run_cli(cfg, store, item, args):
     component = item["id"]
     managed = item.get("managed") or {}
@@ -1622,6 +1668,8 @@ def main():
     maint_p = ops.add_parser("maintain")
     maint_p.add_argument("--component", default=None)
     maint_p.add_argument("--scheduled", action="store_true")
+    maint_p.add_argument("--wait-idle-sec", type=int, default=0)
+    maint_p.add_argument("--poll-sec", type=int, default=60)
     ops.add_parser("reload-bridge")
     ops.add_parser("guards").add_argument("component")
     ops.add_parser("rollback").add_argument("component")
@@ -1647,7 +1695,15 @@ def main():
     if args.action == "maintain":
         if args.component and args.component not in ids:
             parser.error("unknown component")
-        maintain(cfg, store, only_component=args.component, ignore_run_ids=ignore_ids, scheduled=args.scheduled)
+        maintain_until_idle(
+            cfg,
+            store,
+            only_component=args.component,
+            ignore_run_ids=ignore_ids,
+            scheduled=args.scheduled,
+            wait_idle_sec=args.wait_idle_sec,
+            poll_sec=args.poll_sec,
+        )
         return
     if args.action == "reload-bridge":
         with store.lock("bridge-reload"):

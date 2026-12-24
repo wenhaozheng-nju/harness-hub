@@ -136,6 +136,36 @@ class MaintenanceNetworkRetryTests(unittest.TestCase):
         self.assertEqual(observed["latest"], "0.0.105")
         self.assertEqual(observed["alerts"], [{"state": "update_available", "installed": "0.0.104", "latest": "0.0.105"}])
 
+    def test_external_upgrader_retries_transient_post_probe_before_rollback(self):
+        item = {
+            "id": "openclaw",
+            "externalUpgrader": {"argv": ["/bin/true"], "rollbackArgv": ["/bin/false"]},
+        }
+        transient = {"installed": "2026.12.19", "alerts": [{"state": "probe_failed", "check": "ready"}]}
+        settled = {"installed": "2026.12.19", "alerts": []}
+        store = MagicMock()
+        ok_proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(maintenance, "require_idle"), \
+                patch.object(maintenance.subprocess, "run", return_value=ok_proc) as run_mock, \
+                patch.object(maintenance, "inspect_item", side_effect=[transient, settled]) as inspect_mock, \
+                patch.object(maintenance.time, "sleep") as sleep_mock:
+            maintenance._run_external_upgrader({}, store, item, "2026.12.19")
+        self.assertEqual(inspect_mock.call_count, 2)
+        sleep_mock.assert_called_once_with(5)
+        self.assertEqual(run_mock.call_count, 1)
+
+    def test_maintain_until_idle_waits_for_deferred_busy_without_holding_lock(self):
+        busy = {"actions": [{"component": "copilot-api", "result": "deferred_busy"}], "upgradedCount": 0}
+        done = {"actions": [{"component": "copilot-api", "result": "upgraded"}], "upgradedCount": 1}
+        with patch.object(maintenance, "maintain", side_effect=[busy, done]) as maintain_mock, \
+                patch.object(maintenance.time, "sleep") as sleep_mock:
+            res = maintenance.maintain_until_idle(
+                {}, MagicMock(), only_component="copilot-api", wait_idle_sec=120, poll_sec=30
+            )
+        self.assertEqual(res, done)
+        self.assertEqual(maintain_mock.call_count, 2)
+        sleep_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
