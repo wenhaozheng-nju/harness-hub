@@ -7,7 +7,7 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, @unchecked Sendable, UNUserNotificationCenterDelegate {
     public static var bgRefreshIdentifier: String {
         if let ids = Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers") as? [String],
            let first = ids.first, !first.isEmpty {
@@ -15,6 +15,7 @@ public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, UNUse
         }
         return "io.harnesshub.ios.refresh"
     }
+
     weak var coordinator: AppCoordinator?
 
     public func application(
@@ -50,7 +51,7 @@ public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, UNUse
         try? BGTaskScheduler.shared.submit(req)
     }
 
-    public func userNotificationCenter(
+    nonisolated public func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
@@ -58,16 +59,16 @@ public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, UNUse
         completionHandler([.banner, .sound, .list])
     }
 
-    public func userNotificationCenter(
+    nonisolated public func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
-    ) {
-        let info = response.notification.request.content.userInfo
-        let hash = (info["hash"] as? String) ?? ""
-        Task { @MainActor [weak self] in
-            await self?.coordinator?.handleDeepLinkHash(hash)
-            completionHandler()
+        didReceive response: UNNotificationResponse
+    ) async {
+        let hash = (response.notification.request.content.userInfo["hash"] as? String) ?? ""
+        await MainActor.run {
+            guard let coord = self.coordinator else { return }
+            Task { @MainActor in
+                await coord.handleDeepLinkHash(hash)
+            }
         }
     }
 }
@@ -83,7 +84,7 @@ public struct HarnessHubIOSApp: App {
     public var body: some Scene {
         WindowGroup {
             RootShellView(coordinator: coordinator)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
                 .task {
                     appDelegate.coordinator = coordinator
                     await coordinator.bootstrapOnLaunch()
@@ -92,12 +93,19 @@ public struct HarnessHubIOSApp: App {
                     switch newPhase {
                     case .active:
                         Task {
-                            await coordinator.raceAndConnect(preserveCurrentRoute: true)
+                            if !coordinator.isUnlocked {
+                                await coordinator.bootstrapOnLaunch()
+                            } else {
+                                await coordinator.raceAndConnect()
+                            }
                         }
                     case .background:
                         coordinator.stopForegroundSSE()
+                        coordinator.lockIfBiometricRequired()
                         HarnessHubAppDelegate.scheduleNextBackgroundRefresh()
-                        startShortGraceWindowMonitor()
+                        if coordinator.runningSessionCount > 0 {
+                            startShortGraceWindowMonitor()
+                        }
                     default:
                         break
                     }
@@ -107,18 +115,23 @@ public struct HarnessHubIOSApp: App {
 
     private func startShortGraceWindowMonitor() {
         var bgTask: UIBackgroundTaskIdentifier = .invalid
+        let endTask: @MainActor () -> Void = {
+            if bgTask != .invalid {
+                let id = bgTask
+                bgTask = .invalid
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "HarnessHubActiveTurnWatch") {
-            UIApplication.shared.endBackgroundTask(bgTask)
-            bgTask = .invalid
+            Task { @MainActor in endTask() }
         }
         Task { @MainActor in
-            for _ in 0..<3 {
+            for _ in 0..<2 {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard bgTask != .invalid else { return }
                 await coordinator.performBackgroundCheckOnce()
             }
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
+            endTask()
         }
     }
 }
@@ -131,54 +144,115 @@ public struct RootShellView: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color(red: 0.035, green: 0.043, blue: 0.063).ignoresSafeArea()
+        ZStack(alignment: .bottom) {
+            HubTheme.canvas.ignoresSafeArea()
 
             if !coordinator.isUnlocked {
                 VStack(spacing: 16) {
                     Image(systemName: "faceid")
-                        .font(.system(size: 46))
-                        .foregroundStyle(.cyan)
+                        .font(.system(size: 48))
+                        .foregroundStyle(HubTheme.accent)
                     Text("Harness Hub 已锁定")
                         .font(.headline)
+                        .foregroundStyle(HubTheme.textPrimary)
                     Button("使用 Face ID 解锁") {
                         Task { await coordinator.bootstrapOnLaunch() }
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.cyan)
+                    .tint(HubTheme.accent)
                 }
             } else {
                 VStack(spacing: 0) {
-                    topNativeBar
                     if let banner = coordinator.lastErrorBanner {
                         HStack(spacing: 8) {
                             Image(systemName: "wifi.exclamationmark")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(HubTheme.warn)
                             Text(banner)
                                 .font(.system(size: 12))
-                                .foregroundStyle(Color(white: 0.90))
+                                .foregroundStyle(HubTheme.textPrimary)
                                 .lineLimit(2)
                             Spacer()
                             Button("离线库") { coordinator.showOfflineSheet = true }
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.cyan)
+                                .foregroundStyle(HubTheme.accent)
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.14))
+                        .background(HubTheme.warn.opacity(0.15))
                     }
 
-                    switch coordinator.displayMode {
-                    case .nativeChat:
-                        NativeSessionConsoleView(coordinator: coordinator)
-                    case .unifiedAssistant:
+                    TabView(selection: $coordinator.selectedTab) {
+                        SessionsTabRootView(coordinator: coordinator)
+                            .tabItem {
+                                Label(HubMainTab.sessions.title, systemImage: HubMainTab.sessions.systemImage)
+                            }
+                            .badge(coordinator.pendingInteractions.count)
+                            .tag(HubMainTab.sessions)
+
                         NativeUnifiedAssistantView(coordinator: coordinator)
-                    case .webStudio:
-                        WebWorkbenchView(coordinator: coordinator)
-                            .ignoresSafeArea(edges: .bottom)
+                            .tabItem {
+                                Label(HubMainTab.assistant.title, systemImage: HubMainTab.assistant.systemImage)
+                            }
+                            .badge(coordinator.assistantAttentionCount)
+                            .tag(HubMainTab.assistant)
+
+                        RuntimeAndSubscriptionsView(coordinator: coordinator)
+                            .tabItem {
+                                Label(HubMainTab.runtime.title, systemImage: HubMainTab.runtime.systemImage)
+                            }
+                            .tag(HubMainTab.runtime)
+
+                        SkillsAndModelsView(coordinator: coordinator)
+                            .tabItem {
+                                Label(HubMainTab.skills.title, systemImage: HubMainTab.skills.systemImage)
+                            }
+                            .tag(HubMainTab.skills)
+
+                        KnowledgeBaseView(coordinator: coordinator)
+                            .tabItem {
+                                Label(HubMainTab.kb.title, systemImage: HubMainTab.kb.systemImage)
+                            }
+                            .tag(HubMainTab.kb)
+                    }
+                    .tint(HubTheme.accent)
+                    .onChange(of: coordinator.selectedTab) { _, tab in
+                        coordinator.triggerHaptic(.light)
+                        Task {
+                            switch tab {
+                            case .assistant:
+                                if coordinator.assistantState.threads.isEmpty {
+                                    await coordinator.refreshAssistantState(probe: false, quiet: false)
+                                }
+                            case .runtime:
+                                if coordinator.subscriptionsSnapshot == nil || coordinator.overviewSnapshot == nil {
+                                    await coordinator.refreshRuntimeAndSubscriptions(fresh: false)
+                                }
+                            case .skills:
+                                if coordinator.skillsSnapshot == nil {
+                                    await coordinator.refreshSkills()
+                                }
+                            case .kb:
+                                if coordinator.kbSnapshot == nil {
+                                    await coordinator.refreshKB()
+                                }
+                            case .sessions:
+                                break
+                            }
+                        }
                     }
                 }
             }
+
+            if let toast = coordinator.toastMessage {
+                HubToastBanner(message: toast, isError: coordinator.toastIsError)
+                    .padding(.bottom, 64)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(99)
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: coordinator.toastMessage)
+        .sheet(isPresented: $coordinator.showLaunchpadSheet) {
+            LaunchpadSheetView(coordinator: coordinator)
         }
         .sheet(isPresented: $coordinator.showControlSheet) {
             NativeControlCenterSheet(coordinator: coordinator)
@@ -186,59 +260,31 @@ public struct RootShellView: View {
         .sheet(isPresented: $coordinator.showOfflineSheet) {
             OfflineSnapshotSheet(coordinator: coordinator)
         }
-    }
-
-    private var topNativeBar: some View {
-        HStack(spacing: 8) {
-            Picker("模式", selection: $coordinator.displayMode) {
-                ForEach(WorkbenchDisplayMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+        .sheet(isPresented: $coordinator.showJumpPalette) {
+            JumpPaletteSheet(coordinator: coordinator)
+        }
+        .sheet(isPresented: $coordinator.showActivityInbox) {
+            ActivityInboxSheet(coordinator: coordinator)
+        }
+        .sheet(isPresented: $coordinator.showDiffSheet) {
+            let cwd = coordinator.activeDetail?.session.cwd ?? ""
+            if !cwd.isEmpty {
+                WorkspaceGitDiffSheet(coordinator: coordinator, cwd: cwd)
+            } else {
+                NavigationStack {
+                    ContentUnavailableView("当前会话未绑定本地代码目录", systemImage: "folder.badge.questionmark")
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { coordinator.showDiffSheet = false }
+                            }
+                        }
                 }
             }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 214)
-
-            Spacer(minLength: 4)
-
-            Button {
-                coordinator.triggerHaptic(.light)
-                coordinator.showControlSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 7, height: 7)
-                    Text(statusCapsuleText)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color.white.opacity(0.09)))
-            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color(red: 0.035, green: 0.043, blue: 0.063))
-    }
-
-    private var statusDotColor: Color {
-        if coordinator.isOfflineFallback { return .orange }
-        if !coordinator.authenticated { return .yellow }
-        return .green
-    }
-
-    private var statusCapsuleText: String {
-        if coordinator.isOfflineFallback {
-            return "离线快照 · \(coordinator.provisioningStatus.badgeText)"
+        .sheet(isPresented: $coordinator.showCrossHarnessSheet) {
+            CrossHarnessSheetView(coordinator: coordinator)
         }
-        if !coordinator.authenticated {
-            return "\(coordinator.activeEndpoint.kind.badgeTitle) · 待登录"
-        }
-        let latency = coordinator.probeResults.first { $0.endpoint.id == coordinator.activeEndpoint.id }?.latencyMs
-        let latPart = latency.map { " \($0)ms" } ?? ""
-        return "\(coordinator.activeEndpoint.kind.badgeTitle)\(latPart)"
     }
 }
 #endif
+

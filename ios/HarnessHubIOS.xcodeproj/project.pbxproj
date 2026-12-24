@@ -16,16 +16,23 @@
 		AA0000070000000000000001 /* OfflineSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000070000000000000001 /* OfflineSnapshotStore.swift */; };
 		AA0000080000000000000001 /* ProvisioningProfileInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000080000000000000001 /* ProvisioningProfileInspector.swift */; };
 		AA0000090000000000000001 /* BackgroundRunDiffEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */; };
-		AA0000100000000000000001 /* NativeBridgeUserScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000100000000000000001 /* NativeBridgeUserScript.swift */; };
 		AA0000110000000000000001 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000110000000000000001 /* AppCoordinator.swift */; };
 		AA0000120000000000000001 /* SelectableQuoteTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000120000000000000001 /* SelectableQuoteTextView.swift */; };
 		AA0000130000000000000001 /* NativeSessionConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000130000000000000001 /* NativeSessionConsoleView.swift */; };
-		AA0000140000000000000001 /* WebWorkbenchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000140000000000000001 /* WebWorkbenchView.swift */; };
 		AA0000150000000000000001 /* ControlAndOfflineSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000150000000000000001 /* ControlAndOfflineSheets.swift */; };
 		AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000160000000000000001 /* HarnessHubIOSApp.swift */; };
 		AA0000170000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BB0000170000000000000001 /* Assets.xcassets */; };
 		AA0000180000000000000001 /* MarkdownAndDiffModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000190000000000000001 /* MarkdownAndDiffModels.swift */; };
 		AA0000190000000000000001 /* UnifiedAssistantAndDiffViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000200000000000000001 /* UnifiedAssistantAndDiffViews.swift */; };
+		AA0000200000000000000001 /* HubSecondaryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000200000000000000001 /* HubSecondaryModels.swift */; };
+		AA0000210000000000000001 /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000210000000000000001 /* AppTheme.swift */; };
+		AA0000220000000000000001 /* LaunchpadSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000220000000000000001 /* LaunchpadSheetView.swift */; };
+		AA0000230000000000000001 /* AssistantModelScoresSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000230000000000000001 /* AssistantModelScoresSheet.swift */; };
+		AA0000240000000000000001 /* RuntimeAndSubscriptionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000240000000000000001 /* RuntimeAndSubscriptionsView.swift */; };
+		AA0000250000000000000001 /* SkillsAndModelsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000250000000000000001 /* SkillsAndModelsView.swift */; };
+		AA0000260000000000000001 /* KnowledgeBaseView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000260000000000000001 /* KnowledgeBaseView.swift */; };
+		AA0000270000000000000001 /* WorkspaceToolsAndGlobalSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000270000000000000001 /* WorkspaceToolsAndGlobalSheets.swift */; };
+		AA0000280000000000000001 /* NativePhotoPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000280000000000000001 /* NativePhotoPickerSheet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -39,17 +46,24 @@
 		BB0000070000000000000001 /* OfflineSnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineSnapshotStore.swift; sourceTree = "<group>"; };
 		BB0000080000000000000001 /* ProvisioningProfileInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProvisioningProfileInspector.swift; sourceTree = "<group>"; };
 		BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundRunDiffEngine.swift; sourceTree = "<group>"; };
-		BB0000100000000000000001 /* NativeBridgeUserScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeBridgeUserScript.swift; sourceTree = "<group>"; };
 		BB0000110000000000000001 /* AppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCoordinator.swift; sourceTree = "<group>"; };
 		BB0000120000000000000001 /* SelectableQuoteTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectableQuoteTextView.swift; sourceTree = "<group>"; };
 		BB0000130000000000000001 /* NativeSessionConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSessionConsoleView.swift; sourceTree = "<group>"; };
-		BB0000140000000000000001 /* WebWorkbenchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebWorkbenchView.swift; sourceTree = "<group>"; };
 		BB0000150000000000000001 /* ControlAndOfflineSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlAndOfflineSheets.swift; sourceTree = "<group>"; };
 		BB0000160000000000000001 /* HarnessHubIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessHubIOSApp.swift; sourceTree = "<group>"; };
 		BB0000170000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BB0000180000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BB0000190000000000000001 /* MarkdownAndDiffModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownAndDiffModels.swift; sourceTree = "<group>"; };
 		BB0000200000000000000001 /* UnifiedAssistantAndDiffViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnifiedAssistantAndDiffViews.swift; sourceTree = "<group>"; };
+		BB0000200000000000000001 /* HubSecondaryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubSecondaryModels.swift; sourceTree = "<group>"; };
+		BB0000210000000000000001 /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
+		BB0000220000000000000001 /* LaunchpadSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchpadSheetView.swift; sourceTree = "<group>"; };
+		BB0000230000000000000001 /* AssistantModelScoresSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AssistantModelScoresSheet.swift; sourceTree = "<group>"; };
+		BB0000240000000000000001 /* RuntimeAndSubscriptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeAndSubscriptionsView.swift; sourceTree = "<group>"; };
+		BB0000250000000000000001 /* SkillsAndModelsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkillsAndModelsView.swift; sourceTree = "<group>"; };
+		BB0000260000000000000001 /* KnowledgeBaseView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KnowledgeBaseView.swift; sourceTree = "<group>"; };
+		BB0000270000000000000001 /* WorkspaceToolsAndGlobalSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceToolsAndGlobalSheets.swift; sourceTree = "<group>"; };
+		BB0000280000000000000001 /* NativePhotoPickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePhotoPickerSheet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -85,6 +99,7 @@
 			isa = PBXGroup;
 			children = (
 				BB0000010000000000000001 /* HubEndpointModels.swift */,
+				BB0000200000000000000001 /* HubSecondaryModels.swift */,
 				BB0000020000000000000001 /* TailscaleAndNetworkMonitor.swift */,
 				BB0000030000000000000001 /* EndpointRacer.swift */,
 				BB0000040000000000000001 /* QuoteReplyModels.swift */,
@@ -93,7 +108,6 @@
 				BB0000070000000000000001 /* OfflineSnapshotStore.swift */,
 				BB0000080000000000000001 /* ProvisioningProfileInspector.swift */,
 				BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */,
-				BB0000100000000000000001 /* NativeBridgeUserScript.swift */,
 				BB0000190000000000000001 /* MarkdownAndDiffModels.swift */,
 			);
 			path = HarnessHubCore;
@@ -105,9 +119,16 @@
 				BB0000110000000000000001 /* AppCoordinator.swift */,
 				BB0000120000000000000001 /* SelectableQuoteTextView.swift */,
 				BB0000130000000000000001 /* NativeSessionConsoleView.swift */,
-				BB0000140000000000000001 /* WebWorkbenchView.swift */,
 				BB0000150000000000000001 /* ControlAndOfflineSheets.swift */,
 				BB0000160000000000000001 /* HarnessHubIOSApp.swift */,
+				BB0000280000000000000001 /* NativePhotoPickerSheet.swift */,
+				BB0000210000000000000001 /* AppTheme.swift */,
+				BB0000220000000000000001 /* LaunchpadSheetView.swift */,
+				BB0000230000000000000001 /* AssistantModelScoresSheet.swift */,
+				BB0000240000000000000001 /* RuntimeAndSubscriptionsView.swift */,
+				BB0000250000000000000001 /* SkillsAndModelsView.swift */,
+				BB0000260000000000000001 /* KnowledgeBaseView.swift */,
+				BB0000270000000000000001 /* WorkspaceToolsAndGlobalSheets.swift */,
 				BB0000200000000000000001 /* UnifiedAssistantAndDiffViews.swift */,
 			);
 			path = HarnessHubApp;
@@ -201,6 +222,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000010000000000000001 /* HubEndpointModels.swift in Sources */,
+				AA0000280000000000000001 /* NativePhotoPickerSheet.swift in Sources */,
+				AA0000200000000000000001 /* HubSecondaryModels.swift in Sources */,
+				AA0000210000000000000001 /* AppTheme.swift in Sources */,
+				AA0000220000000000000001 /* LaunchpadSheetView.swift in Sources */,
+				AA0000230000000000000001 /* AssistantModelScoresSheet.swift in Sources */,
+				AA0000240000000000000001 /* RuntimeAndSubscriptionsView.swift in Sources */,
+				AA0000250000000000000001 /* SkillsAndModelsView.swift in Sources */,
+				AA0000260000000000000001 /* KnowledgeBaseView.swift in Sources */,
+				AA0000270000000000000001 /* WorkspaceToolsAndGlobalSheets.swift in Sources */,
 				AA0000020000000000000001 /* TailscaleAndNetworkMonitor.swift in Sources */,
 				AA0000030000000000000001 /* EndpointRacer.swift in Sources */,
 				AA0000040000000000000001 /* QuoteReplyModels.swift in Sources */,
@@ -209,11 +239,9 @@
 				AA0000070000000000000001 /* OfflineSnapshotStore.swift in Sources */,
 				AA0000080000000000000001 /* ProvisioningProfileInspector.swift in Sources */,
 				AA0000090000000000000001 /* BackgroundRunDiffEngine.swift in Sources */,
-				AA0000100000000000000001 /* NativeBridgeUserScript.swift in Sources */,
 				AA0000110000000000000001 /* AppCoordinator.swift in Sources */,
 				AA0000120000000000000001 /* SelectableQuoteTextView.swift in Sources */,
 				AA0000130000000000000001 /* NativeSessionConsoleView.swift in Sources */,
-				AA0000140000000000000001 /* WebWorkbenchView.swift in Sources */,
 				AA0000150000000000000001 /* ControlAndOfflineSheets.swift in Sources */,
 				AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */,
 				AA0000180000000000000001 /* MarkdownAndDiffModels.swift in Sources */,
@@ -241,7 +269,7 @@
 				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 			};
 			name = Debug;
 		};
@@ -261,7 +289,7 @@
 				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				VALIDATE_PRODUCT = YES;
 			};
 			name = Release;
@@ -271,7 +299,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -279,7 +307,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.0;
+				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = io.harnesshub.ios;
 				PRODUCT_NAME = HarnessHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -294,7 +322,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2;
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Resources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -302,7 +330,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1.0;
+				MARKETING_VERSION = 2.0.0;
 				PRODUCT_BUNDLE_IDENTIFIER = io.harnesshub.ios;
 				PRODUCT_NAME = HarnessHub;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

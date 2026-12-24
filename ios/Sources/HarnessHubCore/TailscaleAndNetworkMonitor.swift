@@ -136,25 +136,79 @@ public enum TailscaleDetector {
     }
 }
 
+public typealias NetworkInterfaceDetector = TailscaleDetector
+
+/// Recreate-safe network path watcher with light debouncing so repeated start/stop cycles
+/// and rapid Wi-Fi / Tailscale transitions never reuse a cancelled nw_path_monitor_t.
 public final class NetworkPathWatcher: @unchecked Sendable {
-    private let monitor = nw_path_monitor_create()
     private let queue = DispatchQueue(label: "io.harnesshub.ios.network-monitor")
+    private let lock = NSLock()
+    private let debounceInterval: TimeInterval
+    private var monitor: nw_path_monitor_t?
+    private var pendingWork: DispatchWorkItem?
     private var onUpdate: (@Sendable (Bool, TailscaleStatusSnapshot) -> Void)?
 
-    public init() {}
+    public init(debounceInterval: TimeInterval = 0.25) {
+        self.debounceInterval = max(0, debounceInterval)
+    }
+
+    deinit {
+        stop()
+    }
 
     public func start(onUpdate: @escaping @Sendable (Bool, TailscaleStatusSnapshot) -> Void) {
+        stop()
+        let freshMonitor = nw_path_monitor_create()
+        lock.lock()
         self.onUpdate = onUpdate
-        nw_path_monitor_set_queue(monitor, queue)
-        nw_path_monitor_set_update_handler(monitor) { [weak self] path in
+        self.monitor = freshMonitor
+        lock.unlock()
+
+        nw_path_monitor_set_queue(freshMonitor, queue)
+        nw_path_monitor_set_update_handler(freshMonitor) { [weak self] path in
+            guard let self else { return }
             let isSatisfied = (nw_path_get_status(path) == nw_path_status_satisfied)
-            let ts = TailscaleDetector.inspectCurrentInterfaces()
-            self?.onUpdate?(isSatisfied, ts)
+            self.scheduleEmission(isSatisfied: isSatisfied)
         }
-        nw_path_monitor_start(monitor)
+        nw_path_monitor_start(freshMonitor)
     }
 
     public func stop() {
-        nw_path_monitor_cancel(monitor)
+        lock.lock()
+        let activeMonitor = monitor
+        let work = pendingWork
+        monitor = nil
+        pendingWork = nil
+        onUpdate = nil
+        lock.unlock()
+
+        work?.cancel()
+        if let activeMonitor {
+            nw_path_monitor_cancel(activeMonitor)
+        }
+    }
+
+    private func scheduleEmission(isSatisfied: Bool) {
+        lock.lock()
+        pendingWork?.cancel()
+        let callback = onUpdate
+        if debounceInterval <= 0 {
+            pendingWork = nil
+            lock.unlock()
+            let ts = TailscaleDetector.inspectCurrentInterfaces()
+            callback?(isSatisfied, ts)
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let latestCallback = self.onUpdate
+            self.lock.unlock()
+            let ts = TailscaleDetector.inspectCurrentInterfaces()
+            latestCallback?(isSatisfied, ts)
+        }
+        pendingWork = item
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: item)
     }
 }

@@ -14,6 +14,8 @@ public struct HubStoredCredentials: Codable, Equatable, Sendable {
     }
 }
 
+public typealias HubCredentials = HubStoredCredentials
+
 public struct HubLoginResult: Sendable {
     public var authenticated: Bool
     public var username: String?
@@ -52,7 +54,21 @@ public final class KeychainAuthStore: Sendable {
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw NSError(
+                domain: "KeychainAuthStore",
+                code: Int(updateStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Keychain 更新失败 (\(updateStatus))"]
+            )
+        }
 
         var insert = query
         insert[kSecValueData as String] = data
@@ -92,6 +108,10 @@ public final class KeychainAuthStore: Sendable {
         SecItemDelete(query as CFDictionary)
     }
 
+    public func clearCredentials() {
+        deleteCredentials()
+    }
+
     public func authenticateBiometricsIfNeeded(reason: String = "解锁 Harness Hub 控制台") async -> Bool {
         guard let creds = loadCredentials(), creds.biometricLockEnabled else {
             return true
@@ -108,17 +128,21 @@ public final class KeychainAuthStore: Sendable {
         }
     }
 
-    /// Logs in against any NAS / Tailscale / HTTPS Harness Hub endpoint and returns the
-    /// `harness_hub_session` cookie so both native URLSession and WKWebView stay signed in
-    /// across origin switches without re-typing passwords.
-    public func login(endpoint: HubEndpoint, credentials: HubStoredCredentials, session: URLSession = .shared) async -> HubLoginResult {
+    /// Logs in against any NAS / Tailscale / HTTPS Harness Hub endpoint and stores the
+    /// session cookie so native URLSession requests stay signed in across route switches.
+    public func login(
+        endpoint: HubEndpoint,
+        credentials: HubStoredCredentials,
+        session: URLSession = .shared
+    ) async -> HubLoginResult {
         guard let baseURL = endpoint.baseURL else {
             return HubLoginResult(authenticated: false, errorMessage: "无效服务器地址")
         }
         let loginURL = baseURL.appendingPathComponent("api/auth/login")
-        var req = URLRequest(url: loginURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        var req = URLRequest(url: loginURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(endpoint.originString ?? endpoint.baseURLString, forHTTPHeaderField: "Origin")
         let payload = [
             "username": credentials.username,
             "password": credentials.password,
@@ -139,6 +163,7 @@ public final class KeychainAuthStore: Sendable {
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: baseURL)
             let hubCookie = cookies.first { $0.name == "harness_hub_session" }
             if let hubCookie {
+                session.configuration.httpCookieStorage?.setCookie(hubCookie)
                 HTTPCookieStorage.shared.setCookie(hubCookie)
             }
 
@@ -148,10 +173,45 @@ public final class KeychainAuthStore: Sendable {
                 return HubLoginResult(authenticated: true, username: user, sessionCookie: hubCookie)
             }
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let errText = json?["error"] as? String ?? "HTTP \(http.statusCode)"
+            let serverError = (json?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let errText: String
+            if let serverError, !serverError.isEmpty {
+                errText = serverError
+            } else if http.statusCode == 429 {
+                errText = "尝试次数过多，请稍后再试"
+            } else if http.statusCode == 401 {
+                errText = "用户名或密码不正确"
+            } else {
+                errText = "HTTP \(http.statusCode)"
+            }
             return HubLoginResult(authenticated: false, errorMessage: errText)
         } catch {
             return HubLoginResult(authenticated: false, errorMessage: error.localizedDescription)
         }
+    }
+
+    public func logout(baseURL: URL, session: URLSession = .shared) async {
+        let logoutURL = baseURL.appendingPathComponent("api/auth/logout")
+        var req = URLRequest(url: logoutURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let scheme = baseURL.scheme?.lowercased(), let host = baseURL.host, !host.isEmpty {
+            let hostPart = host.contains(":") ? "[\(host)]" : host
+            let origin = baseURL.port.map { "\(scheme)://\(hostPart):\($0)" } ?? "\(scheme)://\(hostPart)"
+            req.setValue(origin, forHTTPHeaderField: "Origin")
+        }
+        req.httpBody = Data("{}".utf8)
+        _ = try? await session.data(for: req)
+
+        for storage in [session.configuration.httpCookieStorage, HTTPCookieStorage.shared].compactMap({ $0 }) {
+            for cookie in storage.cookies(for: baseURL) ?? [] {
+                storage.deleteCookie(cookie)
+            }
+        }
+    }
+
+    public func logout(endpoint: HubEndpoint, session: URLSession = .shared) async {
+        guard let baseURL = endpoint.baseURL else { return }
+        await logout(baseURL: baseURL, session: session)
     }
 }

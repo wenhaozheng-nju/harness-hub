@@ -27,17 +27,52 @@ public struct OfflineSnapshotDatabase: Codable, Equatable, Sendable {
     public var sessions: [HubSessionSummary]
     public var transcripts: [String: HubSessionDetailPayload]
     public var drafts: [String: OfflineDraftItem]
+    public var assistantDrafts: [String: OfflineDraftItem]
+    public var cachedGroups: [HubSessionGroup]
+    public var cachedAssistantThreads: [AssistantThreadSummary]
+    public var cachedSubscriptions: HubSubscriptionsSnapshot?
 
     public init(
         updatedAt: Date = Date(),
         sessions: [HubSessionSummary] = [],
         transcripts: [String: HubSessionDetailPayload] = [:],
-        drafts: [String: OfflineDraftItem] = [:]
+        drafts: [String: OfflineDraftItem] = [:],
+        assistantDrafts: [String: OfflineDraftItem] = [:],
+        cachedGroups: [HubSessionGroup] = [],
+        cachedAssistantThreads: [AssistantThreadSummary] = [],
+        cachedSubscriptions: HubSubscriptionsSnapshot? = nil
     ) {
         self.updatedAt = updatedAt
         self.sessions = sessions
         self.transcripts = transcripts
         self.drafts = drafts
+        self.assistantDrafts = assistantDrafts
+        self.cachedGroups = cachedGroups
+        self.cachedAssistantThreads = cachedAssistantThreads
+        self.cachedSubscriptions = cachedSubscriptions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case updatedAt
+        case sessions
+        case transcripts
+        case drafts
+        case assistantDrafts
+        case cachedGroups
+        case cachedAssistantThreads
+        case cachedSubscriptions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+        self.sessions = (try? c.decodeIfPresent([HubSessionSummary].self, forKey: .sessions)) ?? []
+        self.transcripts = (try? c.decodeIfPresent([String: HubSessionDetailPayload].self, forKey: .transcripts)) ?? [:]
+        self.drafts = (try? c.decodeIfPresent([String: OfflineDraftItem].self, forKey: .drafts)) ?? [:]
+        self.assistantDrafts = (try? c.decodeIfPresent([String: OfflineDraftItem].self, forKey: .assistantDrafts)) ?? [:]
+        self.cachedGroups = (try? c.decodeIfPresent([HubSessionGroup].self, forKey: .cachedGroups)) ?? []
+        self.cachedAssistantThreads = (try? c.decodeIfPresent([AssistantThreadSummary].self, forKey: .cachedAssistantThreads)) ?? []
+        self.cachedSubscriptions = try? c.decodeIfPresent(HubSubscriptionsSnapshot.self, forKey: .cachedSubscriptions)
     }
 }
 
@@ -46,6 +81,7 @@ public actor OfflineSnapshotStore {
     private let maxSessions: Int
     private let maxTranscripts: Int
     private var db: OfflineSnapshotDatabase
+    private var pendingPersistTask: Task<Void, Never>?
 
     public init(fileURL: URL? = nil, maxSessions: Int = 80, maxTranscripts: Int = 25) {
         if let fileURL {
@@ -79,7 +115,7 @@ public actor OfflineSnapshotStore {
         }
         db.sessions = Array(sorted.prefix(maxSessions))
         db.updatedAt = Date()
-        persist()
+        persistNow()
     }
 
     public func saveTranscript(_ detail: HubSessionDetailPayload) {
@@ -102,32 +138,148 @@ public actor OfflineSnapshotStore {
             }
         }
         db.updatedAt = Date()
-        persist()
+        persistNow()
     }
 
     public func transcript(for sessionKey: String) -> HubSessionDetailPayload? {
         db.transcripts[sessionKey]
     }
 
+    public func hasCachedTranscript(harness: String, sessionId: String) -> Bool {
+        db.transcripts["\(harness):\(sessionId)"] != nil
+    }
+
+    public func hasCachedTranscript(sessionKey: String) -> Bool {
+        db.transcripts[sessionKey] != nil
+    }
+
+    public func removeTranscript(harness: String, sessionId: String) {
+        let key = "\(harness):\(sessionId)"
+        db.transcripts.removeValue(forKey: key)
+        db.sessions.removeAll { $0.id == key }
+        db.drafts.removeValue(forKey: key)
+        db.updatedAt = Date()
+        persistNow()
+    }
+
     public func saveDraft(sessionKey: String, quotes: [QuoteReplyItem], text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty && quotes.isEmpty {
-            db.drafts.removeValue(forKey: sessionKey)
-        } else {
-            db.drafts[sessionKey] = OfflineDraftItem(
-                sessionKey: sessionKey,
-                quotes: quotes,
-                text: text
-            )
-        }
-        persist()
+        updateDraft(in: &db.drafts, key: sessionKey, quotes: quotes, text: text)
+        persistNow()
+    }
+
+    public func saveDraftDebounced(
+        sessionKey: String,
+        quotes: [QuoteReplyItem],
+        text: String,
+        delayMs: UInt64 = 350
+    ) {
+        updateDraft(in: &db.drafts, key: sessionKey, quotes: quotes, text: text)
+        schedulePersist(delayMs: delayMs)
     }
 
     public func draft(for sessionKey: String) -> OfflineDraftItem? {
         db.drafts[sessionKey]
     }
 
-    private func persist() {
+    public func saveAssistantDraft(threadKey: String, quotes: [QuoteReplyItem], text: String) {
+        updateDraft(in: &db.assistantDrafts, key: threadKey, quotes: quotes, text: text)
+        persistNow()
+    }
+
+    public func saveAssistantDraftDebounced(
+        threadKey: String,
+        quotes: [QuoteReplyItem],
+        text: String,
+        delayMs: UInt64 = 350
+    ) {
+        updateDraft(in: &db.assistantDrafts, key: threadKey, quotes: quotes, text: text)
+        schedulePersist(delayMs: delayMs)
+    }
+
+    public func assistantDraft(for threadKey: String) -> OfflineDraftItem? {
+        db.assistantDrafts[threadKey]
+    }
+
+    public func saveGroups(_ groups: [HubSessionGroup]) {
+        db.cachedGroups = groups
+        db.updatedAt = Date()
+        persistNow()
+    }
+
+    public func cachedGroups() -> [HubSessionGroup] {
+        db.cachedGroups
+    }
+
+    public func saveAssistantThreads(_ threads: [AssistantThreadSummary]) {
+        db.cachedAssistantThreads = Array(threads.prefix(60))
+        db.updatedAt = Date()
+        persistNow()
+    }
+
+    public func cachedAssistantThreads() -> [AssistantThreadSummary] {
+        db.cachedAssistantThreads
+    }
+
+    public func saveSubscriptions(_ snapshot: HubSubscriptionsSnapshot) {
+        db.cachedSubscriptions = snapshot
+        db.updatedAt = Date()
+        persistNow()
+    }
+
+    public func cachedSubscriptions() -> HubSubscriptionsSnapshot? {
+        db.cachedSubscriptions
+    }
+
+    public func clearAllCaches(keepDrafts: Bool = false) {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
+        db.sessions = []
+        db.transcripts = [:]
+        db.cachedGroups = []
+        db.cachedAssistantThreads = []
+        db.cachedSubscriptions = nil
+        if !keepDrafts {
+            db.drafts = [:]
+            db.assistantDrafts = [:]
+        }
+        db.updatedAt = Date()
+        persistNow()
+    }
+
+    public func flush() {
+        persistNow()
+    }
+
+    private func updateDraft(
+        in map: inout [String: OfflineDraftItem],
+        key: String,
+        quotes: [QuoteReplyItem],
+        text: String
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty && quotes.isEmpty {
+            map.removeValue(forKey: key)
+        } else {
+            map[key] = OfflineDraftItem(
+                sessionKey: key,
+                quotes: quotes,
+                text: text
+            )
+        }
+    }
+
+    private func schedulePersist(delayMs: UInt64) {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = Task {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled else { return }
+            self.persistNow()
+        }
+    }
+
+    private func persistNow() {
+        pendingPersistTask?.cancel()
+        pendingPersistTask = nil
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         guard let encoded = try? JSONEncoder().encode(db) else { return }

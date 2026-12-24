@@ -7,629 +7,2109 @@ import HarnessHubCore
 import SwiftUI
 import UIKit
 import UserNotifications
-import WebKit
 
-public enum WorkbenchDisplayMode: String, CaseIterable, Identifiable {
-    case nativeChat = "会话"
-    case unifiedAssistant = "助手"
-    case webStudio = "网页台"
+public enum HubMainTab: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case sessions = "sessions"
+    case assistant = "assistant"
+    case runtime = "runtime"
+    case skills = "skills"
+    case kb = "kb"
 
     public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .sessions: return "会话"
+        case .assistant: return "助手"
+        case .runtime: return "运行"
+        case .skills: return "技能"
+        case .kb: return "记忆"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .sessions: return "bubble.left.and.bubble.right.fill"
+        case .assistant: return "sparkles"
+        case .runtime: return "waveform.path.ecg"
+        case .skills: return "square.grid.2x2.fill"
+        case .kb: return "books.vertical.fill"
+        }
+    }
+}
+
+public enum SessionGroupMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case project = "project"
+    case custom = "custom"
+    case harness = "harness"
+    case time = "time"
+    case flat = "flat"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .project: return "项目"
+        case .custom: return "分组"
+        case .harness: return "引擎"
+        case .time: return "时间"
+        case .flat: return "平铺"
+        }
+    }
+}
+
+public struct FollowUpQueueItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var sessionKey: String
+    public var harness: String
+    public var sessionId: String
+    public var prompt: String
+    public var quotes: [QuoteReplyItem]
+    public var createdAtMs: Double
+
+    public init(
+        id: String = UUID().uuidString,
+        sessionKey: String,
+        harness: String,
+        sessionId: String,
+        prompt: String,
+        quotes: [QuoteReplyItem] = [],
+        createdAtMs: Double = Date().timeIntervalSince1970 * 1000.0
+    ) {
+        self.id = id
+        self.sessionKey = sessionKey
+        self.harness = harness
+        self.sessionId = sessionId
+        self.prompt = prompt
+        self.quotes = quotes
+        self.createdAtMs = createdAtMs
+    }
 }
 
 @MainActor
 public final class AppCoordinator: ObservableObject {
-    @Published public var displayMode: WorkbenchDisplayMode = .nativeChat
-    @Published public var endpoints: [HubEndpoint]
-    @Published public var activeEndpoint: HubEndpoint
-    @Published public var probeResults: [EndpointProbeResult] = []
-    @Published public var tailscaleStatus = TailscaleStatusSnapshot(isTunnelActive: false)
-    @Published public var isProbing = false
-    @Published public var isOfflineFallback = false
+    // MARK: Navigation & Global UI
+    @Published public var selectedTab: HubMainTab = .sessions
+    @Published public var appearanceMode: HubAppearanceMode = .dark
+    @Published public var sessionNavigationPath: [HubSessionSummary] = []
 
-    @Published public var authenticated = false
-    @Published public var defaultUsername: String = "codex"
-    @Published public var isUnlocked = false
-    @Published public var sessions: [HubSessionSummary] = []
-    @Published public var selectedHarnessFilter: String = "all"
-    @Published public var searchQuery: String = ""
-    @Published public var activeDetail: HubSessionDetailPayload?
-    @Published public var pendingInteractions: [HubPendingInteraction] = []
-    @Published public var workspaces: [HubWorkspaceOption] = []
-    @Published public var selectedWorkspacePath: String = ""
-    @Published public var modelsByHarness: [String: [String]] = [:]
-    @Published public var selectedModelOverride: String = ""
-    @Published public var quickCommands: [HubQuickCommand] = []
-    @Published public var liveStreamState = LiveRunStreamState()
-
-    /// Native Unified Assistant state
-    @Published public var assistantState = AssistantStateSnapshot()
-    @Published public var assistantComposerText: String = ""
-    @Published public var assistantDispatchMode: String = "auto"
-    @Published public var assistantMasterModel: String = ""
-    @Published public var isSendingAssistant = false
-
-    /// Partial-selection Quote-Reply state (shared composer experience)
-    @Published public var activeQuotes: [QuoteReplyItem] = []
-    @Published public var liveSelectionDraft: QuoteReplyItem?
-    @Published public var composerText: String = ""
-    @Published public var isSendingTurn = false
-    @Published public var lastErrorBanner: String?
-
-    @Published public var provisioningStatus: ProvisioningProfileStatus
+    @Published public var showLaunchpadSheet = false
+    @Published public var launchpadInitialHarness: String = "codex"
     @Published public var showControlSheet = false
     @Published public var showOfflineSheet = false
-    @Published public var offlineDatabase = OfflineSnapshotDatabase()
-    @Published public var webTargetURL: URL?
+    @Published public var showJumpPalette = false
+    @Published public var showActivityInbox = false
+    @Published public var showDiffSheet = false
+    @Published public var showCrossHarnessSheet = false
+    @Published public var crossHarnessInitialTab: Int = 0
 
-    public let keychainStore = KeychainAuthStore()
+    @Published public var toastMessage: String? = nil
+    @Published public var toastIsError: Bool = false
+
+    // MARK: Connection, Auth & Diagnostics
+    @Published public var endpoints: [HubEndpoint] = []
+    @Published public var pinnedEndpointId: String? = nil
+    @Published public var activeEndpoint: HubEndpoint = HubEndpoint.defaultEndpoints[0]
+    @Published public var probeResults: [EndpointProbeResult] = []
+    @Published public var isOfflineFallback = false
+    @Published public var sseConnected = false
+    @Published public var lastErrorBanner: String? = nil
+
+    @Published public var authenticated = false
+    @Published public var username: String = "codex"
+    @Published public var isLoggingIn = false
+    @Published public var authErrorMessage: String? = nil
+    @Published public var requireBiometricUnlock = false
+    @Published public var isUnlocked = true
+
+    @Published public var networkSummary: String = "正在检测网络接口…"
+    @Published public var provisioningStatus: ProvisioningProfileStatus = ProvisioningProfileInspector.inspectMainBundle()
+
+    // MARK: Bootstrap & Sessions
+    @Published public var sessions: [HubSessionSummary] = []
+    @Published public var groups: [HubSessionGroup] = []
+    @Published public var groupColors: [HubGroupColor] = HubGroupColor.defaults
+    @Published public var capabilities: [String: HubHarnessDescriptor] = [:]
+    @Published public var modelsByHarness: [String: [String]] = [:]
+    @Published public var modelOptionsByHarness: [String: [HubModelOption]] = [:]
+    @Published public var workspaces: [HubWorkspaceOption] = []
+    @Published public var codexProjects: [HubWorkspaceOption] = []
+    @Published public var openclawAgents: [HubOpenClawAgent] = []
+    @Published public var pendingInteractions: [HubPendingInteraction] = []
+    @Published public var quickCommands: [HubQuickCommand] = []
+
+    @Published public var activeDetail: HubSessionDetailPayload? = nil
+    @Published public var isLoadingBootstrap = false
+    @Published public var isLoadingSessionDetail = false
+    @Published public var isSendingTurn = false
+
+    // Session composer (strictly isolated from Assistant!)
+    @Published public var sessionComposerText: String = ""
+    @Published public var sessionQuotes: [QuoteReplyItem] = []
+    @Published public var sessionImages: [HubImageUploadItem] = []
+    @Published public var sessionLiveSelection: String? = nil
+    @Published public var liveStreamState = LiveRunStreamState()
+    @Published public var followUpQueue: [FollowUpQueueItem] = []
+    @Published public var unreadSessionKeys: Set<String> = []
+    @Published public var sessionGroupMode: SessionGroupMode = .project
+    @Published public var collapsedGroupIds: Set<String> = []
+
+    // MARK: Unified Assistant (strictly isolated quotes/images!)
+    @Published public var assistantState = AssistantStateSnapshot()
+    @Published public var assistantScores: AssistantModelScoresPayload? = nil
+    @Published public var isLoadingAssistant = false
+    @Published public var isSendingAssistant = false
+    @Published public var assistantComposerText: String = ""
+    @Published public var assistantQuotes: [QuoteReplyItem] = []
+    @Published public var assistantImages: [HubImageUploadItem] = []
+    @Published public var assistantLiveSelection: String? = nil
+
+    // MARK: Runtime, Subscriptions & Bridge
+    @Published public var overviewSnapshot: HubOverviewSnapshot? = nil
+    @Published public var subscriptionsSnapshot: HubSubscriptionsSnapshot? = nil
+    @Published public var bridgeDiagnostics: HubBridgeDiagnostics? = nil
+    @Published public var isLoadingRuntime = false
+
+    // MARK: Skills Matrix
+    @Published public var skillsSnapshot: HubSkillsSnapshot? = nil
+    @Published public var isLoadingSkills = false
+
+    // MARK: Knowledge Base / SIM v2
+    @Published public var kbSnapshot: HubKBSnapshot? = nil
+    @Published public var kbReflectionReport: HubKBReflectionReport? = nil
+    @Published public var isLoadingKB = false
+    @Published public var isScanningKB = false
+
+    // MARK: Diff Annotations (per-cwd)
+    @Published public var diffAnnotations: [DiffAnnotation] = []
+    private var diffAnnotationsCwd: String = ""
+
+    // MARK: Offline Cache Readout
+    @Published public var offlineDatabase: OfflineSnapshotDatabase = OfflineSnapshotDatabase()
+
+    // MARK: Services & Internal State
     public let apiClient = HubAPIClient()
-    public let offlineStore = OfflineSnapshotStore()
-    private let racer = EndpointRacer(timeoutInterval: 2.4)
-    private let pathWatcher = NetworkPathWatcher()
-    private var sseTask: Task<Void, Never>?
-    private var lastSseSeq: Int = 0
-    private var backgroundDiff = BackgroundRunDiffEngine()
-    public weak var activeWebView: WKWebView?
+    public let authStore = KeychainAuthStore()
+    public let snapshotStore = OfflineSnapshotStore()
 
-    private static let endpointsDefaultsKey = "harness_hub_ios_endpoints_v1"
-    private static let activeEndpointIdKey = "harness_hub_ios_active_ep_v1"
+    private let endpointRacer = EndpointRacer()
+    private let endpointConfigStore = HubEndpointConfigStore()
+    private let pathWatcher = NetworkPathWatcher()
+    private var diffEngine = BackgroundRunDiffEngine()
+
+    private var sseTask: Task<Void, Never>?
+    private var sseClientId: String? = nil
+    private var sseLastSeq: Int = 0
+    private var toastTask: Task<Void, Never>?
+    private var detailRefreshTask: Task<Void, Never>?
+    private var bootstrapRefreshTask: Task<Void, Never>?
+    private var assistantRefreshTask: Task<Void, Never>?
+    private var pendingAssistantClientRequestId: String? = nil
+    private var pendingAssistantDraftDigest: String? = nil
+    private var drainingQueueSessionKeys: Set<String> = []
+    private var previousRunningKeys: Set<String> = []
+
+    private let defaults = UserDefaults.standard
+    private let biometricPrefKey = "harness_hub_ios_require_biometric_v1"
+    private let appearancePrefKey = "harness_hub_ios_appearance_v2"
+    private let groupModePrefKey = "harness_hub_ios_group_mode_v2"
+    private let unreadKeysPrefKey = "harness_hub_ios_unread_v2"
+    private let queuePrefKey = "harness_hub_ios_followup_queue_v2"
 
     public init() {
-        let saved: [HubEndpoint]
-        if let raw = UserDefaults.standard.data(forKey: Self.endpointsDefaultsKey),
-           let decoded = try? JSONDecoder().decode([HubEndpoint].self, from: raw),
-           !decoded.isEmpty {
-            saved = decoded
-        } else {
-            saved = HubEndpoint.defaultEndpoints
+        let endpointState = endpointConfigStore.load(userDefaults: defaults)
+        self.endpoints = endpointState.endpoints
+        self.pinnedEndpointId = endpointState.pinnedEndpointId
+        if let pinnedId = endpointState.pinnedEndpointId,
+           let pinned = endpointState.endpoints.first(where: { $0.id == pinnedId }) {
+            self.activeEndpoint = pinned
+        } else if let first = endpointState.endpoints.first {
+            self.activeEndpoint = first
         }
-        self.endpoints = saved
-        let savedActiveId = UserDefaults.standard.string(forKey: Self.activeEndpointIdKey)
-        let initial = saved.first { $0.id == savedActiveId } ?? saved[0]
-        self.activeEndpoint = initial
-        self.provisioningStatus = ProvisioningProfileInspector.inspectMainBundle()
-        self.webTargetURL = initial.baseURL
+
+        self.requireBiometricUnlock = defaults.bool(forKey: biometricPrefKey)
+        if let rawApp = defaults.string(forKey: appearancePrefKey),
+           let mode = HubAppearanceMode(rawValue: rawApp) {
+            self.appearanceMode = mode
+        }
+        if let rawGrp = defaults.string(forKey: groupModePrefKey),
+           let gm = SessionGroupMode(rawValue: rawGrp) {
+            self.sessionGroupMode = gm
+        }
+        if let savedUnread = defaults.array(forKey: unreadKeysPrefKey) as? [String] {
+            self.unreadSessionKeys = Set(savedUnread)
+        }
+        if let qData = defaults.data(forKey: queuePrefKey),
+           let savedQueue = try? JSONDecoder().decode([FollowUpQueueItem].self, from: qData) {
+            self.followUpQueue = savedQueue
+        }
     }
+
+    // MARK: Computed Badges & Summaries
+
+    public var totalActivityBadgeCount: Int {
+        pendingInteractions.count + unreadSessionKeys.count
+    }
+
+    public var assistantAttentionCount: Int {
+        let urgent: Set<String> = ["running", "awaiting_confirm", "waiting_input", "needs_escalation"]
+        return assistantState.threads.filter { urgent.contains($0.status) }.count
+    }
+
+    public var runningSessionCount: Int {
+        sessions.filter { $0.isRunning || $0.isWaitingInput }.count
+    }
+
+    public var activeEndpointLatencyMs: Int? {
+        probeResults.first(where: { $0.endpoint.id == activeEndpoint.id })?.latencyMs
+    }
+
+    public var statusCapsuleText: String {
+        if isOfflineFallback { return "离线快照" }
+        if !authenticated { return "\(activeEndpoint.kind.badgeTitle) · 待登录" }
+        if let ms = activeEndpointLatencyMs {
+            return "\(activeEndpoint.kind.badgeTitle) \(ms)ms"
+        }
+        return activeEndpoint.kind.badgeTitle
+    }
+
+    // MARK: Haptics & Toast
+
+    public func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        UIImpactFeedbackGenerator(style: style).impactOccurred()
+    }
+
+    public func triggerNotifyHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        UINotificationFeedbackGenerator().notificationOccurred(type)
+    }
+
+    public func showToast(_ message: String, isError: Bool = false) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastIsError = isError
+        if isError {
+            triggerNotifyHaptic(.error)
+        }
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+
+    // MARK: Appearance & Preferences
+
+    public func setAppearanceMode(_ mode: HubAppearanceMode) {
+        appearanceMode = mode
+        defaults.set(mode.rawValue, forKey: appearancePrefKey)
+    }
+
+    public func setSessionGroupMode(_ mode: SessionGroupMode) {
+        sessionGroupMode = mode
+        defaults.set(mode.rawValue, forKey: groupModePrefKey)
+    }
+
+    public func toggleGroupCollapsed(_ groupId: String) {
+        if collapsedGroupIds.contains(groupId) {
+            collapsedGroupIds.remove(groupId)
+        } else {
+            collapsedGroupIds.insert(groupId)
+        }
+    }
+
+    public func toggleAllGroupsCollapsed(allIds: [String]) {
+        if collapsedGroupIds.count >= allIds.count && !allIds.isEmpty {
+            collapsedGroupIds.removeAll()
+        } else {
+            collapsedGroupIds = Set(allIds)
+        }
+    }
+
+    public func setRequireBiometricUnlock(_ enabled: Bool) {
+        requireBiometricUnlock = enabled
+        defaults.set(enabled, forKey: biometricPrefKey)
+    }
+
+    public func lockIfBiometricRequired() {
+        if requireBiometricUnlock {
+            isUnlocked = false
+        }
+    }
+
+    // MARK: Lifecycle & Network Bootstrap
 
     public func bootstrapOnLaunch() async {
-        isUnlocked = await keychainStore.authenticateBiometricsIfNeeded()
-        guard isUnlocked else { return }
-
-        offlineDatabase = await offlineStore.snapshot()
-        requestNotificationAuthorization()
-        scheduleSignatureExpiryReminders()
-
-        pathWatcher.start { [weak self] isSatisfied, ts in
-            Task { @MainActor in
-                guard let self else { return }
-                let changedTunnel = self.tailscaleStatus.isTunnelActive != ts.isTunnelActive
-                self.tailscaleStatus = ts
-                if isSatisfied && (changedTunnel || self.isOfflineFallback) {
-                    await self.raceAndConnect(preserveCurrentRoute: true)
-                }
-            }
+        provisioningStatus = ProvisioningProfileInspector.inspectMainBundle()
+        offlineDatabase = await snapshotStore.snapshot()
+        if sessions.isEmpty && !offlineDatabase.sessions.isEmpty {
+            sessions = offlineDatabase.sessions
+            groups = offlineDatabase.cachedGroups
+            subscriptionsSnapshot = offlineDatabase.cachedSubscriptions
         }
 
-        await raceAndConnect(preserveCurrentRoute: false)
+        if requireBiometricUnlock {
+            isUnlocked = await authStore.authenticateBiometricsIfNeeded(reason: "验证 Face ID 以解锁 Harness Hub")
+            if !isUnlocked { return }
+        } else {
+            isUnlocked = true
+        }
+
+        await requestNotificationPermission()
+        scheduleProvisioningRemindersIfNeeded()
+        startNetworkWatcher()
+        await raceAndConnect()
     }
 
-    public func raceAndConnect(preserveCurrentRoute: Bool = true) async {
-        isProbing = true
-        let report = await racer.raceAll(endpoints)
-        isProbing = false
-        probeResults = report.results
-        tailscaleStatus = report.tailscale
+    private func startNetworkWatcher() {
+        pathWatcher.start { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isUnlocked else { return }
+                await self.raceAndConnect()
+            }
+        }
+    }
 
-        guard let winner = report.winner else {
+    public func raceAndConnect(forceIgnorePin: Bool = false) async {
+        guard isUnlocked else { return }
+        let netInfo = TailscaleDetector.inspectCurrentInterfaces()
+        networkSummary = netInfo.summaryText
+
+        let preferred = forceIgnorePin ? nil : pinnedEndpointId
+        let report = await endpointRacer.raceAll(endpoints, preferredEndpointId: preferred)
+        probeResults = report.results
+
+        let winner: HubEndpoint?
+        if let pinnedId = preferred,
+           let pinnedResult = report.results.first(where: { $0.endpoint.id == pinnedId && $0.reachable }) {
+            winner = pinnedResult.endpoint
+        } else {
+            winner = report.winner?.endpoint ?? report.results.first(where: { $0.reachable })?.endpoint
+        }
+
+        if let winner {
+            let switched = winner.id != activeEndpoint.id
+            activeEndpoint = winner
+            isOfflineFallback = false
+            lastErrorBanner = nil
+            await ensureAuthenticated()
+            if authenticated {
+                await refreshBootstrap(quiet: !switched)
+                startForegroundSSE()
+                if selectedTab == .assistant {
+                    await refreshAssistantState(probe: false, quiet: true)
+                }
+            }
+        } else {
             isOfflineFallback = true
-            offlineDatabase = await offlineStore.snapshot()
+            sseConnected = false
+            let summary = report.results.prefix(2).compactMap { r in
+                "\(r.endpoint.name): \(r.errorSummary ?? "不可达")"
+            }.joined(separator: " · ")
+            lastErrorBanner = summary.isEmpty ? "当前网络暂不可达，已切换离线快照" : "暂不可达（\(summary)）"
+            offlineDatabase = await snapshotStore.snapshot()
             if sessions.isEmpty {
                 sessions = offlineDatabase.sessions
             }
-            lastErrorBanner = "NAS 服务器暂不可达（已切换本地离线快照）"
-            return
         }
+    }
 
+    // MARK: Endpoint CRUD
+
+    private func persistEndpoints() {
+        let state = HubEndpointConfigState(endpoints: endpoints, pinnedEndpointId: pinnedEndpointId)
+        endpointConfigStore.save(state, userDefaults: defaults)
+    }
+
+    public func selectAndPinEndpoint(_ endpoint: HubEndpoint) async {
+        pinnedEndpointId = endpoint.id
+        activeEndpoint = endpoint
+        persistEndpoints()
         isOfflineFallback = false
         lastErrorBanner = nil
-        await switchEndpoint(to: winner.endpoint, preserveCurrentRoute: preserveCurrentRoute)
-    }
-
-    public func switchEndpoint(to endpoint: HubEndpoint, preserveCurrentRoute: Bool = true) async {
-        activeEndpoint = endpoint
-        UserDefaults.standard.set(endpoint.id, forKey: Self.activeEndpointIdKey)
-
-        // Ensure NAS session cookie is valid on this origin via Keychain silent login
-        await ensureAuthenticated(on: endpoint)
-
-        let prevURL = preserveCurrentRoute ? (activeWebView?.url ?? webTargetURL) : nil
-        if let activeSession = activeDetail?.session {
-            webTargetURL = HubRoutePreserver.buildSessionDeepLink(
-                baseURLString: endpoint.baseURLString,
-                harness: activeSession.harness,
-                sessionId: activeSession.sessionId
-            )
-        } else {
-            webTargetURL = HubRoutePreserver.buildTargetURL(
-                baseURLString: endpoint.baseURLString,
-                preservingFrom: prevURL
-            )
-        }
-
-        await refreshHubData()
-        restartForegroundSSE()
-    }
-
-    public func saveEndpoints(_ updated: [HubEndpoint]) {
-        endpoints = updated
-        if let data = try? JSONEncoder().encode(updated) {
-            UserDefaults.standard.set(data, forKey: Self.endpointsDefaultsKey)
+        await ensureAuthenticated()
+        if authenticated {
+            await refreshBootstrap(quiet: false)
+            startForegroundSSE()
         }
     }
 
-    public func ensureAuthenticated(on endpoint: HubEndpoint) async {
-        if let status = try? await apiClient.checkAuthStatus(endpoint: endpoint) {
-            if let defUser = status.defaultUsername, !defUser.isEmpty {
-                defaultUsername = defUser
+    public func clearPinnedEndpoint() async {
+        pinnedEndpointId = nil
+        persistEndpoints()
+        await raceAndConnect(forceIgnorePin: true)
+    }
+
+    public func addCustomEndpoint(name: String, baseURL: String, kind: HubRouteKind = .custom) -> String? {
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HubEndpoint.validateBaseURL(trimmedURL) != nil else {
+            return "请输入有效的 http:// 或 https:// 地址"
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "自定义节点" : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ep = HubEndpoint(
+            id: "custom-\(UUID().uuidString.prefix(8))",
+            name: cleanName,
+            baseURLString: trimmedURL,
+            healthPath: "/api/bridge-health",
+            kind: kind,
+            enabled: true,
+            isBundledPreset: false
+        )
+        endpoints.append(ep)
+        persistEndpoints()
+        Task { await raceAndConnect() }
+        return nil
+    }
+
+    public func updateEndpoint(_ endpoint: HubEndpoint) -> String? {
+        guard HubEndpoint.validateBaseURL(endpoint.baseURLString) != nil else {
+            return "请输入有效的 http:// 或 https:// 地址"
+        }
+        if let idx = endpoints.firstIndex(where: { $0.id == endpoint.id }) {
+            endpoints[idx] = endpoint
+            persistEndpoints()
+            return nil
+        }
+        return "未找到该通道"
+    }
+
+    public func deleteEndpoint(id: String) {
+        endpoints.removeAll { $0.id == id }
+        if pinnedEndpointId == id { pinnedEndpointId = nil }
+        persistEndpoints()
+    }
+
+    public func resetEndpointsToPresets() async {
+        let state = endpointConfigStore.resetToBundledPresets(userDefaults: defaults)
+        endpoints = state.endpoints
+        pinnedEndpointId = nil
+        showToast("已恢复默认预设通道")
+        await raceAndConnect(forceIgnorePin: true)
+    }
+
+    // MARK: Auth
+
+    public func ensureAuthenticated() async {
+        let session = await apiClient.urlSession
+        if let st = try? await apiClient.fetchAuthStatus(endpoint: activeEndpoint) {
+            if let def = st.defaultUsername, !def.isEmpty, username.isEmpty {
+                username = def
             }
-            if status.authenticated {
+            if st.authenticated {
                 authenticated = true
-                await syncSharedCookiesToWebKit()
+                if let u = st.username, !u.isEmpty { username = u }
+                authErrorMessage = nil
                 return
             }
         }
-        guard let creds = keychainStore.loadCredentials(), !creds.password.isEmpty else {
-            authenticated = false
-            return
+
+        if let saved = authStore.loadCredentials() {
+            username = saved.username
+            let res = await authStore.login(endpoint: activeEndpoint, credentials: saved, session: session)
+            if res.authenticated {
+                authenticated = true
+                authErrorMessage = nil
+                return
+            } else {
+                authErrorMessage = res.errorMessage
+            }
         }
-        let loginRes = await keychainStore.login(endpoint: endpoint, credentials: creds)
-        authenticated = loginRes.authenticated
-        if let cookie = loginRes.sessionCookie {
-            await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie)
+        authenticated = false
+    }
+
+    public func loginWithPassword(username: String, password: String, saveToKeychain: Bool = true) async -> Bool {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "codex" : username.trimmingCharacters(in: .whitespacesAndNewlines)
+        isLoggingIn = true
+        authErrorMessage = nil
+        defer { isLoggingIn = false }
+
+        let creds = HubStoredCredentials(username: cleanUser, password: password)
+        let session = await apiClient.urlSession
+        let res = await authStore.login(endpoint: activeEndpoint, credentials: creds, session: session)
+        if res.authenticated {
+            if saveToKeychain {
+                try? authStore.saveCredentials(creds)
+            }
+            self.username = cleanUser
+            authenticated = true
+            lastErrorBanner = nil
+            triggerNotifyHaptic(.success)
+            showToast("登录成功")
+            await refreshBootstrap(quiet: false)
+            startForegroundSSE()
+            return true
         } else {
-            await syncSharedCookiesToWebKit()
+            authenticated = false
+            authErrorMessage = res.errorMessage ?? "登录失败，请检查账号或密码"
+            triggerNotifyHaptic(.error)
+            return false
         }
     }
 
-    public func syncSharedCookiesToWebKit() async {
-        let store = WKWebsiteDataStore.default().httpCookieStore
-        for cookie in HTTPCookieStorage.shared.cookies ?? [] where cookie.name == "harness_hub_session" {
-            await store.setCookie(cookie)
+    public func logoutAndReset(clearKeychain: Bool = true) async {
+        stopForegroundSSE()
+        let session = await apiClient.urlSession
+        await authStore.logout(endpoint: activeEndpoint, session: session)
+        if clearKeychain {
+            authStore.clearCredentials()
         }
+        authenticated = false
+        sessions = []
+        activeDetail = nil
+        sessionNavigationPath = []
+        pendingInteractions = []
+        assistantState = AssistantStateSnapshot()
+        overviewSnapshot = nil
+        subscriptionsSnapshot = nil
+        skillsSnapshot = nil
+        kbSnapshot = nil
+        await snapshotStore.clearAllCaches(keepDrafts: false)
+        offlineDatabase = await snapshotStore.snapshot()
+        showToast(clearKeychain ? "已退出登录并清除钥匙串" : "已退出登录")
     }
 
-    public func models(for harness: String) -> [String] {
-        if let list = modelsByHarness[harness], !list.isEmpty {
-            return list
-        }
-        return modelsByHarness["all"] ?? []
+    public func clearSavedKeychain() {
+        authStore.clearCredentials()
+        showToast("已清除保存的登录密码")
     }
 
-    public func refreshHubData() async {
+    // MARK: Bootstrap & Sessions
+
+    public func refreshBootstrap(quiet: Bool = true) async {
+        guard authenticated else { return }
+        if !quiet { isLoadingBootstrap = true }
+        defer { isLoadingBootstrap = false }
         do {
             let boot = try await apiClient.fetchBootstrap(endpoint: activeEndpoint)
-            sessions = boot.sessions
-            workspaces = boot.workspaces
-            if selectedWorkspacePath.isEmpty, let firstWs = boot.workspaces.first?.path {
-                selectedWorkspacePath = firstWs
-            }
-            modelsByHarness = boot.modelsByHarness
-            pendingInteractions = boot.pendingInteractions
-            authenticated = true
+            applyBootstrap(boot)
+            lastErrorBanner = nil
             isOfflineFallback = false
-            lastErrorBanner = nil
-            await offlineStore.saveSessions(boot.sessions)
-
-            if let current = activeDetail?.session {
-                await openSession(harness: current.harness, sessionId: current.sessionId, haptic: false)
-            }
-            if let ints = try? await apiClient.fetchPendingInteractions(endpoint: activeEndpoint) {
-                pendingInteractions = ints
-                _ = backgroundDiff.ingest(sessions: boot.sessions, interactions: ints)
-            }
-            if let cmds = try? await apiClient.fetchQuickCommands(
-                endpoint: activeEndpoint,
-                cwd: activeDetail?.session.cwd ?? selectedWorkspacePath,
-                harness: activeDetail?.session.harness ?? ""
-            ) {
-                quickCommands = cmds
-            }
-            offlineDatabase = await offlineStore.snapshot()
-        } catch HubAPIError.unauthorized {
-            authenticated = false
-            lastErrorBanner = nil
         } catch {
-            offlineDatabase = await offlineStore.snapshot()
-            if sessions.isEmpty {
-                sessions = offlineDatabase.sessions
+            if case HubAPIError.unauthorized = error {
+                authenticated = false
+                authErrorMessage = "登录已过期，请重新登录"
+            } else if !quiet {
+                showToast(error.localizedDescription, isError: true)
             }
-            lastErrorBanner = error.localizedDescription
         }
     }
 
-    public func openSession(harness: String, sessionId: String, haptic: Bool = true) async {
-        if haptic { triggerHaptic(.light) }
-        let isSameSession = (activeDetail?.session.harness == harness && activeDetail?.session.sessionId == sessionId)
-        if !isSameSession {
-            liveStreamState.reset()
-        }
-        webTargetURL = HubRoutePreserver.buildSessionDeepLink(
-            baseURLString: activeEndpoint.baseURLString,
-            harness: harness,
-            sessionId: sessionId
-        )
-        let key = "\(harness):\(sessionId)"
-        if !isSameSession {
-            if let draft = await offlineStore.draft(for: key) {
-                activeQuotes = draft.quotes
-                composerText = draft.text
-            } else {
-                activeQuotes = []
-                composerText = ""
+    private func applyBootstrap(_ boot: HubBootstrapPayload) {
+        updateUnreadFromTransition(newSessions: boot.sessions)
+        sessions = boot.sessions
+        groups = boot.groups
+        if !boot.groupColors.isEmpty { groupColors = boot.groupColors }
+        capabilities = boot.capabilities
+        modelsByHarness = boot.modelsByHarness
+        modelOptionsByHarness = boot.models
+        workspaces = boot.workspaces
+        codexProjects = boot.codexProjects
+        openclawAgents = boot.openclawAgents
+        pendingInteractions = boot.pendingInteractions
+        if let ov = boot.overview { overviewSnapshot = ov }
+        if let sub = boot.subscriptions { subscriptionsSnapshot = sub }
+
+        Task {
+            await snapshotStore.saveSessions(boot.sessions)
+            await snapshotStore.saveGroups(boot.groups)
+            if let sub = boot.subscriptions {
+                await snapshotStore.saveSubscriptions(sub)
             }
-            liveSelectionDraft = nil
+            let snap = await snapshotStore.snapshot()
+            await MainActor.run { self.offlineDatabase = snap }
         }
+    }
+
+    public func refreshSessions(fresh: Bool = true) async {
+        guard authenticated else { return }
+        do {
+            let list = try await apiClient.fetchSessions(endpoint: activeEndpoint, fresh: fresh)
+            updateUnreadFromTransition(newSessions: list)
+            sessions = list
+            await snapshotStore.saveSessions(list)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func openSession(_ summary: HubSessionSummary, pushIfNeeded: Bool = true, fresh: Bool = false) async {
+        selectedTab = .sessions
+        if pushIfNeeded {
+            if sessionNavigationPath.last?.id != summary.id {
+                sessionNavigationPath = [summary]
+            }
+        }
+        markSessionRead(summary.id)
+
+        // Restore draft for this session
+        let draft = await snapshotStore.draft(for: summary.id)
+        sessionComposerText = draft?.text ?? ""
+        sessionQuotes = draft?.quotes ?? []
+        sessionImages = []
+        sessionLiveSelection = nil
+
+        // Bind session-scoped live stream state
+        liveStreamState.bind(harness: summary.harness, sessionId: summary.sessionId)
+
+        // Inform SSE server of focused session for live transcript streaming
+        if let cid = sseClientId {
+            let ep = activeEndpoint
+            let h = summary.harness
+            let sid = summary.sessionId
+            Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: h, sessionId: sid) }
+        }
+
+        // Show cached transcript immediately if available
+        if activeDetail?.session.id != summary.id,
+           let cached = await snapshotStore.transcript(for: summary.id) {
+            activeDetail = cached
+        }
+
+        isLoadingSessionDetail = true
+        defer { isLoadingSessionDetail = false }
 
         do {
             let detail = try await apiClient.fetchSessionDetail(
                 endpoint: activeEndpoint,
-                harness: harness,
-                sessionId: sessionId
+                harness: summary.harness,
+                sessionId: summary.sessionId,
+                limit: 0,
+                fresh: fresh
             )
             activeDetail = detail
-            if !detail.session.isRunning {
+            if !detail.liveRunActive {
                 liveStreamState.reset()
             }
-            await offlineStore.saveTranscript(detail)
-            if !detail.session.cwd.isEmpty,
-               let cmds = try? await apiClient.fetchQuickCommands(
-                   endpoint: activeEndpoint,
-                   cwd: detail.session.cwd,
-                   harness: harness
-               ) {
+            if !detail.pendingInteractions.isEmpty {
+                mergePendingInteractions(detail.pendingInteractions, forSessionKey: summary.id)
+            }
+            await snapshotStore.saveTranscript(detail)
+            offlineDatabase = await snapshotStore.snapshot()
+
+            // Load quick commands matching cwd/harness
+            if let cmds = try? await apiClient.fetchQuickCommands(endpoint: activeEndpoint, cwd: detail.session.cwd, harness: detail.session.harness) {
                 quickCommands = cmds
             }
         } catch {
-            if let cached = await offlineStore.transcript(for: key) {
+            if let cached = await snapshotStore.transcript(for: summary.id) {
                 activeDetail = cached
-                isOfflineFallback = true
             } else {
-                lastErrorBanner = error.localizedDescription
+                showToast(error.localizedDescription, isError: true)
             }
         }
     }
 
-    // MARK: - Partial-Message Selection Quote-Reply
-
-    public func addQuoteReply(_ item: QuoteReplyItem, replaceAll: Bool = false) {
-        guard !item.selectedText.isEmpty else { return }
-        if replaceAll {
-            activeQuotes = [item]
-        } else if !activeQuotes.contains(where: { $0.selectedText == item.selectedText }) {
-            activeQuotes.append(item)
+    public func closeActiveSession() {
+        activeDetail = nil
+        liveStreamState.unbind()
+        if let cid = sseClientId {
+            let ep = activeEndpoint
+            Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: "", sessionId: "") }
         }
-        liveSelectionDraft = nil
-        triggerHaptic(.medium)
-        persistCurrentDraft()
     }
 
-    public func removeQuoteReply(id: String) {
-        activeQuotes.removeAll { $0.id == id }
-        persistCurrentDraft()
-    }
-
-    public func clearAllQuotes() {
-        activeQuotes.removeAll()
-        persistCurrentDraft()
-    }
-
-    public func persistCurrentDraft() {
-        let key = activeDetail?.session.id ?? "launchpad"
-        let quotes = activeQuotes
-        let text = composerText
+    public func persistSessionDraftDebounced() {
+        guard let key = activeDetail?.session.id else { return }
+        let text = sessionComposerText
+        let quotes = sessionQuotes
         Task {
-            await offlineStore.saveDraft(sessionKey: key, quotes: quotes, text: text)
+            await snapshotStore.saveDraftDebounced(sessionKey: key, quotes: quotes, text: text)
         }
     }
 
-    public func sendCurrentComposerTurn(newSessionHarness: String = "codex") async {
-        let finalPrompt = QuotePromptFormatter.composePrompt(quotes: activeQuotes, userInput: composerText)
-        guard !finalPrompt.isEmpty, !isSendingTurn else { return }
+    // MARK: Session Quote & Image Management (Isolated)
 
-        isSendingTurn = true
-        triggerHaptic(.medium)
-        let targetHarness = activeDetail?.session.harness ?? newSessionHarness
-        let targetSid = activeDetail?.session.sessionId
-        let targetKey = activeDetail?.session.sessionKey
-        let targetAgent = activeDetail?.session.agentId
-        let chosenWs = selectedWorkspacePath.isEmpty ? workspaces.first?.path : selectedWorkspacePath
-        let targetCwd = (activeDetail?.session.cwd.isEmpty == false) ? activeDetail?.session.cwd : chosenWs
-        let expectedTurn = (activeDetail?.canSteer == true) ? activeDetail?.activeTurnId : nil
-        let modelParam = selectedModelOverride.isEmpty ? nil : selectedModelOverride
-
-        do {
-            let sent = try await apiClient.sendTurn(
-                endpoint: activeEndpoint,
-                harness: targetHarness,
-                sessionId: targetSid,
-                sessionKey: targetKey,
-                agentId: targetAgent,
-                cwd: targetCwd,
-                model: modelParam,
-                expectedTurnId: expectedTurn,
-                prompt: finalPrompt
-            )
-            activeQuotes.removeAll()
-            composerText = ""
-            liveStreamState.isStreaming = true
-            await offlineStore.saveDraft(sessionKey: "\(targetHarness):\(sent.sessionId)", quotes: [], text: "")
-            triggerNotificationHaptic(.success)
-            await openSession(harness: targetHarness, sessionId: sent.sessionId, haptic: false)
-            await refreshHubData()
-        } catch {
-            lastErrorBanner = "发送失败：\(error.localizedDescription)"
-            triggerNotificationHaptic(.error)
-        }
-        isSendingTurn = false
-    }
-
-    public func respondToPendingInteraction(_ item: HubPendingInteraction, value: String) async {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    public func appendSessionQuote(roleLabel: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        sessionQuotes.append(QuoteReplyItem(sourceLabel: roleLabel, selectedText: trimmed))
+        sessionLiveSelection = nil
+        triggerHaptic(.light)
+        persistSessionDraftDebounced()
+    }
+
+    public func removeSessionQuote(id: String) {
+        sessionQuotes.removeAll { $0.id == id }
+        persistSessionDraftDebounced()
+    }
+
+    public func clearSessionQuotes() {
+        sessionQuotes.removeAll()
+        persistSessionDraftDebounced()
+    }
+
+    // MARK: Launch New Session & Send / Steer / Queue
+
+    public func launchNewSession(harness: String, request: HubSendTurnRequest) async -> Bool {
+        guard authenticated else {
+            showControlSheet = true
+            return false
+        }
+        isSendingTurn = true
+        defer { isSendingTurn = false }
         do {
-            try await apiClient.respondToInteraction(
-                endpoint: activeEndpoint,
-                interaction: item,
-                decisionValue: trimmed
+            let resp = try await apiClient.sendTurn(endpoint: activeEndpoint, harness: harness, request: request)
+            triggerNotifyHaptic(.success)
+            showLaunchpadSheet = false
+            let createdSummary = HubSessionSummary(
+                harness: harness,
+                sessionId: resp.sessionId,
+                title: request.title?.isEmpty == false ? request.title! : String(request.prompt.prefix(40)),
+                preview: request.prompt,
+                cwd: request.cwd ?? "",
+                model: request.model ?? "",
+                status: "running",
+                updatedAtMs: Date().timeIntervalSince1970 * 1000.0,
+                sessionKey: resp.sessionKey,
+                agentId: request.agentId,
+                activeRunId: resp.runId
             )
-            pendingInteractions.removeAll { $0.requestId == item.requestId }
-            triggerNotificationHaptic(.success)
-            await refreshHubData()
+            upsertSessionSummary(createdSummary)
+            await openSession(createdSummary, pushIfNeeded: true)
+            return true
         } catch {
-            lastErrorBanner = error.localizedDescription
-            triggerNotificationHaptic(.error)
+            showToast(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    public func sendActiveSessionTurn(
+        overrideModel: String? = nil,
+        overrideEffort: String? = nil,
+        overridePermission: String? = nil,
+        overrideMode: String? = nil,
+        steer: Bool = false
+    ) async {
+        guard let detail = activeDetail else { return }
+        let composed = QuotePromptFormatter.composePrompt(quotes: sessionQuotes, userInput: sessionComposerText)
+        let hasImages = !sessionImages.isEmpty
+        guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages else { return }
+
+        let s = detail.session
+        var req = HubSendTurnRequest(prompt: composed)
+        req.sessionId = s.sessionId
+        req.sessionKey = s.sessionKey
+        req.cwd = s.cwd.isEmpty ? nil : s.cwd
+        req.agentId = s.agentId
+        req.model = (overrideModel?.isEmpty == false) ? overrideModel : (s.model.isEmpty ? nil : s.model)
+        req.reasoningEffort = (overrideEffort?.isEmpty == false) ? overrideEffort : (s.reasoningEffort.isEmpty ? nil : s.reasoningEffort)
+        if let perm = overridePermission, !perm.isEmpty {
+            applyPermissionField(perm, harness: s.harness, to: &req)
+        }
+        if let m = overrideMode, !m.isEmpty {
+            applyModeField(m, harness: s.harness, to: &req)
+        }
+        req.images = sessionImages
+        if steer, let turnId = detail.activeTurnId, !turnId.isEmpty {
+            req.expectedTurnId = turnId
+        }
+
+        let prevText = sessionComposerText
+        let prevQuotes = sessionQuotes
+        let prevImages = sessionImages
+        sessionComposerText = ""
+        sessionQuotes = []
+        sessionImages = []
+        isSendingTurn = true
+        defer { isSendingTurn = false }
+
+        do {
+            let resp = try await apiClient.sendTurn(endpoint: activeEndpoint, harness: s.harness, request: req)
+            triggerHaptic(.medium)
+            await snapshotStore.saveDraft(sessionKey: s.id, quotes: [], text: "")
+            if steer {
+                showToast("已发送中途引导")
+            } else if let rid = resp.runId, !rid.isEmpty {
+                liveStreamState.bind(harness: s.harness, sessionId: s.sessionId)
+                liveStreamState.isStreaming = true
+                liveStreamState.activeRunId = rid
+                liveStreamState.activeTurnId = resp.turnId
+                liveStreamState.startedAt = Date()
+            }
+            scheduleActiveDetailRefresh()
+        } catch HubAPIError.busy(_, let msg) {
+            // Auto-offer enqueue on busy session
+            sessionComposerText = prevText
+            sessionQuotes = prevQuotes
+            sessionImages = prevImages
+            showToast(msg.isEmpty ? "当前会话忙碌，可点击「排队」" : msg, isError: true)
+        } catch {
+            sessionComposerText = prevText
+            sessionQuotes = prevQuotes
+            sessionImages = prevImages
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func applyPermissionField(_ permission: String, harness: String, to req: inout HubSendTurnRequest) {
+        switch harness.lowercased() {
+        case "codex", "copilot": req.sandbox = permission
+        case "antigravity": req.agyPermission = permission
+        case "claude": req.claudeMode = permission
+        default: req.permission = permission
+        }
+    }
+
+    private func applyModeField(_ mode: String, harness: String, to req: inout HubSendTurnRequest) {
+        switch harness.lowercased() {
+        case "codex": req.collaborationMode = mode
+        case "copilot": req.copilotMode = mode
+        case "antigravity": req.agyMode = mode
+        case "muse": req.museMode = mode
+        default: req.collaborationMode = mode
         }
     }
 
     public func interruptActiveSession() async {
         guard let detail = activeDetail else { return }
-        try? await apiClient.interruptSession(
-            endpoint: activeEndpoint,
+        do {
+            try await apiClient.interruptSession(
+                endpoint: activeEndpoint,
+                harness: detail.session.harness,
+                sessionId: detail.session.sessionId,
+                turnId: detail.activeTurnId
+            )
+            triggerNotifyHaptic(.warning)
+            showToast("已请求停止运行")
+            scheduleActiveDetailRefresh()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    // MARK: Follow-Up Queue
+
+    private func persistFollowUpQueue() {
+        if let data = try? JSONEncoder().encode(followUpQueue) {
+            defaults.set(data, forKey: queuePrefKey)
+        }
+    }
+
+    public func queuedItems(for sessionKey: String) -> [FollowUpQueueItem] {
+        followUpQueue.filter { $0.sessionKey == sessionKey }
+    }
+
+    public func enqueueCurrentComposer(toFront: Bool = false) {
+        guard let detail = activeDetail else { return }
+        let trimmed = sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !sessionQuotes.isEmpty else { return }
+        let item = FollowUpQueueItem(
+            sessionKey: detail.session.id,
             harness: detail.session.harness,
             sessionId: detail.session.sessionId,
-            turnId: detail.activeTurnId,
-            runId: detail.activeRunId
+            prompt: trimmed,
+            quotes: sessionQuotes
         )
-        liveStreamState.reset()
-        triggerHaptic(.rigid)
-        await refreshHubData()
-    }
-
-    public func togglePinSession(_ item: HubSessionSummary) async {
-        try? await apiClient.updateSessionMeta(
-            endpoint: activeEndpoint,
-            harness: item.harness,
-            sessionId: item.sessionId,
-            pinned: !item.pinned
-        )
+        if toFront {
+            followUpQueue.insert(item, at: 0)
+        } else {
+            followUpQueue.append(item)
+        }
+        persistFollowUpQueue()
+        sessionComposerText = ""
+        sessionQuotes = []
+        persistSessionDraftDebounced()
         triggerHaptic(.light)
-        await refreshHubData()
+        showToast(toFront ? "已排到队首，本轮完成后自动发送" : "已加入排队队列")
     }
 
-    public func renameSession(_ item: HubSessionSummary, newTitle: String) async {
-        let clean = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        try? await apiClient.updateSessionMeta(
-            endpoint: activeEndpoint,
-            harness: item.harness,
-            sessionId: item.sessionId,
-            title: clean
-        )
-        triggerHaptic(.light)
-        await refreshHubData()
+    public func removeQueuedItem(id: String) {
+        followUpQueue.removeAll { $0.id == id }
+        persistFollowUpQueue()
     }
 
-    // MARK: - Unified Assistant Methods
+    public func moveQueuedItemToFront(id: String) {
+        guard let idx = followUpQueue.firstIndex(where: { $0.id == id }) else { return }
+        let item = followUpQueue.remove(at: idx)
+        followUpQueue.insert(item, at: 0)
+        persistFollowUpQueue()
+    }
 
-    public func refreshAssistantState() async {
-        let currentId = assistantState.activeThread?.id ?? ""
-        if let snap = try? await apiClient.fetchAssistantState(endpoint: activeEndpoint, threadId: currentId) {
-            assistantState = snap
-            if assistantMasterModel.isEmpty {
-                assistantMasterModel = snap.selectedMasterModel
+    public func popQueuedItemToComposer(id: String) {
+        guard let idx = followUpQueue.firstIndex(where: { $0.id == id }) else { return }
+        let item = followUpQueue.remove(at: idx)
+        persistFollowUpQueue()
+        sessionComposerText = item.prompt
+        sessionQuotes = item.quotes
+        persistSessionDraftDebounced()
+    }
+
+    private func drainFollowUpQueueIfReady(forSessionKey sessionKey: String) async {
+        guard !drainingQueueSessionKeys.contains(sessionKey) else { return }
+        guard let nextIdx = followUpQueue.firstIndex(where: { $0.sessionKey == sessionKey }) else { return }
+        let item = followUpQueue[nextIdx]
+        drainingQueueSessionKeys.insert(sessionKey)
+        defer { drainingQueueSessionKeys.remove(sessionKey) }
+
+        let composed = QuotePromptFormatter.composePrompt(quotes: item.quotes, userInput: item.prompt)
+        var req = HubSendTurnRequest(prompt: composed)
+        req.sessionId = item.sessionId
+        if let s = sessions.first(where: { $0.id == sessionKey }) {
+            req.sessionKey = s.sessionKey
+            req.cwd = s.cwd.isEmpty ? nil : s.cwd
+            req.agentId = s.agentId
+        }
+        do {
+            _ = try await apiClient.sendTurn(endpoint: activeEndpoint, harness: item.harness, request: req)
+            followUpQueue.removeAll { $0.id == item.id }
+            persistFollowUpQueue()
+            showToast("已自动发送下一条排队消息")
+            if activeDetail?.session.id == sessionKey {
+                scheduleActiveDetailRefresh()
             }
+        } catch {
+            showToast("排队消息发送失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: Session Organization (Pin / Rename / Group / Delete / Unread)
+
+    public func togglePin(_ session: HubSessionSummary) async {
+        do {
+            try await apiClient.togglePin(
+                endpoint: activeEndpoint,
+                harness: session.harness,
+                sessionId: session.sessionId,
+                pinned: !session.pinned
+            )
+            triggerHaptic(.light)
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[idx].pinned.toggle()
+            }
+            if activeDetail?.session.id == session.id {
+                activeDetail?.session.pinned.toggle()
+            }
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func renameSession(_ session: HubSessionSummary, newTitle: String) async {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try await apiClient.renameSession(
+                endpoint: activeEndpoint,
+                harness: session.harness,
+                sessionId: session.sessionId,
+                title: trimmed
+            )
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[idx].title = trimmed
+            }
+            if activeDetail?.session.id == session.id {
+                activeDetail?.session.title = trimmed
+            }
+            showToast("标题已更新")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func assignSessionGroup(_ session: HubSessionSummary, groupId: String) async {
+        do {
+            try await apiClient.assignSessionGroup(
+                endpoint: activeEndpoint,
+                harness: session.harness,
+                sessionId: session.sessionId,
+                groupId: groupId
+            )
+            let grp = groups.first(where: { $0.id == groupId })
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[idx].groupId = groupId
+                sessions[idx].groupName = grp?.name ?? ""
+                sessions[idx].groupColor = grp?.color ?? ""
+                sessions[idx].groupIcon = grp?.icon ?? ""
+            }
+            if activeDetail?.session.id == session.id {
+                activeDetail?.session.groupId = groupId
+                activeDetail?.session.groupName = grp?.name ?? ""
+                activeDetail?.session.groupColor = grp?.color ?? ""
+            }
+            showToast(groupId.isEmpty ? "已移出分组" : "已归入「\(grp?.name ?? "")」")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func deleteSession(_ session: HubSessionSummary) async {
+        do {
+            try await apiClient.deleteSession(
+                endpoint: activeEndpoint,
+                harness: session.harness,
+                sessionId: session.sessionId
+            )
+            sessions.removeAll { $0.id == session.id }
+            unreadSessionKeys.remove(session.id)
+            persistUnreadKeys()
+            if activeDetail?.session.id == session.id {
+                activeDetail = nil
+                sessionNavigationPath = []
+            }
+            await snapshotStore.removeTranscript(harness: session.harness, sessionId: session.sessionId)
+            showToast("会话已删除")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func createGroup(name: String, color: String, icon: String = "") async -> HubSessionGroup? {
+        do {
+            let updatedGroups = try await apiClient.createGroup(endpoint: activeEndpoint, name: name, color: color, icon: icon)
+            groups = updatedGroups
+            let created = updatedGroups.first(where: { $0.name == name }) ?? updatedGroups.last
+            showToast("已创建分组「\(created?.name ?? name)」")
+            return created
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return nil
+        }
+    }
+
+    public func updateGroup(id: String, name: String?, color: String?, icon: String? = nil) async {
+        do {
+            groups = try await apiClient.updateGroup(endpoint: activeEndpoint, id: id, name: name, color: color, icon: icon)
+            showToast("分组已更新")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func deleteGroup(id: String) async {
+        do {
+            groups = try await apiClient.deleteGroup(endpoint: activeEndpoint, id: id)
+            for idx in sessions.indices where sessions[idx].groupId == id {
+                sessions[idx].groupId = ""
+                sessions[idx].groupName = ""
+                sessions[idx].groupColor = ""
+            }
+            showToast("分组已删除")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    private func persistUnreadKeys() {
+        defaults.set(Array(unreadSessionKeys), forKey: unreadKeysPrefKey)
+    }
+
+    public func markSessionRead(_ key: String) {
+        if unreadSessionKeys.remove(key) != nil {
+            persistUnreadKeys()
+        }
+    }
+
+    public func toggleSessionUnread(_ key: String) {
+        if unreadSessionKeys.contains(key) {
+            unreadSessionKeys.remove(key)
+        } else {
+            unreadSessionKeys.insert(key)
+        }
+        persistUnreadKeys()
+    }
+
+    public func markAllSessionsRead() {
+        unreadSessionKeys.removeAll()
+        persistUnreadKeys()
+        showToast("已清除未读提醒")
+    }
+
+    private func updateUnreadFromTransition(newSessions: [HubSessionSummary]) {
+        let focusedKey = (selectedTab == .sessions) ? activeDetail?.session.id : nil
+        var nextRunning = Set<String>()
+        for s in newSessions {
+            if s.isRunning || s.isWaitingInput {
+                nextRunning.insert(s.id)
+            } else if previousRunningKeys.contains(s.id), s.id != focusedKey {
+                unreadSessionKeys.insert(s.id)
+            }
+        }
+        previousRunningKeys = nextRunning
+        persistUnreadKeys()
+    }
+
+    // MARK: Interactions
+
+    public func respondToInteraction(_ item: HubPendingInteraction, payload: HubInteractionResponsePayload) async {
+        do {
+            try await apiClient.respondToInteraction(
+                endpoint: activeEndpoint,
+                requestId: item.requestId,
+                harness: item.harness,
+                sessionId: item.sessionId,
+                payload: payload
+            )
+            triggerNotifyHaptic(.success)
+            pendingInteractions.removeAll { $0.requestId == item.requestId }
+            activeDetail?.pendingInteractions.removeAll { $0.requestId == item.requestId }
+            showToast("已提交确认")
+            scheduleActiveDetailRefresh()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func quickApproveInteraction(_ item: HubPendingInteraction) async {
+        if item.kind == "exit_plan_mode" {
+            let approveId = item.actions.first?.id ?? "approve"
+            await respondToInteraction(item, payload: .exitPlanMode(action: approveId, feedback: nil))
+        } else {
+            let approveDecision = item.actions.first?.id ?? "accept"
+            await respondToInteraction(item, payload: .approval(decision: approveDecision))
+        }
+    }
+
+    // MARK: Quick Commands, Assist & Media
+
+    public func saveQuickCommand(id: String? = nil, label: String, prompt: String, scope: String, cwd: String, harness: String) async {
+        do {
+            quickCommands = try await apiClient.saveQuickCommand(
+                endpoint: activeEndpoint,
+                id: id,
+                label: label,
+                prompt: prompt,
+                scope: scope,
+                cwd: cwd,
+                harness: harness
+            )
+            showToast("快捷指令已保存")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func deleteQuickCommand(id: String) async {
+        do {
+            quickCommands = try await apiClient.deleteQuickCommand(endpoint: activeEndpoint, id: id)
+            showToast("已删除快捷指令")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func fetchAssistCatalog(harness: String, isChat: Bool, isRunning: Bool) async -> [HubSlashCommand] {
+        (try? await apiClient.fetchAssistCatalog(endpoint: activeEndpoint, harness: harness, isChat: isChat, isRunning: isRunning)) ?? []
+    }
+
+    public func fetchAssistMentions(harness: String, cwd: String, query: String, category: String = "all") async -> [HubMentionItem] {
+        (try? await apiClient.fetchAssistMentions(endpoint: activeEndpoint, harness: harness, cwd: cwd, query: query, category: category)) ?? []
+    }
+
+    public func loadAuthenticatedMediaData(path: String) async -> Data? {
+        try? await apiClient.fetchMediaData(endpoint: activeEndpoint, relativeOrFullPath: path)
+    }
+
+    // MARK: Unified Assistant
+
+    public func refreshAssistantState(threadId: String? = nil, probe: Bool = false, fresh: Bool = false, quiet: Bool = true) async {
+        guard authenticated else { return }
+        if !quiet { isLoadingAssistant = true }
+        defer { isLoadingAssistant = false }
+        let targetId = threadId ?? assistantState.activeThread?.id ?? ""
+        do {
+            let state = try await apiClient.fetchAssistantState(
+                endpoint: activeEndpoint,
+                threadId: targetId,
+                probe: probe,
+                fresh: fresh
+            )
+            assistantState = state
+            await snapshotStore.saveAssistantThreads(state.threads)
+        } catch {
+            if !quiet { showToast(error.localizedDescription, isError: true) }
         }
     }
 
     public func selectAssistantThread(_ threadId: String) async {
-        triggerHaptic(.light)
-        if let detail = try? await apiClient.fetchAssistantThread(endpoint: activeEndpoint, threadId: threadId) {
-            assistantState.activeThread = detail
-        }
+        await refreshAssistantState(threadId: threadId, probe: false, fresh: false, quiet: false)
+        let draft = await snapshotStore.assistantDraft(for: threadId)
+        assistantComposerText = draft?.text ?? ""
+        assistantQuotes = draft?.quotes ?? []
+        assistantImages = []
+        assistantLiveSelection = nil
     }
 
-    public func startNewAssistantThread() {
-        triggerHaptic(.light)
-        assistantState.activeThread = nil
-    }
-
-    public func sendAssistantTurn() async {
-        let finalPrompt = QuotePromptFormatter.composePrompt(quotes: activeQuotes, userInput: assistantComposerText)
-        guard !finalPrompt.isEmpty, !isSendingAssistant else { return }
-        isSendingAssistant = true
-        triggerHaptic(.medium)
+    public func createAssistantThread(title: String = "") async {
         do {
-            let updated = try await apiClient.sendAssistantMessage(
-                endpoint: activeEndpoint,
-                threadId: assistantState.activeThread?.id,
-                prompt: finalPrompt,
-                dispatchMode: assistantDispatchMode,
-                masterModel: assistantMasterModel
-            )
-            assistantState.activeThread = updated
-            activeQuotes.removeAll()
+            let thread = try await apiClient.createAssistantThread(endpoint: activeEndpoint, title: title)
+            assistantState.activeThread = thread
             assistantComposerText = ""
-            triggerNotificationHaptic(.success)
-            await refreshAssistantState()
+            assistantQuotes = []
+            assistantImages = []
+            await refreshAssistantState(threadId: thread.id, probe: false, fresh: false, quiet: true)
+            triggerHaptic(.light)
         } catch {
-            lastErrorBanner = "统一助手发送失败：\(error.localizedDescription)"
-            triggerNotificationHaptic(.error)
+            showToast(error.localizedDescription, isError: true)
         }
-        isSendingAssistant = false
     }
 
-    public func triggerAssistantTurnAction(threadId: String, turnId: String, action: String) async {
-        triggerHaptic(.medium)
+    public func renameAssistantThread(threadId: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            try await apiClient.performAssistantTurnAction(
+            let updated = try await apiClient.renameAssistantThread(endpoint: activeEndpoint, threadId: threadId, title: trimmed)
+            if assistantState.activeThread?.id == threadId {
+                assistantState.activeThread = updated
+            }
+            if let idx = assistantState.threads.firstIndex(where: { $0.id == threadId }) {
+                assistantState.threads[idx].title = updated.title
+            }
+            showToast("对话标题已更新")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func deleteAssistantThread(threadId: String) async {
+        do {
+            try await apiClient.deleteAssistantThread(endpoint: activeEndpoint, threadId: threadId)
+            assistantState.threads.removeAll { $0.id == threadId }
+            if assistantState.activeThread?.id == threadId {
+                assistantState.activeThread = nil
+                if let next = assistantState.threads.first {
+                    await selectAssistantThread(next.id)
+                }
+            }
+            showToast("已删除助手对话")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func updateAssistantPreferences(
+        masterModel: String? = nil,
+        dispatchMode: String? = nil,
+        autoEscalate: Bool? = nil,
+        autoFallbackMaster: Bool? = nil
+    ) async {
+        // Optimistic update
+        if let m = masterModel { assistantState.preferences.masterModel = m }
+        if let d = dispatchMode { assistantState.preferences.dispatchMode = (d == "plan") ? "plan" : "auto" }
+        if let e = autoEscalate { assistantState.preferences.autoEscalate = e }
+        if let f = autoFallbackMaster { assistantState.preferences.autoFallbackMaster = f }
+
+        do {
+            let updated = try await apiClient.updateAssistantPreferences(
+                endpoint: activeEndpoint,
+                masterModel: masterModel,
+                dispatchMode: dispatchMode,
+                autoEscalate: autoEscalate,
+                autoFallbackMaster: autoFallbackMaster
+            )
+            assistantState.preferences = updated
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            await refreshAssistantState(probe: false, quiet: true)
+        }
+    }
+
+    public func loadAssistantModelScores() async {
+        do {
+            assistantScores = try await apiClient.fetchAssistantModelScores(endpoint: activeEndpoint)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func appendAssistantQuote(roleLabel: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        assistantQuotes.append(QuoteReplyItem(sourceLabel: roleLabel, selectedText: trimmed))
+        assistantLiveSelection = nil
+        triggerHaptic(.light)
+        persistAssistantDraftDebounced()
+    }
+
+    public func removeAssistantQuote(id: String) {
+        assistantQuotes.removeAll { $0.id == id }
+        persistAssistantDraftDebounced()
+    }
+
+    public func persistAssistantDraftDebounced() {
+        let key = assistantState.activeThread?.id ?? "new"
+        let text = assistantComposerText
+        let quotes = assistantQuotes
+        Task {
+            await snapshotStore.saveAssistantDraftDebounced(threadKey: key, quotes: quotes, text: text)
+        }
+    }
+
+    private func generateHex32RequestId() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func sendAssistantMessage(explicitPrompt: String? = nil, preferredHarness: String? = nil) async {
+        guard authenticated else {
+            showControlSheet = true
+            return
+        }
+        let bodyText = explicitPrompt ?? assistantComposerText
+        let composed = explicitPrompt != nil ? bodyText : QuotePromptFormatter.composePrompt(quotes: assistantQuotes, userInput: bodyText)
+        let imagesToSend = explicitPrompt != nil ? [] : assistantImages
+        guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !imagesToSend.isEmpty else { return }
+
+        let threadId = assistantState.activeThread?.id
+        let digest = "\(threadId ?? "new")|\(composed)|\(imagesToSend.count)"
+        let reqId: String
+        if pendingAssistantDraftDigest == digest, let existing = pendingAssistantClientRequestId {
+            reqId = existing
+        } else {
+            reqId = generateHex32RequestId()
+            pendingAssistantClientRequestId = reqId
+            pendingAssistantDraftDigest = digest
+        }
+
+        let prevText = assistantComposerText
+        let prevQuotes = assistantQuotes
+        let prevImages = assistantImages
+        if explicitPrompt == nil {
+            assistantComposerText = ""
+            assistantQuotes = []
+            assistantImages = []
+        }
+
+        isSendingAssistant = true
+        defer { isSendingAssistant = false }
+
+        do {
+            let thread = try await apiClient.sendAssistantMessage(
                 endpoint: activeEndpoint,
                 threadId: threadId,
-                turnId: turnId,
-                action: action
+                prompt: composed,
+                images: imagesToSend,
+                clientRequestId: reqId,
+                masterModel: assistantState.preferences.masterModel,
+                dispatchMode: assistantState.preferences.dispatchMode,
+                autoEscalate: assistantState.preferences.autoEscalate,
+                harness: preferredHarness
             )
-            await selectAssistantThread(threadId)
+            pendingAssistantClientRequestId = nil
+            pendingAssistantDraftDigest = nil
+            assistantState.activeThread = thread
+            await snapshotStore.saveAssistantDraft(threadKey: thread.id, quotes: [], text: "")
+            triggerHaptic(.medium)
+            await refreshAssistantState(threadId: thread.id, probe: false, quiet: true)
+        } catch HubAPIError.maintenanceDraining(let retrySec, _) {
+            // Drain recovery with idempotent receipt check
+            let waitSec = min(max(retrySec, 1), 15)
+            showToast("桥接维护排空中，\(waitSec) 秒后自动重试…")
+            try? await Task.sleep(nanoseconds: UInt64(waitSec) * 1_000_000_000)
+            if let receipt = try? await apiClient.fetchAssistantReceipt(endpoint: activeEndpoint, clientRequestId: reqId),
+               receipt.accepted, let thread = receipt.thread {
+                pendingAssistantClientRequestId = nil
+                pendingAssistantDraftDigest = nil
+                assistantState.activeThread = thread
+                showToast("请求已被服务端接收")
+                return
+            }
+            // Retry once with same clientRequestId
+            if let thread = try? await apiClient.sendAssistantMessage(
+                endpoint: activeEndpoint,
+                threadId: threadId,
+                prompt: composed,
+                images: imagesToSend,
+                clientRequestId: reqId,
+                masterModel: assistantState.preferences.masterModel,
+                dispatchMode: assistantState.preferences.dispatchMode,
+                autoEscalate: assistantState.preferences.autoEscalate,
+                harness: preferredHarness
+            ) {
+                pendingAssistantClientRequestId = nil
+                pendingAssistantDraftDigest = nil
+                assistantState.activeThread = thread
+                return
+            }
+            if explicitPrompt == nil {
+                assistantComposerText = prevText
+                assistantQuotes = prevQuotes
+                assistantImages = prevImages
+            }
+            showToast("桥接仍在维护，请稍后重试", isError: true)
         } catch {
-            lastErrorBanner = error.localizedDescription
+            // Check receipt before restoring draft on ambiguous network failure
+            if let receipt = try? await apiClient.fetchAssistantReceipt(endpoint: activeEndpoint, clientRequestId: reqId),
+               receipt.accepted, let thread = receipt.thread {
+                pendingAssistantClientRequestId = nil
+                pendingAssistantDraftDigest = nil
+                assistantState.activeThread = thread
+                showToast("已恢复发送回执")
+                return
+            }
+            if explicitPrompt == nil {
+                assistantComposerText = prevText
+                assistantQuotes = prevQuotes
+                assistantImages = prevImages
+            }
+            showToast(error.localizedDescription, isError: true)
         }
     }
 
-    // MARK: - Foreground SSE & Background Polling + Native Notifications
+    public func confirmAssistantTurn(threadId: String, turnId: String, overrides: AssistantTurnOverrides = AssistantTurnOverrides()) async {
+        do {
+            if let updated = try await apiClient.confirmAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides) {
+                assistantState.activeThread = updated
+            }
+            triggerNotifyHaptic(.success)
+            showToast("已确认并派发给引擎")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
 
-    public func restartForegroundSSE() {
-        sseTask?.cancel()
+    public func escalateAssistantTurn(threadId: String, turnId: String, overrides: AssistantTurnOverrides = AssistantTurnOverrides()) async {
+        do {
+            if let updated = try await apiClient.escalateAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides) {
+                assistantState.activeThread = updated
+            }
+            triggerHaptic(.medium)
+            showToast("已发起升级重试")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func reverifyAssistantTurn(threadId: String, turnId: String, allowAutoEscalate: Bool = false) async {
+        do {
+            if let updated = try await apiClient.reverifyAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, allowAutoEscalate: allowAutoEscalate) {
+                assistantState.activeThread = updated
+            }
+            showToast("已重新发起验收")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func stopAssistantTurn(threadId: String, turnId: String) async {
+        do {
+            if let updated = try await apiClient.stopAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId) {
+                assistantState.activeThread = updated
+            }
+            triggerNotifyHaptic(.warning)
+            showToast("已请求停止当前派活")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func jumpToSessionFromAnywhere(harness: String, sessionId: String, title: String = "") async {
+        if let existing = sessions.first(where: { $0.harness == harness && $0.sessionId == sessionId }) {
+            await openSession(existing, pushIfNeeded: true)
+        } else {
+            let placeholder = HubSessionSummary(harness: harness, sessionId: sessionId, title: title.isEmpty ? sessionId : title)
+            await openSession(placeholder, pushIfNeeded: true)
+        }
+    }
+
+    // MARK: Runtime, Subscriptions & Bridge Diagnostics
+
+    public func refreshRuntimeAndSubscriptions(fresh: Bool = false) async {
         guard authenticated else { return }
-        let ep = activeEndpoint
-        let seq = lastSseSeq
+        isLoadingRuntime = true
+        defer { isLoadingRuntime = false }
+
+        async let ovTask: HubOverviewSnapshot? = try? apiClient.fetchOverview(endpoint: activeEndpoint, fresh: fresh)
+        async let subTask: HubSubscriptionsSnapshot? = try? apiClient.fetchSubscriptions(endpoint: activeEndpoint, fresh: fresh)
+        async let diagTask: HubBridgeDiagnostics? = try? apiClient.fetchBridgeDiagnostics(endpoint: activeEndpoint)
+
+        let (ov, sub, diag) = await (ovTask, subTask, diagTask)
+        if let ov { overviewSnapshot = ov }
+        if let sub {
+            subscriptionsSnapshot = sub
+            await snapshotStore.saveSubscriptions(sub)
+        }
+        if let diag { bridgeDiagnostics = diag }
+    }
+
+    // MARK: Skills Matrix
+
+    public func refreshSkills() async {
+        guard authenticated else { return }
+        isLoadingSkills = true
+        defer { isLoadingSkills = false }
+        do {
+            skillsSnapshot = try await apiClient.fetchSkills(endpoint: activeEndpoint)
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func fetchSkillDetail(folder: String) async throws -> HubSkillDetail {
+        try await apiClient.fetchSkillDetail(endpoint: activeEndpoint, folder: folder)
+    }
+
+    public func linkSkill(folder: String, targetRoot: String) async -> Bool {
+        do {
+            try await apiClient.linkSkill(endpoint: activeEndpoint, folder: folder, targetRoot: targetRoot)
+            triggerNotifyHaptic(.success)
+            showToast("已建立软链接至 \(targetRoot)")
+            await refreshSkills()
+            return true
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    // MARK: Knowledge Base / SIM v2
+
+    public func refreshKB(
+        search: String = "",
+        domain: String = "",
+        kind: String = "all",
+        harness: String = "",
+        includeNative: Bool = true
+    ) async {
+        guard authenticated else { return }
+        isLoadingKB = true
+        defer { isLoadingKB = false }
+        do {
+            kbSnapshot = try await apiClient.fetchKB(
+                endpoint: activeEndpoint,
+                search: search,
+                domain: domain,
+                kind: kind,
+                harness: harness,
+                includeNative: includeNative
+            )
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func fetchKBDoc(name: String, offset: Int = 0, limit: Int = 400) async throws -> HubKBDocPage {
+        try await apiClient.fetchKBDoc(endpoint: activeEndpoint, name: name, offset: offset, limit: limit)
+    }
+
+    public func appendKBAttempt(_ payload: HubKBAttemptInput) async -> Bool {
+        do {
+            try await apiClient.appendKBAttempt(endpoint: activeEndpoint, payload: payload)
+            triggerNotifyHaptic(.success)
+            showToast("已追加统一记忆记录")
+            await refreshKB()
+            return true
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    public func verifyKBAttempt(attemptId: String, payload: HubKBAttemptVerifyInput) async -> Bool {
+        do {
+            try await apiClient.verifyKBAttempt(endpoint: activeEndpoint, attemptId: attemptId, payload: payload)
+            triggerNotifyHaptic(.success)
+            showToast("已回填核验结果")
+            await refreshKB()
+            return true
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+            return false
+        }
+    }
+
+    public func rebuildKBIndex() async {
+        isLoadingKB = true
+        defer { isLoadingKB = false }
+        do {
+            try await apiClient.refreshKB(endpoint: activeEndpoint)
+            showToast("知识库索引已重建")
+            await refreshKB()
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    public func scanKBReflection(hours: Int = 26) async {
+        isScanningKB = true
+        defer { isScanningKB = false }
+        do {
+            kbReflectionReport = try await apiClient.scanKBReflection(endpoint: activeEndpoint, hours: hours)
+            showToast("已完成近 \(hours) 小时只读复盘扫描")
+        } catch {
+            showToast(error.localizedDescription, isError: true)
+        }
+    }
+
+    // MARK: Diff Annotations & Cross-Harness Helpers
+
+    public func syncDiffAnnotationsCwd(_ cwd: String) {
+        if diffAnnotationsCwd != cwd {
+            diffAnnotationsCwd = cwd
+            diffAnnotations = []
+        }
+    }
+
+    public func upsertDiffAnnotation(_ ann: DiffAnnotation) {
+        if let idx = diffAnnotations.firstIndex(where: { $0.id == ann.id }) {
+            diffAnnotations[idx] = ann
+        } else {
+            diffAnnotations.append(ann)
+        }
+        triggerHaptic(.light)
+    }
+
+    public func removeDiffAnnotation(id: String) {
+        diffAnnotations.removeAll { $0.id == id }
+    }
+
+    public func dispatchDiffAnnotations(cwd: String, branch: String, sendImmediately: Bool) async {
+        guard !diffAnnotations.isEmpty else { return }
+        let prompt = DiffAnnotationFormatter.buildPrompt(cwd: cwd, branch: branch, annotations: diffAnnotations)
+        if sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sessionComposerText = prompt
+        } else {
+            sessionComposerText += "\n\n" + prompt
+        }
+        showDiffSheet = false
+        if sendImmediately {
+            if activeDetail?.liveRunActive == true || activeDetail?.session.isRunning == true {
+                enqueueCurrentComposer(toFront: false)
+            } else {
+                await sendActiveSessionTurn()
+            }
+            diffAnnotations = []
+        } else {
+            showToast("已将 \(diffAnnotations.count) 条批注填入输入框")
+        }
+    }
+
+    public func insertRelayReplyIntoComposer(_ formattedText: String) {
+        if sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sessionComposerText = formattedText
+        } else {
+            sessionComposerText += "\n\n" + formattedText
+        }
+        persistSessionDraftDebounced()
+        showCrossHarnessSheet = false
+        showToast("已插入跨端回复到输入框")
+    }
+
+    // MARK: Reconnecting Foreground SSE with afterSeq + Focus Binding
+
+    public func startForegroundSSE() {
+        stopForegroundSSE()
+        guard authenticated, !isOfflineFallback else { return }
+
+        let endpoint = activeEndpoint
         sseTask = Task { [weak self] in
-            guard let self else { return }
-            let qs = seq > 0 ? "?afterSeq=\(seq)" : ""
-            guard let url = URL(string: ep.baseURLString + "/api/events" + qs) else { return }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3600)
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            do {
-                let (bytes, response) = try await URLSession.shared.bytes(for: req)
-                guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
-                for try await line in bytes.lines {
-                    if Task.isCancelled { break }
-                    guard let frame = HubSSEFrameParser.parseDataLine(line) else { continue }
-                    if let fSeq = frame.seq, fSeq > self.lastSseSeq {
-                        self.lastSseSeq = fSeq
-                    }
-                    if let cur = self.activeDetail?.session,
-                       frame.harness == nil || frame.harness == cur.harness,
-                       frame.sessionId == nil || frame.sessionId == cur.sessionId {
-                        switch frame.type {
-                        case "run.started", "run.delta", "run.message", "run.commentary", "run.reasoning", "run.tool":
-                            self.liveStreamState.apply(frame)
-                        default:
-                            break
-                        }
-                    }
-                    switch frame.type {
-                    case "run.completed", "run.error":
-                        self.liveStreamState.apply(frame)
-                        await self.refreshHubData()
-                    case "sessions.sync", "interaction.requested", "interaction.resolved":
-                        await self.refreshHubData()
-                    case "assistant.updated":
-                        await self.refreshAssistantState()
-                    case "session.transcript", "session.transcript_unavailable":
-                        if let cur = self.activeDetail?.session,
-                           cur.harness == frame.harness,
-                           cur.sessionId == frame.sessionId {
-                            await self.openSession(harness: cur.harness, sessionId: cur.sessionId, haptic: false)
-                        }
-                    default:
-                        break
-                    }
+            var backoffSec: UInt64 = 1
+            while !Task.isCancelled {
+                guard let self else { return }
+                let seq = self.sseLastSeq
+                var comps = URLComponents(string: endpoint.baseURLString)
+                comps?.path = "/api/events"
+                if seq > 0 {
+                    comps?.queryItems = [URLQueryItem(name: "afterSeq", value: String(seq))]
                 }
-            } catch {}
+                guard let url = comps?.url else { return }
+
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3600)
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                if seq > 0 {
+                    req.setValue(String(seq), forHTTPHeaderField: "Last-Event-ID")
+                }
+
+                do {
+                    let session = await self.apiClient.urlSession
+                    let (bytes, response) = try await session.bytes(for: req)
+                    guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+                            self.authenticated = false
+                            self.sseConnected = false
+                            return
+                        }
+                        throw URLError(.badServerResponse)
+                    }
+
+                    backoffSec = 1
+                    self.sseConnected = true
+                    var acc = HubSSEEventAccumulator()
+
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if let frame = acc.feedLine(line) {
+                            self.handleSSEFrame(frame)
+                        }
+                    }
+                    if let tail = acc.flush() {
+                        self.handleSSEFrame(tail)
+                    }
+                } catch {
+                    if Task.isCancelled { break }
+                }
+
+                self.sseConnected = false
+                try? await Task.sleep(nanoseconds: backoffSec * 1_000_000_000)
+                backoffSec = min(backoffSec * 2, 16)
+            }
         }
     }
 
     public func stopForegroundSSE() {
         sseTask?.cancel()
         sseTask = nil
+        sseConnected = false
     }
+
+    private func handleSSEFrame(_ frame: HubSSEFrame) {
+        if let seq = frame.seq, seq > sseLastSeq {
+            sseLastSeq = seq
+        }
+
+        switch frame.type {
+        case "ping":
+            break
+
+        case "connected":
+            if let cid = frame.clientId, !cid.isEmpty {
+                sseClientId = cid
+                if let active = activeDetail?.session {
+                    let ep = activeEndpoint
+                    Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: active.harness, sessionId: active.sessionId) }
+                }
+            }
+            if frame.replayReset {
+                scheduleBootstrapRefresh()
+                if selectedTab == .assistant {
+                    scheduleAssistantRefresh()
+                }
+            }
+
+        case "sessions.sync":
+            if let obj = frame.decodedJSONObject() {
+                if let rawSessions = obj["sessions"] as? [[String: Any]] {
+                    let parsed = rawSessions.compactMap(HubSessionSummary.fromJSON)
+                    updateUnreadFromTransition(newSessions: parsed)
+                    sessions = parsed
+                }
+                if let rawInts = obj["pendingInteractions"] as? [[String: Any]] {
+                    pendingInteractions = rawInts.compactMap(HubPendingInteraction.fromJSON)
+                }
+            }
+
+        case "session.snapshot":
+            if let obj = frame.decodedJSONObject(),
+               let sDict = obj["session"] as? [String: Any],
+               let summary = HubSessionSummary.fromJSON(sDict) {
+                upsertSessionSummary(summary)
+                if activeDetail?.session.id == summary.id {
+                    activeDetail?.session = summary
+                    if let canSteer = frame.canSteer { activeDetail?.canSteer = canSteer }
+                    if let tid = frame.turnId { activeDetail?.activeTurnId = tid }
+                }
+            }
+
+        case "session.transcript":
+            if let obj = frame.decodedJSONObject(),
+               let h = frame.harness, let sid = frame.sessionId,
+               activeDetail?.session.harness == h && activeDetail?.session.sessionId == sid,
+               let rawMsgs = obj["messages"] as? [[String: Any]] {
+                let parsed = rawMsgs.enumerated().compactMap { HubMessageItem.fromJSON($1, fallbackIndex: $0) }
+                activeDetail?.messages = parsed
+                if let sDict = obj["session"] as? [String: Any], let s = HubSessionSummary.fromJSON(sDict) {
+                    activeDetail?.session = s
+                    upsertSessionSummary(s)
+                }
+            }
+
+        case "session.transcript_unavailable", "session.updated":
+            if let h = frame.harness, let sid = frame.sessionId,
+               activeDetail?.session.harness == h && activeDetail?.session.sessionId == sid {
+                scheduleActiveDetailRefresh()
+            }
+
+        case "session.deleted":
+            if let h = frame.harness, let sid = frame.sessionId {
+                let key = "\(h):\(sid)"
+                sessions.removeAll { $0.id == key }
+                unreadSessionKeys.remove(key)
+                if activeDetail?.session.id == key {
+                    activeDetail = nil
+                    sessionNavigationPath = []
+                }
+            }
+
+        case "meta.updated":
+            if let obj = frame.decodedJSONObject(),
+               let rawGroups = obj["groups"] as? [[String: Any]] {
+                groups = rawGroups.compactMap(HubSessionGroup.fromJSON)
+            }
+
+        case "run.started", "run.delta", "run.commentary", "run.message",
+             "run.reasoning", "run.reasoning_done", "run.tool", "run.progress", "run.heartbeat":
+            liveStreamState.apply(frame)
+
+        case "run.completed", "run.error":
+            // Strictly session-scoped inside LiveRunStreamState.apply!
+            liveStreamState.apply(frame)
+            if let h = frame.harness, let sid = frame.sessionId {
+                let key = "\(h):\(sid)"
+                if activeDetail?.session.id == key {
+                    scheduleActiveDetailRefresh()
+                } else {
+                    unreadSessionKeys.insert(key)
+                    persistUnreadKeys()
+                }
+                Task { await drainFollowUpQueueIfReady(forSessionKey: key) }
+            }
+            scheduleBootstrapRefresh()
+
+        case "interaction.requested":
+            if let obj = frame.decodedJSONObject(),
+               let iDict = obj["interaction"] as? [String: Any],
+               let item = HubPendingInteraction.fromJSON(iDict) {
+                pendingInteractions.removeAll { $0.requestId == item.requestId }
+                pendingInteractions.insert(item, at: 0)
+                if activeDetail?.session.id == "\(item.harness):\(item.sessionId)" {
+                    activeDetail?.pendingInteractions.removeAll { $0.requestId == item.requestId }
+                    activeDetail?.pendingInteractions.insert(item, at: 0)
+                }
+                triggerNotifyHaptic(.warning)
+            }
+
+        case "interaction.resolved":
+            if let reqId = frame.requestId {
+                pendingInteractions.removeAll { $0.requestId == reqId }
+                activeDetail?.pendingInteractions.removeAll { $0.requestId == reqId }
+            }
+
+        case "handoff.created", "relay.updated":
+            if let active = activeDetail?.session,
+               let obj = frame.decodedJSONObject(),
+               let linkDict = obj["link"] as? [String: Any],
+               let link = HubSessionLink.fromJSON(linkDict) {
+                if (link.fromHarness == active.harness && link.fromSessionId == active.sessionId)
+                    || (link.toHarness == active.harness && link.toSessionId == active.sessionId) {
+                    activeDetail?.links.removeAll { $0.id == link.id }
+                    activeDetail?.links.insert(link, at: 0)
+                }
+            }
+
+        case "assistant.health.updated":
+            if let obj = frame.decodedJSONObject(),
+               let mhDict = obj["masterHealth"] as? [String: Any] {
+                assistantState.masterHealth = AssistantMasterHealth.fromJSON(mhDict)
+            }
+
+        case "assistant.preferences.updated":
+            if let obj = frame.decodedJSONObject(),
+               let pDict = obj["preferences"] as? [String: Any] {
+                let rev = (obj["preferencesRevision"] as? Int) ?? 0
+                if rev >= assistantState.preferencesRevision {
+                    assistantState.preferences = AssistantPreferences.fromJSON(pDict)
+                    assistantState.preferencesRevision = rev
+                }
+            }
+
+        case "assistant.thread.updated":
+            if let obj = frame.decodedJSONObject(),
+               let tDict = obj["thread"] as? [String: Any],
+               let summary = AssistantThreadSummary.fromJSON(tDict) {
+                if let idx = assistantState.threads.firstIndex(where: { $0.id == summary.id }) {
+                    assistantState.threads[idx] = summary
+                } else {
+                    assistantState.threads.insert(summary, at: 0)
+                }
+                assistantState.threads.sort { $0.updatedAtMs > $1.updatedAtMs }
+                if assistantState.activeThread?.id == summary.id {
+                    assistantState.activeThread?.title = summary.title
+                }
+            }
+
+        case "assistant.thread.deleted":
+            if let tid = frame.threadId {
+                assistantState.threads.removeAll { $0.id == tid }
+                if assistantState.activeThread?.id == tid {
+                    assistantState.activeThread = nil
+                }
+            }
+
+        case "assistant.turn.updated", "assistant.acceptance.updated":
+            if let obj = frame.decodedJSONObject(),
+               let tid = frame.threadId,
+               assistantState.activeThread?.id == tid,
+               let turnDict = obj["turn"] as? [String: Any] {
+                let turn = AssistantTurnItem.fromJSON(turnDict)
+                upsertAssistantTurn(turn)
+            } else {
+                scheduleAssistantRefresh()
+            }
+
+        case "assistant.dispatch.progress":
+            if let obj = frame.decodedJSONObject(),
+               let tid = frame.threadId,
+               let turnId = frame.turnId,
+               assistantState.activeThread?.id == tid,
+               let dDict = obj["dispatch"] as? [String: Any],
+               let tIdx = assistantState.activeThread?.turns.firstIndex(where: { $0.id == turnId }) {
+                let dispatch = AssistantDispatchSummary.fromJSON(dDict)
+                if let dIdx = assistantState.activeThread?.turns[tIdx].dispatches.firstIndex(where: { $0.attempt == dispatch.attempt }) {
+                    assistantState.activeThread?.turns[tIdx].dispatches[dIdx] = dispatch
+                } else {
+                    assistantState.activeThread?.turns[tIdx].dispatches.append(dispatch)
+                }
+            }
+
+        case "assistant.turn.unavailable", "assistant.state.changed":
+            scheduleAssistantRefresh()
+
+        default:
+            break
+        }
+    }
+
+    private func upsertSessionSummary(_ summary: HubSessionSummary) {
+        if let idx = sessions.firstIndex(where: { $0.id == summary.id }) {
+            sessions[idx] = summary
+        } else {
+            sessions.insert(summary, at: 0)
+        }
+    }
+
+    private func upsertAssistantTurn(_ turn: AssistantTurnItem) {
+        guard var thread = assistantState.activeThread else { return }
+        if let idx = thread.turns.firstIndex(where: { $0.id == turn.id }) {
+            thread.turns[idx] = turn
+        } else {
+            thread.turns.append(turn)
+        }
+        assistantState.activeThread = thread
+    }
+
+    private func mergePendingInteractions(_ incoming: [HubPendingInteraction], forSessionKey key: String) {
+        pendingInteractions.removeAll { "\($0.harness):\($0.sessionId)" == key }
+        pendingInteractions.insert(contentsOf: incoming, at: 0)
+    }
+
+    private func scheduleActiveDetailRefresh() {
+        detailRefreshTask?.cancel()
+        detailRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, let self, let current = self.activeDetail?.session else { return }
+            if let freshDetail = try? await self.apiClient.fetchSessionDetail(
+                endpoint: self.activeEndpoint,
+                harness: current.harness,
+                sessionId: current.sessionId,
+                limit: 0
+            ) {
+                self.activeDetail = freshDetail
+                if !freshDetail.liveRunActive {
+                    self.liveStreamState.reset()
+                }
+                await self.snapshotStore.saveTranscript(freshDetail)
+            }
+        }
+    }
+
+    private func scheduleBootstrapRefresh() {
+        bootstrapRefreshTask?.cancel()
+        bootstrapRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshBootstrap(quiet: true)
+        }
+    }
+
+    private func scheduleAssistantRefresh() {
+        assistantRefreshTask?.cancel()
+        assistantRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshAssistantState(probe: false, quiet: true)
+        }
+    }
+
+    // MARK: Background Refresh, Notifications & Deep Links
 
     public func performBackgroundCheckOnce() async {
-        guard let sessions = try? await apiClient.fetchSessions(endpoint: activeEndpoint, limit: 60),
-              let ints = try? await apiClient.fetchPendingInteractions(endpoint: activeEndpoint)
-        else {
-            return
-        }
-        let alerts = backgroundDiff.ingest(sessions: sessions, interactions: ints)
+        guard authenticated else { return }
+        guard let boot = try? await apiClient.fetchBootstrap(endpoint: activeEndpoint) else { return }
+        let alerts = diffEngine.ingest(
+            sessions: boot.sessions,
+            interactions: boot.pendingInteractions
+        )
         for alert in alerts {
-            postLocalNotification(
-                id: alert.id,
-                title: alert.title,
-                body: alert.body,
-                deepLinkHash: alert.deepLinkHash
-            )
+            await postLocalNotification(alert)
         }
+        await snapshotStore.saveSessions(boot.sessions)
     }
 
-    public func requestNotificationAuthorization() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    public func requestNotificationPermission() async {
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
     }
 
-    public func postLocalNotification(id: String, title: String, body: String, deepLinkHash: String) {
+    public func sendTestNotification() async {
+        let alert = NativeLocalNotificationAlert(
+            id: "test-\(UUID().uuidString)",
+            title: "Harness Hub 通知测试",
+            body: "当代理完成任务或等待审批时，你会在这里收到即时推送。",
+            deepLinkHash: "#/launchpad"
+        )
+        await postLocalNotification(alert)
+        showToast("已发送本地测试通知")
+    }
+
+    private func postLocalNotification(_ alert: NativeLocalNotificationAlert) async {
         let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
+        content.title = alert.title
+        content.body = alert.body
         content.sound = .default
-        content.userInfo = ["id": id, "hash": deepLinkHash]
-        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        content.userInfo = ["hash": alert.deepLinkHash]
+        let req = UNNotificationRequest(identifier: alert.id, content: content, trigger: nil)
+        try? await UNUserNotificationCenter.current().add(req)
     }
 
-    public func scheduleSignatureExpiryReminders() {
-        provisioningStatus = ProvisioningProfileInspector.inspectMainBundle()
-        let center = UNUserNotificationCenter.current()
-        let reminders = provisioningStatus.reminderDates()
-        guard !reminders.isEmpty else { return }
-        center.removePendingNotificationRequests(withIdentifiers: reminders.map(\.identifier))
-        for item in reminders {
+    private func scheduleProvisioningRemindersIfNeeded() {
+        guard provisioningStatus.isFreePersonalCycle else { return }
+        for item in provisioningStatus.reminderDates() {
+            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: item.fireDate)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
             let content = UNMutableNotificationContent()
             content.title = item.title
             content.body = item.body
             content.sound = .default
-            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: item.fireDate)
-            let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
-            center.add(UNNotificationRequest(identifier: item.identifier, content: content, trigger: trigger))
+            let req = UNNotificationRequest(identifier: item.identifier, content: content, trigger: trigger)
+            UNUserNotificationCenter.current().add(req)
         }
     }
 
     public func handleDeepLinkHash(_ hash: String) async {
-        let clean = hash.trimmingCharacters(in: CharacterSet(charactersIn: "#/ "))
-        let parts = clean.split(separator: "/").map(String.init)
-        if parts.count >= 3, parts[0] == "session" {
-            await openSession(harness: parts[1], sessionId: parts[2..<parts.count].joined(separator: "/"))
-        } else if !hash.isEmpty {
-            displayMode = .webStudio
-            webTargetURL = URL(string: "\(activeEndpoint.baseURLString)/\(hash.hasPrefix("#") ? hash : "#" + hash)")
+        let dest = HubDeepLinkParser.parse(hash: hash)
+        await navigate(to: dest)
+    }
+
+    public func navigate(to destination: HubNativeDestination) async {
+        switch destination {
+        case .sessions:
+            selectedTab = .sessions
+        case .session(let harness, let sessionId):
+            await jumpToSessionFromAnywhere(harness: harness, sessionId: sessionId)
+        case .launchpad(let harness):
+            selectedTab = .sessions
+            if let harness, !harness.isEmpty { launchpadInitialHarness = harness }
+            showLaunchpadSheet = true
+        case .assistant(let threadId):
+            selectedTab = .assistant
+            await refreshAssistantState(threadId: threadId, probe: false, quiet: false)
+        case .runtime:
+            selectedTab = .runtime
+            await refreshRuntimeAndSubscriptions(fresh: false)
+        case .skills:
+            selectedTab = .skills
+            await refreshSkills()
+        case .kb:
+            selectedTab = .kb
+            await refreshKB()
         }
     }
 
-    public func triggerHaptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
-        UIImpactFeedbackGenerator(style: style).impactOccurred()
-    }
+    // MARK: Offline Cache Maintenance
 
-    public func triggerNotificationHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
-        UINotificationFeedbackGenerator().notificationOccurred(type)
-    }
-
-    public var filteredSessions: [HubSessionSummary] {
-        sessions.filter { item in
-            let matchesHarness = selectedHarnessFilter == "all" || item.harness == selectedHarnessFilter
-            guard matchesHarness else { return false }
-            let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !q.isEmpty else { return true }
-            return item.title.lowercased().contains(q)
-                || item.preview.lowercased().contains(q)
-                || item.cwd.lowercased().contains(q)
-        }
+    public func clearOfflineCache() async {
+        await snapshotStore.clearAllCaches(keepDrafts: true)
+        offlineDatabase = await snapshotStore.snapshot()
+        showToast("已清空离线快照缓存")
     }
 }
 #endif
+

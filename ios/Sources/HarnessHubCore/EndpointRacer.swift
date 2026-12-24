@@ -32,6 +32,8 @@ public struct EndpointProbeResult: Identifiable, Equatable, Codable, Sendable {
     }
 }
 
+public typealias HubEndpointProbeResult = EndpointProbeResult
+
 public struct EndpointRaceReport: Equatable, Codable, Sendable {
     public var winner: EndpointProbeResult?
     public var results: [EndpointProbeResult]
@@ -70,6 +72,99 @@ public actor EndpointRacer {
     }
 
     public func probeSingle(_ endpoint: HubEndpoint) async -> EndpointProbeResult {
+        await Self.performProbe(endpoint: endpoint, session: session, timeoutInterval: timeoutInterval)
+    }
+
+    public func raceAll(_ endpoints: [HubEndpoint], preferredEndpointId: String? = nil) async -> EndpointRaceReport {
+        let tailscale = TailscaleDetector.inspectCurrentInterfaces()
+        let activeList = endpoints.filter(\.enabled)
+        guard !activeList.isEmpty else {
+            return EndpointRaceReport(winner: nil, results: [], tailscale: tailscale)
+        }
+
+        let sessionRef = self.session
+        let timeout = self.timeoutInterval
+        let results = await withTaskGroup(of: EndpointProbeResult.self, returning: [EndpointProbeResult].self) { group in
+            for ep in endpoints {
+                group.addTask {
+                    await Self.performProbe(endpoint: ep, session: sessionRef, timeoutInterval: timeout)
+                }
+            }
+            var out: [EndpointProbeResult] = []
+            for await item in group {
+                out.append(item)
+            }
+            return out
+        }
+
+        let orderIndex = Dictionary(uniqueKeysWithValues: endpoints.enumerated().map { ($0.element.id, $0.offset) })
+        let sortedByOriginal = results.sorted {
+            (orderIndex[$0.endpoint.id] ?? 999) < (orderIndex[$1.endpoint.id] ?? 999)
+        }
+
+        let winner: EndpointProbeResult?
+        if let preferredEndpointId,
+           let preferred = sortedByOriginal.first(where: { $0.endpoint.id == preferredEndpointId && $0.reachable }) {
+            winner = preferred
+        } else {
+            winner = sortedByOriginal
+                .filter(\.reachable)
+                .min { lhs, rhs in lhs.effectiveScoreMs < rhs.effectiveScoreMs }
+        }
+
+        return EndpointRaceReport(
+            winner: winner,
+            results: sortedByOriginal,
+            tailscale: tailscale
+        )
+    }
+
+    public nonisolated static func validateHealthResponse(
+        statusCode: Int,
+        data: Data,
+        healthPath: String
+    ) -> (ok: Bool, errorSummary: String?) {
+        guard (200..<300).contains(statusCode) else {
+            return (false, "HTTP \(statusCode)")
+        }
+        let path = healthPath.lowercased()
+        let body = String(data: data.prefix(4096), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if path.hasSuffix("/api/auth/status") {
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  obj["authenticated"] is Bool
+            else {
+                return (false, "无效认证状态响应")
+            }
+            return (true, nil)
+        }
+
+        let lowerBody = body.lowercased()
+        if lowerBody == "ok" || (lowerBody.hasPrefix("ok") && body.count <= 16) {
+            return (true, nil)
+        }
+
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if obj["authenticated"] is Bool {
+                return (true, nil)
+            }
+            if let okFlag = obj["ok"] as? Bool {
+                return okFlag ? (true, nil) : (false, (obj["error"] as? String) ?? "健康检查返回失败")
+            }
+            if let status = (obj["status"] as? String)?.lowercased(), status == "ok" || status == "healthy" {
+                return (true, nil)
+            }
+        }
+
+        return (false, "非预期健康响应")
+    }
+
+    private nonisolated static func performProbe(
+        endpoint: HubEndpoint,
+        session: URLSession,
+        timeoutInterval: TimeInterval
+    ) async -> EndpointProbeResult {
         guard endpoint.enabled else {
             return EndpointProbeResult(
                 endpoint: endpoint,
@@ -91,7 +186,7 @@ public actor EndpointRacer {
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutInterval)
         req.httpMethod = "GET"
-        req.setValue("HarnessHubIOS/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("HarnessHubIOS/2.0", forHTTPHeaderField: "User-Agent")
 
         let start = ContinuousClock.now
         do {
@@ -99,14 +194,13 @@ public actor EndpointRacer {
             let elapsed = start.duration(to: ContinuousClock.now)
             let ms = max(1, Int(elapsed.components.seconds * 1000) + Int(elapsed.components.attoseconds / 1_000_000_000_000_000))
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let body = String(data: data.prefix(128), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let ok = (200..<300).contains(code) && (body.isEmpty || body.lowercased().contains("ok") || body.hasPrefix("{"))
+            let verdict = validateHealthResponse(statusCode: code, data: data, healthPath: endpoint.healthPath)
             return EndpointProbeResult(
                 endpoint: endpoint,
-                reachable: ok,
+                reachable: verdict.ok,
                 statusCode: code,
                 latencyMs: ms,
-                errorSummary: ok ? nil : "HTTP \(code)"
+                errorSummary: verdict.errorSummary
             )
         } catch {
             let elapsed = start.duration(to: ContinuousClock.now)
@@ -121,45 +215,7 @@ public actor EndpointRacer {
         }
     }
 
-    public func raceAll(_ endpoints: [HubEndpoint]) async -> EndpointRaceReport {
-        let tailscale = TailscaleDetector.inspectCurrentInterfaces()
-        let activeList = endpoints.filter(\.enabled)
-        guard !activeList.isEmpty else {
-            return EndpointRaceReport(winner: nil, results: [], tailscale: tailscale)
-        }
-
-        let sessionRef = self.session
-        let timeout = self.timeoutInterval
-        let results = await withTaskGroup(of: EndpointProbeResult.self, returning: [EndpointProbeResult].self) { group in
-            for ep in endpoints {
-                group.addTask {
-                    let racer = EndpointRacer(timeoutInterval: timeout, session: sessionRef)
-                    return await racer.probeSingle(ep)
-                }
-            }
-            var out: [EndpointProbeResult] = []
-            for await item in group {
-                out.append(item)
-            }
-            return out
-        }
-
-        let orderIndex = Dictionary(uniqueKeysWithValues: endpoints.enumerated().map { ($0.element.id, $0.offset) })
-        let sortedByOriginal = results.sorted {
-            (orderIndex[$0.endpoint.id] ?? 999) < (orderIndex[$1.endpoint.id] ?? 999)
-        }
-        let winner = sortedByOriginal
-            .filter(\.reachable)
-            .min { lhs, rhs in lhs.effectiveScoreMs < rhs.effectiveScoreMs }
-
-        return EndpointRaceReport(
-            winner: winner,
-            results: sortedByOriginal,
-            tailscale: tailscale
-        )
-    }
-
-    private static func compactError(_ error: Error) -> String {
+    private nonisolated static func compactError(_ error: Error) -> String {
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain {
             switch nsErr.code {

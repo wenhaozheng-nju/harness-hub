@@ -204,6 +204,7 @@ else
   "${SWIFTC_BIN}" \
     -sdk "${IOS_SDK_PATH}" \
     -target arm64-apple-ios17.0 \
+    -swift-version 6 \
     -O \
     -module-name HarnessHub \
     -parse-as-library \
@@ -273,11 +274,12 @@ LOCAL_IPA_PATH="${ARTIFACT_ROOT}/out/${IPA_BASENAME}"
 LOCAL_MANIFEST_PATH="${ARTIFACT_ROOT}/out/${IPA_BASENAME%.ipa}.manifest.json"
 
 mkdir -p "${STAGING_DIR}/Payload"
-/usr/bin/ditto "${APP_PATH}" "${STAGING_DIR}/Payload/HarnessHub.app"
+/usr/bin/ditto --norsrc --noextattr "${APP_PATH}" "${STAGING_DIR}/Payload/HarnessHub.app"
+xattr -cr "${STAGING_DIR}/Payload/HarnessHub.app" 2>/dev/null || true
 rm -f "${LOCAL_IPA_PATH}"
 (
   cd "${STAGING_DIR}"
-  /usr/bin/ditto -c -k --keepParent "Payload" "${LOCAL_IPA_PATH}"
+  /usr/bin/ditto -c -k --norsrc --noextattr --keepParent "Payload" "${LOCAL_IPA_PATH}"
 )
 
 SHA256="$(/usr/bin/shasum -a 256 "${LOCAL_IPA_PATH}" | awk '{print $1}')"

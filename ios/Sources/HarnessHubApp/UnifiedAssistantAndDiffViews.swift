@@ -1,691 +1,3401 @@
 #if os(iOS)
+import Foundation
 #if canImport(HarnessHubCore)
 import HarnessHubCore
 #endif
 import SwiftUI
 import UIKit
 
-/// Native Git Diff sheet for the active session's workspace (`GET /api/workspace/diff`).
-/// Supports file-chip navigation and tap-to-select diff lines for instant Quote-Reply code review!
-public struct WorkspaceGitDiffSheet: View {
-    @ObservedObject var coordinator: AppCoordinator
-    public let cwd: String
-    public var onQuoteCommitted: () -> Void
-    @Environment(\.dismiss) private var dismiss
+// MARK: - Wrapping Pill Flow Layout
 
-    @State private var files: [DiffFileEntry] = []
-    @State private var selectedFileId: String = ""
-    @State private var selectedLineIds: Set<String> = []
-    @State private var isLoading = true
-    @State private var errorMessage: String?
+private struct AssistantFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
 
-    public init(coordinator: AppCoordinator, cwd: String, onQuoteCommitted: @escaping () -> Void) {
-        self.coordinator = coordinator
-        self.cwd = cwd
-        self.onQuoteCommitted = onQuoteCommitted
-    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxUsedWidth: CGFloat = 0
 
-    private var currentFile: DiffFileEntry? {
-        files.first { $0.id == selectedFileId } ?? files.first
-    }
-
-    public var body: some View {
-        NavigationStack {
-            ZStack(alignment: .bottom) {
-                Color(red: 0.04, green: 0.05, blue: 0.08).ignoresSafeArea()
-
-                if isLoading {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                            .tint(.cyan)
-                        Text("正在读取工作区 Git 变更…")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorMessage {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.orange)
-                        Text(errorMessage)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("重试") {
-                            Task { await reloadDiff() }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.cyan)
-                    }
-                    .padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if files.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.green)
-                        Text("当前工作区干净，暂无未提交 Git Diff")
-                            .font(.system(size: 14.5, weight: .semibold))
-                        Text(cwd)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(24)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 0) {
-                        fileSelectorStrip
-                        if let file = currentFile {
-                            diffBodyScroll(file)
-                        }
-                    }
-                }
-
-                if !selectedLineIds.isEmpty, let file = currentFile {
-                    floatingDiffQuoteBar(file: file)
-                }
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
             }
-            .navigationTitle("工作区 Git Diff")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await reloadDiff() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
-                }
+            rowHeight = max(rowHeight, size.height)
+            maxUsedWidth = max(maxUsedWidth, currentX + size.width)
+            currentX += size.width + horizontalSpacing
+        }
+        return CGSize(width: proposal.width ?? maxUsedWidth, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
             }
-            .task {
-                await reloadDiff()
-            }
-        }
-    }
-
-    private var fileSelectorStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(files) { file in
-                    let isSelected = (currentFile?.id == file.id)
-                    Button {
-                        selectedFileId = file.id
-                        selectedLineIds.removeAll()
-                        coordinator.triggerHaptic(.light)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text((file.path as NSString).lastPathComponent)
-                                .font(.system(size: 12.5, weight: isSelected ? .bold : .medium, design: .monospaced))
-                                .foregroundStyle(.white)
-                            if file.additions > 0 {
-                                Text("+\(file.additions)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.green)
-                            }
-                            if file.deletions > 0 {
-                                Text("-\(file.deletions)")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(
-                            Capsule().fill(isSelected ? Color.cyan.opacity(0.26) : Color.white.opacity(0.07))
-                        )
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
-        .background(Color(red: 0.06, green: 0.08, blue: 0.13))
-    }
-
-    private func diffBodyScroll(_ file: DiffFileEntry) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                HStack {
-                    Text(file.path)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.cyan)
-                    Spacer()
-                    Text("点选任意代码行即可引用回复")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-
-                ForEach(file.lines) { line in
-                    let picked = selectedLineIds.contains(line.id)
-                    Button {
-                        if selectedLineIds.contains(line.id) {
-                            selectedLineIds.remove(line.id)
-                        } else {
-                            selectedLineIds.insert(line.id)
-                        }
-                        coordinator.triggerHaptic(.light)
-                    } label: {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: picked ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 11))
-                                .foregroundStyle(picked ? Color.cyan : Color.white.opacity(0.22))
-                                .padding(.top, 2)
-
-                            Text(lineNumberText(line))
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color(white: 0.48))
-                                .frame(width: 44, alignment: .trailing)
-
-                            Text(line.text.isEmpty ? " " : line.text)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(foregroundColor(for: line.kind))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(backgroundColor(for: line.kind, picked: picked))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.bottom, 84)
-        }
-    }
-
-    private func floatingDiffQuoteBar(file: DiffFileEntry) -> some View {
-        let orderedLines = file.lines.filter { selectedLineIds.contains($0.id) }
-        return HStack(spacing: 10) {
-            Text("已选 \(orderedLines.count) 行 Diff")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white)
-            Spacer()
-            Button("清除") {
-                selectedLineIds.removeAll()
-            }
-            .font(.system(size: 12.5))
-            .foregroundStyle(.secondary)
-
-            Button {
-                let body = orderedLines.map(\.text).joined(separator: "\n")
-                let snippet = "```diff\n// \(file.path)\n\(body)\n```"
-                coordinator.addQuoteReply(
-                    QuoteReplyItem(
-                        sourceLabel: "Diff · \((file.path as NSString).lastPathComponent)",
-                        messageId: "diff:\(file.path)",
-                        selectedText: snippet
-                    )
-                )
-                dismiss()
-                onQuoteCommitted()
-            } label: {
-                Label("引用到回复框", systemImage: "arrowshape.turn.up.left.fill")
-                    .font(.system(size: 13, weight: .bold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.cyan)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.cyan.opacity(0.4), lineWidth: 1))
-        .padding(.horizontal, 14)
-        .padding(.bottom, 12)
-    }
-
-    private func lineNumberText(_ line: DiffLineItem) -> String {
-        if let n = line.newLineNumber { return String(n) }
-        if let o = line.oldLineNumber { return String(o) }
-        return "··"
-    }
-
-    private func foregroundColor(for kind: DiffLineItem.Kind) -> Color {
-        switch kind {
-        case .addition: return Color(red: 0.62, green: 0.96, blue: 0.72)
-        case .deletion: return Color(red: 0.99, green: 0.65, blue: 0.65)
-        case .hunkHeader: return Color.cyan
-        case .meta: return Color(white: 0.60)
-        case .context: return Color(white: 0.88)
-        }
-    }
-
-    private func backgroundColor(for kind: DiffLineItem.Kind, picked: Bool) -> Color {
-        if picked {
-            return Color.cyan.opacity(0.24)
-        }
-        switch kind {
-        case .addition: return Color.green.opacity(0.11)
-        case .deletion: return Color.red.opacity(0.11)
-        case .hunkHeader: return Color.cyan.opacity(0.08)
-        case .meta, .context: return Color.clear
-        }
-    }
-
-    private func reloadDiff() async {
-        isLoading = true
-        errorMessage = nil
-        do {
-            let loaded = try await coordinator.apiClient.fetchWorkspaceDiff(
-                endpoint: coordinator.activeEndpoint,
-                cwd: cwd
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
             )
-            files = loaded
-            if selectedFileId.isEmpty || !loaded.contains(where: { $0.id == selectedFileId }) {
-                selectedFileId = loaded.first?.id ?? ""
-            }
-        } catch {
-            errorMessage = error.localizedDescription
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
         }
-        isLoading = false
     }
 }
 
-/// Native iOS Unified Assistant console (`/api/assistant/*`) with Master Model routing,
-/// Auto / Direct / Single / Swarm dispatch modes, turn action buttons, and partial-selection Quote-Reply.
+// MARK: - Pure-Native JPEG Image Encoder (<= 4 MiB)
+
+private enum AssistantImageEncoder {
+    static let maxImages = 4
+    static let maxBytes = 4 * 1024 * 1024
+
+    nonisolated static func encodeJPEG(from rawData: Data, index: Int) -> HubImageUploadItem? {
+        guard let sourceImage = UIImage(data: rawData) else { return nil }
+        var working = downscaleIfNeeded(sourceImage, maxDimension: 2048)
+
+        for scaleAttempt in 0..<4 {
+            for quality in [CGFloat(0.86), 0.72, 0.56, 0.42] {
+                if let jpeg = working.jpegData(compressionQuality: quality), jpeg.count <= maxBytes {
+                    return HubImageUploadItem(
+                        name: "assistant-photo-\(index).jpg",
+                        mimeType: "image/jpeg",
+                        base64Data: jpeg.base64EncodedString(),
+                        byteCount: jpeg.count
+                    )
+                }
+            }
+            let nextMax = max(640, Int(max(working.size.width, working.size.height) * 0.7))
+            if scaleAttempt < 3 {
+                working = downscaleIfNeeded(working, maxDimension: CGFloat(nextMax))
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func downscaleIfNeeded(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
+        let size = image.size
+        let longest = max(size.width, size.height)
+        guard longest > maxDimension, longest > 0 else { return image }
+        let ratio = maxDimension / longest
+        let targetSize = CGSize(width: floor(size.width * ratio), height: floor(size.height * ratio))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+}
+
+// MARK: - Domain Display Helpers
+
+private enum AssistantDisplayMeta {
+    static let orderedHarnesses: [String] = [
+        "codex", "antigravity", "copilot", "openclaw", "claude", "gemini", "muse"
+    ]
+
+    struct StarterItem: Identifiable {
+        let id: String
+        let tag: String
+        let icon: String
+        let color: Color
+        let prompt: String
+    }
+
+    static let starters: [StarterItem] = [
+        StarterItem(
+            id: "code",
+            tag: "代码排查与修复",
+            icon: "hammer.fill",
+            color: HubTheme.harnessColor("codex"),
+            prompt: "帮我检查最近修改的项目代码和测试状态，发现报错就直接定位修复并验证"
+        ),
+        StarterItem(
+            id: "continue",
+            tag: "延续已有会话",
+            icon: "arrow.triangle.2.circlepath",
+            color: HubTheme.accent,
+            prompt: "继续刚才那个未完成的工作，顺便帮我核对一下前端和后端的运行健康状态"
+        ),
+        StarterItem(
+            id: "research",
+            tag: "联网深度调研",
+            icon: "globe.asia.australia.fill",
+            color: HubTheme.harnessColor("antigravity"),
+            prompt: "帮我联网整理本周主流大模型的最新能力与价格变化，用清晰表格对比"
+        ),
+        StarterItem(
+            id: "ops",
+            tag: "OpenClaw / 运维",
+            icon: "cpu.fill",
+            color: HubTheme.harnessColor("openclaw"),
+            prompt: "查看 OpenClaw 今日定时任务与各专职 Agent 的运行和交付状态"
+        ),
+    ]
+
+    static func shortMasterModelLabel(
+        id: String,
+        masterModels: [AssistantMasterModel]
+    ) -> String {
+        if let spec = masterModels.first(where: { $0.id == id }) {
+            if let dotPart = spec.label.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !dotPart.isEmpty {
+                return dotPart
+            }
+            return spec.label
+        }
+        let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "默认主控" }
+        if let tail = cleaned.split(separator: ":").last {
+            return String(tail)
+        }
+        return cleaned.split(separator: "/").last.map(String.init) ?? cleaned
+    }
+
+    static func fullMasterModelLabel(
+        id: String,
+        masterModels: [AssistantMasterModel]
+    ) -> String {
+        if let spec = masterModels.first(where: { $0.id == id }) {
+            return spec.label
+        }
+        return id.isEmpty ? "主 Agent" : id
+    }
+
+    static func threadStatusBadge(_ status: String) -> (label: String, color: Color) {
+        switch status.lowercased() {
+        case "running":
+            return ("执行中", HubTheme.accent)
+        case "native_running":
+            return ("原会话执行中", HubTheme.accent)
+        case "awaiting_confirm":
+            return ("待确认", HubTheme.warn)
+        case "awaiting_cutover":
+            return ("待切换核验", HubTheme.warn)
+        case "waiting_input":
+            return ("待回复", HubTheme.warn)
+        case "needs_escalation":
+            return ("建议升级", HubTheme.danger)
+        case "partial":
+            return ("部分完成", HubTheme.warn)
+        case "interrupted":
+            return ("已停止", HubTheme.textSecondary)
+        case "failed", "error":
+            return ("未达成", HubTheme.danger)
+        case "needs_review":
+            return ("待复核", HubTheme.warn)
+        case "completed":
+            return ("已完成", HubTheme.ok)
+        default:
+            return ("空闲", HubTheme.textSecondary)
+        }
+    }
+
+    static func routingActionMeta(_ action: String) -> (label: String, color: Color, icon: String) {
+        switch action.lowercased() {
+        case "continue_session":
+            return ("延续已有会话", HubTheme.accent, "arrow.uturn.forward.circle.fill")
+        case "direct_reply":
+            return ("主 Agent 直答", HubTheme.ok, "sparkles")
+        default:
+            return ("新建子会话", Color(red: 0.66, green: 0.44, blue: 0.98), "plus.bubble.fill")
+        }
+    }
+
+    static func difficultyMeta(_ difficulty: String) -> (label: String, color: Color) {
+        switch difficulty.lowercased() {
+        case "simple": return ("难度：简单", HubTheme.ok)
+        case "medium": return ("难度：中等", HubTheme.accent)
+        case "hard": return ("难度：困难", HubTheme.warn)
+        case "expert": return ("难度：专家级", HubTheme.danger)
+        default: return (difficulty.isEmpty ? "" : "难度：\(difficulty)", HubTheme.textSecondary)
+        }
+    }
+
+    static func workflowLabel(_ workflow: String) -> String {
+        switch workflow.lowercased() {
+        case "repair", "bugfix", "fix": return "修复闭环"
+        case "research": return "深度调研"
+        case "review", "audit": return "代码审查"
+        case "ops", "maintenance": return "运维排查"
+        case "feature", "build": return "功能实现"
+        default: return workflow
+        }
+    }
+
+    static func masterTierLabel(_ tier: String) -> String {
+        switch tier.lowercased() {
+        case "flagship", "tier1": return "旗舰"
+        case "deep": return "深度推理"
+        case "balanced", "tier2": return "均衡"
+        case "fast", "tier3": return "极速"
+        default: return tier
+        }
+    }
+
+    static func masterHealthStatus(
+        health: AssistantMasterHealth?,
+        preferences: AssistantPreferences,
+        masterModels: [AssistantMasterModel]
+    ) -> (label: String, color: Color) {
+        guard let health else {
+            return ("主控检测中", HubTheme.textSecondary)
+        }
+        let spec = masterModels.first(where: { $0.id == preferences.masterModel })
+        let isGemini = spec == nil || spec?.provider == "gemini-app"
+        if isGemini {
+            if health.geminiOk {
+                return ("Gemini 就绪", HubTheme.ok)
+            }
+            if health.geminiCaptchaBlocked && health.copilotOk && preferences.autoFallbackMaster {
+                return ("需人机验证 · 回退 Copilot", HubTheme.warn)
+            }
+            if health.geminiCaptchaBlocked {
+                return ("Gemini 需人机验证", HubTheme.danger)
+            }
+            if health.copilotOk && preferences.autoFallbackMaster {
+                return ("Gemini 离线 · 回退 Copilot", HubTheme.warn)
+            }
+            return ("Gemini 不可用", HubTheme.danger)
+        } else {
+            return health.copilotOk
+                ? ("Copilot 就绪", HubTheme.ok)
+                : ("Copilot 不可用", HubTheme.danger)
+        }
+    }
+
+    static func acceptanceVerdictMeta(
+        dispatch: AssistantDispatchSummary,
+        acceptance: AssistantAcceptance
+    ) -> (label: String, color: Color, icon: String) {
+        switch dispatch.outcome {
+        case "completed":
+            let label = acceptance.hasCutoverReceipt ? "已完成切换 · 双端核验通过" : "已达验收"
+            return (label, HubTheme.ok, "checkmark.seal.fill")
+        case "awaiting_cutover":
+            let label = dispatch.pendingCutoverImmediate == true ? "已请求直接切换" : "等待生产切换"
+            return (label, HubTheme.warn, "clock.arrow.2.circlepath")
+        case "partial":
+            return ("部分完成", HubTheme.warn, "circle.lefthalf.filled")
+        case "interrupted":
+            return ("已停止", HubTheme.textSecondary, "stop.circle.fill")
+        case "needs_review":
+            return ("未能自动验收", HubTheme.warn, "eye.trianglebadge.exclamationmark")
+        case "needs_escalation":
+            return ("未达成 · 建议升级重试", HubTheme.danger, "bolt.trianglebadge.exclamationmark.fill")
+        default:
+            return ("未达成", HubTheme.danger, "xmark.octagon.fill")
+        }
+    }
+
+    static func formatAcceptanceForCopy(_ acceptance: AssistantAcceptance) -> String {
+        var lines: [String] = []
+        if !acceptance.summary.isEmpty {
+            lines.append(acceptance.summary)
+        }
+        if !acceptance.unmetGaps.isEmpty {
+            lines.append(contentsOf: acceptance.unmetGaps.map { "- \($0)" })
+        }
+        if let rows = acceptance.repairEvidence?.orderedRows, !rows.isEmpty {
+            lines.append(contentsOf: rows.map { "\($0.label)：\($0.value)" })
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func formatElapsed(startMs: Double, endMs: Double = 0) -> String {
+        guard startMs > 0 else { return "" }
+        let effectiveEnd = endMs > 0 ? endMs : (Date().timeIntervalSince1970 * 1000.0)
+        let seconds = max(0, Int(((effectiveEnd - startMs) / 1000.0).rounded()))
+        return HubTheme.formatDuration(seconds: seconds)
+    }
+}
+
+// MARK: - Native Unified Assistant View (Tab 2)
+
 public struct NativeUnifiedAssistantView: View {
     @ObservedObject var coordinator: AppCoordinator
-    @FocusState private var inputFocused: Bool
 
-    private let dispatchModes: [(id: String, label: String)] = [
-        ("auto", "智能路由"),
-        ("direct", "直答"),
-        ("single", "单代理"),
-        ("swarm", "蜂群协作"),
-    ]
+    @FocusState private var composerFocused: Bool
+    @State private var showThreadsSheet: Bool = false
+    @State private var showModelScoresSheet: Bool = false
+    @State private var showPreferencesSheet: Bool = false
+    @State private var showQuotaStrip: Bool = true
+
+    @State private var showPhotoPicker: Bool = false
+    @State private var isEncodingImages: Bool = false
+
+    @State private var isNearBottom: Bool = true
+    @State private var shouldScrollAfterSend: Bool = false
+    @State private var lastObservedThreadId: String = ""
+    @State private var lastObservedTurnCount: Int = 0
+
+    private let bottomAnchorId = "assistant-stream-bottom-anchor"
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            assistantHeaderBar
-            assistantTurnsScrollView
-            assistantComposerDock
+    private var activeThreadTitle: String {
+        let raw = coordinator.assistantState.activeThread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "统一助手" : raw
+    }
+
+    private var hasOnlineImageHarness: Bool {
+        let explicit = coordinator.assistantState.imageHarnesses
+        if !explicit.isEmpty {
+            return explicit.contains { coordinator.assistantState.harnessOnline[$0] != false }
         }
-        .task {
-            if coordinator.assistantState.threads.isEmpty && coordinator.assistantState.activeThread == nil {
-                await coordinator.refreshAssistantState()
+        if coordinator.capabilities.isEmpty { return true }
+        return coordinator.capabilities.values.contains { cap in
+            cap.supportsImageInput && (coordinator.assistantState.harnessOnline[cap.id] ?? cap.online)
+        }
+    }
+
+    private var hasComposerContent: Bool {
+        !coordinator.assistantComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !coordinator.assistantQuotes.isEmpty
+            || !coordinator.assistantImages.isEmpty
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ZStack {
+                HubTheme.canvas.ignoresSafeArea()
+
+                VStack(spacing: 0) {
+                    if !coordinator.authenticated {
+                        unauthenticatedBanner
+                    }
+
+                    masterHealthAndQuotaHeader
+
+                    turnsStreamArea
+
+                    assistantComposerDock
+                }
+            }
+            .navigationTitle(activeThreadTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        showThreadsSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "sidebar.left")
+                                .font(.system(size: 15, weight: .semibold))
+                            if !coordinator.assistantState.threads.isEmpty {
+                                Text("\(coordinator.assistantState.threads.count)")
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(
+                                        coordinator.assistantAttentionCount > 0
+                                            ? Color.white
+                                            : HubTheme.textSecondary
+                                    )
+                                    .padding(.horizontal, 5.5)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule().fill(
+                                            coordinator.assistantAttentionCount > 0
+                                                ? HubTheme.accent
+                                                : HubTheme.surfaceSubtle
+                                        )
+                                    )
+                            }
+                        }
+                    }
+                    .accessibilityLabel("助手对话列表")
+                }
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        showModelScoresSheet = true
+                    } label: {
+                        Image(systemName: "chart.bar.doc.horizontal")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .accessibilityLabel("模型性价比评分")
+
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        showPreferencesSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .accessibilityLabel("助手偏好设置")
+
+                    Button {
+                        handleNewThreadTap()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .semibold))
+                    }
+                    .accessibilityLabel("新建助手对话")
+                }
+            }
+            .sheet(isPresented: $showThreadsSheet) {
+                AssistantThreadsSheet(coordinator: coordinator)
+            }
+            .sheet(isPresented: $showModelScoresSheet) {
+                AssistantModelScoresSheet(coordinator: coordinator)
+            }
+            .sheet(isPresented: $showPreferencesSheet) {
+                AssistantPreferencesSheet(coordinator: coordinator)
+            }
+            .task {
+                if coordinator.authenticated
+                    && coordinator.assistantState.threads.isEmpty
+                    && coordinator.assistantState.activeThread == nil {
+                    await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
+                }
+            }
+            .onChange(of: coordinator.authenticated) { _, isAuth in
+                if isAuth && coordinator.assistantState.threads.isEmpty {
+                    Task {
+                        await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: true)
+                    }
+                }
+            }
+            .sheet(isPresented: $showPhotoPicker) {
+                let remaining = max(1, AssistantImageEncoder.maxImages - coordinator.assistantImages.count)
+                HubNativePhotoPickerSheet(maxSelectionCount: remaining) { rawDatas in
+                    guard !rawDatas.isEmpty else { return }
+                    Task {
+                        await importPickedPhotos(rawDatas)
+                    }
+                }
             }
         }
     }
 
-    private var assistantHeaderBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Menu {
-                    Button {
-                        coordinator.startNewAssistantThread()
-                    } label: {
-                        Label("新建统一助手对话", systemImage: "plus.bubble")
-                    }
-                    Divider()
-                    ForEach(coordinator.assistantState.threads) { thread in
-                        Button {
-                            Task { await coordinator.selectAssistantThread(thread.id) }
-                        } label: {
-                            HStack {
-                                Text(thread.title)
-                                if coordinator.assistantState.activeThread?.id == thread.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
+    // MARK: - Unauthenticated Banner
+
+    private var unauthenticatedBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(HubTheme.warn)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("尚未登录 Harness Hub")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                Text("登录后可使用统一助手自动路由、查看实时配额与跟踪验收。")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 6)
+            Button("去登录") {
+                coordinator.triggerHaptic(.light)
+                coordinator.showControlSheet = true
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(HubTheme.accent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(HubTheme.warn.opacity(0.12))
+        .overlay(alignment: .bottom) {
+            Divider().overlay(HubTheme.border)
+        }
+    }
+
+    // MARK: - Master Health + 4-Tile Quota Pulse Strip
+
+    private var masterHealthAndQuotaHeader: some View {
+        let healthMeta = AssistantDisplayMeta.masterHealthStatus(
+            health: coordinator.assistantState.masterHealth,
+            preferences: coordinator.assistantState.preferences,
+            masterModels: coordinator.assistantState.masterModels
+        )
+        let shortModel = AssistantDisplayMeta.shortMasterModelLabel(
+            id: coordinator.assistantState.preferences.masterModel,
+            masterModels: coordinator.assistantState.masterModels
+        )
+        let isPlanMode = coordinator.assistantState.preferences.dispatchMode == "plan"
+
+        return VStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Button {
+                    coordinator.triggerHaptic(.light)
+                    showPreferencesSheet = true
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(.cyan)
-                        Text(coordinator.assistantState.activeThread?.title ?? "新建统一助手对话")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
+                        Circle()
+                            .fill(healthMeta.color)
+                            .frame(width: 7, height: 7)
+                        Text(healthMeta.label)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.textPrimary)
                             .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.secondary)
+                        Text("·")
+                            .foregroundStyle(HubTheme.textTertiary)
+                        Text(shortModel)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(HubTheme.textSecondary)
+                            .lineLimit(1)
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(HubTheme.surface)
+                            .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                    )
                 }
+                .buttonStyle(.plain)
 
-                Spacer()
+                HubPillTag(
+                    isPlanMode ? "先审后派" : "自动派活",
+                    color: isPlanMode ? HubTheme.warn : HubTheme.accent,
+                    icon: isPlanMode ? "checklist" : "bolt.fill"
+                )
 
-                if !coordinator.assistantState.masterModels.isEmpty {
-                    Menu {
-                        ForEach(coordinator.assistantState.masterModels, id: \.self) { model in
-                            Button {
-                                coordinator.assistantMasterModel = model
-                            } label: {
-                                HStack {
-                                    Text(model)
-                                    if coordinator.assistantMasterModel == model {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "cpu")
-                            Text(shortModelName(coordinator.assistantMasterModel))
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.cyan)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(Color.cyan.opacity(0.14)))
-                    }
-                }
+                Spacer(minLength: 4)
 
                 Button {
-                    coordinator.startNewAssistantThread()
+                    coordinator.triggerHaptic(.light)
+                    Task {
+                        await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false)
+                        coordinator.showToast("已刷新主控健康状态与实时配额")
+                    }
                 } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .background(Circle().fill(Color.white.opacity(0.08)))
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(dispatchModes, id: \.id) { mode in
-                        let active = coordinator.assistantDispatchMode == mode.id
-                        Button {
-                            coordinator.assistantDispatchMode = mode.id
-                            coordinator.triggerHaptic(.light)
-                        } label: {
-                            Text(mode.label)
-                                .font(.system(size: 12, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? .white : Color(white: 0.72))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule().fill(active ? Color.cyan.opacity(0.28) : Color.white.opacity(0.06))
-                                )
-                        }
+                    if coordinator.isLoadingAssistant {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 24, height: 24)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HubTheme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(HubTheme.surfaceSubtle))
                     }
                 }
+                .buttonStyle(.plain)
+                .disabled(coordinator.isLoadingAssistant || !coordinator.authenticated)
+                .accessibilityLabel("刷新主控与配额")
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showQuotaStrip.toggle()
+                    }
+                } label: {
+                    Image(systemName: showQuotaStrip ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(HubTheme.surfaceSubtle))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showQuotaStrip ? "收起配额脉冲条" : "展开配额脉冲条")
+            }
+
+            if showQuotaStrip {
+                quotaPulseGrid
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(red: 0.05, green: 0.07, blue: 0.11))
+        .background(HubTheme.surfaceElevated.opacity(0.65))
+        .overlay(alignment: .bottom) {
+            Divider().overlay(HubTheme.border)
+        }
     }
 
-    private var assistantTurnsScrollView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 14) {
-                    if let thread = coordinator.assistantState.activeThread, !thread.turns.isEmpty {
-                        ForEach(thread.turns) { turn in
-                            assistantTurnCard(turn, threadId: thread.id)
+    private var quotaPulseGrid: some View {
+        let q = coordinator.assistantState.quotaPulse
+        let h = coordinator.assistantState.masterHealth
+
+        let copilotValue: String = q?.copilotRemainingPct.map { "\(Int($0.rounded()))%" } ?? "--"
+        let copilotColor: Color = HubTheme.quotaColor(pct: q?.copilotRemainingPct)
+
+        let agyValue: String = {
+            guard let q else { return "--" }
+            if let weekly = q.antigravityWeeklyMinPct, let fiveHour = q.antigravityFiveHourMinPct {
+                return "周\(Int(weekly.rounded()))% · 5h\(Int(fiveHour.rounded()))%"
+            }
+            if let minPct = q.antigravityMinPct {
+                return "\(Int(minPct.rounded()))%"
+            }
+            return "--"
+        }()
+        let agySubtext: String? = {
+            guard let s = q?.antigravityGroupsSummary, !s.isEmpty else { return nil }
+            return s
+        }()
+        let agyColor: Color = HubTheme.quotaColor(pct: q?.antigravityMinPct ?? q?.antigravityWeeklyMinPct)
+
+        let azureValue: String = q?.azureRemainingUsd.map { String(format: "$%.0f", $0) } ?? "--"
+        let azureSubtext: String? = q?.azureRemainingPct.map { "剩余 \(Int($0.rounded()))%" }
+        let azureColor: Color = HubTheme.quotaColor(pct: q?.azureRemainingPct)
+
+        let effectiveGeminiStatus: String = {
+            if let h {
+                if h.geminiCaptchaBlocked { return "captcha" }
+                if !h.geminiSignedIn || !h.geminiOk {
+                    if let qs = q?.geminiStatus, qs != "unknown" { return qs }
+                    return "offline"
+                }
+                if !h.geminiModeCooldowns.isEmpty { return "cooldown" }
+                return "available"
+            }
+            return q?.geminiStatus ?? "unknown"
+        }()
+        let geminiValue: String = {
+            if effectiveGeminiStatus == "captcha" {
+                if let pct = q?.geminiRemainingPct {
+                    return "需人机验证 · \(Int(pct.rounded()))%"
+                }
+                return "需人机验证"
+            }
+            if let label = q?.geminiLabel, !label.isEmpty, label != "额度未知" {
+                return label
+            }
+            switch effectiveGeminiStatus {
+            case "available": return "可用 · 额度未知"
+            case "cooldown": return "模式冷却"
+            case "offline": return "离线/未登录"
+            default: return "额度未知"
+            }
+        }()
+        let geminiSubtext: String? = {
+            if let detail = q?.geminiCooldownDetail, !detail.isEmpty {
+                return detail
+            }
+            if let cooldowns = h?.geminiModeCooldowns, !cooldowns.isEmpty {
+                return cooldowns.keys.sorted().compactMap { key -> String? in
+                    guard let sec = cooldowns[key] else { return nil }
+                    return "\(key) 冷却 \(HubTheme.formatDuration(seconds: sec))"
+                }.joined(separator: " · ")
+            }
+            return nil
+        }()
+        let geminiColor: Color = {
+            if let pct = q?.geminiRemainingPct {
+                return HubTheme.quotaColor(pct: pct)
+            }
+            switch effectiveGeminiStatus {
+            case "available": return HubTheme.ok
+            case "captcha", "offline": return HubTheme.danger
+            case "cooldown": return HubTheme.warn
+            default: return HubTheme.textSecondary
+            }
+        }()
+
+        return LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: 7),
+                GridItem(.flexible(), spacing: 7),
+            ],
+            spacing: 7
+        ) {
+            quotaTileButton(
+                title: "Copilot 池",
+                value: copilotValue,
+                subtext: nil,
+                valueColor: copilotColor,
+                accentColor: HubTheme.harnessColor("copilot")
+            )
+            quotaTileButton(
+                title: "Antigravity (周/5h)",
+                value: agyValue,
+                subtext: agySubtext,
+                valueColor: agyColor,
+                accentColor: HubTheme.harnessColor("antigravity")
+            )
+            quotaTileButton(
+                title: "Azure 赠金",
+                value: azureValue,
+                subtext: azureSubtext,
+                valueColor: azureColor,
+                accentColor: HubTheme.harnessColor("azure")
+            )
+            quotaTileButton(
+                title: "Gemini App",
+                value: geminiValue,
+                subtext: geminiSubtext,
+                valueColor: geminiColor,
+                accentColor: HubTheme.harnessColor("gemini")
+            )
+        }
+    }
+
+    private func quotaTileButton(
+        title: String,
+        value: String,
+        subtext: String?,
+        valueColor: Color,
+        accentColor: Color
+    ) -> some View {
+        Button {
+            coordinator.triggerHaptic(.light)
+            coordinator.selectedTab = .runtime
+        } label: {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(title)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+
+                Text(value)
+                    .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+
+                if let subtext, !subtext.isEmpty {
+                    Text(subtext)
+                        .font(.system(size: 10))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(HubTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Turns Stream & Welcome State
+
+    private var turnsStreamArea: some View {
+        let activeThread = coordinator.assistantState.activeThread
+        let turns = activeThread?.turns ?? []
+
+        return ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        if let thread = activeThread, !thread.turns.isEmpty {
+                            ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
+                                AssistantTurnCardView(
+                                    coordinator: coordinator,
+                                    threadId: thread.id,
+                                    turn: turn,
+                                    isLatestTurn: index == thread.turns.count - 1,
+                                    onFocusComposer: {
+                                        composerFocused = true
+                                    }
+                                )
                                 .id(turn.id)
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id(bottomAnchorId)
+                                .onAppear { isNearBottom = true }
+                                .onDisappear { isNearBottom = false }
+                        } else {
+                            welcomeEmptyStateView
                         }
-                    } else {
-                        VStack(spacing: 12) {
-                            Image(systemName: "point.3.connected.trianglepath.dotted")
-                                .font(.system(size: 38))
-                                .foregroundStyle(.cyan.opacity(0.85))
-                            Text("统一助手 · 自动调度 Codex / Copilot / 蜂群")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.white)
-                            Text("支持智能直答、单代理执行与多代理蜂群验证；长按回答中的任意文字同样可「引用回复」追问。")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 24)
-                        }
-                        .padding(.top, 56)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await coordinator.refreshAssistantState(probe: false, fresh: true, quiet: false)
+                }
+                .onAppear {
+                    let tid = activeThread?.id ?? ""
+                    lastObservedThreadId = tid
+                    lastObservedTurnCount = turns.count
+                    if !turns.isEmpty {
+                        scrollToBottom(proxy, animated: false)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 12)
-            }
-            .refreshable {
-                await coordinator.refreshAssistantState()
-            }
-            .onChange(of: coordinator.assistantState.activeThread?.turns.count ?? 0) { _, _ in
-                if let lastId = coordinator.assistantState.activeThread?.turns.last?.id {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+                .onChange(of: activeThread?.id ?? "") { _, newId in
+                    let count = coordinator.assistantState.activeThread?.turns.count ?? 0
+                    if newId != lastObservedThreadId {
+                        lastObservedThreadId = newId
+                        lastObservedTurnCount = count
+                        if count > 0 {
+                            scrollToBottom(proxy, animated: false)
+                        }
                     }
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func assistantTurnCard(_ turn: AssistantTurnItem, threadId: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // User prompt
-            VStack(alignment: .leading, spacing: 4) {
-                Text("你的指令")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.cyan)
-                RichMessageBodyView(
-                    text: turn.userPrompt,
-                    sourceLabel: "你的指令",
-                    messageId: "ast-u:\(turn.id)",
-                    onQuoteReply: { item in
-                        coordinator.addQuoteReply(item)
-                        inputFocused = true
-                    },
-                    onSelectionDraftChange: { draft in
-                        coordinator.liveSelectionDraft = draft
+                .onChange(of: turns.count) { _, newCount in
+                    let appended = newCount > lastObservedTurnCount
+                    lastObservedTurnCount = newCount
+                    if newCount > 0 && (shouldScrollAfterSend || (appended && isNearBottom)) {
+                        shouldScrollAfterSend = false
+                        scrollToBottom(proxy, animated: true)
                     }
-                )
-            }
-            .padding(11)
-            .background(RoundedRectangle(cornerRadius: 13).fill(Color(red: 0.08, green: 0.18, blue: 0.28)))
-            .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.cyan.opacity(0.26), lineWidth: 1))
+                }
 
-            // Assistant response & dispatch summary
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text(turn.dispatch.modeBadge)
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.cyan)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
-
-                    if turn.dispatch.workerCount > 0 {
-                        Text("\(turn.dispatch.workerCount) 子代理")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color(white: 0.72))
-                    }
-                    if !turn.masterModel.isEmpty {
-                        Text(shortModelName(turn.masterModel))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if ["running", "planning", "verifying"].contains(turn.status.lowercased()) {
+                if !turns.isEmpty && !isNearBottom {
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        scrollToBottom(proxy, animated: true)
+                    } label: {
                         HStack(spacing: 4) {
-                            ProgressView().controlSize(.mini)
-                            Text(turn.status)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.green)
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 11.5, weight: .bold))
+                            Text("回到底部")
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule()
+                                .fill(HubTheme.surfaceElevated)
+                                .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                                .shadow(color: Color.black.opacity(0.18), radius: 8, y: 3)
+                        )
                     }
-                }
-
-                if !turn.dispatch.headline.isEmpty {
-                    Text(turn.dispatch.headline)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color(white: 0.68))
-                }
-
-                if !turn.replyText.isEmpty {
-                    RichMessageBodyView(
-                        text: turn.replyText,
-                        sourceLabel: "统一助手",
-                        messageId: "ast-a:\(turn.id)",
-                        onQuoteReply: { item in
-                            coordinator.addQuoteReply(item)
-                            inputFocused = true
-                        },
-                        onSelectionDraftChange: { draft in
-                            coordinator.liveSelectionDraft = draft
-                        }
-                    )
-                } else if ["running", "planning", "queued"].contains(turn.status.lowercased()) {
-                    Text("正在规划并协调后端代理执行…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
-
-                if turn.canConfirm || turn.canEscalate || turn.canReverify || turn.canStop {
-                    HStack(spacing: 8) {
-                        if turn.canConfirm {
-                            Button("确认执行") {
-                                Task { await coordinator.triggerAssistantTurnAction(threadId: threadId, turnId: turn.id, action: "confirm") }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.cyan)
-                            .controlSize(.small)
-                        }
-                        if turn.canEscalate {
-                            Button("升级蜂群") {
-                                Task { await coordinator.triggerAssistantTurnAction(threadId: threadId, turnId: turn.id, action: "escalate") }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        if turn.canReverify {
-                            Button("独立复核") {
-                                Task { await coordinator.triggerAssistantTurnAction(threadId: threadId, turnId: turn.id, action: "reverify") }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        if turn.canStop {
-                            Button("停止") {
-                                Task { await coordinator.triggerAssistantTurnAction(threadId: threadId, turnId: turn.id, action: "stop") }
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.red)
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.top, 2)
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
             }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 13).fill(Color(red: 0.08, green: 0.10, blue: 0.15)))
-            .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.white.opacity(0.08), lineWidth: 1))
         }
     }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
+        }
+    }
+
+    // MARK: - Empty Thread Welcome State
+
+    private var welcomeEmptyStateView: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(HubTheme.accent)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(HubTheme.accent.opacity(0.14)))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("统一助手 · 智能派活与结果验收")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(HubTheme.textPrimary)
+                        Text("结合任务难度、实时配额与上下文自动选引擎，结束后自动验收")
+                            .font(.system(size: 12))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+                }
+
+                AssistantFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(AssistantDisplayMeta.orderedHarnesses, id: \.self) { harness in
+                        let online = coordinator.assistantState.harnessOnline[harness]
+                            ?? coordinator.capabilities[harness]?.online
+                            ?? true
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(online ? HubTheme.ok : HubTheme.danger)
+                                .frame(width: 6.5, height: 6.5)
+                            Text(HubTheme.harnessTitle(harness))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(online ? HubTheme.textPrimary : HubTheme.textTertiary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule()
+                                .fill(HubTheme.surfaceSubtle)
+                                .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                        )
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(HubTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(HubTheme.border, lineWidth: 1))
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("快速开始")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .padding(.horizontal, 2)
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                    ],
+                    spacing: 10
+                ) {
+                    ForEach(AssistantDisplayMeta.starters) { starter in
+                        Button {
+                            handleStarterTap(starter)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: starter.icon)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(starter.color)
+                                    Text(starter.tag)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(starter.color)
+                                        .lineLimit(1)
+                                }
+
+                                Text(starter.prompt)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(HubTheme.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(4)
+
+                                Spacer(minLength: 0)
+                            }
+                            .padding(11)
+                            .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14)
+                                    .fill(HubTheme.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(HubTheme.border, lineWidth: 1))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(coordinator.isSendingAssistant)
+                    }
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    // MARK: - Native Assistant Composer Dock
 
     private var assistantComposerDock: some View {
-        VStack(spacing: 8) {
-            if let draft = coordinator.liveSelectionDraft {
-                HStack(spacing: 10) {
+        VStack(spacing: 7) {
+            // Floating selection quote pill
+            if let rawSelection = coordinator.assistantLiveSelection,
+               !rawSelection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let trimmed = rawSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+                let preview = trimmed
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                HStack(spacing: 8) {
                     Image(systemName: "quote.opening")
-                        .foregroundStyle(.cyan)
-                    Text(draft.collapsedPreview)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HubTheme.accent)
+                    Text(preview)
                         .font(.system(size: 12))
-                        .foregroundStyle(Color(white: 0.88))
+                        .foregroundStyle(HubTheme.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
-                        coordinator.addQuoteReply(draft)
-                        inputFocused = true
+                        coordinator.appendAssistantQuote(roleLabel: "消息片段", text: trimmed)
+                        composerFocused = true
                     } label: {
                         Label("引用回复", systemImage: "arrowshape.turn.up.left.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 10)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.cyan.opacity(0.25)))
-                            .foregroundStyle(.cyan)
+                            .background(Capsule().fill(HubTheme.accent.opacity(0.16)))
                     }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        coordinator.assistantLiveSelection = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HubTheme.textTertiary)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 14).fill(Color(red: 0.09, green: 0.13, blue: 0.20)))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(HubTheme.surfaceElevated)
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(HubTheme.accent.opacity(0.32), lineWidth: 1))
+                )
                 .padding(.horizontal, 10)
             }
 
-            if !coordinator.activeQuotes.isEmpty {
+            // Isolated Assistant Quote chips
+            if !coordinator.assistantQuotes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(coordinator.activeQuotes) { quote in
+                    HStack(spacing: 7) {
+                        ForEach(coordinator.assistantQuotes) { quote in
                             HStack(spacing: 6) {
-                                Text("引用: \(quote.collapsedPreview)")
+                                Image(systemName: "quote.opening")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(HubTheme.accent)
+                                Text("\(quote.sourceLabel)：\(quote.collapsedPreview)")
                                     .font(.system(size: 11.5))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(HubTheme.textPrimary)
                                     .lineLimit(1)
                                 Button {
-                                    coordinator.removeQuoteReply(id: quote.id)
+                                    coordinator.removeAssistantQuote(id: quote.id)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(HubTheme.textTertiary)
                                 }
+                                .buttonStyle(.plain)
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.cyan.opacity(0.18)))
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(HubTheme.accent.opacity(0.13))
+                                    .overlay(Capsule().stroke(HubTheme.accent.opacity(0.28), lineWidth: 1))
+                            )
                         }
                     }
                     .padding(.horizontal, 12)
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("向统一助手下达任务或局部引用追问…", text: $coordinator.assistantComposerText, axis: .vertical)
-                    .lineLimit(1...5)
-                    .focused($inputFocused)
-                    .font(.system(size: 15))
+            // Pending Image Preview Strip
+            if !coordinator.assistantImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(coordinator.assistantImages) { item in
+                            AssistantUploadThumbnailView(item: item) {
+                                coordinator.assistantImages.removeAll { $0.id == item.id }
+                            }
+                        }
+                        Text("\(coordinator.assistantImages.count)/\(AssistantImageEncoder.maxImages)")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(HubTheme.textTertiary)
+                            .padding(.leading, 2)
+                    }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.white.opacity(0.07)))
+                    .padding(.top, 2)
+                }
+            }
 
-                if inputFocused {
+            // Mode toggle pill + Master Model quick menu
+            HStack(spacing: 8) {
+                dispatchModeTogglePill
+                masterModelQuickMenu
+                Spacer(minLength: 4)
+                if isEncodingImages {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("处理图片…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+                } else if coordinator.assistantState.preferences.autoEscalate {
                     Button {
-                        inputFocused = false
+                        coordinator.triggerHaptic(.light)
+                        Task {
+                            await coordinator.updateAssistantPreferences(autoEscalate: false)
+                            coordinator.showToast("已关闭失败自动升级")
+                        }
+                    } label: {
+                        HubPillTag("自动升级", color: HubTheme.warn, icon: "bolt.fill")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+
+            // Main input row
+            HStack(alignment: .bottom, spacing: 8) {
+                let remainingSlots = max(0, AssistantImageEncoder.maxImages - coordinator.assistantImages.count)
+                let imageHarnessAvailable = hasOnlineImageHarness
+                Button {
+                    coordinator.triggerHaptic(.light)
+                    showPhotoPicker = true
+                } label: {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(
+                            remainingSlots == 0 || !imageHarnessAvailable
+                                ? HubTheme.textTertiary
+                                : HubTheme.textSecondary
+                        )
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(HubTheme.surfaceSubtle))
+                }
+                .buttonStyle(.plain)
+                .disabled(remainingSlots == 0 || isEncodingImages || coordinator.isSendingAssistant)
+                .accessibilityLabel("添加图片")
+
+                TextField(
+                    "描述你要解决的问题，主 Agent 自动选引擎派活并验收…",
+                    text: $coordinator.assistantComposerText,
+                    axis: .vertical
+                )
+                .lineLimit(1...5)
+                .focused($composerFocused)
+                .font(.system(size: 15))
+                .foregroundStyle(HubTheme.textPrimary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(HubTheme.surfaceElevated)
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(HubTheme.border, lineWidth: 1))
+                )
+                .onChange(of: coordinator.assistantComposerText) { _, _ in
+                    coordinator.persistAssistantDraftDebounced()
+                }
+
+                if composerFocused {
+                    Button {
+                        composerFocused = false
                     } label: {
                         Image(systemName: "keyboard.chevron.compact.down")
                             .font(.system(size: 16))
-                            .foregroundStyle(.secondary)
-                            .padding(.bottom, 8)
+                            .foregroundStyle(HubTheme.textSecondary)
+                            .frame(width: 30, height: 34)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起键盘")
                 }
 
                 Button {
-                    inputFocused = false
-                    Task { await coordinator.sendAssistantTurn() }
+                    composerFocused = false
+                    shouldScrollAfterSend = true
+                    Task {
+                        await coordinator.sendAssistantMessage()
+                    }
                 } label: {
-                    Image(systemName: coordinator.isSendingAssistant ? "hourglass" : "arrow.up.circle.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(
-                            (coordinator.assistantComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && coordinator.activeQuotes.isEmpty)
-                                ? Color.gray.opacity(0.45)
-                                : Color.cyan
-                        )
+                    Group {
+                        if coordinator.isSendingAssistant {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 34, height: 34)
+                                .background(Circle().fill(HubTheme.accent.opacity(0.16)))
+                        } else {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 32))
+                                .foregroundStyle(
+                                    hasComposerContent ? HubTheme.accent : HubTheme.textTertiary.opacity(0.5)
+                                )
+                        }
+                    }
                 }
-                .disabled(
-                    coordinator.isSendingAssistant ||
-                    (coordinator.assistantComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && coordinator.activeQuotes.isEmpty)
-                )
+                .buttonStyle(.plain)
+                .disabled(coordinator.isSendingAssistant || isEncodingImages || !hasComposerContent)
+                .accessibilityLabel("发送消息")
             }
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
         }
-        .padding(.top, 6)
-        .background(Color(red: 0.04, green: 0.05, blue: 0.08))
+        .padding(.top, 7)
+        .background(HubTheme.surface)
+        .overlay(alignment: .top) {
+            Divider().overlay(HubTheme.border)
+        }
     }
 
-    private func shortModelName(_ raw: String) -> String {
-        guard !raw.isEmpty else { return "默认主控" }
-        return raw.split(separator: "/").last.map(String.init) ?? raw
+    private var dispatchModeTogglePill: some View {
+        let currentMode = coordinator.assistantState.preferences.dispatchMode
+        return HStack(spacing: 2) {
+            modeSegmentButton(id: "auto", title: "自动派活", active: currentMode != "plan")
+            modeSegmentButton(id: "plan", title: "先审后派", active: currentMode == "plan")
+        }
+        .padding(2)
+        .background(
+            Capsule()
+                .fill(HubTheme.surfaceSubtle)
+                .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+        )
+    }
+
+    private func modeSegmentButton(id: String, title: String, active: Bool) -> some View {
+        Button {
+            guard coordinator.assistantState.preferences.dispatchMode != id else { return }
+            coordinator.triggerHaptic(.light)
+            Task {
+                await coordinator.updateAssistantPreferences(dispatchMode: id)
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Color.white : HubTheme.textSecondary)
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(
+                        active
+                            ? (id == "plan" ? HubTheme.warn : HubTheme.accent)
+                            : Color.clear
+                    )
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var masterModelQuickMenu: some View {
+        let shortLabel = AssistantDisplayMeta.shortMasterModelLabel(
+            id: coordinator.assistantState.preferences.masterModel,
+            masterModels: coordinator.assistantState.masterModels
+        )
+        return Menu {
+            if coordinator.assistantState.masterModels.isEmpty {
+                Text("暂无可选主调度模型")
+            } else {
+                ForEach(coordinator.assistantState.masterModels) { model in
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        Task {
+                            await coordinator.updateAssistantPreferences(masterModel: model.id)
+                        }
+                    } label: {
+                        let poolHint = model.consumesCopilotPool ? " · Copilot池" : " · 独立额度"
+                        let badgePart = model.badge.isEmpty ? "" : "（\(model.badge)）"
+                        if coordinator.assistantState.preferences.masterModel == model.id {
+                            Label("\(model.label)\(badgePart)\(poolHint)", systemImage: "checkmark")
+                        } else {
+                            Text("\(model.label)\(badgePart)\(poolHint)")
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(shortLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .bold))
+            }
+            .foregroundStyle(HubTheme.accent)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(HubTheme.accent.opacity(0.12))
+                    .overlay(Capsule().stroke(HubTheme.accent.opacity(0.28), lineWidth: 1))
+            )
+        }
+    }
+
+    // MARK: - Actions
+
+    private func handleNewThreadTap() {
+        coordinator.triggerHaptic(.light)
+        if coordinator.assistantState.activeThread == nil && hasComposerContent {
+            coordinator.showToast("当前草稿尚未发送，发送后会创建助手对话")
+            composerFocused = true
+            return
+        }
+        Task {
+            await coordinator.createAssistantThread()
+        }
+    }
+
+    private func handleStarterTap(_ starter: AssistantDisplayMeta.StarterItem) {
+        if hasComposerContent {
+            coordinator.showToast("输入框已有待发送内容，请先发送或清空草稿")
+            composerFocused = true
+            return
+        }
+        coordinator.triggerHaptic(.light)
+        shouldScrollAfterSend = true
+        Task {
+            await coordinator.sendAssistantMessage(explicitPrompt: starter.prompt)
+        }
+    }
+
+    private func importPickedPhotos(_ rawDatas: [Data]) async {
+        guard !rawDatas.isEmpty else { return }
+        if !hasOnlineImageHarness {
+            coordinator.showToast("当前没有可接收图片的在线执行引擎", isError: true)
+            return
+        }
+        isEncodingImages = true
+        defer { isEncodingImages = false }
+
+        let availableSlots = max(0, AssistantImageEncoder.maxImages - coordinator.assistantImages.count)
+        let slice = Array(rawDatas.prefix(availableSlots))
+        var addedCount = 0
+        var failedCount = 0
+        let baseIndex = coordinator.assistantImages.count + 1
+
+        for (offset, rawData) in slice.enumerated() {
+            let photoIndex = baseIndex + offset
+            let encoded = await Task.detached(priority: .userInitiated) {
+                AssistantImageEncoder.encodeJPEG(from: rawData, index: photoIndex)
+            }.value
+            if let encoded {
+                coordinator.assistantImages.append(encoded)
+                addedCount += 1
+            } else {
+                failedCount += 1
+            }
+        }
+
+        if addedCount > 0 {
+            coordinator.triggerHaptic(.light)
+        }
+        if failedCount > 0 {
+            coordinator.showToast("有 \(failedCount) 张图片无法编码或超过 4 MiB 限制", isError: true)
+        }
+    }
+}
+
+// MARK: - Pending Upload Image Thumbnail
+
+private struct AssistantUploadThumbnailView: View {
+    let item: HubImageUploadItem
+    let onRemove: () -> Void
+
+    private var decodedImage: UIImage? {
+        guard let data = Data(base64Encoded: item.base64Data) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private var formattedSize: String {
+        let kb = Double(item.byteCount) / 1024.0
+        if kb >= 1024 {
+            return String(format: "%.1fM", kb / 1024.0)
+        }
+        return "\(max(1, Int(kb.rounded())))K"
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottomLeading) {
+                if let uiImage = decodedImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 58, height: 58)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                } else {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(HubTheme.surfaceSubtle)
+                        .frame(width: 58, height: 58)
+                        .overlay {
+                            Image(systemName: "photo")
+                                .foregroundStyle(HubTheme.textTertiary)
+                        }
+                }
+
+                Text(formattedSize)
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.black.opacity(0.62)))
+                    .padding(3)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(HubTheme.border, lineWidth: 1)
+            )
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(.white, Color.black.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 4, y: -4)
+        }
+        .padding(.top, 4)
+        .padding(.trailing, 4)
+    }
+}
+
+// MARK: - Rich Turn Card
+
+private struct AssistantTurnCardView: View {
+    @ObservedObject var coordinator: AppCoordinator
+    let threadId: String
+    let turn: AssistantTurnItem
+    let isLatestTurn: Bool
+    let onFocusComposer: () -> Void
+
+    @State private var userPromptExpanded: Bool = false
+    @State private var routeDetailsExpanded: Bool
+    @State private var showCustomEscalateForm: Bool = false
+    @State private var isSubmittingAction: Bool = false
+
+    init(
+        coordinator: AppCoordinator,
+        threadId: String,
+        turn: AssistantTurnItem,
+        isLatestTurn: Bool,
+        onFocusComposer: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.threadId = threadId
+        self.turn = turn
+        self.isLatestTurn = isLatestTurn
+        self.onFocusComposer = onFocusComposer
+        self._routeDetailsExpanded = State(initialValue: turn.isAwaitingConfirm)
+    }
+
+    private var masterLabel: String {
+        let modelId = turn.masterModelUsed.isEmpty ? turn.masterModelRequested : turn.masterModelUsed
+        return AssistantDisplayMeta.fullMasterModelLabel(
+            id: modelId,
+            masterModels: coordinator.assistantState.masterModels
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            userPromptBubble
+            assistantBlock
+        }
+        .onChange(of: turn.isAwaitingConfirm) { _, awaiting in
+            if awaiting {
+                routeDetailsExpanded = true
+            }
+        }
+    }
+
+    // MARK: User Prompt Bubble
+
+    private var userPromptBubble: some View {
+        let parsed = MarkdownBlockParser.parseUserQuotedPrefixDetailed(turn.userPrompt)
+        let displayBody = parsed.body.isEmpty && parsed.quotes.isEmpty ? turn.userPrompt : parsed.body
+        let isLongPrompt = displayBody.count > 420 || displayBody.components(separatedBy: "\n").count > 10
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Label("你的指令", systemImage: "person.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HubTheme.accent)
+                Spacer()
+                if turn.createdAtMs > 0 {
+                    Text(HubTheme.relativeTime(fromMs: turn.createdAtMs))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+                if !turn.userPrompt.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = turn.userPrompt
+                        coordinator.triggerHaptic(.light)
+                        coordinator.showToast("已复制指令")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制指令")
+                }
+            }
+
+            if !parsed.quotes.isEmpty {
+                UserQuoteCardView(quotes: parsed.quotes)
+            }
+
+            if !displayBody.isEmpty {
+                Text(displayBody)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .lineLimit(isLongPrompt && !userPromptExpanded ? 8 : nil)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isLongPrompt {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            userPromptExpanded.toggle()
+                        }
+                    } label: {
+                        Text(userPromptExpanded ? "收起长指令 ▴" : "展开全文（\(displayBody.count) 字）▾")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if !turn.images.isEmpty {
+                HubMessageImageGrid(
+                    images: turn.images,
+                    loadImage: { path in
+                        await coordinator.loadAuthenticatedMediaData(path: path)
+                    }
+                )
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(HubTheme.accent.opacity(0.11))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(HubTheme.accent.opacity(0.28), lineWidth: 1)
+                )
+        )
+    }
+
+    // MARK: Assistant Block (Master Reply + Routing + Dispatches + Actions)
+
+    private var assistantBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Master header
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.accent)
+                Text("主 Agent · \(masterLabel)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .lineLimit(1)
+
+                if turn.masterFallbackUsed {
+                    HubPillTag("已自动回退", color: HubTheme.warn, icon: "arrow.triangle.branch")
+                }
+
+                Spacer(minLength: 4)
+
+                if turn.isBusy {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text(busyStatusLabel(turn.status))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                    }
+                } else if turn.isAwaitingConfirm {
+                    HubPillTag("待你确认", color: HubTheme.warn, icon: "hand.tap.fill")
+                }
+            }
+
+            if turn.masterFallbackUsed && !turn.masterFallbackReason.isEmpty {
+                Text("主控回退原因：\(turn.masterFallbackReason)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HubTheme.warn)
+            }
+
+            // Live routing / dispatching indicator
+            if turn.status == "routing" {
+                busyStatusBanner("主 Agent 正在评估任务难度、实时配额与已有会话上下文，生成派活方案…")
+            } else if turn.status == "dispatching" {
+                busyStatusBanner("正在启动目标执行会话 / 自动恢复重试…")
+            }
+
+            // Error banner + Retry when empty dispatches
+            if !turn.errorText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(HubTheme.danger)
+                            .padding(.top, 1)
+                        Text("调度异常：\(turn.errorText)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HubTheme.danger)
+                            .textSelection(.enabled)
+                    }
+
+                    if turn.dispatches.isEmpty && !turn.userPrompt.isEmpty && !turn.isBusy {
+                        Button {
+                            coordinator.triggerHaptic(.medium)
+                            Task {
+                                await coordinator.sendAssistantMessage(explicitPrompt: turn.userPrompt)
+                            }
+                        } label: {
+                            Label("重新派发", systemImage: "arrow.clockwise")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(HubTheme.accent)
+                        .controlSize(.small)
+                        .disabled(coordinator.isSendingAssistant)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11)
+                        .fill(HubTheme.danger.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11)
+                                .stroke(HubTheme.danger.opacity(0.28), lineWidth: 1)
+                        )
+                )
+            }
+
+            // Assistant Reply Bubble
+            if !turn.assistantReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                assistantReplyCard
+            }
+
+            // Routing Decision Card + Inline Plan Confirmation Form
+            if let routing = turn.routing {
+                routingDecisionCard(routing)
+            }
+
+            // Worker Dispatches Timeline
+            ForEach(Array(turn.dispatches.enumerated()), id: \.element.id) { idx, dispatch in
+                dispatchTimelineCard(
+                    dispatch,
+                    isLastDispatch: idx == turn.dispatches.count - 1
+                )
+            }
+
+            // Turn-level Stop Button while busy
+            if turn.isBusy {
+                HStack {
+                    Button(role: .destructive) {
+                        Task {
+                            isSubmittingAction = true
+                            defer { isSubmittingAction = false }
+                            await coordinator.stopAssistantTurn(threadId: threadId, turnId: turn.id)
+                        }
+                    } label: {
+                        Label("停止派活", systemImage: "stop.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(HubTheme.danger)
+                    .controlSize(.small)
+                    .disabled(isSubmittingAction)
+                    Spacer()
+                }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 15)
+                .fill(HubTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 15).stroke(HubTheme.border, lineWidth: 1))
+        )
+    }
+
+    private func busyStatusLabel(_ status: String) -> String {
+        switch status.lowercased() {
+        case "routing": return "评估路由中"
+        case "dispatching": return "启动会话中"
+        case "worker_running": return "引擎执行中"
+        case "verifying": return "结果验收中"
+        default: return "处理中"
+        }
+    }
+
+    private func busyStatusBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(text)
+                .font(.system(size: 12.5))
+                .foregroundStyle(HubTheme.textSecondary)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(HubTheme.accent.opacity(0.08))
+        )
+    }
+
+    // MARK: Assistant Reply Card
+
+    private var assistantReplyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RichMarkdownView(
+                text: turn.assistantReply,
+                sourceLabel: "统一助手",
+                messageId: "ast-reply:\(turn.id)",
+                allowPartialQuote: true,
+                loadImage: { path in
+                    await coordinator.loadAuthenticatedMediaData(path: path)
+                },
+                onQuoteReply: { item in
+                    coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                    onFocusComposer()
+                },
+                onSelectionDraftChange: { draft in
+                    coordinator.assistantLiveSelection = draft?.selectedText
+                }
+            )
+
+            HStack(spacing: 8) {
+                if !turn.masterModelUsed.isEmpty {
+                    HubPillTag(
+                        AssistantDisplayMeta.shortMasterModelLabel(
+                            id: turn.masterModelUsed,
+                            masterModels: coordinator.assistantState.masterModels
+                        ),
+                        color: turn.masterFallbackUsed ? HubTheme.warn : HubTheme.textSecondary,
+                        icon: turn.masterFallbackUsed ? "arrow.triangle.branch" : "cpu"
+                    )
+                }
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = turn.assistantReply
+                    coordinator.triggerHaptic(.light)
+                    coordinator.showToast("已复制助手回复")
+                } label: {
+                    Label("复制回复", systemImage: "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(HubTheme.surfaceElevated)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(HubTheme.border, lineWidth: 1))
+        )
+    }
+
+    // MARK: Routing Decision Card
+
+    private func routingDecisionCard(_ routing: AssistantRoutingDecision) -> some View {
+        let actionMeta = AssistantDisplayMeta.routingActionMeta(routing.action)
+        let diffMeta = AssistantDisplayMeta.difficultyMeta(routing.difficulty)
+        let hasDetails = !routing.rationale.isEmpty
+            || !routing.quotaRationale.isEmpty
+            || routing.modelScoreTotal != nil
+            || routing.modelScoreCapability != nil
+            || routing.modelScoreCost != nil
+            || !(routing.tokenPriceSummary ?? "").isEmpty
+            || !routing.outcomeCriteria.isEmpty
+            || !routing.guardrailAdjustments.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Pill row: action, difficulty, harness, projectName, model, reasoningEffort, workflow
+            AssistantFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                HubPillTag(actionMeta.label, color: actionMeta.color, icon: actionMeta.icon)
+
+                if !diffMeta.label.isEmpty {
+                    HubPillTag(diffMeta.label, color: diffMeta.color)
+                }
+
+                if !routing.harness.isEmpty {
+                    HubHarnessBadge(routing.harness)
+                }
+
+                if !routing.projectName.isEmpty {
+                    HubPillTag(routing.projectName, color: HubTheme.textSecondary, icon: "folder.fill")
+                }
+
+                if !routing.model.isEmpty {
+                    HubPillTag(routing.model, color: HubTheme.textPrimary, icon: "cpu")
+                }
+
+                if !routing.reasoningEffort.isEmpty {
+                    HubPillTag("推理：\(routing.reasoningEffort)", color: HubTheme.accent, icon: "dial.medium")
+                }
+
+                if !routing.workflow.isEmpty {
+                    HubPillTag(
+                        AssistantDisplayMeta.workflowLabel(routing.workflow),
+                        color: Color(red: 0.66, green: 0.44, blue: 0.98),
+                        icon: "flowchart.fill"
+                    )
+                }
+            }
+
+            // Context-hit banner when continuing an existing session
+            if routing.action == "continue_session" && !routing.targetSessionId.isEmpty {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("命中已有上下文：\(routing.targetSessionTitle.isEmpty ? routing.targetSessionId : routing.targetSessionTitle)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HubTheme.textPrimary)
+                            .lineLimit(2)
+                        if !routing.contextMatchReason.isEmpty {
+                            Text(routing.contextMatchReason)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        Task {
+                            await coordinator.jumpToSessionFromAnywhere(
+                                harness: routing.harness,
+                                sessionId: routing.targetSessionId,
+                                title: routing.targetSessionTitle
+                            )
+                        }
+                    } label: {
+                        Text("查看原会话 ↗")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(HubTheme.accent.opacity(0.14))
+                                    .overlay(Capsule().stroke(HubTheme.accent.opacity(0.32), lineWidth: 1))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(HubTheme.accent.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.accent.opacity(0.22), lineWidth: 1))
+                )
+            }
+
+            // Collapsible DisclosureGroup: rationale, quotaRationale, modelScore, outcomeCriteria, guardrailAdjustments
+            if hasDetails {
+                DisclosureGroup(isExpanded: $routeDetailsExpanded) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        if !routing.rationale.isEmpty {
+                            routingDetailBlock(title: "选型依据", body: routing.rationale)
+                        }
+
+                        if !routing.quotaRationale.isEmpty {
+                            routingDetailBlock(title: "Token 与配额协同", body: routing.quotaRationale)
+                        }
+
+                        if let scoreSummary = formatRoutingScoreLine(routing) {
+                            routingDetailBlock(title: "本轮模型评分", body: scoreSummary)
+                        }
+
+                        if !routing.outcomeCriteria.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("验收标准")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(HubTheme.textSecondary)
+                                ForEach(Array(routing.outcomeCriteria.enumerated()), id: \.offset) { _, criterion in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(HubTheme.accent)
+                                        Text(criterion)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(HubTheme.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(HubTheme.surfaceSubtle))
+                        }
+
+                        if !routing.guardrailAdjustments.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("能力底线护栏已自动修正", systemImage: "shield.lefthalf.filled.badge.checkmark")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(HubTheme.warn)
+                                ForEach(Array(routing.guardrailAdjustments.enumerated()), id: \.offset) { _, adj in
+                                    HStack(alignment: .top, spacing: 5) {
+                                        Text("•")
+                                            .font(.system(size: 11.5, weight: .bold))
+                                            .foregroundStyle(HubTheme.warn)
+                                        Text(adj)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(HubTheme.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(9)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .fill(HubTheme.warn.opacity(0.11))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9)
+                                            .stroke(HubTheme.warn.opacity(0.28), lineWidth: 1)
+                                    )
+                            )
+                        }
+                    }
+                    .padding(.top, 8)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("调度依据与验收标准")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.textPrimary)
+                        if !routing.guardrailAdjustments.isEmpty {
+                            HubPillTag("护栏 \(routing.guardrailAdjustments.count)", color: HubTheme.warn)
+                        }
+                    }
+                }
+                .tint(HubTheme.accent)
+            }
+
+            // Inline Plan-Mode Confirmation Override Form (exact status == "awaiting_confirm")
+            if turn.isAwaitingConfirm {
+                AssistantOverrideFormView(
+                    coordinator: coordinator,
+                    hasImages: !turn.images.isEmpty,
+                    initialHarness: routing.harness.isEmpty ? "codex" : routing.harness,
+                    initialProjectCwd: routing.projectCwd,
+                    initialAgentId: routing.agentId.isEmpty ? "main" : routing.agentId,
+                    initialModel: routing.model,
+                    initialEffort: routing.reasoningEffort,
+                    submitTitle: "确认并派发",
+                    submitIcon: "checkmark.circle.fill",
+                    onSubmit: { overrides in
+                        await coordinator.confirmAssistantTurn(
+                            threadId: threadId,
+                            turnId: turn.id,
+                            overrides: overrides
+                        )
+                    }
+                )
+                .id("confirm-form-\(turn.id)")
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(HubTheme.surfaceElevated)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(HubTheme.border, lineWidth: 1))
+        )
+    }
+
+    private func routingDetailBlock(title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(HubTheme.textSecondary)
+            Text(body)
+                .font(.system(size: 12))
+                .foregroundStyle(HubTheme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9).fill(HubTheme.surfaceSubtle))
+    }
+
+    private func formatRoutingScoreLine(_ routing: AssistantRoutingDecision) -> String? {
+        var parts: [String] = []
+        if let total = routing.modelScoreTotal {
+            parts.append("综合 \(String(format: "%.1f", total))")
+        }
+        if let cap = routing.modelScoreCapability {
+            parts.append("能力 \(String(format: "%.1f", cap))")
+        }
+        if let cost = routing.modelScoreCost {
+            parts.append("成本分 \(String(format: "%.1f", cost))")
+        }
+        if let price = routing.tokenPriceSummary, !price.isEmpty {
+            parts.append(price)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    // MARK: Worker Dispatches Timeline Card
+
+    private func dispatchTimelineCard(
+        _ dispatch: AssistantDispatchSummary,
+        isLastDispatch: Bool
+    ) -> some View {
+        let liveSession = coordinator.sessions.first {
+            $0.harness == dispatch.harness && $0.sessionId == dispatch.sessionId
+        }
+        let effectiveRunning = dispatch.isRunning
+            || (isLastDispatch && isLatestTurn && (dispatch.liveSessionStatus == "running" || liveSession?.isRunning == true))
+        let effectiveWaiting = dispatch.status == "waiting_input"
+            || dispatch.liveSessionStatus == "waiting_input"
+            || (isLastDispatch && isLatestTurn && liveSession?.isWaitingInput == true)
+        let hasValidSession = !dispatch.sessionId.isEmpty && !dispatch.sessionId.hasPrefix("pending")
+
+        let prefixBadge: (text: String, color: Color) = {
+            if !dispatch.infraRecoveryReason.isEmpty {
+                return ("🔄 自动恢复 #\(dispatch.attempt)", HubTheme.warn)
+            }
+            if dispatch.repairContinuation {
+                return ("🔁 自动补齐 #\(dispatch.attempt)", HubTheme.accent)
+            }
+            if dispatch.escalatedFromAttempt != nil {
+                return ("⚡ 升级 #\(dispatch.attempt)", Color(red: 0.66, green: 0.44, blue: 0.98))
+            }
+            return ("派活 #\(dispatch.attempt)", HubTheme.textSecondary)
+        }()
+
+        let statusChip: (text: String, color: Color) = {
+            if effectiveWaiting {
+                return ("等待回复确认", HubTheme.warn)
+            }
+            if effectiveRunning {
+                let elapsed = AssistantDisplayMeta.formatElapsed(startMs: dispatch.startedAtMs)
+                return (elapsed.isEmpty ? "运行中" : "运行中 · \(elapsed)", HubTheme.accent)
+            }
+            if dispatch.status == "completed" {
+                let elapsed = AssistantDisplayMeta.formatElapsed(startMs: dispatch.startedAtMs, endMs: dispatch.finishedAtMs)
+                let emptyOut = dispatch.replyPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && dispatch.replyImagesCount == 0
+                if emptyOut {
+                    return (elapsed.isEmpty ? "空回复" : "空回复 · \(elapsed)", HubTheme.warn)
+                }
+                return (elapsed.isEmpty ? "已完成" : "已完成 · \(elapsed)", HubTheme.ok)
+            }
+            if dispatch.status == "interrupted" {
+                return ("已手动停止", HubTheme.textSecondary)
+            }
+            return ("执行出错", HubTheme.danger)
+        }()
+
+        let liveProgress = (!dispatch.progressText.isEmpty ? dispatch.progressText : (liveSession?.progressText ?? ""))
+
+        return VStack(alignment: .leading, spacing: 9) {
+            // Header row
+            HStack(alignment: .center, spacing: 6) {
+                HubPillTag(prefixBadge.text, color: prefixBadge.color)
+                HubHarnessBadge(dispatch.harness)
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    if effectiveRunning {
+                        ProgressView().controlSize(.mini)
+                    }
+                    HubPillTag(statusChip.text, color: statusChip.color)
+                }
+            }
+
+            // Session title & jump button
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(dispatch.sessionTitle.isEmpty ? (dispatch.sessionId.isEmpty ? "子会话" : dispatch.sessionId) : dispatch.sessionTitle)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+
+                if hasValidSession {
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        Task {
+                            await coordinator.jumpToSessionFromAnywhere(
+                                harness: dispatch.harness,
+                                sessionId: dispatch.sessionId,
+                                title: dispatch.sessionTitle
+                            )
+                        }
+                    } label: {
+                        Text(effectiveWaiting ? "去回复确认 ↗" : "打开原会话 ↗")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(effectiveWaiting ? Color.white : HubTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                Capsule()
+                                    .fill(effectiveWaiting ? HubTheme.warn : HubTheme.accent.opacity(0.14))
+                                    .overlay(
+                                        Capsule().stroke(
+                                            effectiveWaiting ? HubTheme.warn : HubTheme.accent.opacity(0.32),
+                                            lineWidth: 1
+                                        )
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            // Metadata pills: project, model, effort, escalation reason
+            if !dispatch.projectName.isEmpty || !dispatch.model.isEmpty || !dispatch.reasoningEffort.isEmpty || !dispatch.escalationReason.isEmpty {
+                AssistantFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    if !dispatch.projectName.isEmpty {
+                        HubPillTag(dispatch.projectName, color: HubTheme.textSecondary, icon: "folder.fill")
+                    }
+                    if !dispatch.model.isEmpty {
+                        HubPillTag(dispatch.model, color: HubTheme.textPrimary, icon: "cpu")
+                    }
+                    if !dispatch.reasoningEffort.isEmpty {
+                        HubPillTag("推理：\(dispatch.reasoningEffort)", color: HubTheme.accent)
+                    }
+                    if !dispatch.escalationReason.isEmpty {
+                        HubPillTag("原因：\(dispatch.escalationReason)", color: HubTheme.warn)
+                    }
+                }
+            }
+
+            // Live progress & latest tool
+            if effectiveRunning || !liveProgress.isEmpty || !dispatch.latestTool.isEmpty {
+                HStack(spacing: 6) {
+                    if effectiveRunning {
+                        Circle()
+                            .fill(HubTheme.accent)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text(liveProgress.isEmpty ? "正在执行…" : liveProgress)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    if !dispatch.latestTool.isEmpty {
+                        HubPillTag(dispatch.latestTool, color: HubTheme.accent, icon: "wrench.and.screwdriver")
+                    }
+                }
+            }
+
+            if !dispatch.errorText.isEmpty {
+                Text("执行错误：\(dispatch.errorText)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubTheme.danger)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.danger.opacity(0.10)))
+            }
+
+            // Expandable replyPreview via RichMarkdownView
+            if !dispatch.replyPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                AssistantDispatchReplyDisclosure(
+                    coordinator: coordinator,
+                    turnId: turn.id,
+                    dispatch: dispatch,
+                    defaultExpanded: isLastDispatch,
+                    onFocusComposer: onFocusComposer
+                )
+            } else if dispatch.status == "completed" && !effectiveRunning && !effectiveWaiting && dispatch.replyImagesCount == 0 {
+                Text("子会话已结束但未输出正文内容")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubTheme.warn)
+                    .padding(.vertical, 2)
+            }
+
+            if dispatch.replyImagesCount > 0 {
+                HubPillTag(
+                    "包含 \(dispatch.replyImagesCount) 张输出图片（点打开原会话查看）",
+                    color: HubTheme.accent,
+                    icon: "photo.on.rectangle"
+                )
+            }
+
+            // Verifying state
+            if dispatch.acceptance == nil && turn.status == "verifying" && isLastDispatch {
+                busyStatusBanner("子会话已结束，主 Agent 正在对照验收标准核验结果…")
+            }
+
+            // Acceptance & 4-Row Repair Evidence Card + Action Buttons
+            if let acc = dispatch.acceptance {
+                acceptanceCard(acc, dispatch: dispatch, isLastDispatch: isLastDispatch)
+            } else if isLastDispatch && !turn.isBusy {
+                latestDispatchActionsRow(dispatch: dispatch, acceptance: nil)
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(HubTheme.surfaceElevated)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(HubTheme.border, lineWidth: 1))
+        )
+    }
+
+    // MARK: Acceptance & 4-Row Repair Evidence Card
+
+    private func acceptanceCard(
+        _ acc: AssistantAcceptance,
+        dispatch: AssistantDispatchSummary,
+        isLastDispatch: Bool
+    ) -> some View {
+        let verdict = AssistantDisplayMeta.acceptanceVerdictMeta(dispatch: dispatch, acceptance: acc)
+        let evidenceRows = acc.repairEvidence?.orderedRows ?? []
+
+        return VStack(alignment: .leading, spacing: 9) {
+            // Verdict header + verifier model + copy button
+            HStack(spacing: 6) {
+                HubPillTag(verdict.label, color: verdict.color, icon: verdict.icon)
+                if !acc.verifierModel.isEmpty {
+                    HubPillTag(
+                        "验收：\(AssistantDisplayMeta.shortMasterModelLabel(id: acc.verifierModel, masterModels: coordinator.assistantState.masterModels))",
+                        color: HubTheme.textSecondary
+                    )
+                }
+                Spacer(minLength: 4)
+                Button {
+                    UIPasteboard.general.string = AssistantDisplayMeta.formatAcceptanceForCopy(acc)
+                    coordinator.triggerHaptic(.light)
+                    coordinator.showToast("已复制验收结论")
+                } label: {
+                    Label("复制验收", systemImage: "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Cutover receipt/summary badge
+            if let cutover = acc.cutoverSummary, !cutover.isEmpty {
+                HubPillTag(
+                    "生产切换：\(cutover)",
+                    color: acc.hasCutoverReceipt ? HubTheme.ok : HubTheme.warn,
+                    icon: acc.hasCutoverReceipt ? "checkmark.shield.fill" : "clock.arrow.2.circlepath"
+                )
+            }
+
+            // Acceptance summary
+            if !acc.summary.isEmpty {
+                Text(acc.summary)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+
+            // Unmet gaps list
+            if !acc.unmetGaps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("未满足项")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HubTheme.danger)
+                    ForEach(Array(acc.unmetGaps.enumerated()), id: \.offset) { _, gap in
+                        HStack(alignment: .top, spacing: 5) {
+                            Text("•")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(HubTheme.danger)
+                            Text(gap)
+                                .font(.system(size: 12))
+                                .foregroundStyle(HubTheme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.danger.opacity(0.08)))
+            }
+
+            // 4-Row Repair Evidence (实际改动, 同类路径排查, 针对性测试, 正常入口读回)
+            if !evidenceRows.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("修复四要素证据")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HubTheme.textSecondary)
+
+                    VStack(spacing: 5) {
+                        ForEach(evidenceRows) { row in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.label)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(HubTheme.accent)
+                                Text(row.value)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(HubTheme.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.surface))
+                        }
+                    }
+                }
+            }
+
+            // Action buttons on latest inactive dispatch
+            if isLastDispatch && !turn.isBusy {
+                latestDispatchActionsRow(dispatch: dispatch, acceptance: acc)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 11)
+                .fill(verdict.color.opacity(0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11)
+                        .stroke(verdict.color.opacity(0.26), lineWidth: 1)
+                )
+        )
+    }
+
+    // MARK: Latest Inactive Dispatch Action Buttons & Custom Escalation Form
+
+    @ViewBuilder
+    private func latestDispatchActionsRow(
+        dispatch: AssistantDispatchSummary,
+        acceptance: AssistantAcceptance?
+    ) -> some View {
+        let outcome = dispatch.outcome
+        let isSatisfied = outcome == "completed" || outcome == "awaiting_cutover"
+        let suggestedPlan: AssistantEscalationPlan? = {
+            guard !isSatisfied,
+                  outcome != "interrupted",
+                  outcome != "needs_review",
+                  let acc = acceptance,
+                  acc.shouldEscalate,
+                  let plan = acc.escalationPlan else { return nil }
+            return plan
+        }()
+        let canContinuePartial = outcome == "partial"
+            && dispatch.status == "completed"
+            && !dispatch.sessionId.isEmpty
+            && !dispatch.sessionId.hasPrefix("pending")
+
+        VStack(alignment: .leading, spacing: 8) {
+            if let plan = suggestedPlan {
+                VStack(alignment: .leading, spacing: 3) {
+                    let targetSummary = [
+                        HubTheme.harnessTitle(plan.harness),
+                        plan.projectName.isEmpty ? plan.projectCwd : plan.projectName,
+                        plan.model,
+                        plan.reasoningEffort.isEmpty ? "" : "(\(plan.reasoningEffort))",
+                    ]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+
+                    Text("建议升级方案：\(targetSummary)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                    if !plan.reason.isEmpty {
+                        Text(plan.reason)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.surface))
+            }
+
+            AssistantFlowLayout(horizontalSpacing: 7, verticalSpacing: 7) {
+                if canContinuePartial {
+                    Button {
+                        Task {
+                            isSubmittingAction = true
+                            defer { isSubmittingAction = false }
+                            let overrides = AssistantTurnOverrides(
+                                harness: dispatch.harness,
+                                projectCwd: dispatch.cwd.isEmpty ? nil : dispatch.cwd,
+                                agentId: dispatch.agentId.isEmpty ? nil : dispatch.agentId,
+                                model: dispatch.model.isEmpty ? nil : dispatch.model,
+                                reasoningEffort: dispatch.reasoningEffort.isEmpty ? nil : dispatch.reasoningEffort,
+                                reason: "在同一原生会话继续补齐未满足的验收项"
+                            )
+                            await coordinator.escalateAssistantTurn(
+                                threadId: threadId,
+                                turnId: turn.id,
+                                overrides: overrides
+                            )
+                        }
+                    } label: {
+                        Label("在原会话手动补跑", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(HubTheme.accent)
+                    .controlSize(.small)
+                    .disabled(isSubmittingAction)
+                }
+
+                if suggestedPlan != nil {
+                    Button {
+                        Task {
+                            isSubmittingAction = true
+                            defer { isSubmittingAction = false }
+                            await coordinator.escalateAssistantTurn(
+                                threadId: threadId,
+                                turnId: turn.id,
+                                overrides: AssistantTurnOverrides()
+                            )
+                        }
+                    } label: {
+                        Text("⚡ 按建议升级重试")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(canContinuePartial ? HubTheme.warn : HubTheme.accent)
+                    .controlSize(.small)
+                    .disabled(isSubmittingAction)
+                }
+
+                Button {
+                    coordinator.triggerHaptic(.light)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showCustomEscalateForm.toggle()
+                    }
+                } label: {
+                    Text(showCustomEscalateForm ? "收起自定义方案" : (isSatisfied ? "仍不满意 · 自定义方案" : "自定义方案"))
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isSubmittingAction)
+
+                Button {
+                    Task {
+                        isSubmittingAction = true
+                        defer { isSubmittingAction = false }
+                        await coordinator.reverifyAssistantTurn(
+                            threadId: threadId,
+                            turnId: turn.id,
+                            allowAutoEscalate: false
+                        )
+                    }
+                } label: {
+                    Label("重新验收", systemImage: "checkmark.arrow.trianglehead.counterclockwise")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isSubmittingAction)
+            }
+
+            if showCustomEscalateForm {
+                AssistantOverrideFormView(
+                    coordinator: coordinator,
+                    hasImages: !turn.images.isEmpty,
+                    initialHarness: suggestedPlan?.harness.isEmpty == false
+                        ? suggestedPlan!.harness
+                        : (dispatch.harness.isEmpty ? "codex" : dispatch.harness),
+                    initialProjectCwd: suggestedPlan?.projectCwd.isEmpty == false
+                        ? suggestedPlan!.projectCwd
+                        : dispatch.cwd,
+                    initialAgentId: suggestedPlan?.agentId.isEmpty == false
+                        ? suggestedPlan!.agentId
+                        : (dispatch.agentId.isEmpty ? "main" : dispatch.agentId),
+                    initialModel: suggestedPlan?.model.isEmpty == false
+                        ? suggestedPlan!.model
+                        : dispatch.model,
+                    initialEffort: suggestedPlan?.reasoningEffort.isEmpty == false
+                        ? suggestedPlan!.reasoningEffort
+                        : (isSatisfied ? "xhigh" : "high"),
+                    submitTitle: "按自定义方案派活重试",
+                    submitIcon: "bolt.circle.fill",
+                    onSubmit: { overrides in
+                        await coordinator.escalateAssistantTurn(
+                            threadId: threadId,
+                            turnId: turn.id,
+                            overrides: overrides
+                        )
+                        showCustomEscalateForm = false
+                    }
+                )
+                .id("escalate-form-\(turn.id)-\(dispatch.attempt)")
+            }
+        }
+    }
+}
+
+// MARK: - Expandable Dispatch Output Preview
+
+private struct AssistantDispatchReplyDisclosure: View {
+    @ObservedObject var coordinator: AppCoordinator
+    let turnId: String
+    let dispatch: AssistantDispatchSummary
+    let onFocusComposer: () -> Void
+
+    @State private var isExpanded: Bool
+
+    init(
+        coordinator: AppCoordinator,
+        turnId: String,
+        dispatch: AssistantDispatchSummary,
+        defaultExpanded: Bool,
+        onFocusComposer: @escaping () -> Void
+    ) {
+        self.coordinator = coordinator
+        self.turnId = turnId
+        self.dispatch = dispatch
+        self.onFocusComposer = onFocusComposer
+        self._isExpanded = State(initialValue: defaultExpanded)
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                RichMarkdownView(
+                    text: dispatch.replyPreview,
+                    sourceLabel: "子会话 #\(dispatch.attempt)",
+                    messageId: "ast-dispatch:\(turnId):\(dispatch.attempt)",
+                    allowPartialQuote: true,
+                    loadImage: { path in
+                        await coordinator.loadAuthenticatedMediaData(path: path)
+                    },
+                    onQuoteReply: { item in
+                        coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                        onFocusComposer()
+                    },
+                    onSelectionDraftChange: { draft in
+                        coordinator.assistantLiveSelection = draft?.selectedText
+                    }
+                )
+
+                HStack {
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = dispatch.replyPreview
+                        coordinator.triggerHaptic(.light)
+                        coordinator.showToast("已复制子会话输出")
+                    } label: {
+                        Label("复制输出", systemImage: "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(9)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(HubTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
+            )
+            .padding(.top, 6)
+        } label: {
+            Text("子会话输出预览")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(HubTheme.textSecondary)
+        }
+        .tint(HubTheme.accent)
+    }
+}
+
+// MARK: - Reusable 4-Picker Cascading Override Form (Plan Confirm & Custom Escalation)
+
+private struct AssistantOverrideFormView: View {
+    @ObservedObject var coordinator: AppCoordinator
+    let hasImages: Bool
+    let submitTitle: String
+    let submitIcon: String
+    let onSubmit: (AssistantTurnOverrides) async -> Void
+
+    @State private var selectedHarness: String
+    @State private var selectedProject: String
+    @State private var selectedModel: String
+    @State private var selectedEffort: String
+    @State private var isSubmitting: Bool = false
+
+    init(
+        coordinator: AppCoordinator,
+        hasImages: Bool,
+        initialHarness: String,
+        initialProjectCwd: String,
+        initialAgentId: String,
+        initialModel: String,
+        initialEffort: String,
+        submitTitle: String,
+        submitIcon: String,
+        onSubmit: @escaping (AssistantTurnOverrides) async -> Void
+    ) {
+        self.coordinator = coordinator
+        self.hasImages = hasImages
+        self.submitTitle = submitTitle
+        self.submitIcon = submitIcon
+        self.onSubmit = onSubmit
+
+        let choices = Self.computeHarnessChoices(coordinator: coordinator, hasImages: hasImages)
+        let validHarness: String
+        if choices.contains(initialHarness) {
+            validHarness = initialHarness
+        } else {
+            validHarness = choices.first ?? initialHarness
+        }
+        let initialProj = validHarness == "openclaw"
+            ? (initialAgentId.isEmpty ? "main" : initialAgentId)
+            : initialProjectCwd
+
+        self._selectedHarness = State(initialValue: validHarness)
+        self._selectedProject = State(initialValue: initialProj)
+        self._selectedModel = State(initialValue: initialModel)
+        self._selectedEffort = State(initialValue: initialEffort)
+    }
+
+    private static func computeHarnessChoices(coordinator: AppCoordinator, hasImages: Bool) -> [String] {
+        if hasImages {
+            let explicit = coordinator.assistantState.imageHarnesses
+            let candidates: [String]
+            if !explicit.isEmpty {
+                candidates = explicit
+            } else {
+                candidates = AssistantDisplayMeta.orderedHarnesses.filter {
+                    coordinator.capabilities[$0]?.supportsImageInput == true
+                }
+            }
+            return candidates.filter { coordinator.assistantState.harnessOnline[$0] != false }
+        }
+        return AssistantDisplayMeta.orderedHarnesses
+    }
+
+    private var harnessChoices: [String] {
+        Self.computeHarnessChoices(coordinator: coordinator, hasImages: hasImages)
+    }
+
+    private var projectOptions: [(value: String, label: String)] {
+        var opts = rawProjectOptions(for: selectedHarness)
+        if !selectedProject.isEmpty && !opts.contains(where: { $0.value == selectedProject }) {
+            let display: String
+            if selectedHarness == "openclaw" {
+                display = selectedProject
+            } else {
+                let short = (selectedProject as NSString).lastPathComponent
+                display = short.isEmpty ? selectedProject : short
+            }
+            opts.insert((selectedProject, display), at: 0)
+        }
+        if opts.isEmpty {
+            opts.append((selectedHarness == "openclaw" ? "main" : "", selectedHarness == "openclaw" ? "main" : "默认工作空间"))
+        }
+        return opts
+    }
+
+    private func rawProjectOptions(for harness: String) -> [(value: String, label: String)] {
+        if harness == "openclaw" {
+            let opts = coordinator.openclawAgents.map { ($0.id, $0.name.isEmpty ? $0.id : $0.name) }
+            return opts.isEmpty ? [("main", "main")] : opts
+        }
+        var seen: Set<String> = []
+        var opts: [(String, String)] = []
+        let primary = harness == "codex" && !coordinator.codexProjects.isEmpty
+            ? coordinator.codexProjects
+            : coordinator.workspaces
+        for ws in primary.prefix(35) {
+            if seen.insert(ws.path).inserted {
+                opts.append((ws.path, ws.name.isEmpty ? ws.path : ws.name))
+            }
+        }
+        return opts
+    }
+
+    private var modelOptions: [HubModelOption] {
+        var list = rawModelOptions(for: selectedHarness)
+        if !selectedModel.isEmpty && !list.contains(where: { $0.id == selectedModel }) {
+            list.insert(HubModelOption(id: selectedModel, label: selectedModel), at: 0)
+        }
+        if list.isEmpty {
+            list.append(HubModelOption(id: "", label: "默认模型"))
+        }
+        return list
+    }
+
+    private func rawModelOptions(for harness: String) -> [HubModelOption] {
+        if let rich = coordinator.modelOptionsByHarness[harness], !rich.isEmpty {
+            return rich
+        }
+        if let capModels = coordinator.capabilities[harness]?.models, !capModels.isEmpty {
+            return capModels
+        }
+        if let names = coordinator.modelsByHarness[harness], !names.isEmpty {
+            return names.map { HubModelOption(id: $0) }
+        }
+        return []
+    }
+
+    private var effortOptions: [(value: String, label: String)] {
+        let efforts = rawEfforts(for: selectedHarness, modelId: selectedModel)
+        if efforts.isEmpty {
+            return [("", "随模式自动")]
+        }
+        var opts = efforts.map { ($0, $0) }
+        if !selectedEffort.isEmpty && !efforts.contains(selectedEffort) {
+            opts.insert((selectedEffort, selectedEffort), at: 0)
+        }
+        return opts
+    }
+
+    private func rawEfforts(for harness: String, modelId: String) -> [String] {
+        let modelObj = rawModelOptions(for: harness).first(where: { $0.id == modelId })
+        if let modelEfforts = modelObj?.efforts, !modelEfforts.isEmpty {
+            return modelEfforts
+        }
+        return coordinator.capabilities[harness]?.efforts ?? []
+    }
+
+    var body: some View {
+        if harnessChoices.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(HubTheme.warn)
+                Text("当前没有可接收图片的在线执行引擎。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(HubTheme.warn)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10).fill(HubTheme.warn.opacity(0.12)))
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8),
+                    ],
+                    spacing: 8
+                ) {
+                    pickerField(title: "目标引擎") {
+                        Picker("目标引擎", selection: $selectedHarness) {
+                            ForEach(harnessChoices, id: \.self) { h in
+                                Text(HubTheme.harnessTitle(h)).tag(h)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+
+                    pickerField(title: selectedHarness == "openclaw" ? "OpenClaw Agent" : "项目目录") {
+                        Picker("项目 / Agent", selection: $selectedProject) {
+                            ForEach(projectOptions, id: \.value) { opt in
+                                Text(opt.label).tag(opt.value)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+
+                    pickerField(title: "执行模型") {
+                        Picker("执行模型", selection: $selectedModel) {
+                            ForEach(modelOptions) { m in
+                                Text(m.label).tag(m.id)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+
+                    pickerField(title: "推理复杂度") {
+                        Picker("推理复杂度", selection: $selectedEffort) {
+                            ForEach(effortOptions, id: \.value) { opt in
+                                Text(opt.label).tag(opt.value)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                    }
+                }
+
+                Button {
+                    Task {
+                        isSubmitting = true
+                        defer { isSubmitting = false }
+                        let overrides = AssistantTurnOverrides(
+                            harness: selectedHarness,
+                            projectCwd: selectedHarness == "openclaw" ? nil : (selectedProject.isEmpty ? nil : selectedProject),
+                            agentId: selectedHarness == "openclaw" ? (selectedProject.isEmpty ? nil : selectedProject) : nil,
+                            model: selectedModel.isEmpty ? nil : selectedModel,
+                            reasoningEffort: selectedEffort.isEmpty ? nil : selectedEffort
+                        )
+                        await onSubmit(overrides)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSubmitting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: submitIcon)
+                        }
+                        Text(submitTitle)
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(HubTheme.accent)
+                .disabled(isSubmitting)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 11)
+                    .fill(HubTheme.surface)
+                    .overlay(RoundedRectangle(cornerRadius: 11).stroke(HubTheme.accent.opacity(0.32), lineWidth: 1))
+            )
+            .onAppear {
+                reconcileAllSelections(preserveExisting: true)
+            }
+            .onChange(of: selectedHarness) { _, _ in
+                reconcileAllSelections(preserveExisting: false)
+            }
+            .onChange(of: selectedModel) { _, _ in
+                reconcileEffortSelection()
+            }
+        }
+    }
+
+    private func pickerField<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(HubTheme.textSecondary)
+            HStack {
+                content()
+                    .tint(HubTheme.textPrimary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(HubTheme.surfaceSubtle)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(HubTheme.border, lineWidth: 1))
+            )
+        }
+    }
+
+    private func reconcileAllSelections(preserveExisting: Bool) {
+        let rawProjects = rawProjectOptions(for: selectedHarness)
+        if !preserveExisting {
+            if selectedHarness == "openclaw" {
+                if !rawProjects.contains(where: { $0.value == selectedProject }) {
+                    selectedProject = rawProjects.first(where: { $0.value == "main" })?.value
+                        ?? rawProjects.first?.value
+                        ?? "main"
+                }
+            } else if !rawProjects.contains(where: { $0.value == selectedProject }) {
+                selectedProject = rawProjects.first?.value ?? ""
+            }
+        } else if selectedProject.isEmpty, let first = rawProjects.first {
+            selectedProject = first.value
+        }
+
+        let cap = coordinator.capabilities[selectedHarness]
+        let rawModels = rawModelOptions(for: selectedHarness)
+        if !preserveExisting || selectedModel.isEmpty {
+            let defModel = cap?.defaultModel ?? ""
+            if !defModel.isEmpty && (rawModels.isEmpty || rawModels.contains(where: { $0.id == defModel })) {
+                selectedModel = defModel
+            } else if !rawModels.contains(where: { $0.id == selectedModel }) {
+                selectedModel = rawModels.first?.id ?? ""
+            }
+        }
+
+        reconcileEffortSelection(preserveExisting: preserveExisting)
+    }
+
+    private func reconcileEffortSelection(preserveExisting: Bool = false) {
+        let efforts = rawEfforts(for: selectedHarness, modelId: selectedModel)
+        if efforts.isEmpty {
+            if !preserveExisting {
+                selectedEffort = ""
+            }
+            return
+        }
+        if !efforts.contains(selectedEffort) {
+            if let high = efforts.first(where: { $0 == "high" }) {
+                selectedEffort = high
+            } else {
+                selectedEffort = efforts.first ?? ""
+            }
+        }
+    }
+}
+
+// MARK: - Assistant Threads Sheet
+
+public struct AssistantThreadsSheet: View {
+    @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var searchText: String = ""
+    @State private var renamingThread: AssistantThreadSummary? = nil
+    @State private var renameDraft: String = ""
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    private var filteredThreads: [AssistantThreadSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return coordinator.assistantState.threads }
+        return coordinator.assistantState.threads.filter {
+            $0.title.lowercased().contains(q) || $0.preview.lowercased().contains(q)
+        }
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Group {
+                if coordinator.assistantState.threads.isEmpty {
+                    ContentUnavailableView {
+                        Label("还没有助手对话", systemImage: "sparkles")
+                    } description: {
+                        Text("点击新建对话，或在主界面直接发送任务自动创建。")
+                    } actions: {
+                        Button {
+                            Task {
+                                await coordinator.createAssistantThread()
+                                dismiss()
+                            }
+                        } label: {
+                            Label("新建对话", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(HubTheme.accent)
+                    }
+                } else {
+                    List {
+                        ForEach(filteredThreads) { thread in
+                            threadRow(thread)
+                                .listRowBackground(HubTheme.surface)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button(role: .destructive) {
+                                        Task {
+                                            await coordinator.deleteAssistantThread(threadId: thread.id)
+                                        }
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+
+                                    Button {
+                                        renamingThread = thread
+                                        renameDraft = thread.title
+                                    } label: {
+                                        Label("重命名", systemImage: "pencil")
+                                    }
+                                    .tint(HubTheme.accent)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        renamingThread = thread
+                                        renameDraft = thread.title
+                                    } label: {
+                                        Label("重命名", systemImage: "pencil")
+                                    }
+
+                                    Button(role: .destructive) {
+                                        Task {
+                                            await coordinator.deleteAssistantThread(threadId: thread.id)
+                                        }
+                                    } label: {
+                                        Label("删除对话", systemImage: "trash")
+                                    }
+                                }
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(HubTheme.canvas)
+                    .refreshable {
+                        await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
+                    }
+                }
+            }
+            .background(HubTheme.canvas.ignoresSafeArea())
+            .navigationTitle("助手对话")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(
+                text: $searchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "搜索对话标题或摘要"
+            )
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task {
+                            await coordinator.createAssistantThread()
+                            dismiss()
+                        }
+                    } label: {
+                        Label("新建对话", systemImage: "plus")
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .alert("重命名助手对话", isPresented: Binding(
+                get: { renamingThread != nil },
+                set: { if !$0 { renamingThread = nil } }
+            )) {
+                TextField("输入新标题", text: $renameDraft)
+                Button("取消", role: .cancel) {
+                    renamingThread = nil
+                }
+                Button("保存") {
+                    if let target = renamingThread {
+                        let nextTitle = renameDraft
+                        renamingThread = nil
+                        Task {
+                            await coordinator.renameAssistantThread(threadId: target.id, title: nextTitle)
+                        }
+                    }
+                }
+            } message: {
+                Text("修改当前统一助手对话的显示标题。")
+            }
+        }
+    }
+
+    private func threadRow(_ thread: AssistantThreadSummary) -> some View {
+        let isActive = coordinator.assistantState.activeThread?.id == thread.id
+        let badge = AssistantDisplayMeta.threadStatusBadge(thread.status)
+
+        return Button {
+            coordinator.triggerHaptic(.light)
+            dismiss()
+            Task {
+                await coordinator.selectAssistantThread(thread.id)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(thread.title.isEmpty ? "新助手对话" : thread.title)
+                        .font(.system(size: 14.5, weight: isActive ? .bold : .semibold))
+                        .foregroundStyle(isActive ? HubTheme.accent : HubTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(HubTheme.accent)
+                    }
+                }
+
+                if !thread.preview.isEmpty {
+                    Text(thread.preview)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    HubPillTag(badge.label, color: badge.color)
+
+                    Label("\(thread.turnCount) 轮", systemImage: "text.bubble")
+                        .font(.system(size: 11))
+                        .foregroundStyle(HubTheme.textTertiary)
+
+                    if thread.linkedSessionCount > 0 {
+                        Label("\(thread.linkedSessionCount) 会话", systemImage: "link")
+                            .font(.system(size: 11))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if thread.updatedAtMs > 0 {
+                        Text(HubTheme.relativeTime(fromMs: thread.updatedAtMs))
+                            .font(.system(size: 11))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                }
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Assistant Preferences & Master Health Diagnostics Sheet
+
+public struct AssistantPreferencesSheet: View {
+    @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.dismiss) private var dismiss
+    @State private var isProbing: Bool = false
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    private var dispatchModeBinding: Binding<String> {
+        Binding(
+            get: { coordinator.assistantState.preferences.dispatchMode },
+            set: { newMode in
+                coordinator.triggerHaptic(.light)
+                Task { await coordinator.updateAssistantPreferences(dispatchMode: newMode) }
+            }
+        )
+    }
+
+    private var autoEscalateBinding: Binding<Bool> {
+        Binding(
+            get: { coordinator.assistantState.preferences.autoEscalate },
+            set: { newValue in
+                coordinator.triggerHaptic(.light)
+                Task { await coordinator.updateAssistantPreferences(autoEscalate: newValue) }
+            }
+        )
+    }
+
+    private var autoFallbackBinding: Binding<Bool> {
+        Binding(
+            get: { coordinator.assistantState.preferences.autoFallbackMaster },
+            set: { newValue in
+                coordinator.triggerHaptic(.light)
+                Task { await coordinator.updateAssistantPreferences(autoFallbackMaster: newValue) }
+            }
+        )
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if coordinator.assistantState.masterModels.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(HubTheme.textSecondary)
+                            Text("暂未拉取到主调度模型列表，请刷新后重试。")
+                                .font(.system(size: 13))
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                    } else {
+                        ForEach(coordinator.assistantState.masterModels) { model in
+                            masterModelRow(model)
+                        }
+                    }
+                } header: {
+                    Text("主调度模型（\(coordinator.assistantState.masterModels.count)）")
+                } footer: {
+                    Text("主调度模型负责理解指令、检索上下文、挑选执行引擎与模型，并在子会话结束后验收结果。")
+                }
+
+                Section("派活与容错策略") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("派活模式")
+                            .font(.system(size: 13.5, weight: .medium))
+                        Picker("派活模式", selection: dispatchModeBinding) {
+                            Text("自动派活").tag("auto")
+                            Text("先审后派").tag("plan")
+                        }
+                        .pickerStyle(.segmented)
+                        Text(
+                            coordinator.assistantState.preferences.dispatchMode == "plan"
+                                ? "主 Agent 先生成路由与验收方案，等待你在卡片中确认或微调后再启动子会话。"
+                                : "主 Agent 给出路由方案后立即派发到最合适的执行引擎并自动跟进验收。"
+                        )
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HubTheme.textSecondary)
+                    }
+                    .padding(.vertical, 2)
+
+                    Toggle(isOn: autoEscalateBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("失败自动升级重试")
+                                .font(.system(size: 14))
+                            Text("子会话报错或未达验收标准时，自动按更强模型/引擎升级重试 1 次。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                    }
+                    .tint(HubTheme.accent)
+
+                    Toggle(isOn: autoFallbackBinding) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("主控通道自动回退 Copilot")
+                                .font(.system(size: 14))
+                            Text("Gemini App 离线或触发人机验证时，自动切换至 Copilot API 完成调度。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                    }
+                    .tint(HubTheme.accent)
+                }
+
+                Section("主控健康诊断") {
+                    if let health = coordinator.assistantState.masterHealth {
+                        healthDiagnosticsView(health)
+                    } else {
+                        Text("尚未获取到主控健康快照，点击下方按钮立即探测。")
+                            .font(.system(size: 13))
+                            .foregroundStyle(HubTheme.textSecondary)
+                    }
+
+                    Button {
+                        Task {
+                            isProbing = true
+                            defer { isProbing = false }
+                            await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false)
+                            coordinator.showToast("已完成主控健康探测")
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isProbing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "stethoscope")
+                            }
+                            Text("立即探测主控健康并刷新配额")
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                    }
+                    .disabled(isProbing || !coordinator.authenticated)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(HubTheme.canvas)
+            .navigationTitle("助手偏好")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+
+    private func masterModelRow(_ model: AssistantMasterModel) -> some View {
+        let selected = coordinator.assistantState.preferences.masterModel == model.id
+        let tierText = AssistantDisplayMeta.masterTierLabel(model.tier)
+
+        return Button {
+            coordinator.triggerHaptic(.light)
+            Task {
+                await coordinator.updateAssistantPreferences(masterModel: model.id)
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(model.label)
+                        .font(.system(size: 14, weight: selected ? .bold : .semibold))
+                        .foregroundStyle(selected ? HubTheme.accent : HubTheme.textPrimary)
+
+                    AssistantFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
+                        if !tierText.isEmpty {
+                            HubPillTag(tierText, color: HubTheme.accent)
+                        }
+                        if !model.badge.isEmpty {
+                            HubPillTag(model.badge, color: HubTheme.textSecondary)
+                        }
+                        HubPillTag(
+                            model.consumesCopilotPool ? "占用 Copilot 池" : "独立额度",
+                            color: model.consumesCopilotPool ? HubTheme.warn : HubTheme.ok,
+                            icon: model.consumesCopilotPool ? "flame.fill" : "checkmark.shield.fill"
+                        )
+                    }
+                }
+                Spacer(minLength: 6)
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(HubTheme.accent)
+                } else {
+                    Image(systemName: "circle")
+                        .font(.system(size: 18))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func healthDiagnosticsView(_ health: AssistantMasterHealth) -> some View {
+        let geminiStatus: (label: String, color: Color) = {
+            if health.geminiOk { return ("就绪", HubTheme.ok) }
+            if health.geminiCaptchaBlocked { return ("需人机验证", HubTheme.danger) }
+            if !health.geminiSignedIn { return ("未登录", HubTheme.danger) }
+            return ("不可用", HubTheme.danger)
+        }()
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Gemini App Proxy")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                Spacer()
+                HubPillTag(geminiStatus.label, color: geminiStatus.color)
+            }
+            HStack(spacing: 12) {
+                Text("登录态：\(health.geminiSignedIn ? "已登录" : "未登录")")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubTheme.textSecondary)
+                if let ms = health.geminiLatencyMs {
+                    Text("延迟：\(ms) ms")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+            }
+            if !health.geminiError.isEmpty {
+                Text(health.geminiError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HubTheme.danger)
+            }
+            if !health.geminiModeCooldowns.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("模式冷却")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(HubTheme.warn)
+                    ForEach(health.geminiModeCooldowns.keys.sorted(), id: \.self) { mode in
+                        if let sec = health.geminiModeCooldowns[mode] {
+                            Text("• \(mode)：剩余 \(HubTheme.formatDuration(seconds: sec))")
+                                .font(.system(size: 11.5).monospacedDigit())
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 2)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Copilot API")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                Spacer()
+                HubPillTag(health.copilotOk ? "就绪" : "不可用", color: health.copilotOk ? HubTheme.ok : HubTheme.danger)
+            }
+            HStack(spacing: 12) {
+                Text("可用模型：\(health.copilotModelCount)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(HubTheme.textSecondary)
+                if let ms = health.copilotLatencyMs {
+                    Text("延迟：\(ms) ms")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+            }
+            if !health.copilotError.isEmpty {
+                Text(health.copilotError)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HubTheme.danger)
+            }
+        }
+        .padding(.vertical, 2)
+
+        if health.checkedAtMs > 0 {
+            HStack {
+                Text("上次探测")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubTheme.textSecondary)
+                Spacer()
+                Text("\(HubTheme.clockTime(fromMs: health.checkedAtMs))（\(HubTheme.relativeTime(fromMs: health.checkedAtMs))）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubTheme.textTertiary)
+            }
+        }
     }
 }
 #endif

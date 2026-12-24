@@ -11,13 +11,10 @@ try:
     with open(sys.argv[1], "rb") as fh:
         doc = plistlib.load(fh)
     for item in doc.get("HarnessHubPresetEndpoints", []):
-        url = item.get("baseURL") or item.get("url") or ""
-        if item.get("kind") in ("lan_nas", "lanNas") and url:
-            url_out = url
+        candidate = item.get("baseURL") or item.get("url") or ""
+        if item.get("kind") in ("lan_nas", "lanNas") and candidate:
+            url = candidate
             break
-    else:
-        url_out = url
-    url = url_out
 except Exception:
     pass
 print(url)

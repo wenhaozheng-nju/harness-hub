@@ -6,21 +6,36 @@ import ObjectiveC.runtime
 import SwiftUI
 import UIKit
 
+// MARK: - Objective-C Edit Menu Bridge
+
 /// Pure Objective-C selector bridge for UIAction & UIMenu so the binary links directly against
 /// UIKitCore without requiring Xcode toolchain-specific Swift overlay stubs.
+@MainActor
 public enum NativeEditMenuBridge {
     private typealias ActionBlock = @convention(block) (UIAction) -> Void
 
-    public static func makeAction(title: String, systemImage: String, handler: @escaping () -> Void) -> UIAction? {
+    public static func makeAction(
+        title: String,
+        systemImage: String,
+        handler: @escaping @MainActor () -> Void
+    ) -> UIAction? {
         let sel = NSSelectorFromString("actionWithTitle:image:identifier:handler:")
         guard let method = class_getClassMethod(UIAction.self, sel) else { return nil }
         typealias ImpFn = @convention(c) (AnyClass, Selector, NSString, UIImage?, NSString?, ActionBlock) -> UIAction
         let imp = unsafeBitCast(method_getImplementation(method), to: ImpFn.self)
-        let block: ActionBlock = { _ in handler() }
+        let block: ActionBlock = { _ in
+            MainActor.assumeIsolated {
+                handler()
+            }
+        }
         return imp(UIAction.self, sel, title as NSString, UIImage(systemName: systemImage), nil, block)
     }
 
-    public static func makeMenu(title: String = "", options: UIMenu.Options = [], children: [UIMenuElement]) -> UIMenu? {
+    public static func makeMenu(
+        title: String = "",
+        options: UIMenu.Options = [],
+        children: [UIMenuElement]
+    ) -> UIMenu? {
         let sel = NSSelectorFromString("menuWithTitle:image:identifier:options:children:")
         guard let method = class_getClassMethod(UIMenu.self, sel) else { return nil }
         typealias ImpFn = @convention(c) (AnyClass, Selector, NSString, UIImage?, NSString?, UInt, NSArray) -> UIMenu
@@ -29,34 +44,279 @@ public enum NativeEditMenuBridge {
     }
 }
 
+// MARK: - Adaptive Inline Markdown Renderer
+
+public enum HubInlineMarkdown {
+    public static let inlineCodeTextColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.62, green: 0.85, blue: 1.0, alpha: 1.0)
+            : UIColor(red: 0.11, green: 0.37, blue: 0.68, alpha: 1.0)
+    }
+
+    public static let inlineCodeBackgroundColor = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(white: 1.0, alpha: 0.10)
+            : UIColor(white: 0.0, alpha: 0.065)
+    }
+
+    public static let defaultLinkColor = UIColor(red: 0.22, green: 0.62, blue: 0.98, alpha: 1.0)
+
+    private static let parsingOptions = AttributedString.MarkdownParsingOptions(
+        allowsExtendedAttributes: false,
+        interpretedSyntax: .inlineOnlyPreservingWhitespace,
+        failurePolicy: .returnPartiallyParsedIfPossible
+    )
+
+    /// Builds a UIKit NSAttributedString with adaptive dark/light colors and inline Markdown styles
+    /// (**bold**, *italic*, ~~strike~~, `code`, [link](url)) suitable for UITextView selection.
+    public static func nsAttributedString(
+        _ raw: String,
+        fontSize: CGFloat = 15,
+        weight: UIFont.Weight = .regular,
+        textColor: UIColor = .label,
+        linkColor: UIColor = defaultLinkColor,
+        lineSpacing: CGFloat = 4,
+        preserveLineWrapping: Bool = true
+    ) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        paragraph.lineBreakMode = preserveLineWrapping ? .byWordWrapping : .byClipping
+
+        let baseFont = UIFont.systemFont(ofSize: fontSize, weight: weight)
+        guard !raw.isEmpty else {
+            return NSAttributedString(
+                string: "",
+                attributes: [
+                    .font: baseFont,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+        }
+
+        guard let parsed = try? AttributedString(markdown: raw, options: parsingOptions) else {
+            return NSAttributedString(
+                string: raw,
+                attributes: [
+                    .font: baseFont,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+        }
+
+        let result = NSMutableAttributedString()
+        let codeFont = UIFont.monospacedSystemFont(ofSize: max(fontSize - 1.5, 11.5), weight: .medium)
+
+        for run in parsed.runs {
+            let segment = String(parsed[run.range].characters)
+            guard !segment.isEmpty else { continue }
+
+            let intent = run.inlinePresentationIntent ?? []
+            var attrs: [NSAttributedString.Key: Any] = [
+                .paragraphStyle: paragraph,
+                .foregroundColor: textColor,
+            ]
+
+            if intent.contains(.code) {
+                attrs[.font] = codeFont
+                attrs[.foregroundColor] = inlineCodeTextColor
+                attrs[.backgroundColor] = inlineCodeBackgroundColor
+            } else {
+                attrs[.font] = styledSystemFont(
+                    baseSize: fontSize,
+                    baseWeight: weight,
+                    bold: intent.contains(.stronglyEmphasized),
+                    italic: intent.contains(.emphasized)
+                )
+            }
+
+            if intent.contains(.strikethrough) {
+                attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                attrs[.strikethroughColor] = textColor.withAlphaComponent(0.65)
+                if !intent.contains(.code) {
+                    attrs[.foregroundColor] = textColor.withAlphaComponent(0.72)
+                }
+            }
+
+            if let url = run.link {
+                attrs[.foregroundColor] = linkColor
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                if isOpenableURL(url) {
+                    attrs[.link] = url
+                }
+            }
+
+            result.append(NSAttributedString(string: segment, attributes: attrs))
+        }
+
+        return result
+    }
+
+    /// Builds a lightweight SwiftUI AttributedString for non-UITextView surfaces (headings, tables, previews, KB docs).
+    public static func attributedString(
+        _ raw: String,
+        fontSize: CGFloat = 15,
+        weight: Font.Weight = .regular
+    ) -> AttributedString {
+        guard !raw.isEmpty else { return AttributedString("") }
+        guard var parsed = try? AttributedString(markdown: raw, options: parsingOptions) else {
+            return AttributedString(raw)
+        }
+
+        let codeFont = Font.system(size: max(fontSize - 1.5, 11.5), weight: .medium, design: .monospaced)
+        let swiftUICodeColor = Color(uiColor: inlineCodeTextColor)
+        let swiftUICodeBg = Color(uiColor: inlineCodeBackgroundColor)
+
+        for run in parsed.runs {
+            let range = run.range
+            let intent = run.inlinePresentationIntent ?? []
+
+            if intent.contains(.code) {
+                parsed[range].font = codeFont
+                parsed[range].foregroundColor = swiftUICodeColor
+                parsed[range].backgroundColor = swiftUICodeBg
+            } else {
+                let isBold = intent.contains(.stronglyEmphasized)
+                let isItalic = intent.contains(.emphasized)
+                let resolvedWeight: Font.Weight = isBold ? .bold : weight
+                var runFont = Font.system(size: fontSize, weight: resolvedWeight)
+                if isItalic {
+                    runFont = runFont.italic()
+                }
+                parsed[range].font = runFont
+            }
+
+            if intent.contains(.strikethrough) {
+                parsed[range].strikethroughStyle = .single
+            }
+
+            if let url = run.link {
+                parsed[range].foregroundColor = HubTheme.accent
+                parsed[range].underlineStyle = .single
+                if !isOpenableURL(url) {
+                    parsed[range].link = nil
+                }
+            }
+        }
+
+        return parsed
+    }
+
+    private static func styledSystemFont(
+        baseSize: CGFloat,
+        baseWeight: UIFont.Weight,
+        bold: Bool,
+        italic: Bool
+    ) -> UIFont {
+        let effectiveWeight: UIFont.Weight = bold ? (baseWeight == .heavy ? .heavy : .bold) : baseWeight
+        let base = UIFont.systemFont(ofSize: baseSize, weight: effectiveWeight)
+        guard bold || italic else { return base }
+
+        var traits = base.fontDescriptor.symbolicTraits
+        if bold { traits.insert(.traitBold) }
+        if italic { traits.insert(.traitItalic) }
+        if let descriptor = base.fontDescriptor.withSymbolicTraits(traits) {
+            return UIFont(descriptor: descriptor, size: baseSize)
+        }
+        if italic {
+            return UIFont.italicSystemFont(ofSize: baseSize)
+        }
+        return base
+    }
+
+    private static func isOpenableURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel"
+    }
+}
+
+// MARK: - Selectable Partial-Quote UITextView Wrapper
+
 /// Native UIKit text view enabling silky-smooth iOS partial text selection with a first-class
-/// `💬 引用回复` (`Quote Reply`) item right inside the native iOS edit callout menu AND real-time
-/// selection callbacks for the bottom floating Quote Pill.
+/// `引用回复` item inside the native iOS edit callout menu and live selection callbacks.
 public struct SelectableQuoteTextView: UIViewRepresentable {
     public let text: String
     public let sourceLabel: String
     public let messageId: String
     public let isMonospace: Bool
+    public let renderInlineMarkdown: Bool
+    public let fontSize: CGFloat?
+    public let fontWeight: UIFont.Weight
     public let textColor: UIColor
+    public let linkColor: UIColor
+    public let lineSpacing: CGFloat
+    public let preserveHorizontalScrollWidth: Bool
+    public let enableQuoteAction: Bool
     public let onQuoteReply: (QuoteReplyItem) -> Void
     public let onSelectionDraftChange: (QuoteReplyItem?) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public init(
         text: String,
-        sourceLabel: String,
-        messageId: String,
+        sourceLabel: String = "消息片段",
+        messageId: String = "",
         isMonospace: Bool = false,
-        textColor: UIColor = UIColor(white: 0.94, alpha: 1.0),
-        onQuoteReply: @escaping (QuoteReplyItem) -> Void,
-        onSelectionDraftChange: @escaping (QuoteReplyItem?) -> Void
+        renderInlineMarkdown: Bool = true,
+        fontSize: CGFloat? = nil,
+        fontWeight: UIFont.Weight = .regular,
+        textColor: UIColor = .label,
+        linkColor: UIColor = HubInlineMarkdown.defaultLinkColor,
+        lineSpacing: CGFloat = 4,
+        preserveHorizontalScrollWidth: Bool = false,
+        enableQuoteAction: Bool = true,
+        onQuoteReply: @escaping (QuoteReplyItem) -> Void = { _ in },
+        onSelectionDraftChange: @escaping (QuoteReplyItem?) -> Void = { _ in }
     ) {
         self.text = text
         self.sourceLabel = sourceLabel
         self.messageId = messageId
         self.isMonospace = isMonospace
+        self.renderInlineMarkdown = renderInlineMarkdown
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
         self.textColor = textColor
+        self.linkColor = linkColor
+        self.lineSpacing = lineSpacing
+        self.preserveHorizontalScrollWidth = preserveHorizontalScrollWidth
+        self.enableQuoteAction = enableQuoteAction
         self.onQuoteReply = onQuoteReply
         self.onSelectionDraftChange = onSelectionDraftChange
+    }
+
+    public init(
+        text: String,
+        sourceLabel: String = "消息片段",
+        messageId: String = "",
+        isMonospace: Bool = false,
+        renderInlineMarkdown: Bool = true,
+        fontSize: CGFloat? = nil,
+        fontWeight: UIFont.Weight = .regular,
+        textColor: UIColor = .label,
+        linkColor: UIColor = HubInlineMarkdown.defaultLinkColor,
+        lineSpacing: CGFloat = 4,
+        preserveHorizontalScrollWidth: Bool = false,
+        enableQuoteAction: Bool = true,
+        onQuoteReply: @escaping (QuoteReplyItem) -> Void = { _ in },
+        onSelectionChanged: @escaping (QuoteReplyItem?) -> Void
+    ) {
+        self.init(
+            text: text,
+            sourceLabel: sourceLabel,
+            messageId: messageId,
+            isMonospace: isMonospace,
+            renderInlineMarkdown: renderInlineMarkdown,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            textColor: textColor,
+            linkColor: linkColor,
+            lineSpacing: lineSpacing,
+            preserveHorizontalScrollWidth: preserveHorizontalScrollWidth,
+            enableQuoteAction: enableQuoteAction,
+            onQuoteReply: onQuoteReply,
+            onSelectionDraftChange: onSelectionChanged
+        )
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -71,58 +331,177 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         tv.backgroundColor = .clear
         tv.textContainerInset = .zero
         tv.textContainer.lineFragmentPadding = 0
-        tv.dataDetectorTypes = [.link]
+        tv.dataDetectorTypes = isMonospace ? [] : [.link]
         tv.delegate = context.coordinator
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.required, for: .vertical)
+        configureWrapping(on: tv)
         applyContent(to: tv)
+        context.coordinator.lastSignature = currentSignature
         return tv
     }
 
     public func updateUIView(_ uiView: IntrinsicTextView, context: Context) {
         context.coordinator.parent = self
-        if uiView.text != text {
+        let signature = currentSignature
+        if signature != context.coordinator.lastSignature {
+            configureWrapping(on: uiView)
             applyContent(to: uiView)
+            context.coordinator.lastSignature = signature
             uiView.invalidateIntrinsicContentSize()
         }
     }
 
-    private func applyContent(to tv: UITextView) {
-        let font: UIFont = isMonospace
-            ? .monospacedSystemFont(ofSize: 13.5, weight: .regular)
-            : .systemFont(ofSize: 15.5, weight: .regular)
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = 4
-        tv.attributedText = NSAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: textColor,
-                .paragraphStyle: style,
-            ]
+    public func sizeThatFits(_ proposal: ProposedViewSize, uiView: IntrinsicTextView, context: Context) -> CGSize? {
+        if preserveHorizontalScrollWidth {
+            let natural = uiView.sizeThatFits(
+                CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            )
+            return CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+        }
+
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            uiView.preferredMaxLayoutWidth = proposedWidth
+            let fitted = uiView.sizeThatFits(CGSize(width: proposedWidth, height: CGFloat.greatestFiniteMagnitude))
+            let compactWidth = min(proposedWidth, max(ceil(fitted.width) + 1, 1))
+            if compactWidth < proposedWidth - 1 {
+                let verify = uiView.sizeThatFits(CGSize(width: compactWidth, height: CGFloat.greatestFiniteMagnitude))
+                if verify.height <= fitted.height + 0.5 {
+                    return CGSize(width: compactWidth, height: max(ceil(verify.height), 1))
+                }
+            }
+            return CGSize(width: proposedWidth, height: max(ceil(fitted.height), 1))
+        }
+
+        let natural = uiView.sizeThatFits(
+            CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        )
+        return CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+    }
+
+    private var resolvedFontSize: CGFloat {
+        fontSize ?? (isMonospace ? 13.0 : 15.0)
+    }
+
+    private var currentSignature: ContentSignature {
+        ContentSignature(
+            text: text,
+            isMonospace: isMonospace,
+            renderInlineMarkdown: renderInlineMarkdown,
+            fontSize: resolvedFontSize,
+            fontWeightRaw: fontWeight.rawValue,
+            lineSpacing: lineSpacing,
+            preserveHorizontalScrollWidth: preserveHorizontalScrollWidth,
+            colorScheme: colorScheme
         )
     }
 
+    private func configureWrapping(on tv: IntrinsicTextView) {
+        tv.disablesWrapping = preserveHorizontalScrollWidth
+        tv.dataDetectorTypes = isMonospace ? [] : [.link]
+        tv.linkTextAttributes = [
+            .foregroundColor: linkColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ]
+        if preserveHorizontalScrollWidth {
+            tv.textContainer.widthTracksTextView = false
+            tv.textContainer.size = CGSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            tv.textContainer.lineBreakMode = .byClipping
+        } else {
+            tv.textContainer.widthTracksTextView = true
+            tv.textContainer.lineBreakMode = .byWordWrapping
+        }
+    }
+
+    private func applyContent(to tv: UITextView) {
+        if isMonospace || !renderInlineMarkdown {
+            let font: UIFont = isMonospace
+                ? .monospacedSystemFont(ofSize: resolvedFontSize, weight: fontWeight)
+                : .systemFont(ofSize: resolvedFontSize, weight: fontWeight)
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = lineSpacing
+            style.lineBreakMode = preserveHorizontalScrollWidth ? .byClipping : .byWordWrapping
+            let displayText = text.isEmpty ? " " : text
+            tv.attributedText = NSAttributedString(
+                string: displayText,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: style,
+                ]
+            )
+        } else {
+            tv.attributedText = HubInlineMarkdown.nsAttributedString(
+                text,
+                fontSize: resolvedFontSize,
+                weight: fontWeight,
+                textColor: textColor,
+                linkColor: linkColor,
+                lineSpacing: lineSpacing,
+                preserveLineWrapping: !preserveHorizontalScrollWidth
+            )
+        }
+    }
+
+    public struct ContentSignature: Equatable {
+        let text: String
+        let isMonospace: Bool
+        let renderInlineMarkdown: Bool
+        let fontSize: CGFloat
+        let fontWeightRaw: CGFloat
+        let lineSpacing: CGFloat
+        let preserveHorizontalScrollWidth: Bool
+        let colorScheme: ColorScheme
+    }
+
     public final class IntrinsicTextView: UITextView {
+        public var preferredMaxLayoutWidth: CGFloat = 0
+        public var disablesWrapping: Bool = false
         private var lastLayoutWidth: CGFloat = -1
 
         override public var intrinsicContentSize: CGSize {
-            let fixedWidth = bounds.width > 20 ? bounds.width : (UIScreen.main.bounds.width - 68)
-            let fit = sizeThatFits(CGSize(width: fixedWidth, height: .greatestFiniteMagnitude))
-            return CGSize(width: UIView.noIntrinsicMetric, height: ceil(fit.height))
+            if disablesWrapping {
+                let fit = sizeThatFits(
+                    CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+                )
+                return CGSize(width: max(ceil(fit.width), 1), height: max(ceil(fit.height), 1))
+            }
+
+            let targetWidth: CGFloat
+            if bounds.width > 20 {
+                targetWidth = bounds.width
+            } else if preferredMaxLayoutWidth > 20 {
+                targetWidth = preferredMaxLayoutWidth
+            } else if let superWidth = superview?.bounds.width, superWidth > 20 {
+                targetWidth = superWidth
+            } else if let windowWidth = window?.bounds.width, windowWidth > 40 {
+                targetWidth = windowWidth - 48
+            } else {
+                targetWidth = 320
+            }
+
+            let fit = sizeThatFits(CGSize(width: targetWidth, height: CGFloat.greatestFiniteMagnitude))
+            return CGSize(width: UIView.noIntrinsicMetric, height: max(ceil(fit.height), 1))
         }
 
         override public func layoutSubviews() {
             super.layoutSubviews()
-            if abs(bounds.width - lastLayoutWidth) > 0.5 {
+            guard !disablesWrapping else { return }
+            if bounds.width > 20 && abs(bounds.width - lastLayoutWidth) > 0.5 {
                 lastLayoutWidth = bounds.width
+                preferredMaxLayoutWidth = bounds.width
                 invalidateIntrinsicContentSize()
             }
         }
     }
 
+    @MainActor
     public final class Coordinator: NSObject, UITextViewDelegate {
         var parent: SelectableQuoteTextView
+        var lastSignature: ContentSignature?
 
         init(parent: SelectableQuoteTextView) {
             self.parent = parent
@@ -156,7 +535,8 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard range.length > 0,
+            guard parent.enableQuoteAction,
+                  range.length > 0,
                   let nsText = textView.text as NSString?,
                   range.location + range.length <= nsText.length
             else {
@@ -189,79 +569,218 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     }
 }
 
-/// Renders structured Markdown prose and fenced code cards while keeping silky-smooth
-/// partial-text selection + `引用回复` inside both prose paragraphs and code blocks.
-public struct RichMessageBodyView: View {
+// MARK: - Rich Native Markdown View
+
+public typealias RichMessageBodyView = RichMarkdownView
+
+/// Flagship native Markdown renderer supporting headings, inline-styled paragraphs with partial
+/// quote selection, non-wrapping horizontal code blocks, nested/task bullet lists, ordered lists,
+/// blockquotes, horizontally scrollable GFM tables, thematic breaks, and authenticated remote images.
+public struct RichMarkdownView: View {
     public let text: String
     public let sourceLabel: String
     public let messageId: String
-    public let onQuoteReply: (QuoteReplyItem) -> Void
-    public let onSelectionDraftChange: (QuoteReplyItem?) -> Void
+    public let allowPartialQuote: Bool
+    public let textColor: UIColor
+    public let loadImage: (@Sendable (String) async -> Data?)?
+    public let onQuoteReply: ((QuoteReplyItem) -> Void)?
+    public let onSelectionDraftChange: ((QuoteReplyItem?) -> Void)?
 
     @State private var copiedBlockId: String?
 
     public init(
         text: String,
-        sourceLabel: String,
-        messageId: String,
-        onQuoteReply: @escaping (QuoteReplyItem) -> Void,
-        onSelectionDraftChange: @escaping (QuoteReplyItem?) -> Void
+        sourceLabel: String = "消息片段",
+        messageId: String = "m",
+        allowPartialQuote: Bool = true,
+        textColor: UIColor = .label,
+        loadImage: (@Sendable (String) async -> Data?)? = nil,
+        onQuoteReply: ((QuoteReplyItem) -> Void)? = nil,
+        onSelectionDraftChange: ((QuoteReplyItem?) -> Void)? = nil
     ) {
         self.text = text
         self.sourceLabel = sourceLabel
         self.messageId = messageId
+        self.allowPartialQuote = allowPartialQuote
+        self.textColor = textColor
+        self.loadImage = loadImage
         self.onQuoteReply = onQuoteReply
         self.onSelectionDraftChange = onSelectionDraftChange
     }
 
+    public init(
+        text: String,
+        sourceLabel: String = "消息片段",
+        messageId: String = "m",
+        allowPartialQuote: Bool = true,
+        textColor: UIColor = .label,
+        loadImage: (@Sendable (String) async -> Data?)? = nil,
+        onQuoteReply: ((QuoteReplyItem) -> Void)? = nil,
+        onSelectionChanged: @escaping (QuoteReplyItem?) -> Void
+    ) {
+        self.init(
+            text: text,
+            sourceLabel: sourceLabel,
+            messageId: messageId,
+            allowPartialQuote: allowPartialQuote,
+            textColor: textColor,
+            loadImage: loadImage,
+            onQuoteReply: onQuoteReply,
+            onSelectionDraftChange: onSelectionChanged
+        )
+    }
+
     public var body: some View {
         let blocks = MarkdownBlockParser.parse(text, messageId: messageId)
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks) { block in
-                switch block {
-                case let .prose(id, content):
-                    SelectableQuoteTextView(
-                        text: content,
-                        sourceLabel: sourceLabel,
-                        messageId: id,
-                        isMonospace: false,
-                        textColor: UIColor(white: 0.95, alpha: 1.0),
-                        onQuoteReply: onQuoteReply,
-                        onSelectionDraftChange: onSelectionDraftChange
-                    )
+        if blocks.isEmpty {
+            EmptyView()
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                    blockView(block, isFirst: index == 0)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
 
-                case let .codeBlock(id, language, code):
-                    codeBlockCard(id: id, language: language, code: code)
+    @ViewBuilder
+    private func blockView(_ block: MarkdownBlock, isFirst: Bool) -> some View {
+        switch block.kind {
+        case let .heading(level, content):
+            headingView(level: level, content: content, isFirst: isFirst)
+
+        case let .paragraph(content):
+            inlineTextBlock(content, blockId: block.id, fontSize: 15, textColor: textColor)
+
+        case let .codeBlock(language, code):
+            codeBlockCard(id: block.id, language: language, code: code)
+
+        case let .bulletList(items):
+            bulletListView(items: items, blockId: block.id)
+
+        case let .orderedList(items):
+            orderedListView(items: items, blockId: block.id)
+
+        case let .blockquote(lines):
+            blockquoteView(lines: lines, blockId: block.id)
+
+        case let .table(headers, rows):
+            tableView(headers: headers, rows: rows)
+
+        case .thematicBreak:
+            Divider()
+                .overlay(HubTheme.border)
+                .padding(.vertical, 4)
+
+        case let .image(alt, url):
+            VStack(alignment: .leading, spacing: 5) {
+                HubRemoteImageView(
+                    url: url,
+                    alt: alt,
+                    maxHeight: 260,
+                    cornerRadius: 10,
+                    contentMode: .fit,
+                    enableLightbox: true,
+                    loadImage: loadImage
+                )
+                if !alt.isEmpty {
+                    Text(alt)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HubTheme.textSecondary)
                 }
             }
         }
     }
 
     @ViewBuilder
+    private func headingView(level: Int, content: String, isFirst: Bool) -> some View {
+        let clampedLevel = max(1, min(level, 6))
+        let size: CGFloat = switch clampedLevel {
+        case 1: 20
+        case 2: 18
+        case 3: 16
+        default: 15
+        }
+        let weight: Font.Weight = clampedLevel <= 2 ? .bold : .semibold
+        let topPad: CGFloat = isFirst ? 0 : (clampedLevel <= 2 ? 6 : 3)
+
+        Text(HubInlineMarkdown.attributedString(content, fontSize: size, weight: weight))
+            .foregroundStyle(clampedLevel <= 4 ? Color(uiColor: textColor) : HubTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, topPad)
+    }
+
+    @ViewBuilder
+    private func inlineTextBlock(
+        _ content: String,
+        blockId: String,
+        fontSize: CGFloat,
+        textColor: UIColor,
+        lineSpacing: CGFloat = 4
+    ) -> some View {
+        if allowPartialQuote {
+            SelectableQuoteTextView(
+                text: content,
+                sourceLabel: sourceLabel,
+                messageId: blockId,
+                isMonospace: false,
+                renderInlineMarkdown: true,
+                fontSize: fontSize,
+                textColor: textColor,
+                lineSpacing: lineSpacing,
+                enableQuoteAction: onQuoteReply != nil,
+                onQuoteReply: onQuoteReply ?? { _ in },
+                onSelectionDraftChange: onSelectionDraftChange ?? { _ in }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(HubInlineMarkdown.attributedString(content, fontSize: fontSize, weight: .regular))
+                .foregroundStyle(Color(uiColor: textColor))
+                .lineSpacing(lineSpacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
     private func codeBlockCard(id: String, language: String, code: String) -> some View {
-        let langBadge = language.isEmpty ? "code" : language.lowercased()
+        let langBadge = language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "code"
+            : language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let codeSourceLabel = "\(sourceLabel) (\(langBadge))"
+        let isCopied = copiedBlockId == id
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Text(langBadge)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.cyan.opacity(0.9))
-                Spacer()
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    onQuoteReply(
-                        QuoteReplyItem(
-                            sourceLabel: codeSourceLabel,
-                            messageId: "\(messageId):\(id)",
-                            selectedText: "```\(language)\n\(code)\n```"
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.62, green: 0.84, blue: 1.0))
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if let onQuoteReply {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        onQuoteReply(
+                            QuoteReplyItem(
+                                sourceLabel: codeSourceLabel,
+                                messageId: "\(messageId):\(id)",
+                                selectedText: "```\(language)\n\(code)\n```"
+                            )
                         )
-                    )
-                } label: {
-                    Label("引用代码", systemImage: "arrowshape.turn.up.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.cyan)
+                    } label: {
+                        Label("引用", systemImage: "arrowshape.turn.up.left")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(HubTheme.accent.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Button {
                     UIPasteboard.general.string = code
@@ -269,39 +788,1113 @@ public struct RichMessageBodyView: View {
                     copiedBlockId = id
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if copiedBlockId == id { copiedBlockId = nil }
+                        if copiedBlockId == id {
+                            copiedBlockId = nil
+                        }
                     }
                 } label: {
-                    Label(
-                        copiedBlockId == id ? "已复制" : "复制",
-                        systemImage: copiedBlockId == id ? "checkmark.circle.fill" : "doc.on.doc"
+                    HStack(spacing: 4) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(isCopied ? "已复制 ✓" : "复制")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(isCopied ? HubTheme.ok : Color(white: 0.84))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule().fill(isCopied ? HubTheme.ok.opacity(0.16) : Color.white.opacity(0.08))
                     )
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(copiedBlockId == id ? Color.green : Color(white: 0.80))
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.vertical, 7)
-            .background(Color(red: 0.11, green: 0.15, blue: 0.22))
+            .background(Color(red: 0.098, green: 0.118, blue: 0.168))
 
-            SelectableQuoteTextView(
-                text: code,
-                sourceLabel: codeSourceLabel,
-                messageId: "\(messageId):\(id)",
-                isMonospace: true,
-                textColor: UIColor(red: 0.88, green: 0.93, blue: 0.99, alpha: 1.0),
-                onQuoteReply: onQuoteReply,
-                onSelectionDraftChange: onSelectionDraftChange
-            )
-            .padding(10)
-            .background(Color(red: 0.05, green: 0.07, blue: 0.11))
+            ScrollView(.horizontal, showsIndicators: true) {
+                Group {
+                    if allowPartialQuote {
+                        SelectableQuoteTextView(
+                            text: code,
+                            sourceLabel: codeSourceLabel,
+                            messageId: "\(messageId):\(id)",
+                            isMonospace: true,
+                            renderInlineMarkdown: false,
+                            fontSize: 13,
+                            textColor: UIColor(red: 0.89, green: 0.93, blue: 0.98, alpha: 1.0),
+                            lineSpacing: 3.5,
+                            preserveHorizontalScrollWidth: true,
+                            enableQuoteAction: onQuoteReply != nil,
+                            onQuoteReply: onQuoteReply ?? { _ in },
+                            onSelectionDraftChange: onSelectionDraftChange ?? { _ in }
+                        )
+                    } else {
+                        Text(code.isEmpty ? " " : code)
+                            .font(.system(size: 13, weight: .regular, design: .monospaced))
+                            .foregroundStyle(Color(red: 0.89, green: 0.93, blue: 0.98))
+                            .lineSpacing(3.5)
+                            .fixedSize(horizontal: true, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .background(HubTheme.codeBackground)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.cyan.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(HubTheme.border, lineWidth: 1)
         )
     }
+
+    @ViewBuilder
+    private func bulletListView(items: [MarkdownListItem], blockId: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(items) { item in
+                let indentWidth = CGFloat(min(max(item.indent, 0), 6)) * 14
+                HStack(alignment: .top, spacing: 8) {
+                    if let checked = item.checked {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(checked ? HubTheme.ok : HubTheme.textTertiary)
+                            .frame(width: 16, alignment: .center)
+                            .padding(.top, 2)
+                    } else {
+                        bulletMarker(indent: item.indent)
+                            .frame(width: 14, alignment: .center)
+                            .padding(.top, 7)
+                    }
+
+                    inlineTextBlock(
+                        item.text,
+                        blockId: "\(blockId):\(item.id)",
+                        fontSize: 14.5,
+                        textColor: item.checked == true ? .secondaryLabel : textColor,
+                        lineSpacing: 3.5
+                    )
+                }
+                .padding(.leading, indentWidth)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bulletMarker(indent: Int) -> some View {
+        if indent <= 0 {
+            Circle()
+                .fill(HubTheme.accent)
+                .frame(width: 5.5, height: 5.5)
+        } else if indent == 1 {
+            Circle()
+                .stroke(HubTheme.textSecondary, lineWidth: 1.3)
+                .frame(width: 5.5, height: 5.5)
+        } else {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(HubTheme.textTertiary)
+                .frame(width: 5, height: 5)
+        }
+    }
+
+    @ViewBuilder
+    private func orderedListView(items: [MarkdownOrderedItem], blockId: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(items) { item in
+                HStack(alignment: .top, spacing: 8) {
+                    Text("\(item.number).")
+                        .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(HubTheme.accent)
+                        .frame(minWidth: 22, alignment: .trailing)
+                        .padding(.top, 1)
+
+                    inlineTextBlock(
+                        item.text,
+                        blockId: "\(blockId):\(item.id)",
+                        fontSize: 14.5,
+                        textColor: textColor,
+                        lineSpacing: 3.5
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func blockquoteView(lines: [String], blockId: String) -> some View {
+        let joined = lines.joined(separator: "\n")
+        HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(HubTheme.accent.opacity(0.8))
+                .frame(width: 3)
+
+            inlineTextBlock(
+                joined,
+                blockId: blockId,
+                fontSize: 14.5,
+                textColor: .secondaryLabel,
+                lineSpacing: 3.5
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(HubTheme.accent.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(HubTheme.accent.opacity(0.16), lineWidth: 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private func tableView(headers: [String], rows: [[String]]) -> some View {
+        let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        if columnCount == 0 {
+            EmptyView()
+        } else {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    if !headers.isEmpty {
+                        GridRow {
+                            ForEach(0..<columnCount, id: \.self) { col in
+                                if col > 0 {
+                                    Rectangle()
+                                        .fill(HubTheme.border)
+                                        .frame(width: 0.5)
+                                        .gridCellUnsizedAxes(.vertical)
+                                }
+                                let cellText = col < headers.count ? headers[col] : ""
+                                Text(HubInlineMarkdown.attributedString(cellText, fontSize: 13, weight: .semibold))
+                                    .foregroundStyle(HubTheme.textPrimary)
+                                    .lineSpacing(2.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                            }
+                        }
+                        .background(HubTheme.surfaceElevated)
+                    }
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                        if !headers.isEmpty || rowIndex > 0 {
+                            Rectangle()
+                                .fill(HubTheme.border)
+                                .frame(height: 0.5)
+                                .gridCellUnsizedAxes(.horizontal)
+                        }
+                        GridRow {
+                            ForEach(0..<columnCount, id: \.self) { col in
+                                if col > 0 {
+                                    Rectangle()
+                                        .fill(HubTheme.border)
+                                        .frame(width: 0.5)
+                                        .gridCellUnsizedAxes(.vertical)
+                                }
+                                let cellText = col < row.count ? row[col] : ""
+                                Text(HubInlineMarkdown.attributedString(cellText, fontSize: 13, weight: .regular))
+                                    .foregroundStyle(HubTheme.textPrimary)
+                                    .lineSpacing(2.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                            }
+                        }
+                        .background(rowIndex.isMultiple(of: 2) ? HubTheme.surface : HubTheme.surfaceSubtle)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(HubTheme.border, lineWidth: 1)
+                )
+            }
+        }
+    }
+}
+
+// MARK: - User Quote Card View
+
+/// Renders parsed [ParsedUserQuote] blocks cleanly inside user message bubbles.
+public struct UserQuoteCardView: View {
+    public let quotes: [ParsedUserQuote]
+    public let maxPreviewLines: Int
+
+    @State private var expandedQuoteIds: Set<String> = []
+
+    public init(quotes: [ParsedUserQuote], maxPreviewLines: Int = 4) {
+        self.quotes = quotes
+        self.maxPreviewLines = max(1, maxPreviewLines)
+    }
+
+    public init(quote: ParsedUserQuote, maxPreviewLines: Int = 4) {
+        self.init(quotes: [quote], maxPreviewLines: maxPreviewLines)
+    }
+
+    public var body: some View {
+        if quotes.isEmpty {
+            EmptyView()
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(quotes) { quote in
+                    quoteCard(quote)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func quoteCard(_ quote: ParsedUserQuote) -> some View {
+        let isExpanded = expandedQuoteIds.contains(quote.id)
+        let lineCount = quote.text.split(separator: "\n", omittingEmptySubsequences: false).count
+        let isLong = quote.text.count > 160 || lineCount > maxPreviewLines
+
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(HubTheme.accent)
+                .frame(width: 3)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if !quote.roleLabel.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "quote.opening")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(quote.roleLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(HubTheme.accent)
+                }
+
+                Text(HubInlineMarkdown.attributedString(quote.text, fontSize: 13, weight: .regular))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .lineSpacing(2.5)
+                    .lineLimit(isExpanded ? nil : maxPreviewLines)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if isLong {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            if isExpanded {
+                                expandedQuoteIds.remove(quote.id)
+                            } else {
+                                expandedQuoteIds.insert(quote.id)
+                            }
+                        }
+                    } label: {
+                        Text(isExpanded ? "收起引用" : "展开全文")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HubTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(HubTheme.surfaceSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(HubTheme.border, lineWidth: 0.75)
+        )
+    }
+}
+
+// MARK: - Authenticated Image Cache & Loader
+
+public final class HubDecodedImageCache: @unchecked Sendable {
+    public static let shared = HubDecodedImageCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 120
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    public func image(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    public func store(_ image: UIImage, forKey key: String) {
+        let pixels = image.size.width * image.scale * image.size.height * image.scale
+        let cost = max(1, Int(pixels * 4))
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    public func removeAll() {
+        cache.removeAllObjects()
+    }
+}
+
+private enum HubImageLoader {
+    static func fetchImage(
+        for key: String,
+        loadImage: (@Sendable (String) async -> Data?)?
+    ) async -> UIImage? {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let cached = HubDecodedImageCache.shared.image(forKey: trimmed) {
+            return cached
+        }
+
+        if let inlineData = decodeDataURL(trimmed), let decoded = UIImage(data: inlineData) {
+            HubDecodedImageCache.shared.store(decoded, forKey: trimmed)
+            return decoded
+        }
+
+        var rawData: Data?
+        if let loadImage {
+            rawData = await loadImage(trimmed)
+        }
+
+        if rawData == nil, isPublicHTTPURL(trimmed), let remoteURL = URL(string: trimmed) {
+            var request = URLRequest(url: remoteURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 25)
+            request.httpMethod = "GET"
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               !data.isEmpty {
+                rawData = data
+            }
+        }
+
+        guard let data = rawData, !data.isEmpty, let decoded = UIImage(data: data) else {
+            return nil
+        }
+
+        HubDecodedImageCache.shared.store(decoded, forKey: trimmed)
+        return decoded
+    }
+
+    private static func isPublicHTTPURL(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    private static func decodeDataURL(_ raw: String) -> Data? {
+        guard raw.lowercased().hasPrefix("data:image/"),
+              let commaIndex = raw.firstIndex(of: ",")
+        else {
+            return nil
+        }
+        let meta = raw[..<commaIndex].lowercased()
+        guard meta.contains(";base64") else { return nil }
+        let payload = String(raw[raw.index(after: commaIndex)...])
+        return Data(base64Encoded: payload, options: .ignoreUnknownCharacters)
+    }
+}
+
+private struct HubShimmerPlaceholder: View {
+    @State private var animate = false
+
+    var body: some View {
+        ZStack {
+            HubTheme.surfaceElevated
+            LinearGradient(
+                colors: [
+                    Color.white.opacity(0.0),
+                    Color.white.opacity(0.11),
+                    Color.white.opacity(0.0),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .offset(x: animate ? 220 : -220)
+            .animation(.linear(duration: 1.35).repeatForever(autoreverses: false), value: animate)
+
+            ProgressView()
+                .controlSize(.small)
+                .tint(HubTheme.textSecondary)
+        }
+        .clipped()
+        .onAppear {
+            animate = true
+        }
+    }
+}
+
+// MARK: - Remote Image View
+
+public struct HubRemoteImageView: View {
+    public let imageItem: HubMessageImage
+    public let maxHeight: CGFloat
+    public let cornerRadius: CGFloat
+    public let contentMode: ContentMode
+    public let enableLightbox: Bool
+    public let loadImage: (@Sendable (String) async -> Data?)?
+    public let onTap: (() -> Void)?
+
+    @State private var uiImage: UIImage?
+    @State private var isLoading: Bool = true
+    @State private var failed: Bool = false
+    @State private var reloadToken: Int = 0
+    @State private var showingLightbox: Bool = false
+
+    public init(
+        image: HubMessageImage,
+        maxHeight: CGFloat = 240,
+        cornerRadius: CGFloat = 10,
+        contentMode: ContentMode = .fit,
+        enableLightbox: Bool = true,
+        loadImage: (@Sendable (String) async -> Data?)? = nil,
+        onTap: (() -> Void)? = nil
+    ) {
+        self.imageItem = image
+        self.maxHeight = maxHeight
+        self.cornerRadius = cornerRadius
+        self.contentMode = contentMode
+        self.enableLightbox = enableLightbox
+        self.loadImage = loadImage
+        self.onTap = onTap
+    }
+
+    public init(
+        url: String,
+        alt: String = "",
+        localPath: String = "",
+        maxHeight: CGFloat = 240,
+        cornerRadius: CGFloat = 10,
+        contentMode: ContentMode = .fit,
+        enableLightbox: Bool = true,
+        loadImage: (@Sendable (String) async -> Data?)? = nil,
+        onTap: (() -> Void)? = nil
+    ) {
+        self.init(
+            image: HubMessageImage(url: url, alt: alt, localPath: localPath),
+            maxHeight: maxHeight,
+            cornerRadius: cornerRadius,
+            contentMode: contentMode,
+            enableLightbox: enableLightbox,
+            loadImage: loadImage,
+            onTap: onTap
+        )
+    }
+
+    private var effectiveKey: String {
+        imageItem.url.isEmpty ? imageItem.localPath : imageItem.url
+    }
+
+    public var body: some View {
+        Group {
+            if let uiImage {
+                Group {
+                    if contentMode == .fill {
+                        Color.clear
+                            .frame(maxWidth: .infinity)
+                            .frame(height: maxHeight)
+                            .overlay {
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFill()
+                            }
+                            .clipped()
+                    } else {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: maxHeight)
+                    }
+                }
+                    .background(HubTheme.surfaceElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(HubTheme.border, lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .onTapGesture {
+                        if let onTap {
+                            onTap()
+                        } else if enableLightbox {
+                            showingLightbox = true
+                        }
+                    }
+            } else if isLoading {
+                HubShimmerPlaceholder()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: min(maxHeight, 150))
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(HubTheme.border, lineWidth: 1)
+                    )
+            } else {
+                errorFallbackView
+            }
+        }
+        .task(id: "\(effectiveKey)#\(reloadToken)") {
+            await performLoad()
+        }
+        .fullScreenCover(isPresented: $showingLightbox) {
+            HubImageLightboxSheet(
+                images: [imageItem],
+                initialIndex: 0,
+                loadImage: loadImage
+            )
+        }
+    }
+
+    private var errorFallbackView: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "photo.badge.exclamationmark")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(HubTheme.textSecondary)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(imageItem.alt.isEmpty ? "图片加载失败" : imageItem.alt)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .lineLimit(1)
+                if !imageItem.localPath.isEmpty {
+                    Text(imageItem.localPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                reloadToken += 1
+            } label: {
+                Text("重试")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HubTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(HubTheme.accent.opacity(0.14)))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(HubTheme.surfaceElevated)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(HubTheme.border, lineWidth: 1)
+        )
+    }
+
+    @MainActor
+    private func performLoad() async {
+        let key = effectiveKey
+        if let cached = HubDecodedImageCache.shared.image(forKey: key) {
+            uiImage = cached
+            isLoading = false
+            failed = false
+            return
+        }
+
+        isLoading = true
+        failed = false
+        let loaded = await HubImageLoader.fetchImage(for: key, loadImage: loadImage)
+        guard !Task.isCancelled else { return }
+        if let loaded {
+            uiImage = loaded
+            failed = false
+        } else {
+            uiImage = nil
+            failed = true
+        }
+        isLoading = false
+    }
+}
+
+// MARK: - Message Image Thumbnail Grid
+
+public struct HubMessageImageGrid: View {
+    public let images: [HubMessageImage]
+    public let loadImage: (@Sendable (String) async -> Data?)?
+
+    private struct LightboxTarget: Identifiable {
+        let id = UUID()
+        let index: Int
+    }
+
+    @State private var lightboxTarget: LightboxTarget?
+
+    public init(
+        images: [HubMessageImage],
+        loadImage: (@Sendable (String) async -> Data?)? = nil
+    ) {
+        self.images = images
+        self.loadImage = loadImage
+    }
+
+    public var body: some View {
+        if images.isEmpty {
+            EmptyView()
+        } else {
+            Group {
+                if images.count == 1, let single = images.first {
+                    HubRemoteImageView(
+                        image: single,
+                        maxHeight: 240,
+                        cornerRadius: 11,
+                        contentMode: .fit,
+                        enableLightbox: false,
+                        loadImage: loadImage,
+                        onTap: {
+                            lightboxTarget = LightboxTarget(index: 0)
+                        }
+                    )
+                } else {
+                    let columns = [
+                        GridItem(.flexible(), spacing: 8),
+                        GridItem(.flexible(), spacing: 8),
+                    ]
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(Array(images.enumerated()), id: \.element.id) { index, item in
+                            HubRemoteImageView(
+                                image: item,
+                                maxHeight: 136,
+                                cornerRadius: 10,
+                                contentMode: .fill,
+                                enableLightbox: false,
+                                loadImage: loadImage,
+                                onTap: {
+                                    lightboxTarget = LightboxTarget(index: index)
+                                }
+                            )
+                            .frame(height: 136)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                }
+            }
+            .fullScreenCover(item: $lightboxTarget) { target in
+                HubImageLightboxSheet(
+                    images: images,
+                    initialIndex: target.index,
+                    loadImage: loadImage
+                )
+            }
+        }
+    }
+}
+
+// MARK: - Fullscreen Native Image Lightbox
+
+public struct HubImageLightboxSheet: View {
+    public let images: [HubMessageImage]
+    public let initialIndex: Int
+    public let loadImage: (@Sendable (String) async -> Data?)?
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var currentIndex: Int
+    @State private var loadedImages: [Int: UIImage] = [:]
+    @State private var failedIndices: Set<Int> = []
+    @State private var reloadToken: Int = 0
+
+    @State private var baseScale: CGFloat = 1.0
+    @State private var gestureScale: CGFloat = 1.0
+    @State private var baseOffset: CGSize = .zero
+    @State private var gestureOffset: CGSize = .zero
+
+    @State private var toastMessage: String?
+    @State private var toastIsError: Bool = false
+    @State private var sharePayload: SharePayload?
+
+    private struct SharePayload: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    public init(
+        images: [HubMessageImage],
+        initialIndex: Int = 0,
+        loadImage: (@Sendable (String) async -> Data?)? = nil
+    ) {
+        self.images = images
+        self.initialIndex = initialIndex
+        self.loadImage = loadImage
+        let clamped = images.isEmpty ? 0 : min(max(initialIndex, 0), images.count - 1)
+        _currentIndex = State(initialValue: clamped)
+    }
+
+    private var activeImageItem: HubMessageImage? {
+        guard images.indices.contains(currentIndex) else { return nil }
+        return images[currentIndex]
+    }
+
+    private var activeUIImage: UIImage? {
+        loadedImages[currentIndex]
+    }
+
+    private var effectiveScale: CGFloat {
+        min(max(baseScale * gestureScale, 0.85), 5.0)
+    }
+
+    private var effectiveOffset: CGSize {
+        CGSize(
+            width: baseOffset.width + gestureOffset.width,
+            height: baseOffset.height + gestureOffset.height
+        )
+    }
+
+    public var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            imageStage
+
+            VStack(spacing: 0) {
+                topBar
+                Spacer()
+                if let toastMessage {
+                    HubToastBanner(message: toastMessage, isError: toastIsError)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                bottomBar
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if images.count > 1 {
+                HStack {
+                    if currentIndex > 0 {
+                        navArrowButton(systemImage: "chevron.left") {
+                            stepImage(by: -1)
+                        }
+                    }
+                    Spacer()
+                    if currentIndex < images.count - 1 {
+                        navArrowButton(systemImage: "chevron.right") {
+                            stepImage(by: 1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .task(id: "\(currentIndex)#\(reloadToken)") {
+            await loadImageAt(index: currentIndex)
+        }
+        .sheet(item: $sharePayload) { payload in
+            LightboxActivitySheet(activityItems: [payload.image])
+                .ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    private var imageStage: some View {
+        if let uiImage = activeUIImage {
+            Image(uiImage: uiImage)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .scaleEffect(effectiveScale)
+                .offset(effectiveOffset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            gestureScale = value.magnification
+                        }
+                        .onEnded { value in
+                            let next = min(max(baseScale * value.magnification, 1.0), 5.0)
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                if next < 1.05 {
+                                    resetZoom()
+                                } else {
+                                    baseScale = next
+                                    gestureScale = 1.0
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            if baseScale > 1.01 {
+                                gestureOffset = value.translation
+                            }
+                        }
+                        .onEnded { value in
+                            if baseScale > 1.01 {
+                                baseOffset = CGSize(
+                                    width: baseOffset.width + value.translation.width,
+                                    height: baseOffset.height + value.translation.height
+                                )
+                                gestureOffset = .zero
+                            } else if images.count > 1 {
+                                if value.translation.width <= -60 && currentIndex < images.count - 1 {
+                                    stepImage(by: 1)
+                                } else if value.translation.width >= 60 && currentIndex > 0 {
+                                    stepImage(by: -1)
+                                }
+                            }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        if baseScale > 1.1 {
+                            resetZoom()
+                        } else {
+                            baseScale = 2.5
+                            gestureScale = 1.0
+                            baseOffset = .zero
+                            gestureOffset = .zero
+                        }
+                    }
+                }
+        } else if failedIndices.contains(currentIndex) {
+            VStack(spacing: 12) {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.white.opacity(0.75))
+                Text("图片加载失败")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                Button {
+                    failedIndices.remove(currentIndex)
+                    reloadToken += 1
+                } label: {
+                    Text("重新加载")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(HubTheme.accent))
+                }
+                .buttonStyle(.plain)
+            }
+        } else {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.white)
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                if images.count > 1 {
+                    Text("\(currentIndex + 1) / \(images.count)")
+                        .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                }
+                if let item = activeImageItem {
+                    let title = !item.alt.isEmpty
+                        ? item.alt
+                        : (!item.localPath.isEmpty ? URL(fileURLWithPath: item.localPath).lastPathComponent : "")
+                    if !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+
+            Spacer(minLength: 12)
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Color.white.opacity(0.16)))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭预览")
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 10) {
+            if let item = activeImageItem, !item.localPath.isEmpty {
+                lightboxActionButton(title: "复制路径", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = item.localPath
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    showToast("已复制路径")
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if let uiImage = activeUIImage {
+                lightboxActionButton(title: "保存图片", systemImage: "square.and.arrow.down") {
+                    saveToPhotosOrShare(uiImage)
+                }
+
+                lightboxActionButton(title: "分享", systemImage: "square.and.arrow.up") {
+                    sharePayload = SharePayload(image: uiImage)
+                }
+            }
+        }
+    }
+
+    private func navArrowButton(systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Circle().fill(Color.black.opacity(0.52)))
+                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lightboxActionButton(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(Capsule().fill(Color.white.opacity(0.16)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func stepImage(by delta: Int) {
+        let next = currentIndex + delta
+        guard images.indices.contains(next) else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            resetZoom()
+            currentIndex = next
+        }
+    }
+
+    private func resetZoom() {
+        baseScale = 1.0
+        gestureScale = 1.0
+        baseOffset = .zero
+        gestureOffset = .zero
+    }
+
+    @MainActor
+    private func loadImageAt(index: Int) async {
+        guard images.indices.contains(index) else { return }
+        if loadedImages[index] != nil { return }
+        let item = images[index]
+        let key = item.url.isEmpty ? item.localPath : item.url
+        let loaded = await HubImageLoader.fetchImage(for: key, loadImage: loadImage)
+        guard !Task.isCancelled else { return }
+        if let loaded {
+            loadedImages[index] = loaded
+            failedIndices.remove(index)
+        } else {
+            failedIndices.insert(index)
+        }
+    }
+
+    private func saveToPhotosOrShare(_ image: UIImage) {
+        let hasPhotoAddUsage = (Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String)
+            .map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        guard hasPhotoAddUsage else {
+            sharePayload = SharePayload(image: image)
+            return
+        }
+        PhotoAlbumSaver.shared.save(image) { error in
+            if let error {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                showToast("保存失败：\(error.localizedDescription)", isError: true)
+            } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                showToast("已保存到相册")
+            }
+        }
+    }
+
+    private func showToast(_ message: String, isError: Bool = false) {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            toastMessage = message
+            toastIsError = isError
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if toastMessage == message {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private final class PhotoAlbumSaver {
+    static let shared = PhotoAlbumSaver()
+
+    private var activeOps: Set<SaveOperation> = []
+
+    func save(_ image: UIImage, completion: @escaping @MainActor (Error?) -> Void) {
+        let op = SaveOperation(completion: { [weak self] opRef, error in
+            self?.activeOps.remove(opRef)
+            completion(error)
+        })
+        activeOps.insert(op)
+        UIImageWriteToSavedPhotosAlbum(
+            image,
+            op,
+            #selector(SaveOperation.didFinishSaving(_:didFinishSavingWithError:contextInfo:)),
+            nil
+        )
+    }
+
+    @MainActor
+    private final class SaveOperation: NSObject {
+        private let completion: @MainActor (SaveOperation, Error?) -> Void
+
+        init(completion: @escaping @MainActor (SaveOperation, Error?) -> Void) {
+            self.completion = completion
+        }
+
+        @objc func didFinishSaving(
+            _ image: UIImage,
+            didFinishSavingWithError error: NSError?,
+            contextInfo: UnsafeMutableRawPointer?
+        ) {
+            completion(self, error)
+        }
+    }
+}
+
+private struct LightboxActivitySheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 #endif

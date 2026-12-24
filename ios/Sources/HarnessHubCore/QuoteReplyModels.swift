@@ -22,6 +22,26 @@ public struct QuoteReplyItem: Identifiable, Codable, Equatable, Sendable {
         self.createdAt = createdAt
     }
 
+    public static func fromDiffLine(
+        file: String,
+        line: Int?,
+        code: String,
+        side: String = ""
+    ) -> QuoteReplyItem {
+        let cleanFile = file.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filePart = cleanFile.isEmpty ? "workspace.diff" : cleanFile
+        let linePart = line.map { ":L\($0)" } ?? ""
+        let sideSuffix: String
+        switch side.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "add", "+", "new", "right": sideSuffix = " (+)"
+        case "del", "-", "old", "left": sideSuffix = " (-)"
+        default: sideSuffix = ""
+        }
+        let source = "Diff · \(filePart)\(linePart)\(sideSuffix)"
+        let msgId = "diff:\(filePart):\(line.map(String.init) ?? "file")"
+        return QuoteReplyItem(sourceLabel: source, messageId: msgId, selectedText: code)
+    }
+
     public var collapsedPreview: String {
         let oneLine = selectedText
             .replacingOccurrences(of: "\r\n", with: "\n")

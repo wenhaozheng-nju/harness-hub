@@ -12,18 +12,6 @@
 	<string>Harness Hub</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
-	<key>CFBundleIdentifier</key>
-	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
-	<key>CFBundlePackageType</key>
-	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
-	<key>CFBundleShortVersionString</key>
-	<string>$(MARKETING_VERSION)</string>
-	<key>CFBundleVersion</key>
-	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>
@@ -50,55 +38,67 @@
 			<false/>
 		</dict>
 	</dict>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>4</string>
 	<key>HarnessHubPresetEndpoints</key>
 	<array>
 		<dict>
-			<key>id</key>
-			<string>lan-nas</string>
-			<key>name</key>
-			<string>LAN · NAS Gateway</string>
 			<key>baseURL</key>
 			<string>http://nas.local:18788</string>
 			<key>healthPath</key>
 			<string>/api/bridge-health</string>
+			<key>id</key>
+			<string>lan-nas</string>
 			<key>kind</key>
 			<string>lan_nas</string>
+			<key>name</key>
+			<string>LAN · NAS Gateway</string>
 		</dict>
 		<dict>
-			<key>id</key>
-			<string>tailscale-nas</string>
-			<key>name</key>
-			<string>Tailscale · Direct</string>
 			<key>baseURL</key>
 			<string>http://100.64.0.10:18788</string>
 			<key>healthPath</key>
 			<string>/api/bridge-health</string>
+			<key>id</key>
+			<string>tailscale-nas</string>
 			<key>kind</key>
 			<string>tailscale_nas</string>
+			<key>name</key>
+			<string>Tailscale · Direct</string>
 		</dict>
 		<dict>
-			<key>id</key>
-			<string>lan-mac</string>
-			<key>name</key>
-			<string>LAN · Workstation Node</string>
 			<key>baseURL</key>
 			<string>http://mac-node.local:18788</string>
 			<key>healthPath</key>
 			<string>/healthz</string>
+			<key>id</key>
+			<string>lan-mac</string>
 			<key>kind</key>
 			<string>lan_mac</string>
+			<key>name</key>
+			<string>LAN · Workstation Node</string>
 		</dict>
 		<dict>
-			<key>id</key>
-			<string>public-https</string>
-			<key>name</key>
-			<string>Public HTTPS Relay</string>
 			<key>baseURL</key>
 			<string>https://hub.example.com</string>
 			<key>healthPath</key>
 			<string>/api/bridge-health</string>
+			<key>id</key>
+			<string>public-https</string>
 			<key>kind</key>
 			<string>public_https</string>
+			<key>name</key>
+			<string>Public HTTPS Relay</string>
 		</dict>
 	</array>
 	<key>LSRequiresIPhoneOS</key>
@@ -112,6 +112,10 @@
 	<string>使用 Face ID 保护您的 NAS Harness Hub 会话控制台。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在家庭局域网与 Tailscale 内高速连接 NAS 上的 Harness Hub 服务。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Harness Hub requires Photo Library add permission to save generated images.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Harness Hub requires Photo Library access to attach images to AI harness sessions.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

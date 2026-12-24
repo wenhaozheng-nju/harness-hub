@@ -26,22 +26,18 @@ struct HarnessHubVerifyMain {
             messageId: "m-1",
             selectedText: "xcodebuild -exportArchive 在免费账号不可用\n需打包 Payload/HarnessHub.app"
         )
-        let q2 = QuoteReplyItem(
-            sourceLabel: "Diff 代码片段",
-            messageId: "m-2",
-            selectedText: "listen 18788;"
-        )
+        let q2 = QuoteReplyItem.fromDiffLine(file: "server/index.mjs", line: 42, code: "listen 18788;", side: "add")
         let composed = QuotePromptFormatter.composePrompt(quotes: [q1, q2], userInput: "请帮我把这段改成自动脚本")
         t.check(composed.contains("> **[引用自 Codex · 助手回复]**"), "Quote header 1 formatted")
         t.check(composed.contains("> xcodebuild -exportArchive 在免费账号不可用\n> 需打包 Payload/HarnessHub.app"), "Multiline quote prefixed per line")
-        t.check(composed.contains("> **[引用自 Diff 代码片段]**\n> listen 18788;"), "Second stacked quote formatted")
+        t.check(composed.contains("Diff · server/index.mjs:L42 (+)"), "Diff line quote formatted")
         t.check(composed.hasSuffix("\n\n请帮我把这段改成自动脚本"), "User reply appended cleanly")
 
         let longText = String(repeating: "A", count: 3000)
         let qLong = QuoteReplyItem(sourceLabel: "Claude", selectedText: longText)
         t.check(qLong.selectedText.contains("已截断局部引用"), "Oversized partial selection truncated safely")
 
-        print("=== 2. Tailscale CGNAT (100.64.0.0/10) & Route Preserver ===")
+        print("=== 2. Tailscale CGNAT (100.64.0.0/10) & Native Deep Links ===")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.64.0.10"), "100.64.0.10 recognized as Tailscale CGNAT")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.64.0.1"), "100.64.0.1 lower bound recognized")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.127.255.254"), "100.127.255.254 upper bound recognized")
@@ -54,13 +50,17 @@ struct HarnessHubVerifyMain {
         ])
         t.check(evalSnap.isTunnelActive && evalSnap.tailscaleIPv4 == "100.64.88.9" && evalSnap.localLANIPv4 == "192.168.0.28", "utun4 + en0 evaluated accurately")
 
-        let prevURL = URL(string: "http://192.168.0.10:18788/#/session/codex/thread-42")
-        let switchedURL = HubRoutePreserver.buildTargetURL(baseURLString: "http://100.64.0.10:18788", preservingFrom: prevURL)
-        t.check(switchedURL?.absoluteString == "http://100.64.0.10:18788/#/session/codex/thread-42", "Session hash preserved across LAN -> Tailscale switch")
+        t.check(HubDeepLinkParser.parse(hash: "#/session/codex/thread-42") == .session(harness: "codex", sessionId: "thread-42"), "Native session deep link parsed")
+        t.check(HubDeepLinkParser.parse(hash: "#/assistant/th-9") == .assistant(threadId: "th-9"), "Native assistant deep link parsed")
+        t.check(HubDeepLinkParser.parse(hash: "#/runtime") == .runtime, "Native runtime deep link parsed")
+        t.check(HubDeepLinkParser.parse(hash: "#/skills") == .skills, "Native skills deep link parsed")
+        t.check(HubDeepLinkParser.parse(hash: "#/kb") == .kb, "Native kb deep link parsed")
+        t.check(HubEndpoint.validateBaseURL("http://nas.local:18788") != nil, "Valid HTTP baseURL accepted")
+        t.check(HubEndpoint.validateBaseURL("ftp://nas.local") == nil, "Non-HTTP scheme rejected")
 
         print("=== 3. Free Apple ID 7-Day MobileProvision Parser ===")
         let now = Date(timeIntervalSince1970: 1_790_000_000)
-        let exp = now.addingTimeInterval(5 * 86400) // 5 days remaining
+        let exp = now.addingTimeInterval(5 * 86400)
         let plistDict: [String: Any] = [
             "AppIDName": "HarnessHub",
             "TeamName": "Personal Team",
@@ -78,7 +78,7 @@ struct HarnessHubVerifyMain {
         t.check(parsedProv.urgency == .healthy, "5 days remaining classified as healthy")
         t.check(parsedProv.reminderDates(now: now).count == 2, "Scheduled both 36h and 12h expiry alerts")
 
-        print("=== 4. Background Run Diff & SSE Frame Parser ===")
+        print("=== 4. Background Run Diff & Session-Scoped SSE Stream ===")
         var diffEngine = BackgroundRunDiffEngine()
         let sRunning = HubSessionSummary(harness: "codex", sessionId: "s1", title: "修复量化脚本", status: "running", updatedAtMs: 100)
         _ = diffEngine.ingest(sessions: [sRunning], interactions: [])
@@ -92,44 +92,54 @@ struct HarnessHubVerifyMain {
         t.check(sseFrame?.type == "session.transcript" && sseFrame?.seq == 88, "SSE frame parsed accurately")
 
         var liveStream = LiveRunStreamState()
+        liveStream.bind(harness: "copilot", sessionId: "c1")
         if let f1 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.started","runId":"r-9","harness":"copilot","sessionId":"c1"}"#),
-           let f2 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.tool","toolTitle":"bash: swift test"}"#),
-           let f3 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","delta":"Hello "}"#),
-           let f4 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","delta":"iOS!"}"#),
-           let f5 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.completed","stillRunning":false}"#) {
+           let f2 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.tool","harness":"copilot","sessionId":"c1","title":"bash: swift test"}"#),
+           let f3 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","harness":"copilot","sessionId":"c1","delta":"Hello "}"#),
+           let f4 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","harness":"copilot","sessionId":"c1","delta":"iOS!"}"#),
+           let fOther = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.completed","harness":"codex","sessionId":"other","stillRunning":false}"#),
+           let f5 = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.completed","harness":"copilot","sessionId":"c1","stillRunning":false}"#) {
             liveStream.apply(f1)
             liveStream.apply(f2)
             liveStream.apply(f3)
             liveStream.apply(f4)
-            t.check(liveStream.isStreaming && liveStream.liveText == "Hello iOS!" && liveStream.activeToolTitle == "bash: swift test", "Live SSE stream accumulated tokens + active tool")
+            liveStream.apply(fOther)
+            t.check(liveStream.isStreaming && liveStream.liveText == "Hello iOS!" && liveStream.activeToolTitle == "bash: swift test", "Session-scoped SSE ignored unrelated background run.completed")
             liveStream.apply(f5)
-            t.check(!liveStream.isStreaming, "Live SSE stream marked completed when stillRunning=false")
+            t.check(!liveStream.isStreaming, "Live SSE stream marked completed for matching session")
         }
 
-        print("=== 4b. Markdown Code Block & Unified Git Diff Parsers ===")
+        print("=== 4b. Markdown AST, Plan Extractor, Unified Diff & Annotations ===")
         let sampleMd = """
+        # 标题一
+
         这是第一段说明文字。
+
+        - [x] 已完成步骤
+        - [ ] 待验证步骤
+
+        | 引擎 | 状态 |
+        | --- | --- |
+        | Codex | 在线 |
 
         ```swift
         let hub = HubEndpoint.defaultEndpoints
         print(hub.count)
         ```
-
-        这是结论段落。
         """
         let mdBlocks = MarkdownBlockParser.parse(sampleMd, messageId: "msg42")
-        t.check(mdBlocks.count == 3, "Markdown parsed into prose + fenced code + prose")
-        if case let .codeBlock(_, lang, code) = mdBlocks[1] {
-            t.check(lang == "swift" && code.contains("HubEndpoint.defaultEndpoints"), "Fenced Swift code block extracted cleanly")
-        } else {
-            t.check(false, "Expected middle segment to be codeBlock")
-        }
+        t.check(mdBlocks.contains(where: { if case .heading(1, _) = $0.kind { return true }; return false }), "Markdown H1 heading parsed")
+        t.check(mdBlocks.contains(where: { if case .table(let h, let rows) = $0.kind { return h.count == 2 && rows.count == 1 }; return false }), "Markdown GFM table parsed")
+        t.check(mdBlocks.contains(where: { if case .codeBlock("swift", let c) = $0.kind { return c.contains("HubEndpoint.defaultEndpoints") }; return false }), "Markdown fenced Swift block parsed")
+
+        let plan = PlanChecklistExtractor.extract(fromTexts: [sampleMd])
+        t.check(plan?.totalCount == 2 && plan?.doneCount == 1, "Plan checklist extracted 1/2 done")
 
         let sampleDiff = """
-        diff --git a/server/index.mjs b/server/index.mjs
+        diff --git a/My Dir/app file.mjs b/My Dir/app file.mjs
         index 1111111..2222222 100644
-        --- a/server/index.mjs
-        +++ b/server/index.mjs
+        --- a/My Dir/app file.mjs
+        +++ b/My Dir/app file.mjs
         @@ -10,3 +10,4 @@ function boot() {
          const port = 18788;
         -const legacy = true;
@@ -137,26 +147,50 @@ struct HarnessHubVerifyMain {
         +const mobileReady = true;
         """
         let diffFiles = UnifiedDiffParser.parse(sampleDiff)
-        t.check(diffFiles.count == 1 && diffFiles[0].path == "server/index.mjs", "Unified diff file path parsed")
+        t.check(diffFiles.count == 1 && diffFiles[0].path == "My Dir/app file.mjs", "Unified diff path with spaces parsed accurately")
         t.check(diffFiles[0].additions == 2 && diffFiles[0].deletions == 1, "Unified diff +2/-1 counts accurate")
-        let addLines = diffFiles[0].lines.filter { $0.kind == .addition }
+        let addLines = diffFiles[0].lines.filter { $0.kind == .added }
         t.check(addLines.first?.newLineNumber == 11 && addLines.last?.newLineNumber == 12, "Unified diff hunk line numbers computed accurately")
 
+        let annPrompt = DiffAnnotationFormatter.buildPrompt(
+            cwd: "/workspace/demo",
+            branch: "main",
+            annotations: [DiffAnnotation(id: "a1", file: "My Dir/app file.mjs", line: 12, side: "add", code: "const mobileReady = true;", comment: "补充单元测试")]
+        )
+        t.check(annPrompt.contains("My Dir/app file.mjs") && annPrompt.contains("补充单元测试"), "Diff annotation prompt formatted cleanly")
+
+        print("=== 4c. Unified Assistant Exact Backend Contract ===")
         let astTurn = AssistantTurnItem.fromJSON([
             "id": "turn-1",
             "userPrompt": "排查移动端构建",
             "assistantReply": "已完成交叉编译与签名校验",
-            "status": "awaiting_confirmation",
-            "dispatchMode": "swarm",
-            "masterModelUsed": "gpt-5.4",
+            "status": "awaiting_confirm",
+            "dispatchMode": "plan",
+            "masterModelUsed": "gemini-app:gemini-app-neon",
             "dispatches": [
-                ["id": "d1", "harness": "codex", "status": "completed", "title": "iOS 核心库"],
-                ["id": "d2", "harness": "copilot", "status": "completed", "title": "打包验证"],
+                [
+                    "attempt": 1,
+                    "harness": "codex",
+                    "status": "completed",
+                    "sessionTitle": "iOS 核心库",
+                    "acceptance": [
+                        "verdict": "passed",
+                        "summary": "全部通过",
+                        "repairEvidence": [
+                            "change": "HubAPIClient.swift:100",
+                            "test": "swift build OK",
+                        ],
+                    ],
+                ],
             ],
-        ], fallbackIndex: 0)
-        t.check(astTurn.canConfirm && astTurn.dispatch.modeBadge == "蜂群协作" && astTurn.dispatch.workerCount == 2, "Unified Assistant swarm turn & confirmation state parsed")
+        ])
+        t.check(astTurn.isAwaitingConfirm && astTurn.dispatchMode == "plan", "Assistant awaiting_confirm & plan contract matched")
+        t.check(astTurn.dispatches.first?.acceptance?.repairEvidence?.orderedRows.count == 2, "Assistant 4-row repairEvidence parsed")
 
-        print("=== 5. Offline Snapshot Store Persistence ===")
+        let workerTurn = AssistantTurnItem.fromJSON(["id": "t2", "status": "worker_running", "userPrompt": "run", "dispatches": [["attempt": 1, "harness": "codex", "sessionId": "s-9", "runId": "r-9", "status": "running"]]])
+        t.check(workerTurn.isBusy && workerTurn.canStop && !workerTurn.canEscalate, "Assistant worker_running treated as busy/stoppable")
+
+        print("=== 5. Offline Snapshot Store v2 Persistence ===")
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("hh-ios-verify-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         let store = OfflineSnapshotStore(fileURL: tmpDir.appendingPathComponent("offline.json"), maxSessions: 5, maxTranscripts: 3)
@@ -166,13 +200,17 @@ struct HarnessHubVerifyMain {
         )
         await store.saveTranscript(detail)
         await store.saveDraft(sessionKey: sDone.id, quotes: [q1], text: "下一步继续")
+        await store.saveAssistantDraft(threadKey: "th-1", quotes: [q2], text: "助手草稿")
+        await store.flush()
         let storeReloaded = OfflineSnapshotStore(fileURL: tmpDir.appendingPathComponent("offline.json"), maxSessions: 5, maxTranscripts: 3)
         let cachedTranscript = await storeReloaded.transcript(for: sDone.id)
         let cachedDraft = await storeReloaded.draft(for: sDone.id)
+        let cachedAstDraft = await storeReloaded.assistantDraft(for: "th-1")
         t.check(cachedTranscript?.messages.first?.text == "全部回归通过", "Offline transcript persisted across reload")
         t.check(cachedDraft?.quotes.count == 1 && cachedDraft?.text == "下一步继续", "Offline quote+draft persisted across reload")
+        t.check(cachedAstDraft?.text == "助手草稿", "Offline assistant draft persisted separately")
 
-        print("=== 6.Configured Info.plist / Live Endpoint Probe ===")
+        print("=== 6. Configured Info.plist / Live Endpoint Probe ===")
         let verifyDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -196,10 +234,9 @@ struct HarnessHubVerifyMain {
         if let winner = report.winner {
             t.check(true, "Live NAS endpoint race selected winner (\(winner.endpoint.baseURLString))")
             let api = HubAPIClient()
-            let authStatus = try? await api.checkAuthStatus(endpoint: winner.endpoint)
+            let authStatus = try? await api.fetchAuthStatus(endpoint: winner.endpoint)
             t.check(authStatus != nil, "Live /api/auth/status responded from \(winner.endpoint.baseURLString) (defaultUsername=\(authStatus?.defaultUsername ?? "nil"))")
         } else {
-            print("  [INFO] No live LAN/Tailscale NAS reachable in current network environment; preset fallback count=\(configuredEndpoints.count)")
             t.check(!configuredEndpoints.isEmpty, "Preset endpoint configuration valid")
         }
 
@@ -209,3 +246,4 @@ struct HarnessHubVerifyMain {
         }
     }
 }
+

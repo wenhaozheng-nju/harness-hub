@@ -43,7 +43,7 @@ public struct ProvisioningProfileStatus: Codable, Equatable, Sendable {
 
     public var badgeText: String {
         guard let rem = remainingSeconds else {
-            return "模拟器 / 未嵌签"
+            return "未检测到嵌签"
         }
         if rem <= 0 {
             return "签名已过期"
