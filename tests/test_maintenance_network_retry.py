@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 from urllib.error import URLError
@@ -63,6 +64,77 @@ class MaintenanceNetworkRetryTests(unittest.TestCase):
             {"state": "probe_failed", "check": "authenticated-activity", "reason": "URLError"},
         ])
         self.assertEqual(json.loads(json.dumps(result))["checks"][0]["ok"], False)
+
+    def test_runtime_mcp_initializes_and_supports_json_and_sse(self):
+        result = {"jsonrpc": "2.0", "id": 1, "result": {
+            "protocolVersion": "2025-06-18",
+            "serverInfo": {"name": "browseros-neo", "version": "0.0.104"},
+        }}
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "runtime.json"
+            runtime.write_text(json.dumps({"url": "http://127.0.0.1:9010/other"}))
+            spec = {"kind": "runtime-mcp", "path": str(runtime), "serverName": "browseros-neo"}
+            sse = ("event: message" + chr(13) + chr(10) + "data: " +
+                   json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) +
+                   (chr(13) + chr(10)) * 2 + "event: message" + chr(13) + chr(10) +
+                   "data: " + json.dumps(result) + (chr(13) + chr(10)) * 2).encode()
+            for response in (json.dumps(result).encode(), sse):
+                with self.subTest(response=response), patch.object(maintenance, "request", return_value=(200, response)) as request:
+                    observed = maintenance.check(spec, {})
+                self.assertEqual(observed, {"http": 200, "serverName": "browseros-neo",
+                                            "version": "0.0.104", "protocolVersion": "2025-06-18"})
+                self.assertEqual(request.call_args.args[0], "http://127.0.0.1:9010/mcp")
+                sent = json.loads(request.call_args.kwargs["data"])
+                self.assertEqual(sent["method"], "initialize")
+                self.assertEqual(sent["params"]["protocolVersion"], "2025-06-18")
+                self.assertEqual(request.call_args.args[1]["Accept"], "application/json, text/event-stream")
+
+    def test_runtime_mcp_rejects_reachability_identity_and_invalid_protocol(self):
+        spec = {"kind": "runtime-mcp", "path": "/unused", "serverName": "browseros-neo"}
+        for code, result, message in (
+            (406, {}, "MCP initialize HTTP 406"),
+            (200, {"error": {"code": -1}}, "MCP initialize failed"),
+            (200, {"result": {"serverInfo": {"name": "other", "version": "0.0.104"},
+                              "protocolVersion": "2025-06-18"}}, "unexpected MCP server identity"),
+            (200, {"result": {"serverInfo": {"name": "browseros-neo", "version": "0.0.104"}}},
+             "MCP protocol version unavailable"),
+            (200, {"result": {"serverInfo": {"name": "browseros-neo"},
+                              "protocolVersion": "2025-06-18"}}, "version unavailable"),
+        ):
+            with self.subTest(message=message):
+                with patch.object(maintenance, "path") as path:
+                    with patch.object(maintenance, "request", return_value=(code, json.dumps({"id": 1, **result}).encode())):
+                        path.return_value.read_text.return_value = '{"url":"http://127.0.0.1:9010"}'
+                        with self.assertRaisesRegex(ValueError, message):
+                            maintenance.check(spec, {})
+        with patch.object(maintenance, "path") as path, patch.object(maintenance, "request") as request:
+            path.return_value.read_text.return_value = '{"url":"https://example.com"}'
+            with self.assertRaisesRegex(ValueError, "unexpected runtime URL"):
+                maintenance.check(spec, {})
+            request.assert_not_called()
+
+    def test_independent_mcp_service_reports_sparkle_drift(self):
+        feed = b'''<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item>
+        <sparkle:version>0.0.105</sparkle:version>
+        <enclosure sparkle:os="macos" sparkle:arch="arm64" url="https://example.com/a.zip"/>
+        <enclosure sparkle:os="macos" sparkle:arch="x86_64" url="https://example.com/b.zip"/>
+        </item></channel></rss>'''
+        result = {"id": 1, "result": {"protocolVersion": "2025-06-18",
+                                       "serverInfo": {"name": "browseros-neo", "version": "0.0.104"}}}
+        item = {"id": "browseros-neo-server",
+                "checks": [{"name": "mcp-server", "kind": "runtime-mcp", "path": "/unused",
+                            "serverName": "browseros-neo"}],
+                "upstream": {"kind": "sparkle", "url": "https://example.com/server.xml"}}
+        store = MagicMock()
+        store.read.return_value = {}
+        with patch.object(maintenance, "path") as path:
+            with patch.object(maintenance, "invoke", return_value=""):
+                with patch.object(maintenance, "request", side_effect=[(200, json.dumps(result).encode()), (200, feed)]):
+                    path.return_value.read_text.return_value = '{"url":"http://127.0.0.1:9010"}'
+                    observed = maintenance.inspect_item(item, {}, store)
+        self.assertEqual(observed["installed"], "0.0.104")
+        self.assertEqual(observed["latest"], "0.0.105")
+        self.assertEqual(observed["alerts"], [{"state": "update_available", "installed": "0.0.104", "latest": "0.0.105"}])
 
 
 if __name__ == "__main__":

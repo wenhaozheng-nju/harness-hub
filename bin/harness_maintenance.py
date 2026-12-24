@@ -593,6 +593,26 @@ def git_revision(folder):
     return invoke(["/usr/bin/git", "-C", str(folder), "rev-parse", "--short=12", "HEAD"])
 
 
+def mcp_response(body):
+    try:
+        payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, dict) and payload.get("id") == 1:
+        return payload
+    for event in body.decode("utf-8").replace(chr(13) + chr(10), chr(10)).split(chr(10) * 2):
+        data = chr(10).join(line[5:].lstrip() for line in event.splitlines() if line.startswith("data:"))
+        if not data:
+            continue
+        try:
+            payload = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("id") == 1:
+            return payload
+    raise ValueError("MCP initialize response unavailable")
+
+
 def check(spec, cfg):
     kind = spec["kind"]
     if kind == "plist":
@@ -633,14 +653,41 @@ def check(spec, cfg):
     if kind == "tcp":
         with socket.create_connection(("127.0.0.1", spec["port"]), timeout=4):
             return {"listening": True}
-    if kind in {"http", "runtime-http"}:
+    if kind in {"http", "runtime-http", "runtime-mcp"}:
         url = spec.get("url")
-        if kind == "runtime-http":
+        if kind in {"runtime-http", "runtime-mcp"}:
             url = json.loads(path(spec["path"]).read_text())["url"]
             parsed = urlsplit(url)
             if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1", "localhost"):
                 raise ValueError("unexpected runtime URL")
-            url = f"{parsed.scheme}://{parsed.netloc}" + spec.get("endpoint", "")
+            endpoint = spec.get("endpoint", "/mcp" if kind == "runtime-mcp" else "")
+            if endpoint and not endpoint.startswith("/"):
+                raise ValueError("unexpected runtime endpoint")
+            url = f"{parsed.scheme}://{parsed.netloc}" + endpoint
+        if kind == "runtime-mcp":
+            payload = {
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": spec.get("protocolVersion", "2025-06-18"),
+                           "capabilities": {}, "clientInfo": {"name": "harness-maintenance", "version": "1.0.0"}},
+            }
+            code, body = request(url, {"Content-Type": "application/json",
+                                       "Accept": "application/json, text/event-stream"},
+                                 data=json.dumps(payload).encode(), method="POST", timeout=spec.get("timeout", 15))
+            if code != 200:
+                raise ValueError("MCP initialize HTTP " + str(code))
+            response = mcp_response(body)
+            if not isinstance(response.get("result"), dict) or response.get("error"):
+                raise ValueError("MCP initialize failed")
+            result = response["result"]
+            server = result.get("serverInfo")
+            if not isinstance(server, dict) or not isinstance(server.get("name"), str) or not server["name"]:
+                raise ValueError("MCP server identity unavailable")
+            if spec.get("serverName") and server["name"] != spec["serverName"]:
+                raise ValueError("unexpected MCP server identity")
+            if not isinstance(result.get("protocolVersion"), str) or not result["protocolVersion"]:
+                raise ValueError("MCP protocol version unavailable")
+            return {"http": code, "serverName": server["name"], "version": version(str(server.get("version", ""))),
+                    "protocolVersion": result["protocolVersion"]}
         code, body = request(url)
         expected = spec.get("expect", "health")
         if expected == "reachable":
@@ -813,15 +860,15 @@ def resolve_upstream_version(item, local_version):
                 except ValueError:
                     pass
             enclosure = elem.find("enclosure")
-            short = (
-                elem.findtext(SPARKLE_NS + "shortVersionString")
-                or (enclosure.attrib.get(SPARKLE_NS + "shortVersionString", "") if enclosure is not None else "")
-                or elem.findtext("title")
-                or ""
-            )
-            if short:
+            fields = [elem.findtext(SPARKLE_NS + "shortVersionString"),
+                      enclosure.attrib.get(SPARKLE_NS + "shortVersionString", "") if enclosure is not None else "",
+                      elem.findtext(SPARKLE_NS + "version"), elem.findtext("title")]
+            for short in fields:
+                if not short:
+                    continue
                 try:
                     candidates.append(version(short))
+                    break
                 except ValueError:
                     continue
         if not candidates:
