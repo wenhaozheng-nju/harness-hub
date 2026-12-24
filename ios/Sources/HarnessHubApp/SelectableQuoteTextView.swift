@@ -666,7 +666,7 @@ public struct RichMarkdownView: View {
             blockquoteView(lines: lines, blockId: block.id)
 
         case let .table(headers, rows):
-            tableView(headers: headers, rows: rows)
+            MarkdownTableView(headers: headers, rows: rows)
 
         case .thematicBreak:
             Divider()
@@ -949,72 +949,6 @@ public struct RichMarkdownView: View {
         )
     }
 
-    @ViewBuilder
-    private func tableView(headers: [String], rows: [[String]]) -> some View {
-        let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
-        if columnCount == 0 {
-            EmptyView()
-        } else {
-            ScrollView(.horizontal, showsIndicators: true) {
-                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                    if !headers.isEmpty {
-                        GridRow {
-                            ForEach(0..<columnCount, id: \.self) { col in
-                                if col > 0 {
-                                    Rectangle()
-                                        .fill(HubTheme.border)
-                                        .frame(width: 0.5)
-                                        .gridCellUnsizedAxes(.vertical)
-                                }
-                                let cellText = col < headers.count ? headers[col] : ""
-                                Text(HubInlineMarkdown.attributedString(cellText, fontSize: 13, weight: .semibold))
-                                    .foregroundStyle(HubTheme.textPrimary)
-                                    .lineSpacing(2.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                            }
-                        }
-                        .background(HubTheme.surfaceElevated)
-                    }
-
-                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                        if !headers.isEmpty || rowIndex > 0 {
-                            Rectangle()
-                                .fill(HubTheme.border)
-                                .frame(height: 0.5)
-                                .gridCellUnsizedAxes(.horizontal)
-                        }
-                        GridRow {
-                            ForEach(0..<columnCount, id: \.self) { col in
-                                if col > 0 {
-                                    Rectangle()
-                                        .fill(HubTheme.border)
-                                        .frame(width: 0.5)
-                                        .gridCellUnsizedAxes(.vertical)
-                                }
-                                let cellText = col < row.count ? row[col] : ""
-                                Text(HubInlineMarkdown.attributedString(cellText, fontSize: 13, weight: .regular))
-                                    .foregroundStyle(HubTheme.textPrimary)
-                                    .lineSpacing(2.5)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(minWidth: 72, maxWidth: 260, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
-                            }
-                        }
-                        .background(rowIndex.isMultiple(of: 2) ? HubTheme.surface : HubTheme.surfaceSubtle)
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(HubTheme.border, lineWidth: 1)
-                )
-            }
-        }
-    }
 }
 
 // MARK: - User Quote Card View

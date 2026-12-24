@@ -18,6 +18,7 @@
 		AA0000090000000000000001 /* BackgroundRunDiffEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */; };
 		AA0000110000000000000001 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000110000000000000001 /* AppCoordinator.swift */; };
 		AA0000120000000000000001 /* SelectableQuoteTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000120000000000000001 /* SelectableQuoteTextView.swift */; };
+		AA0000290000000000000001 /* MarkdownTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000290000000000000001 /* MarkdownTableView.swift */; };
 		AA0000130000000000000001 /* NativeSessionConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000130000000000000001 /* NativeSessionConsoleView.swift */; };
 		AA0000150000000000000001 /* ControlAndOfflineSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000150000000000000001 /* ControlAndOfflineSheets.swift */; };
 		AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000160000000000000001 /* HarnessHubIOSApp.swift */; };
@@ -48,6 +49,7 @@
 		BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundRunDiffEngine.swift; sourceTree = "<group>"; };
 		BB0000110000000000000001 /* AppCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCoordinator.swift; sourceTree = "<group>"; };
 		BB0000120000000000000001 /* SelectableQuoteTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectableQuoteTextView.swift; sourceTree = "<group>"; };
+		BB0000290000000000000001 /* MarkdownTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownTableView.swift; sourceTree = "<group>"; };
 		BB0000130000000000000001 /* NativeSessionConsoleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSessionConsoleView.swift; sourceTree = "<group>"; };
 		BB0000150000000000000001 /* ControlAndOfflineSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControlAndOfflineSheets.swift; sourceTree = "<group>"; };
 		BB0000160000000000000001 /* HarnessHubIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessHubIOSApp.swift; sourceTree = "<group>"; };
@@ -118,6 +120,7 @@
 			children = (
 				BB0000110000000000000001 /* AppCoordinator.swift */,
 				BB0000120000000000000001 /* SelectableQuoteTextView.swift */,
+				BB0000290000000000000001 /* MarkdownTableView.swift */,
 				BB0000130000000000000001 /* NativeSessionConsoleView.swift */,
 				BB0000150000000000000001 /* ControlAndOfflineSheets.swift */,
 				BB0000160000000000000001 /* HarnessHubIOSApp.swift */,
@@ -241,6 +244,7 @@
 				AA0000090000000000000001 /* BackgroundRunDiffEngine.swift in Sources */,
 				AA0000110000000000000001 /* AppCoordinator.swift in Sources */,
 				AA0000120000000000000001 /* SelectableQuoteTextView.swift in Sources */,
+				AA0000290000000000000001 /* MarkdownTableView.swift in Sources */,
 				AA0000130000000000000001 /* NativeSessionConsoleView.swift in Sources */,
 				AA0000150000000000000001 /* ControlAndOfflineSheets.swift in Sources */,
 				AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */,
