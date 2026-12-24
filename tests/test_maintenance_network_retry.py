@@ -157,14 +157,16 @@ class MaintenanceNetworkRetryTests(unittest.TestCase):
     def test_maintain_until_idle_waits_for_deferred_busy_without_holding_lock(self):
         busy = {"actions": [{"component": "copilot-api", "result": "deferred_busy"}], "upgradedCount": 0}
         done = {"actions": [{"component": "copilot-api", "result": "upgraded"}], "upgradedCount": 1}
-        with patch.object(maintenance, "maintain", side_effect=[busy, done]) as maintain_mock, \
-                patch.object(maintenance.time, "sleep") as sleep_mock:
+        with (
+            patch.object(maintenance, "maintain", side_effect=[maintenance.Blocked("maintain is in use"), busy, done]) as maintain_mock,
+            patch.object(maintenance.time, "sleep") as sleep_mock,
+        ):
             res = maintenance.maintain_until_idle(
                 {}, MagicMock(), only_component="copilot-api", wait_idle_sec=120, poll_sec=30
             )
         self.assertEqual(res, done)
-        self.assertEqual(maintain_mock.call_count, 2)
-        sleep_mock.assert_called_once()
+        self.assertEqual(maintain_mock.call_count, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -1542,18 +1542,23 @@ def maintain_until_idle(
     wait_idle_sec=0,
     poll_sec=60,
 ):
-    summary = maintain(
-        cfg,
-        store,
-        only_component=only_component,
-        ignore_run_ids=ignore_run_ids,
-        scheduled=scheduled,
-    )
-    if wait_idle_sec <= 0:
-        return summary
     deadline = time.monotonic() + max(0, wait_idle_sec)
     interval = max(1, poll_sec)
-    while time.monotonic() < deadline:
+    while True:
+        try:
+            summary = maintain(
+                cfg,
+                store,
+                only_component=only_component,
+                ignore_run_ids=ignore_run_ids,
+                scheduled=scheduled,
+            )
+        except Blocked:
+            if wait_idle_sec <= 0 or time.monotonic() >= deadline:
+                raise
+            summary = {"actions": [{"result": "deferred_busy"}]}
+        if wait_idle_sec <= 0:
+            return summary
         actions = summary.get("actions") or []
         if not any(a.get("result") in {"deferred_busy", "deferred_check"} for a in actions):
             return summary
@@ -1561,14 +1566,6 @@ def maintain_until_idle(
         if remaining <= 0:
             return summary
         time.sleep(min(interval, remaining))
-        summary = maintain(
-            cfg,
-            store,
-            only_component=only_component,
-            ignore_run_ids=ignore_run_ids,
-            scheduled=scheduled,
-        )
-    return summary
 
 
 def run_cli(cfg, store, item, args):
