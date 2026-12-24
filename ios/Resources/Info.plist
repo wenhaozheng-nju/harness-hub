@@ -107,8 +107,6 @@
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
 	</dict>
 	<key>NSFaceIDUsageDescription</key>
 	<string>使用 Face ID 保护您的 NAS Harness Hub 会话控制台。</string>
