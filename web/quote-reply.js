@@ -767,11 +767,18 @@ export function mountSelectionQuotePopover({
 
   const onMouseUp = (ev) => {
     if (destroyed || root.contains?.(ev.target)) return;
+    const sel = win.getSelection?.();
+    if (!sel || sel.isCollapsed) {
+      if (!root.hidden) hide();
+      return;
+    }
     scheduleRefresh(10);
   };
 
   const onTouchEnd = (ev) => {
     if (destroyed || root.contains?.(ev.target)) return;
+    const sel = win.getSelection?.();
+    if ((!sel || sel.isCollapsed) && root.hidden) return;
     scheduleRefresh(60);
   };
 

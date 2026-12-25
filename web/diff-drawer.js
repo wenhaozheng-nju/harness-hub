@@ -765,7 +765,9 @@ export function createDiffDrawer(opts = {}) {
         const alreadyLoaded = !selectedFile && !payload?.truncated && parsedFiles.some((pf) => pf.file === targetPath);
         if (alreadyLoaded) {
           const escaped =
-            typeof CSS !== "undefined" && CSS.escape ? CSS.escape(targetPath) : targetPath.replace(/"/g, '\\"');
+            typeof CSS !== "undefined" && CSS.escape
+              ? CSS.escape(targetPath)
+              : targetPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
           const sec = mountEl.querySelector('[data-dd-file-anchor="' + escaped + '"]');
           if (sec) {
             sec.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -871,10 +873,19 @@ export function createDiffDrawer(opts = {}) {
       });
       if (!prompt) return;
       const snapshot = annotations.slice();
-      annotations = [];
-      activeComposer = null;
-      close();
-      await onSendAnnotations?.(prompt, snapshot);
+      const sentCwd = currentCwd;
+      const sentIds = new Set(snapshot.map((a) => a.id));
+      try {
+        const sent = await onSendAnnotations?.(prompt, snapshot);
+        if (sent === false) return;
+        if (currentCwd !== sentCwd) return;
+        annotations = annotations.filter((a) => !sentIds.has(a.id));
+        if (activeComposer?.editId && sentIds.has(activeComposer.editId)) activeComposer = null;
+        if (!annotations.length) close();
+        else render();
+      } catch (err) {
+        toast?.("发送批注失败：" + (err?.message || err));
+      }
     });
   }
 

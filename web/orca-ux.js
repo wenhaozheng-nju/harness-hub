@@ -1187,16 +1187,17 @@ export function createDraftAndHistoryStore(opts = {}) {
 
     const onInput = () => {
       resetCursor();
+      const key = typeof getKey === "function" ? getKey() : "";
+      const val = textareaEl.value;
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
-        const key = typeof getKey === "function" ? getKey() : "";
-        if (key) saveDraft(key, textareaEl.value);
+        if (key) saveDraft(key, val);
       }, 150);
     };
 
     const onKeydown = (e) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === "Process") return;
 
       if (e.key === "ArrowUp") {
         const val = textareaEl.value || "";
@@ -2549,63 +2550,11 @@ export function createQuickCommandsController(opts = {}) {
     return String(getHarness?.() || "").trim();
   }
 
-  async function fetchCommands() {
-    if (typeof api !== "function") return;
-    const reqId = ++loadSeq;
-    if (abortCtrl) {
-      try {
-        abortCtrl.abort();
-      } catch {}
-    }
-    abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    loading = true;
-    errorMsg = "";
-    if (openState) render();
+  let searchComposing = false;
 
-    const qs = new URLSearchParams();
-    const cwd = currentCwd();
-    const harness = currentHarness();
-    if (cwd) qs.set("cwd", cwd);
-    if (harness) qs.set("harness", harness);
-
-    try {
-      const res = await api(
-        "/api/quick-commands" + (qs.toString() ? "?" + qs.toString() : ""),
-        abortCtrl ? { signal: abortCtrl.signal } : {}
-      );
-      if (reqId !== loadSeq) return;
-      commands = Array.isArray(res?.commands) ? res.commands : [];
-      loading = false;
-      if (openState) render();
-    } catch (err) {
-      if (reqId !== loadSeq || err?.name === "AbortError") return;
-      loading = false;
-      errorMsg = err?.message || "加载快捷指令失败";
-      if (openState) render();
-    }
-  }
-
-  function filteredCommands() {
-    const q = searchText.trim().toLowerCase();
-    return commands.filter((c) => {
-      if (scopeFilter === "project" && c.scope !== "project") return false;
-      if (scopeFilter === "global" && c.scope !== "global") return false;
-      if (q) {
-        const hay = (c.label + " " + c.prompt + " " + (c.harness || "")).toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }
-
-  function render() {
-    if (!openState || !mountEl) return;
-    const cwd = currentCwd();
-    const harness = currentHarness();
-    const hm = harness ? getHarnessMeta(harness) : null;
+  function buildListHtml() {
     const list = filteredCommands();
-
-    const listHtml = loading
+    return loading
       ? '<div class="qc-empty">正在加载快捷指令…</div>'
       : errorMsg
       ? '<div class="qc-empty is-err">' +
@@ -2657,6 +2606,111 @@ export function createQuickCommandsController(opts = {}) {
           })
           .join("")
       : '<div class="qc-empty">暂无匹配的快捷指令，可点击上方「+ 新建」添加常用提示词</div>';
+  }
+
+  function bindListEvents(container) {
+    if (!container) return;
+    container.querySelector("[data-qc-retry]")?.addEventListener("click", () => fetchCommands());
+    container.querySelectorAll("[data-qc-insert]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = commands.find((c) => c.id === btn.dataset.qcInsert);
+        if (!cmd) return;
+        close();
+        onInsertPrompt?.(cmd.prompt, cmd);
+      });
+    });
+    container.querySelectorAll("[data-qc-send]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cmd = commands.find((c) => c.id === btn.dataset.qcSend);
+        if (!cmd) return;
+        close();
+        onSendPrompt?.(cmd.prompt, cmd);
+      });
+    });
+    container.querySelectorAll("[data-qc-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.qcDel;
+        if (!id || typeof api !== "function") return;
+        btn.disabled = true;
+        try {
+          await api("/api/quick-commands/" + encodeURIComponent(id), { method: "DELETE" });
+          commands = commands.filter((c) => c.id !== id);
+          toast?.("已删除快捷指令");
+          updateListOnly();
+        } catch (err) {
+          toast?.("删除失败：" + (err?.message || err));
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  function updateListOnly() {
+    if (!openState || !mountEl) return;
+    const listEl = mountEl.querySelector(".qc-list");
+    if (!listEl) {
+      render();
+      return;
+    }
+    listEl.innerHTML = buildListHtml();
+    bindListEvents(listEl);
+  }
+
+  async function fetchCommands() {
+    if (typeof api !== "function") return;
+    const reqId = ++loadSeq;
+    if (abortCtrl) {
+      try {
+        abortCtrl.abort();
+      } catch {}
+    }
+    abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    loading = true;
+    errorMsg = "";
+    if (openState) updateListOnly();
+
+    const qs = new URLSearchParams();
+    const cwd = currentCwd();
+    const harness = currentHarness();
+    if (cwd) qs.set("cwd", cwd);
+    if (harness) qs.set("harness", harness);
+
+    try {
+      const res = await api(
+        "/api/quick-commands" + (qs.toString() ? "?" + qs.toString() : ""),
+        abortCtrl ? { signal: abortCtrl.signal } : {}
+      );
+      if (reqId !== loadSeq) return;
+      commands = Array.isArray(res?.commands) ? res.commands : [];
+      loading = false;
+      if (openState) updateListOnly();
+    } catch (err) {
+      if (reqId !== loadSeq || err?.name === "AbortError") return;
+      loading = false;
+      errorMsg = err?.message || "加载快捷指令失败";
+      if (openState) updateListOnly();
+    }
+  }
+
+  function filteredCommands() {
+    const q = searchText.trim().toLowerCase();
+    return commands.filter((c) => {
+      if (scopeFilter === "project" && c.scope !== "project") return false;
+      if (scopeFilter === "global" && c.scope !== "global") return false;
+      if (q) {
+        const hay = (c.label + " " + c.prompt + " " + (c.harness || "")).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function render() {
+    if (!openState || !mountEl) return;
+    const cwd = currentCwd();
+    const harness = currentHarness();
+    const hm = harness ? getHarnessMeta(harness) : null;
+    const listHtml = buildListHtml();
 
     mountEl.innerHTML =
       '<div class="orca-modal-backdrop qc-backdrop" data-qc-backdrop="1">' +
@@ -2711,7 +2765,6 @@ export function createQuickCommandsController(opts = {}) {
       if (e.target === backdrop) close();
     });
     mountEl.querySelector("[data-qc-close]")?.addEventListener("click", close);
-    mountEl.querySelector("[data-qc-retry]")?.addEventListener("click", () => fetchCommands());
     mountEl.querySelector("[data-qc-toggle-create]")?.addEventListener("click", () => {
       showCreateForm = !showCreateForm;
       render();
@@ -2721,58 +2774,45 @@ export function createQuickCommandsController(opts = {}) {
     mountEl.querySelectorAll("[data-qc-scope]").forEach((btn) => {
       btn.addEventListener("click", () => {
         scopeFilter = btn.dataset.qcScope || "all";
-        render();
+        mountEl.querySelectorAll("[data-qc-scope]").forEach((tab) => {
+          tab.classList?.toggle?.("is-active", (tab.dataset.qcScope || "all") === scopeFilter);
+        });
+        updateListOnly();
       });
     });
 
     const searchEl = mountEl.querySelector("#qcSearchInput");
-    searchEl?.addEventListener("input", () => {
+    searchEl?.addEventListener("compositionstart", () => {
+      searchComposing = true;
+    });
+    searchEl?.addEventListener("compositioncancel", () => {
+      searchComposing = false;
+    });
+    searchEl?.addEventListener("compositionend", () => {
+      searchComposing = false;
       searchText = searchEl.value || "";
-      const cursorPos = searchEl.selectionStart;
-      render();
-      const nextInput = mountEl.querySelector("#qcSearchInput");
-      if (nextInput) {
-        nextInput.focus();
-        try {
-          nextInput.setSelectionRange(cursorPos, cursorPos);
-        } catch {}
+      updateListOnly();
+    });
+    searchEl?.addEventListener("input", (e) => {
+      if (
+        searchComposing &&
+        e?.isComposing === false &&
+        e?.inputType !== "insertCompositionText" &&
+        e?.inputType !== "deleteCompositionText"
+      ) {
+        searchComposing = false;
+      }
+      if (searchComposing || e?.isComposing) return;
+      searchText = searchEl.value || "";
+      updateListOnly();
+    });
+    searchEl?.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === "Process") {
+        e.stopPropagation();
       }
     });
 
-    mountEl.querySelectorAll("[data-qc-insert]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const cmd = commands.find((c) => c.id === btn.dataset.qcInsert);
-        if (!cmd) return;
-        close();
-        onInsertPrompt?.(cmd.prompt, cmd);
-      });
-    });
-
-    mountEl.querySelectorAll("[data-qc-send]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const cmd = commands.find((c) => c.id === btn.dataset.qcSend);
-        if (!cmd) return;
-        close();
-        onSendPrompt?.(cmd.prompt, cmd);
-      });
-    });
-
-    mountEl.querySelectorAll("[data-qc-del]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.qcDel;
-        if (!id || typeof api !== "function") return;
-        btn.disabled = true;
-        try {
-          await api("/api/quick-commands/" + encodeURIComponent(id), { method: "DELETE" });
-          commands = commands.filter((c) => c.id !== id);
-          toast?.("已删除快捷指令");
-          render();
-        } catch (err) {
-          toast?.("删除失败：" + (err?.message || err));
-          btn.disabled = false;
-        }
-      });
-    });
+    bindListEvents(mountEl.querySelector(".qc-list"));
 
     mountEl.querySelector("#qcCreateForm")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -2797,6 +2837,7 @@ export function createQuickCommandsController(opts = {}) {
         });
         showCreateForm = false;
         toast?.("已保存快捷指令「" + label + "」");
+        render();
         await fetchCommands();
       } catch (err) {
         toast?.("保存失败：" + (err?.message || err));
@@ -2808,6 +2849,7 @@ export function createQuickCommandsController(opts = {}) {
 
   function onKeydown(e) {
     if (!openState) return;
+    if (e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === "Process") return;
     if (e.key === "Escape") {
       e.preventDefault();
       close();
@@ -2819,6 +2861,7 @@ export function createQuickCommandsController(opts = {}) {
     openState = true;
     showCreateForm = false;
     searchText = "";
+    searchComposing = false;
     render();
     document.addEventListener("keydown", onKeydown);
     fetchCommands();

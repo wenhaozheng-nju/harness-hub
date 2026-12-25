@@ -1820,7 +1820,7 @@ html[data-theme="light"] .qc-btn-danger { color: #b91c1c; }
   .jp-dialog,
   .qc-dialog {
     max-width: 100%;
-    max-height: 82dvh;
+    max-height: min(82dvh, calc(var(--app-h, 100dvh) - var(--safe-top, 0px) - 12px));
     border-radius: 18px 18px 0 0;
     border-bottom: 0;
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
@@ -2840,7 +2840,7 @@ html[data-theme="light"] .ca-session-badge[data-harness="gemini"] {
   }
   .ch-sheet {
     max-width: 100%;
-    max-height: 86dvh;
+    max-height: min(86dvh, calc(var(--app-h, 100dvh) - var(--safe-top, 0px) - 12px));
     border-radius: 18px 18px 0 0;
     border-bottom: 0;
     animation: orcaSheetUp 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);

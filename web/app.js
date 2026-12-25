@@ -305,8 +305,9 @@ let selectionQuotePopover = null;
 let attentionTracker = null;
 let followupQueue = null;
 let followupSubmitInFlight = false;
-const followupPayloadSendLocks = new Set();
+const followupPayloadSendLocks = new Map();
 let followupSteeringKey = "";
+let resetFollowupHistory = () => {};
 const pendingQueueCompletions = new Map();
 let draftHistoryStore = null;
 let jumpPalette = null;
@@ -3594,11 +3595,23 @@ function renderComposerPermissionNotice(role) {
   notice.hidden = !text;
 }
 
+function activeFollowupSessionKey() {
+  return state.activeSession?.harness && state.activeSession?.id
+    ? state.activeSession.harness + ":" + state.activeSession.id
+    : "";
+}
+
+function hasFollowupPayloadLock(key) {
+  if (!key) return false;
+  const locks = followupPayloadSendLocks.get(key);
+  return Boolean(locks && locks.size > 0);
+}
+
 function syncFollowupSendDisabled(btn) {
   if (!btn) return;
   const activeSessionId = state.activeSession?.id;
   btn.disabled = !activeSessionId || state.chatDetail?.session?.id !== activeSessionId ||
-    followupSubmitInFlight || followupPayloadSendLocks.size > 0;
+    followupSubmitInFlight || hasFollowupPayloadLock(activeFollowupSessionKey());
 }
 
 async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {}) {
@@ -3619,6 +3632,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     images,
     expectedTurnId,
   } = params;
+  const key = harness + ":" + id;
   const copilotSteer = harness === "copilot" && Boolean(expectedTurnId);
   if (copilotSteer && (!prompt || images?.length)) return false;
   // Keep the Copilot composer available while an earlier queued message is acknowledged.
@@ -3626,7 +3640,12 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
   const steerBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSteer");
   const sendLock = Symbol();
   if (sendBtn) {
-    followupPayloadSendLocks.add(sendLock);
+    let locks = followupPayloadSendLocks.get(key);
+    if (!locks) {
+      locks = new Set();
+      followupPayloadSendLocks.set(key, locks);
+    }
+    locks.add(sendLock);
     syncFollowupSendDisabled(sendBtn);
   }
   if (steerBtn) steerBtn.disabled = true;
@@ -3744,7 +3763,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     });
     if (state.activeSession?.harness === harness && state.activeSession?.id === id && state.chatDetail?.messages) {
       const optId = "u-" + nowMs;
-      pendingOptimisticUser = { sessionKey: key, text: prompt, id: optId };
+      pendingOptimisticUser = { sessionKey: key, text: prompt, images: res.images || [], id: optId };
       state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [] });
       if (!expectedTurnId && displayedTurnId) state.chatDetail.activeTurnId = displayedTurnId;
       if (!expectedTurnId) applyCopilotSteeringStart(state.chatDetail, { ...res, harness, turnId: displayedTurnId });
@@ -3801,7 +3820,11 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     return false;
   } finally {
     if (sendBtn) {
-      followupPayloadSendLocks.delete(sendLock);
+      const locks = followupPayloadSendLocks.get(key);
+      if (locks) {
+        locks.delete(sendLock);
+        if (locks.size === 0) followupPayloadSendLocks.delete(key);
+      }
       syncFollowupSendDisabled(sendBtn);
     }
     if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
@@ -4049,9 +4072,36 @@ async function dispatchNextQueuedFollowup(harness, id) {
   return sent;
 }
 
-function renderSessionRail() {
+let _railPointerPressedUntil = 0;
+let _railScrollingUntil = 0;
+let _railFlushTimer = null;
+
+function isRailInteractionBusy() {
+  const now = Date.now();
+  return now < _railPointerPressedUntil || now < _railScrollingUntil;
+}
+
+function scheduleDeferredRailFlush() {
+  if (_railFlushTimer) return;
+  const now = Date.now();
+  const waitMs = Math.max(16, Math.min(320, Math.max(_railPointerPressedUntil - now, _railScrollingUntil - now) + 16));
+  _railFlushTimer = setTimeout(() => {
+    _railFlushTimer = null;
+    if (isRailInteractionBusy()) {
+      scheduleDeferredRailFlush();
+      return;
+    }
+    renderSessionRail();
+  }, waitMs);
+}
+
+function renderSessionRail({ deferIfBusy = false } = {}) {
   const list = $("sessionList");
   if (!list) return;
+  if (deferIfBusy && isRailInteractionBusy()) {
+    scheduleDeferredRailFlush();
+    return;
+  }
 
   const runningCount = state.sessions.filter(isSessionRunning).length;
   const waitingCount = state.sessions.filter(isSessionWaitingInput).length;
@@ -4547,6 +4597,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
     lastLineageSig = "";
     setChatHeaderExpanded(false);
     pendingOptimisticUser = null;
+    resetFollowupHistory();
     state.followupOverrides = {};
     state.chatControlState = {
       sessionKey: harness + ":" + id,
@@ -4689,6 +4740,7 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
   state.chatDetail = null;
   state.activeRunStartedAtMs = 0;
   state.followupOverrides = {};
+  resetFollowupHistory();
   pendingOptimisticUser = null;
   lastArtifactsSig = "";
   lastChatSyncReceiptSig = "";
@@ -5752,7 +5804,11 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     if (m.role === "user") {
       const uTxt = String(m.text || "");
       rowKey = "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24);
-      if (pendingOptimisticUser && pendingOptimisticUser.sessionKey === currentSessionKey && pendingOptimisticUser.text === uTxt) {
+      if (
+        pendingOptimisticUser &&
+        pendingOptimisticUser.sessionKey === currentSessionKey &&
+        (pendingOptimisticUser.text ? pendingOptimisticUser.text === uTxt : m.id === pendingOptimisticUser.id)
+      ) {
         pendingOptimisticUser = null;
       }
     }
@@ -6076,11 +6132,14 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   let contentReady;
   if (changed) {
     contentReady = hydrateMermaidBlocks(vp).catch(() => {});
-    const jumpMsgs = msgs.map((m, idx) => {
-      if (m.role !== "user") return m;
-      const uTxt = String(m.text || "");
-      return { ...m, id: "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24) };
-    });
+    const jumpMsgs = msgs
+      .map((m, idx) => {
+        if (m.role !== "user") return m;
+        if (m.systemContext) return null;
+        const uTxt = String(m.text || "");
+        return { ...m, id: "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24) };
+      })
+      .filter(Boolean);
     renderPromptJumpRail({ railEl: $("promptJumpRail"), viewportEl: vp, messages: jumpMsgs });
     const extractedPlan = extractActivePlanItems(msgs);
     const planItems = Array.isArray(extractedPlan) ? extractedPlan : extractedPlan?.items || [];
@@ -6120,7 +6179,7 @@ function scheduleRailRender() {
     _railCoalesceTimer = null;
     _rafRailId = requestAnimationFrame(() => {
       _rafRailId = 0;
-      renderSessionRail();
+      renderSessionRail({ deferIfBusy: true });
     });
   }, 100);
 }
@@ -6612,11 +6671,20 @@ function connectSSE() {
       }
       cur.status = "error";
       cur.error = evt.error || "执行异常";
+      const errIdx = (state.sessions || []).findIndex((x) => x.harness === evt.harness && x.id === evt.sessionId);
+      if (errIdx >= 0) {
+        state.sessions[errIdx] = { ...state.sessions[errIdx], status: "error", errorText: cur.error };
+      }
       if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId &&
           state.chatDetail?.session?.id === evt.sessionId) {
         state.chatDetail.canSteer = false;
+        state.chatDetail.session = { ...state.chatDetail.session, status: "error", errorText: cur.error };
       }
       state.liveStream.set(key, cur);
+      scheduleRailRender();
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+        scheduleActiveChatRender();
+      }
       if (followupQueue && (followupQueue.getQueue(key) || []).length > 0) {
         followupQueue.pauseOnError(key, cur.error);
         if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
@@ -7954,7 +8022,28 @@ function bindEvents() {
     handleKeyDown: (event) => Boolean(composerAssist?.isOpen?.() && !event.metaKey && !event.ctrlKey),
   });
 
+  $("sessionList")?.addEventListener(
+    "pointerdown",
+    () => {
+      _railPointerPressedUntil = Date.now() + 900;
+    },
+    { passive: true }
+  );
+  const clearRailPointerPress = () => {
+    _railPointerPressedUntil = 0;
+  };
+  window.addEventListener("pointerup", clearRailPointerPress, { passive: true });
+  window.addEventListener("pointercancel", clearRailPointerPress, { passive: true });
+  $("sessionList")?.addEventListener(
+    "scroll",
+    () => {
+      _railScrollingUntil = Date.now() + 220;
+    },
+    { passive: true }
+  );
+
   $("sessionList").addEventListener("click", async (e) => {
+    _railPointerPressedUntil = 0;
     const foldHead = e.target.closest("[data-toggle-group]");
     if (foldHead) {
       const key = foldHead.dataset.toggleGroup;
@@ -8264,6 +8353,10 @@ function bindEvents() {
 
   let historyCursor = -1;
   let historyDraftBackup = "";
+  resetFollowupHistory = () => {
+    historyCursor = -1;
+    historyDraftBackup = "";
+  };
   $("followupInput").addEventListener("input", () => {
     historyCursor = -1;
     renderComposerPermissionNotice("followup");
@@ -8276,6 +8369,7 @@ function bindEvents() {
     getSubmitter: () => $("btnFollowupSend"),
   });
   $("followupInput").addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === "Process") return;
     if (!composerAssist?.isOpen?.() && (e.key === "ArrowUp" || e.key === "ArrowDown") && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const ta = $("followupInput");
       const histList = draftHistoryStore?.getHistory?.() || [];
@@ -9152,7 +9246,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
   (function boot() {
     let blurCloseTimer = null;
-    let maxObservedViewportH = window.innerHeight || 0;
+    let lastViewportW = window.innerWidth || 0;
+    let lastViewportOrient = (window.innerWidth || 0) > (window.innerHeight || 0) ? "L" : "P";
+    const getViewportBucket = (w, orient) => orient + ":" + Math.round((w || 0) / 40);
+    const maxViewportHByBucket = new Map();
+    let maxObservedViewportH = window.visualViewport ? window.visualViewport.height : (window.innerHeight || 0);
+    if (maxObservedViewportH > 0) {
+      maxViewportHByBucket.set(getViewportBucket(lastViewportW, lastViewportOrient), maxObservedViewportH);
+    }
 
     const isEditableTarget = (el) => {
       if (!el) return false;
@@ -9192,15 +9293,32 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
     };
 
-    const syncViewportHeight = () => {
+    const syncViewportHeight = (opts) => {
+      const forceReset = opts === true;
       const vv = window.visualViewport;
       const h = vv ? vv.height : window.innerHeight;
-      const topOffset = vv && window.innerWidth <= 680 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+      const w = window.innerWidth || 0;
+      const orient = w > (window.innerHeight || 0) ? "L" : "P";
+      const bucket = getViewportBucket(w, orient);
+      const topOffset = vv && w <= 680 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
       const active = document.activeElement;
       const editing = isEditableTarget(active) && !active.classList.contains("op-search");
-      if (!editing && h > maxObservedViewportH) {
+      const widthChangedSignificantly = Math.abs(w - lastViewportW) > 60;
+      const orientChanged = orient !== lastViewportOrient;
+      if ((forceReset || widthChangedSignificantly || orientChanged) && !editing) {
         maxObservedViewportH = h;
+        maxViewportHByBucket.set(bucket, h);
+      } else {
+        const bucketMax = maxViewportHByBucket.get(bucket) || 0;
+        if (!editing && h > bucketMax) {
+          maxViewportHByBucket.set(bucket, h);
+          maxObservedViewportH = h;
+        } else {
+          maxObservedViewportH = bucketMax || h;
+        }
       }
+      lastViewportW = w;
+      lastViewportOrient = orient;
       if (h > 100) {
         document.documentElement.style.setProperty("--app-h", Math.round(h) + "px");
       }
@@ -9267,6 +9385,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     syncViewportHeight();
     window.addEventListener("resize", syncViewportHeight);
+    window.addEventListener("orientationchange", () => {
+      const active = document.activeElement;
+      const editing = isEditableTarget(active) && !active.classList.contains("op-search");
+      if (!editing) {
+        maxViewportHByBucket.clear();
+        maxObservedViewportH = 0;
+      }
+      setTimeout(() => syncViewportHeight(!editing), 120);
+      setTimeout(() => syncViewportHeight(false), 320);
+    });
     window.visualViewport?.addEventListener("resize", syncViewportHeight);
     window.visualViewport?.addEventListener("scroll", syncViewportHeight);
     syncStandaloneRootAttributes();

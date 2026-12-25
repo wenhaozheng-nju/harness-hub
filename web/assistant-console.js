@@ -1876,12 +1876,14 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
     return;
   }
   ast.loading = true;
+  const loadSeq = (ast.loadSeq = (ast.loadSeq || 0) + 1);
   const selection = ast.threadSelection;
   try {
     const q = new URLSearchParams();
     if (threadId || ast.activeThreadId) q.set("threadId", threadId || ast.activeThreadId);
     q.set("probe", probe ? "1" : "0");
     const res = await ast.deps.api("/api/assistant/state?" + q.toString());
+    if (loadSeq !== ast.loadSeq) return;
     if (res?.ok) {
       applyAssistantPreferences(res);
       if (res.effectiveMasterModel) ast.effectiveMasterModel = res.effectiveMasterModel;
@@ -1921,9 +1923,10 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
       }
     }
   } catch (err) {
+    if (loadSeq !== ast.loadSeq) return;
     ast.deps.toast?.("加载统一助手状态失败：" + (err?.message || err));
   } finally {
-    ast.loading = false;
+    if (loadSeq === ast.loadSeq) ast.loading = false;
   }
 }
 

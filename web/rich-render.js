@@ -1156,11 +1156,6 @@ export function renderMarkdown(md, ctx = {}) {
 
     s = escHtml(s);
 
-    s = s.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
-    s = s.replace(/\*\*([^\n*]+?)\*\*/g, "<strong>$1</strong>");
-    s = s.replace(/~~([^\n~]+?)~~/g, "<del>$1</del>");
-    s = s.replace(/(^|[^*\w])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
-
     if (!opts.insideLink) {
       s = s.replace(/(^|[\s(（])(https?:\/\/[^\s<>"')）\u0001]+)/g, (full, pre, rawUrl) => {
         const trailMatch = rawUrl.match(/^(.*?)([.,;:!?。，；：！？]+)$/);
@@ -1169,6 +1164,11 @@ export function renderMarkdown(md, ctx = {}) {
         return pre + stash(`<a href="${cleanUrl}" target="_blank" rel="noopener noreferrer">${cleanUrl}</a>`) + trail;
       });
     }
+
+    s = s.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+    s = s.replace(/\*\*([^\n*]+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^\n~]+?)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^*\w])\*([^\s*](?:[^\n*]*?[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
 
     if (!opts.tokens) {
       for (let i = 0; i < 5 && s.includes("\u0001T"); i += 1) {

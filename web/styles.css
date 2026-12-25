@@ -1083,6 +1083,9 @@ html[data-theme="light"] .msg-empty-notice {
 html[data-theme="light"] .live-progress-strip.is-waiting .lp-timer { color: #b45309; }
 
 /* Global Pending Interaction Banner */
+.msg-row {
+  contain: layout style;
+}
 .msg-step-group {
   border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
   border-left: 2.5px solid color-mix(in srgb, var(--accent) 52%, var(--border-strong));
@@ -2361,7 +2364,7 @@ html[data-theme="light"] .code-block { background: #161b26; border-color: rgba(1
   .option-picker-backdrop { background: rgba(4, 6, 12, 0.58); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
   .option-picker-sheet {
     left: 0 !important; right: 0 !important; bottom: 0 !important; top: auto !important;
-    width: 100% !important; max-width: 100% !important; max-height: 78dvh;
+    width: 100% !important; max-width: 100% !important; max-height: min(78dvh, calc(var(--app-h, 100dvh) - var(--safe-top, 0px) - 12px));
     border-radius: 20px 20px 0 0; border-bottom: 0;
     padding-bottom: max(10px, var(--safe-bottom, 0px));
     animation: opSheetUp 0.2s cubic-bezier(0.2, 0.9, 0.2, 1);
