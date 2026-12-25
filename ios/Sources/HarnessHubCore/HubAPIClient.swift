@@ -274,6 +274,74 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
     }
 }
 
+/// Keeps a just-sent steering prompt visible until the session transcript catches up.
+public struct HubSteeringTranscript: Equatable, Sendable {
+    private struct Entry: Equatable, Sendable {
+        let prompt: HubMessageItem
+        let previousUserIDs: Set<String>
+        var canonicalID: String?
+    }
+
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    public var isEmpty: Bool { entries.isEmpty }
+
+    public mutating func insert(_ prompt: HubMessageItem, existing: [HubMessageItem]) {
+        let userIDs = Set(existing.lazy.filter { $0.role == "user" }.map(\.id))
+        entries.append(Entry(prompt: prompt, previousUserIDs: userIDs))
+        if entries.count > 32 { entries.removeFirst(entries.count - 32) }
+    }
+
+    public mutating func remove(id: String) {
+        entries.removeAll { $0.prompt.id == id }
+    }
+
+    public mutating func reconcile(with messages: [HubMessageItem]) {
+        let visibleIDs = Set(messages.map(\.id))
+        var accounted = Set(entries.compactMap(\.canonicalID))
+        for index in entries.indices {
+            let entry = entries[index]
+            if let id = entry.canonicalID, visibleIDs.contains(id) { continue }
+            let expected = normalizedText(entry.prompt.text)
+            if let match = messages.first(where: {
+                $0.role == "user" && !accounted.contains($0.id) && !entry.previousUserIDs.contains($0.id) &&
+                    ($0.createdAtMs == 0 || $0.createdAtMs >= entry.prompt.createdAtMs - 2_000) &&
+                    normalizedText($0.text) == expected
+            }) {
+                entries[index].canonicalID = match.id
+                accounted.insert(match.id)
+            }
+        }
+    }
+
+    public func messages(merging messages: [HubMessageItem]) -> [HubMessageItem] {
+        guard !entries.isEmpty else { return messages }
+        let aliases = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
+            entry.canonicalID.map { ($0, entry.prompt.id) }
+        })
+        let liveIDs = Set(messages.map(\.id))
+        let canonical = messages.map { message in
+            guard let id = aliases[message.id] else { return message }
+            var result = message
+            result.id = id
+            return result
+        }
+        // A truncated or older snapshot can still omit a prompt that has already been observed.
+        let firstTimestamp = messages.first(where: { $0.createdAtMs > 0 })?.createdAtMs ?? 0
+        let unmatched = entries.filter { entry in
+            guard let id = entry.canonicalID else { return true }
+            return !liveIDs.contains(id) && firstTimestamp <= entry.prompt.createdAtMs
+        }
+        return canonical + unmatched.map(\.prompt)
+    }
+
+    private func normalizedText(_ text: String) -> String {
+        MarkdownBlockParser.stripProtocolNoise(text).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 public struct HubPendingInteraction: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var requestId: String
     public var harness: String
@@ -292,6 +360,12 @@ public struct HubPendingInteraction: Identifiable, Codable, Equatable, Hashable,
     public var createdAtMs: Double
 
     public var id: String { requestId }
+
+    public func belongs(to session: HubSessionSummary) -> Bool {
+        guard harness.caseInsensitiveCompare(session.harness) == .orderedSame else { return false }
+        if !sessionId.isEmpty { return sessionId == session.sessionId || sessionId == session.sessionKey }
+        return !runId.isEmpty && runId == session.activeRunId
+    }
 
     public init(
         requestId: String,

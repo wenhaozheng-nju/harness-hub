@@ -50,6 +50,34 @@ public struct MarkdownBlock: Identifiable, Sendable, Equatable {
         self.kind = kind
         self.rawText = rawText
     }
+
+    public static func groupingAdjacentParagraphs(_ blocks: [Self]) -> [Self] {
+        var result: [Self] = []
+        var paragraphs: [Self] = []
+        func flushParagraphs() {
+            guard let first = paragraphs.first else { return }
+            if paragraphs.count == 1 {
+                result.append(first)
+            } else {
+                let text = paragraphs.compactMap { block -> String? in
+                    if case .paragraph(let value) = block.kind { return value }
+                    return nil
+                }.joined(separator: "\n\n")
+                result.append(Self(id: first.id, kind: .paragraph(text: text), rawText: text))
+            }
+            paragraphs.removeAll(keepingCapacity: true)
+        }
+        for block in blocks {
+            if case .paragraph = block.kind {
+                paragraphs.append(block)
+            } else {
+                flushParagraphs()
+                result.append(block)
+            }
+        }
+        flushParagraphs()
+        return result
+    }
 }
 
 public struct ParsedUserQuote: Identifiable, Sendable, Equatable {

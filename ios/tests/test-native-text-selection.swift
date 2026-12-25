@@ -1,0 +1,124 @@
+import SwiftUI
+import UIKit
+
+@main
+final class SelectionTestApp: UIResponder, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting session: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
+        configuration.delegateClass = SelectionTestScene.self
+        configuration.sceneClass = UIWindowScene.self
+        return configuration
+    }
+}
+
+final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { exit(1) }
+        let controller = UIHostingController(rootView: makeBody("alpha beta gamma", messageId: "first"))
+        let window = UIWindow(windowScene: scene)
+        self.window = window
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        Task { @MainActor in
+            do {
+                try await verify(in: controller)
+                exit(0)
+            } catch {
+                FileHandle.standardError.write(Data("\(error)\n".utf8))
+                exit(1)
+            }
+        }
+    }
+
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private typealias TextView = SelectableQuoteTextView.IntrinsicTextView
+
+    private func makeBody(_ text: String, messageId: String) -> SelectableQuoteTextView {
+        SelectableQuoteTextView(text: text, sourceLabel: "Test", messageId: messageId, renderInlineMarkdown: false)
+    }
+
+    private func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+        guard condition() else { throw Failure(description: message) }
+        print("PASS \(message)")
+    }
+
+    private func textView(in ancestor: UIView) -> TextView? {
+        if let textView = ancestor as? TextView { return textView }
+        return ancestor.subviews.lazy.compactMap { self.textView(in: $0) }.first
+    }
+
+    private func loadedTextView(in controller: UIViewController, text: String, messageId: String) async throws -> TextView {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            controller.view.layoutIfNeeded()
+            if let view = textView(in: controller.view), view.text == text,
+               (view.delegate as? SelectableQuoteTextView.Coordinator)?.parent.messageId == messageId {
+                return view
+            }
+            try await Task.sleep(for: .milliseconds(16))
+        } while ContinuousClock.now < deadline
+        throw Failure(description: "SwiftUI did not lay out the expected production text view")
+    }
+
+    private func sendKey(_ input: String, modifiers: UIKeyModifierFlags, to view: TextView) throws {
+        guard let command = view.keyCommands?.first(where: { $0.input == input && $0.modifierFlags == modifiers }),
+              let action = command.action,
+              UIApplication.shared.sendAction(action, to: view, from: command, for: nil) else {
+            throw Failure(description: "Keyboard selection action unavailable for \(input), \(modifiers.rawValue)")
+        }
+    }
+
+    private func verify(in controller: UIHostingController<SelectableQuoteTextView>) async throws {
+        let original = "alpha beta gamma"
+        let view = try await loadedTextView(in: controller, text: original, messageId: "first")
+        try expect(view.isSelectable && !view.isEditable, "production text view is selectable and read-only")
+        try expect(!view.isScrollEnabled && view.window != nil, "parent retains transcript scrolling")
+        let pointerType = NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)
+        let click = view.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }.first {
+            $0.allowedTouchTypes == [pointerType] && $0.delegate === view
+        }
+        try expect(click.map { !$0.cancelsTouchesInView && !$0.delaysTouchesBegan && !$0.delaysTouchesEnded } == true,
+                   "trackpad focus leaves native selection recognizers and direct touch events available")
+        try expect(view.becomeFirstResponder() && view.isFirstResponder, "read-only body can receive hardware keyboard actions")
+
+        let first = NSRange(location: 6, length: 0)
+        view.selectedRange = first
+        try sendKey(UIKeyCommand.inputRightArrow, modifiers: .shift, to: view)
+        try expect(view.selectedRange == NSRange(location: 6, length: 1), "Shift-right extends from the caret")
+        try sendKey(UIKeyCommand.inputLeftArrow, modifiers: .shift, to: view)
+        try expect(view.selectedRange == first, "Shift-left contracts toward the original anchor")
+        try sendKey(UIKeyCommand.inputRightArrow, modifiers: [.shift, .alternate], to: view)
+        try expect(HubQuoteSelection.snippet(in: view.text, range: view.selectedRange) == "beta", "Option-Shift-right selects the current word")
+        try sendKey(UIKeyCommand.inputRightArrow, modifiers: [.shift, .command], to: view)
+        let selected = NSRange(location: 6, length: 10)
+        try expect(view.selectedRange == selected, "Command-Shift-right extends to the end of the line")
+
+        let suggested = UICommand(title: "Native Copy", action: #selector(UIResponderStandardEditActions.copy(_:)))
+        let menu = view.delegate?.textView?(view, editMenuForTextIn: selected, suggestedActions: [suggested])
+        try expect(menu?.children.map(\.title) == ["Native Copy", "引用回复"], "the native edit menu keeps Copy before the quote action")
+        try expect(view.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil),
+                   "UIKit still handles the Copy responder action for the selected range")
+
+        let streamed = original + " delta"
+        controller.rootView = makeBody(streamed, messageId: "first")
+        let updated = try await loadedTextView(in: controller, text: streamed, messageId: "first")
+        try expect(updated === view && updated.selectedRange == selected && updated.isFirstResponder,
+                   "SwiftUI streaming update preserves the selected text and first responder")
+
+        controller.rootView = makeBody(streamed, messageId: "second")
+        let other = try await loadedTextView(in: controller, text: streamed, messageId: "second")
+        try expect(other.selectedRange.length == 0, "a different message clears the previous selection")
+        let emoji = "A👩🏽‍💻B" as NSString
+        try expect(HubQuoteSelection.snippet(in: emoji as String, range: emoji.range(of: "👩🏽‍💻")) == "👩🏽‍💻",
+                   "the selected hardware range captures a complete Unicode grapheme")
+    }
+}

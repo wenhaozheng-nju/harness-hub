@@ -233,8 +233,7 @@ public enum HubInlineMarkdown {
 
 // MARK: - Selectable Partial-Quote UITextView Wrapper
 
-/// Native UIKit text view enabling silky-smooth iOS partial text selection with a first-class
-/// `引用回复` item inside the native iOS edit callout menu and live selection callbacks.
+/// Read-only UIKit text with the system selection handles and an optional quote action.
 public struct SelectableQuoteTextView: UIViewRepresentable {
     public let text: String
     public let sourceLabel: String
@@ -335,6 +334,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         tv.delegate = context.coordinator
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.required, for: .vertical)
+        tv.installPointerFocus()
         configureWrapping(on: tv)
         applyContent(to: tv)
         context.coordinator.lastSignature = currentSignature
@@ -345,11 +345,30 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         context.coordinator.parent = self
         let signature = currentSignature
         if signature != context.coordinator.lastSignature {
+            let previous = context.coordinator.lastSignature
+            let priorRange = uiView.selectedRange
+            let priorText = uiView.text ?? ""
+            context.coordinator.isApplyingContent = true
             configureWrapping(on: uiView)
-            applyContent(to: uiView)
+            if previous?.messageId != signature.messageId {
+                uiView.attributedText = attributedContent()
+                uiView.selectedRange = NSRange(location: 0, length: 0)
+                uiView.resetKeyboardSelection()
+            } else {
+                let content = attributedContent()
+                let retained = HubQuoteSelection.retainedRange(priorRange, from: priorText, to: content.string)
+                uiView.updateContent(content, retaining: retained)
+            }
+            context.coordinator.isApplyingContent = false
             context.coordinator.lastSignature = signature
             uiView.invalidateIntrinsicContentSize()
-        }
+            if priorRange.length > 0 {
+                let coordinator = context.coordinator
+                Task { @MainActor [weak uiView, weak coordinator] in
+                    guard let uiView else { return }
+                    coordinator?.textViewDidChangeSelection(uiView)
+                }
+            }        }
     }
 
     public func sizeThatFits(_ proposal: ProposedViewSize, uiView: IntrinsicTextView, context: Context) -> CGSize? {
@@ -385,6 +404,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
 
     private var currentSignature: ContentSignature {
         ContentSignature(
+            messageId: messageId,
             text: text,
             isMonospace: isMonospace,
             renderInlineMarkdown: renderInlineMarkdown,
@@ -392,7 +412,9 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             fontWeightRaw: fontWeight.rawValue,
             lineSpacing: lineSpacing,
             preserveHorizontalScrollWidth: preserveHorizontalScrollWidth,
-            colorScheme: colorScheme
+            colorScheme: colorScheme,
+            textColor: textColor,
+            linkColor: linkColor
         )
     }
 
@@ -417,6 +439,10 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     }
 
     private func applyContent(to tv: UITextView) {
+        tv.attributedText = attributedContent()
+    }
+
+    private func attributedContent() -> NSAttributedString {
         if isMonospace || !renderInlineMarkdown {
             let font: UIFont = isMonospace
                 ? .monospacedSystemFont(ofSize: resolvedFontSize, weight: fontWeight)
@@ -425,7 +451,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             style.lineSpacing = lineSpacing
             style.lineBreakMode = preserveHorizontalScrollWidth ? .byClipping : .byWordWrapping
             let displayText = text.isEmpty ? " " : text
-            tv.attributedText = NSAttributedString(
+            return NSAttributedString(
                 string: displayText,
                 attributes: [
                     .font: font,
@@ -434,7 +460,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                 ]
             )
         } else {
-            tv.attributedText = HubInlineMarkdown.nsAttributedString(
+            return HubInlineMarkdown.nsAttributedString(
                 text,
                 fontSize: resolvedFontSize,
                 weight: fontWeight,
@@ -447,6 +473,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     }
 
     public struct ContentSignature: Equatable {
+        let messageId: String
         let text: String
         let isMonospace: Bool
         let renderInlineMarkdown: Bool
@@ -455,12 +482,123 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         let lineSpacing: CGFloat
         let preserveHorizontalScrollWidth: Bool
         let colorScheme: ColorScheme
+        let textColor: UIColor
+        let linkColor: UIColor
     }
 
-    public final class IntrinsicTextView: UITextView {
+    public final class IntrinsicTextView: UITextView, UIGestureRecognizerDelegate {
         public var preferredMaxLayoutWidth: CGFloat = 0
         public var disablesWrapping: Bool = false
         private var lastLayoutWidth: CGFloat = -1
+        private var keyboardAnchor: Int?
+        private var keyboardHead: Int?
+        private var lastKeyboardRange: NSRange?
+        private var pointerCaret: Int?
+
+        override public var canBecomeFirstResponder: Bool { isSelectable }
+
+        func resetKeyboardSelection() {
+            keyboardAnchor = nil
+            keyboardHead = nil
+            lastKeyboardRange = nil
+            pointerCaret = nil
+        }
+
+        func installPointerFocus() {
+            let click = UITapGestureRecognizer(target: self, action: #selector(focusFromPointer(_:)))
+            click.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+            click.cancelsTouchesInView = false
+            click.delaysTouchesBegan = false
+            click.delaysTouchesEnded = false
+            click.delegate = self
+            addGestureRecognizer(click)
+        }
+
+        public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                                      shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        @objc private func focusFromPointer(_ click: UITapGestureRecognizer) {
+            guard let caret = closestPosition(to: click.location(in: self)) else { return }
+            resetKeyboardSelection()
+            pointerCaret = offset(from: beginningOfDocument, to: caret)
+            becomeFirstResponder()
+        }
+
+        override public func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            if resigned { resetKeyboardSelection() }
+            return resigned
+        }
+
+        func updateContent(_ content: NSAttributedString, retaining range: NSRange?) {
+            let length = textStorage.length
+            if length > 0, length < content.length,
+               textStorage.isEqual(to: content.attributedSubstring(from: NSRange(location: 0, length: length))) {
+                textStorage.append(content.attributedSubstring(from: NSRange(location: length, length: content.length - length)))
+            } else if !textStorage.isEqual(to: content) {
+                attributedText = content
+            }
+            let next = range ?? NSRange(location: 0, length: 0)
+            if selectedRange != next { selectedRange = next }
+            if range == nil { resetKeyboardSelection() }
+        }
+
+        override public var keyCommands: [UIKeyCommand]? {
+            guard isFirstResponder else { return super.keyCommands }
+            let selectionCommands = [UIKeyCommand.inputLeftArrow, UIKeyCommand.inputRightArrow,
+                                     UIKeyCommand.inputUpArrow, UIKeyCommand.inputDownArrow].flatMap { input in
+                let modifiers: [UIKeyModifierFlags] = [.shift, [.shift, .alternate], [.shift, .command]]
+                return modifiers.map { flags in
+                    let command = UIKeyCommand(input: input, modifierFlags: flags, action: #selector(extendKeyboardSelection(_:)))
+                    command.wantsPriorityOverSystemBehavior = true
+                    command.allowsAutomaticMirroring = false
+                    return command
+                }
+            }
+            return selectionCommands + (super.keyCommands ?? [])
+        }
+
+        @objc private func extendKeyboardSelection(_ command: UIKeyCommand) {
+            guard isFirstResponder, let range = selectedTextRange else { return }
+            let direction: UITextLayoutDirection
+            switch command.input {
+            case UIKeyCommand.inputLeftArrow: direction = .left
+            case UIKeyCommand.inputRightArrow: direction = .right
+            case UIKeyCommand.inputUpArrow: direction = .up
+            case UIKeyCommand.inputDownArrow: direction = .down
+            default: return
+            }
+            let forward = direction == .right || direction == .down
+            let existing = selectedRange
+            let clickedOffset = existing.length == 0 ? pointerCaret : nil
+            pointerCaret = nil
+            let anchor = (lastKeyboardRange == existing ? keyboardAnchor : nil)
+                ?? clickedOffset
+                ?? offset(from: beginningOfDocument, to: forward ? range.start : range.end)
+            let headOffset = (lastKeyboardRange == existing ? keyboardHead : nil)
+                ?? clickedOffset
+                ?? offset(from: beginningOfDocument, to: forward ? range.end : range.start)
+            guard let head = position(from: beginningOfDocument, offset: headOffset) else { return }
+
+            let granularity: UITextGranularity? = if command.modifierFlags.contains(.command) {
+                direction == .up || direction == .down ? .document : .line
+            } else if command.modifierFlags.contains(.alternate) {
+                direction == .up || direction == .down ? .paragraph : .word
+            } else {
+                nil
+            }
+            let next = granularity.flatMap { tokenizer.position(from: head, toBoundary: $0, inDirection: UITextDirection(rawValue: direction.rawValue)) }
+                ?? position(from: head, in: direction, offset: 1)
+            guard let next else { return }
+            let offset = offset(from: beginningOfDocument, to: next)
+            let selection = NSRange(location: min(anchor, offset), length: abs(offset - anchor))
+            keyboardAnchor = anchor
+            keyboardHead = offset
+            lastKeyboardRange = selection
+            selectedRange = selection
+        }
 
         override public var intrinsicContentSize: CGSize {
             if disablesWrapping {
@@ -502,32 +640,21 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     public final class Coordinator: NSObject, UITextViewDelegate {
         var parent: SelectableQuoteTextView
         var lastSignature: ContentSignature?
+        var isApplyingContent = false
+        private var lastSnippet: String?
 
         init(parent: SelectableQuoteTextView) {
             self.parent = parent
         }
 
         public func textViewDidChangeSelection(_ textView: UITextView) {
-            let range = textView.selectedRange
-            guard range.length > 0,
-                  let nsText = textView.text as NSString?,
-                  range.location + range.length <= nsText.length
-            else {
-                parent.onSelectionDraftChange(nil)
-                return
-            }
-            let snippet = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !snippet.isEmpty else {
-                parent.onSelectionDraftChange(nil)
-                return
-            }
-            parent.onSelectionDraftChange(
-                QuoteReplyItem(
-                    sourceLabel: parent.sourceLabel,
-                    messageId: parent.messageId,
-                    selectedText: snippet
-                )
-            )
+            guard !isApplyingContent else { return }
+            let snippet = HubQuoteSelection.snippet(in: textView.text ?? "", range: textView.selectedRange)
+            guard snippet != lastSnippet else { return }
+            lastSnippet = snippet
+            parent.onSelectionDraftChange(snippet.map {
+                QuoteReplyItem(sourceLabel: parent.sourceLabel, messageId: parent.messageId, selectedText: $0)
+            })
         }
 
         public func textView(
@@ -536,16 +663,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
             guard parent.enableQuoteAction,
-                  range.length > 0,
-                  let nsText = textView.text as NSString?,
-                  range.location + range.length <= nsText.length
-            else {
-                return NativeEditMenuBridge.makeMenu(children: suggestedActions)
-            }
-            let snippet = nsText.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !snippet.isEmpty else {
-                return NativeEditMenuBridge.makeMenu(children: suggestedActions)
-            }
+                  let snippet = HubQuoteSelection.snippet(in: textView.text ?? "", range: range) else { return nil }
 
             guard let quoteAction = NativeEditMenuBridge.makeAction(
                 title: "引用回复",
@@ -557,14 +675,17 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                         messageId: self.parent.messageId,
                         selectedText: snippet
                     )
-                    textView?.selectedRange = NSRange(location: 0, length: 0)
+                    if let view = textView {
+                        view.selectedRange = NSRange(location: NSMaxRange(view.selectedRange), length: 0)
+                        view.resignFirstResponder()
+                    }
                     self.parent.onQuoteReply(item)
                 }
             ) else {
-                return NativeEditMenuBridge.makeMenu(children: suggestedActions)
+                return nil
             }
 
-            return NativeEditMenuBridge.makeMenu(children: [quoteAction] + suggestedActions)
+            return NativeEditMenuBridge.makeMenu(children: suggestedActions + [quoteAction])
         }
     }
 }
@@ -631,7 +752,8 @@ public struct RichMarkdownView: View {
     }
 
     public var body: some View {
-        let blocks = MarkdownBlockParser.parse(text, messageId: messageId)
+        let parsed = MarkdownBlockParser.parse(text, messageId: messageId)
+        let blocks = allowPartialQuote ? MarkdownBlock.groupingAdjacentParagraphs(parsed) : parsed
         if blocks.isEmpty {
             EmptyView()
         } else {
@@ -648,7 +770,7 @@ public struct RichMarkdownView: View {
     private func blockView(_ block: MarkdownBlock, isFirst: Bool) -> some View {
         switch block.kind {
         case let .heading(level, content):
-            headingView(level: level, content: content, isFirst: isFirst)
+            headingView(level: level, content: content, blockId: block.id, isFirst: isFirst)
 
         case let .paragraph(content):
             inlineTextBlock(content, blockId: block.id, fontSize: 15, textColor: textColor)
@@ -694,7 +816,7 @@ public struct RichMarkdownView: View {
     }
 
     @ViewBuilder
-    private func headingView(level: Int, content: String, isFirst: Bool) -> some View {
+    private func headingView(level: Int, content: String, blockId: String, isFirst: Bool) -> some View {
         let clampedLevel = max(1, min(level, 6))
         let size: CGFloat = switch clampedLevel {
         case 1: 20
@@ -702,14 +824,12 @@ public struct RichMarkdownView: View {
         case 3: 16
         default: 15
         }
-        let weight: Font.Weight = clampedLevel <= 2 ? .bold : .semibold
         let topPad: CGFloat = isFirst ? 0 : (clampedLevel <= 2 ? 6 : 3)
+        let headingColor: UIColor = clampedLevel <= 4 ? textColor : .secondaryLabel
 
-        Text(HubInlineMarkdown.attributedString(content, fontSize: size, weight: weight))
-            .foregroundStyle(clampedLevel <= 4 ? Color(uiColor: textColor) : HubTheme.textSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, topPad)
+        inlineTextBlock(content, blockId: blockId, fontSize: size, textColor: headingColor,
+                        emphasized: clampedLevel <= 2 ? .bold : .semibold)
+        .padding(.top, topPad)
     }
 
     @ViewBuilder
@@ -718,7 +838,8 @@ public struct RichMarkdownView: View {
         blockId: String,
         fontSize: CGFloat,
         textColor: UIColor,
-        lineSpacing: CGFloat = 4
+        lineSpacing: CGFloat = 4,
+        emphasized: UIFont.Weight = .regular
     ) -> some View {
         if allowPartialQuote {
             SelectableQuoteTextView(
@@ -728,6 +849,7 @@ public struct RichMarkdownView: View {
                 isMonospace: false,
                 renderInlineMarkdown: true,
                 fontSize: fontSize,
+                fontWeight: emphasized,
                 textColor: textColor,
                 lineSpacing: lineSpacing,
                 enableQuoteAction: onQuoteReply != nil,
@@ -736,7 +858,8 @@ public struct RichMarkdownView: View {
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text(HubInlineMarkdown.attributedString(content, fontSize: fontSize, weight: .regular))
+            Text(HubInlineMarkdown.attributedString(content, fontSize: fontSize,
+                                                    weight: emphasized == .regular ? .regular : emphasized == .bold ? .bold : .semibold))
                 .foregroundStyle(Color(uiColor: textColor))
                 .lineSpacing(lineSpacing)
                 .fixedSize(horizontal: false, vertical: true)

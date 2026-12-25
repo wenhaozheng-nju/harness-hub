@@ -37,6 +37,48 @@ struct HarnessHubVerifyMain {
         let qLong = QuoteReplyItem(sourceLabel: "Claude", selectedText: longText)
         t.check(qLong.selectedText.contains("已截断局部引用"), "Oversized partial selection truncated safely")
 
+        print("=== Native Transcript Selection ===")
+        let selectableText = "前段 👩🏽‍💻\n\n第二段"
+        let selectableRange = (selectableText as NSString).range(of: "👩🏽‍💻\n\n第二段")
+        t.check(HubQuoteSelection.snippet(in: selectableText, range: selectableRange) == "👩🏽‍💻\n\n第二段", "Selection spans paragraphs and retains a composed emoji")
+        t.check(HubQuoteSelection.snippet(in: selectableText, range: NSRange(location: selectableRange.location + 1, length: 1)) == nil, "Selection cannot split a composed emoji")
+        t.check(HubQuoteSelection.snippet(in: selectableText, range: NSRange(location: NSNotFound, length: 1)) == nil, "Unavailable UIKit range is safe")
+        t.check(HubQuoteSelection.retainedRange(selectableRange, from: selectableText, to: selectableText + "继续输出") == selectableRange, "Streaming append preserves existing selection")
+        t.check(HubQuoteSelection.retainedRange(selectableRange, from: selectableText, to: "换段 👩🏽‍💻\n\n第二段") == nil, "Replaced prefix clears stale selection offsets")
+        let separateBlocks = MarkdownBlockParser.parse("第一段\n\n第二段\n\n```swift\nlet a = 1\n```\n\n第三段", messageId: "selection")
+        let combinedBlocks = MarkdownBlock.groupingAdjacentParagraphs(separateBlocks)
+        t.check(combinedBlocks.count == 3 && combinedBlocks.first?.kind == .paragraph(text: "第一段\n\n第二段"), "Adjacent prose shares a selection region alongside a separate code view")
+        t.check(combinedBlocks.first?.id == separateBlocks.first?.id && combinedBlocks.last?.id == separateBlocks.last?.id, "Selection region retains stable block identities")
+
+        print("=== Native Steering Transcript ===")
+        let oldPrompt = HubMessageItem(id: "old-same-text", role: "user", text: "继续", createdAtMs: 2_000)
+        let pendingSteer = HubMessageItem(id: "local-steer", role: "user", text: "继续", createdAtMs: 4_000)
+        let progress = HubMessageItem(id: "live-progress", role: "assistant", text: "正在处理", createdAtMs: 4_100)
+        var steeringTranscript = HubSteeringTranscript()
+        steeringTranscript.insert(pendingSteer, existing: [oldPrompt])
+        steeringTranscript.reconcile(with: [oldPrompt, progress])
+        t.check(steeringTranscript.messages(merging: [oldPrompt, progress]).map(\.id) == ["old-same-text", "live-progress", "local-steer"], "A lagging transcript cannot hide steering or match an older identical prompt")
+        let provisionalEcho = HubMessageItem(id: "bridge-steer", role: "user", text: "继续", createdAtMs: 4_040)
+        steeringTranscript.reconcile(with: [oldPrompt, provisionalEcho, progress])
+        t.check(steeringTranscript.messages(merging: [oldPrompt, provisionalEcho, progress]).map(\.id) == ["old-same-text", "local-steer", "live-progress"], "The bridge echo replaces the optimistic row using its stable display identity")
+        let nativeEcho = HubMessageItem(id: "native-steer", role: "user", text: "继续", createdAtMs: 4_060)
+        steeringTranscript.reconcile(with: [oldPrompt, nativeEcho, progress])
+        t.check(steeringTranscript.messages(merging: [oldPrompt, nativeEcho, progress]).map(\.id) == ["old-same-text", "local-steer", "live-progress"], "The native echo can replace the temporary bridge identifier without duplicating steering")
+        t.check(steeringTranscript.messages(merging: [progress]) == [progress], "An acknowledged prompt does not reappear below a newer transcript window")
+        steeringTranscript.remove(id: pendingSteer.id)
+        t.check(steeringTranscript.isEmpty && steeringTranscript.messages(merging: [oldPrompt]) == [oldPrompt], "A rejected send removes only its optimistic row")
+
+        print("=== Native Pending Questions ===")
+        let questionSession = HubSessionSummary(harness: "codex", sessionId: "native-thread", title: "Question fixture", sessionKey: "native-alias", activeRunId: "active-run")
+        let questionFixture = HubPendingInteraction.fromJSON([
+            "requestId": "fixture-question", "harness": "codex", "sessionId": "native-alias",
+            "kind": "user_input", "questions": [["id": "which", "question": "Which item?", "options": [["label": "First"]]]],
+        ])
+        t.check(questionFixture?.belongs(to: questionSession) == true && questionFixture?.questions.first?.question == "Which item?", "A harness question is scoped to the session alias and keeps its original prompt")
+        let runOnlyQuestion = HubPendingInteraction(requestId: "fixture-run", harness: "codex", sessionId: "", title: "Fixture", prompt: "Choose", runId: "active-run")
+        t.check(runOnlyQuestion.belongs(to: questionSession), "Run-scoped question matches when no session ID was sent")
+        t.check(questionFixture?.belongs(to: HubSessionSummary(harness: "copilot", sessionId: "native-alias", title: "Other harness")) == false, "A question with the same ID cannot leak into another harness")
+
         print("=== Native Composer Triggers ===")
         func trigger(_ text: String, cursor: Int? = nil, length: Int = 0) -> HubComposerTrigger? {
             HubComposerTrigger.detect(in: text, selection: NSRange(location: cursor ?? text.utf16.count, length: length))

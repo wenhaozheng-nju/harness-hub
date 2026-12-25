@@ -136,12 +136,15 @@ public final class AppCoordinator: ObservableObject {
     @Published public var codexProjects: [HubWorkspaceOption] = []
     @Published public var openclawAgents: [HubOpenClawAgent] = []
     @Published public var pendingInteractions: [HubPendingInteraction] = []
+    private var interactionRevision = 0
+    private var interactionSnapshotSequence: Int?
     @Published public var quickCommands: [HubQuickCommand] = []
 
     @Published public var activeDetail: HubSessionDetailPayload? = nil
     @Published public var isLoadingBootstrap = false
     @Published public var isLoadingSessionDetail = false
     @Published public var isSendingTurn = false
+    @Published private var steeringTranscripts: [String: HubSteeringTranscript] = [:]
 
     // Session composer (strictly isolated from Assistant!)
     @Published public var sessionComposerText: String = ""
@@ -567,6 +570,9 @@ public final class AppCoordinator: ObservableObject {
         activeDetail = nil
         sessionNavigationPath = []
         pendingInteractions = []
+        interactionRevision &+= 1
+        interactionSnapshotSequence = nil
+        steeringTranscripts.removeAll()
         assistantState = AssistantStateSnapshot()
         deletedAssistantThreadIDs.removeAll()
         assistantSelectionRevision += 1
@@ -591,8 +597,9 @@ public final class AppCoordinator: ObservableObject {
         if !quiet { isLoadingBootstrap = true }
         defer { isLoadingBootstrap = false }
         do {
+            let pendingRevision = interactionRevision
             let boot = try await apiClient.fetchBootstrap(endpoint: activeEndpoint)
-            applyBootstrap(boot)
+            applyBootstrap(boot, applyInteractions: pendingRevision == interactionRevision)
             lastErrorBanner = nil
             isOfflineFallback = false
         } catch {
@@ -605,7 +612,7 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func applyBootstrap(_ boot: HubBootstrapPayload) {
+    private func applyBootstrap(_ boot: HubBootstrapPayload, applyInteractions: Bool) {
         updateUnreadFromTransition(newSessions: boot.sessions)
         sessions = boot.sessions
         groups = boot.groups
@@ -616,7 +623,7 @@ public final class AppCoordinator: ObservableObject {
         workspaces = boot.workspaces
         codexProjects = boot.codexProjects
         openclawAgents = boot.openclawAgents
-        pendingInteractions = boot.pendingInteractions
+        if applyInteractions { replacePendingInteractions(boot.pendingInteractions) }
         if let ov = boot.overview { overviewSnapshot = ov }
         if let sub = boot.subscriptions { subscriptionsSnapshot = sub }
 
@@ -641,6 +648,16 @@ public final class AppCoordinator: ObservableObject {
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
+    }
+
+    public func transcriptMessages(_ detail: HubSessionDetailPayload) -> [HubMessageItem] {
+        steeringTranscripts[detail.session.id]?.messages(merging: detail.messages) ?? detail.messages
+    }
+
+    private func reconcileSteeringTranscript(for key: String, with messages: [HubMessageItem]) {
+        guard var transcript = steeringTranscripts[key] else { return }
+        transcript.reconcile(with: messages)
+        if transcript != steeringTranscripts[key] { steeringTranscripts[key] = transcript }
     }
 
     public func openSession(_ summary: HubSessionSummary, pushIfNeeded: Bool = true, fresh: Bool = false) async {
@@ -688,7 +705,8 @@ public final class AppCoordinator: ObservableObject {
         guard openSessionRevision == revision else { return }
 
         do {
-            let detail = try await apiClient.fetchSessionDetail(
+            let pendingRevision = interactionRevision
+            var detail = try await apiClient.fetchSessionDetail(
                 endpoint: activeEndpoint,
                 harness: summary.harness,
                 sessionId: summary.sessionId,
@@ -696,11 +714,10 @@ public final class AppCoordinator: ObservableObject {
                 fresh: fresh
             )
             guard openSessionRevision == revision else { return }
+            reconcileDetailInteractions(&detail, requestedAt: pendingRevision)
+            reconcileSteeringTranscript(for: detail.session.id, with: detail.messages)
             activeDetail = detail
             if !detail.liveRunActive { liveStreamState.reset() }
-            if !detail.pendingInteractions.isEmpty {
-                mergePendingInteractions(detail.pendingInteractions, forSessionKey: summary.id)
-            }
             await snapshotStore.saveTranscript(detail)
             let snapshots = await snapshotStore.snapshot()
             guard openSessionRevision == revision else { return }
@@ -831,7 +848,13 @@ public final class AppCoordinator: ObservableObject {
             applyModeField(m, harness: s.harness, to: &req)
         }
         req.images = sessionImages
-        if steer, let turnId = detail.activeTurnId, !turnId.isEmpty {
+        if steer {
+            let turnId = liveStreamState.activeTurnId ?? detail.activeTurnId
+            guard let turnId, !turnId.isEmpty else {
+                showToast("活动轮次已变化，请刷新会话后再试", isError: true)
+                scheduleActiveDetailRefresh()
+                return
+            }
             req.expectedTurnId = turnId
         }
 
@@ -845,6 +868,13 @@ public final class AppCoordinator: ObservableObject {
         isSendingTurn = true
         defer { isSendingTurn = false }
 
+        let optimisticId = "optimistic-user-\(UUID().uuidString)"
+        if steer {
+            var transcript = steeringTranscripts[s.id, default: HubSteeringTranscript()]
+            transcript.insert(HubMessageItem(id: optimisticId, role: "user", text: composed,
+                                             createdAtMs: Date().timeIntervalSince1970 * 1000), existing: detail.messages)
+            steeringTranscripts[s.id] = transcript
+        }
         do {
             let resp = try await apiClient.sendTurn(endpoint: activeEndpoint, harness: s.harness, request: req)
             triggerHaptic(.medium)
@@ -860,6 +890,10 @@ public final class AppCoordinator: ObservableObject {
             }
             scheduleActiveDetailRefresh()
         } catch {
+            if steer, var transcript = steeringTranscripts[s.id] {
+                transcript.remove(id: optimisticId)
+                steeringTranscripts[s.id] = transcript.isEmpty ? nil : transcript
+            }
             if sessionDraftKey == s.id {
                 if sessionComposerText.isEmpty && sessionQuotes.isEmpty && sessionImages.isEmpty {
                     sessionComposerText = prevText
@@ -1077,6 +1111,7 @@ public final class AppCoordinator: ObservableObject {
                 sessionId: session.sessionId
             )
             sessions.removeAll { $0.id == session.id }
+            steeringTranscripts.removeValue(forKey: session.id)
             unreadSessionKeys.remove(session.id)
             persistUnreadKeys()
             if activeDetail?.session.id == session.id {
@@ -1177,6 +1212,7 @@ public final class AppCoordinator: ObservableObject {
                 payload: payload
             )
             triggerNotifyHaptic(.success)
+            interactionRevision &+= 1
             pendingInteractions.removeAll { $0.requestId == item.requestId }
             activeDetail?.pendingInteractions.removeAll { $0.requestId == item.requestId }
             showToast("已提交确认")
@@ -1874,6 +1910,14 @@ public final class AppCoordinator: ObservableObject {
             break
 
         case "connected":
+            if let object = frame.decodedJSONObject(),
+               let items = object["pendingInteractions"] as? [[String: Any]] {
+                interactionSnapshotSequence = object["pendingInteractionsSeq"] as? Int ?? frame.seq
+                replacePendingInteractions(items.compactMap(HubPendingInteraction.fromJSON))
+            } else {
+                interactionSnapshotSequence = nil
+                scheduleBootstrapRefresh()
+            }
             if let cid = frame.clientId, !cid.isEmpty {
                 sseClientId = cid
                 if let active = activeDetail?.session {
@@ -1896,7 +1940,11 @@ public final class AppCoordinator: ObservableObject {
                     sessions = parsed
                 }
                 if let rawInts = obj["pendingInteractions"] as? [[String: Any]] {
-                    pendingInteractions = rawInts.compactMap(HubPendingInteraction.fromJSON)
+                    let sequence = obj["pendingInteractionsSeq"] as? Int ?? frame.seq
+                    if isNewInteractionEvent(sequence) {
+                        interactionSnapshotSequence = sequence
+                        replacePendingInteractions(rawInts.compactMap(HubPendingInteraction.fromJSON))
+                    }
                 }
             }
 
@@ -1918,6 +1966,11 @@ public final class AppCoordinator: ObservableObject {
                activeDetail?.session.harness == h && activeDetail?.session.sessionId == sid,
                let rawMsgs = obj["messages"] as? [[String: Any]] {
                 let parsed = rawMsgs.enumerated().compactMap { HubMessageItem.fromJSON($1, fallbackIndex: $0) }
+                if parsed.isEmpty, let current = activeDetail, !current.messages.isEmpty {
+                    scheduleActiveDetailRefresh()
+                    return
+                }
+                reconcileSteeringTranscript(for: "\(h):\(sid)", with: parsed)
                 activeDetail?.messages = parsed
                 if let sDict = obj["session"] as? [String: Any], let s = HubSessionSummary.fromJSON(sDict) {
                     activeDetail?.session = s
@@ -1935,6 +1988,7 @@ public final class AppCoordinator: ObservableObject {
             if let h = frame.harness, let sid = frame.sessionId {
                 let key = "\(h):\(sid)"
                 sessions.removeAll { $0.id == key }
+                steeringTranscripts.removeValue(forKey: key)
                 unreadSessionKeys.remove(key)
                 if activeDetail?.session.id == key {
                     activeDetail = nil
@@ -1968,12 +2022,14 @@ public final class AppCoordinator: ObservableObject {
             scheduleBootstrapRefresh()
 
         case "interaction.requested":
-            if let obj = frame.decodedJSONObject(),
+            if isNewInteractionEvent(frame.seq), let obj = frame.decodedJSONObject(),
                let iDict = obj["interaction"] as? [String: Any],
                let item = HubPendingInteraction.fromJSON(iDict) {
+                interactionSnapshotSequence = frame.seq ?? interactionSnapshotSequence
+                interactionRevision &+= 1
                 pendingInteractions.removeAll { $0.requestId == item.requestId }
                 pendingInteractions.insert(item, at: 0)
-                if activeDetail?.session.id == "\(item.harness):\(item.sessionId)" {
+                if let session = activeDetail?.session, item.belongs(to: session) {
                     activeDetail?.pendingInteractions.removeAll { $0.requestId == item.requestId }
                     activeDetail?.pendingInteractions.insert(item, at: 0)
                 }
@@ -1981,7 +2037,9 @@ public final class AppCoordinator: ObservableObject {
             }
 
         case "interaction.resolved":
-            if let reqId = frame.requestId {
+            if isNewInteractionEvent(frame.seq), let reqId = frame.requestId {
+                interactionSnapshotSequence = frame.seq ?? interactionSnapshotSequence
+                interactionRevision &+= 1
                 pendingInteractions.removeAll { $0.requestId == reqId }
                 activeDetail?.pendingInteractions.removeAll { $0.requestId == reqId }
             }
@@ -2087,9 +2145,30 @@ public final class AppCoordinator: ObservableObject {
         assistantState.activeThread = thread
     }
 
-    private func mergePendingInteractions(_ incoming: [HubPendingInteraction], forSessionKey key: String) {
-        pendingInteractions.removeAll { "\($0.harness):\($0.sessionId)" == key }
-        pendingInteractions.insert(contentsOf: incoming, at: 0)
+    private func isNewInteractionEvent(_ sequence: Int?) -> Bool {
+        guard let sequence, let last = interactionSnapshotSequence else { return true }
+        return sequence > last
+    }
+
+    private func replacePendingInteractions(_ incoming: [HubPendingInteraction]) {
+        interactionRevision &+= 1
+        if pendingInteractions != incoming { pendingInteractions = incoming }
+        if let session = activeDetail?.session {
+            let scoped = incoming.filter { $0.belongs(to: session) }
+            if activeDetail?.pendingInteractions != scoped { activeDetail?.pendingInteractions = scoped }
+        }
+    }
+
+    private func reconcileDetailInteractions(_ detail: inout HubSessionDetailPayload, requestedAt revision: Int) {
+        let session = detail.session
+        if revision != interactionRevision {
+            detail.pendingInteractions = pendingInteractions.filter { $0.belongs(to: session) }
+            return
+        }
+        let reported = detail.pendingInteractions
+        let reportedIDs = Set(reported.map(\.requestId))
+        let otherSessions = pendingInteractions.filter { !$0.belongs(to: session) && !reportedIDs.contains($0.requestId) }
+        pendingInteractions = reported + otherSessions
     }
 
     private func scheduleActiveDetailRefresh() {
@@ -2097,12 +2176,20 @@ public final class AppCoordinator: ObservableObject {
         detailRefreshTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let self, let current = self.activeDetail?.session else { return }
-            if let freshDetail = try? await self.apiClient.fetchSessionDetail(
+            let requestedRevision = self.openSessionRevision
+            let pendingRevision = self.interactionRevision
+            if var freshDetail = try? await self.apiClient.fetchSessionDetail(
                 endpoint: self.activeEndpoint,
                 harness: current.harness,
                 sessionId: current.sessionId,
                 limit: 0
-            ), !Task.isCancelled, self.activeDetail?.session.id == current.id {
+            ), !Task.isCancelled, self.openSessionRevision == requestedRevision, self.activeDetail?.session.id == current.id {
+                self.reconcileDetailInteractions(&freshDetail, requestedAt: pendingRevision)
+                if freshDetail.messages.isEmpty, let existing = self.activeDetail, !existing.messages.isEmpty,
+                   existing.liveRunActive || freshDetail.liveRunActive {
+                    freshDetail.messages = existing.messages
+                }
+                self.reconcileSteeringTranscript(for: current.id, with: freshDetail.messages)
                 self.activeDetail = freshDetail
                 if !freshDetail.liveRunActive {
                     self.liveStreamState.reset()

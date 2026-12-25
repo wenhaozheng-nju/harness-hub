@@ -339,6 +339,7 @@ public struct NativeUnifiedAssistantView: View {
 
     @State private var isNearBottom: Bool = true
     @State private var shouldScrollAfterSend: Bool = false
+    @State private var selectedTranscriptMessageId: String?
 
     private let bottomAnchorId = "assistant-stream-bottom-anchor"
 
@@ -803,6 +804,7 @@ public struct NativeUnifiedAssistantView: View {
                     .padding(.vertical, 12)
                 }
                 .id(activeThread?.id ?? "__welcome__")
+                .onDisappear { selectedTranscriptMessageId = nil }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.refreshAssistantState(probe: false, fresh: true, quiet: false)
@@ -810,13 +812,13 @@ public struct NativeUnifiedAssistantView: View {
                 .onChange(of: lastTurnId, initial: true) { previous, latest in
                     guard let latest, let threadId = activeThread?.id else { return }
                     let sameThread = previous?.hasPrefix("\(threadId):") == true && previous != latest
-                    if !sameThread || shouldScrollAfterSend || isNearBottom {
+                    if !sameThread || shouldScrollAfterSend || (isNearBottom && selectedTranscriptMessageId == nil) {
                         shouldScrollAfterSend = false
-                        scrollToBottom(proxy, animated: sameThread)
+                        scrollToBottom(proxy, animated: sameThread, preserveSelection: sameThread)
                     }
                 }
 
-                if !turns.isEmpty && !isNearBottom {
+                if !turns.isEmpty && !isNearBottom && selectedTranscriptMessageId == nil {
                     Button {
                         coordinator.triggerHaptic(.light)
                         scrollToBottom(proxy, animated: true)
@@ -860,7 +862,8 @@ public struct NativeUnifiedAssistantView: View {
                             isLatestTurn: index == turns.count - 1,
                             onFocusComposer: {
                                 composerFocused = true
-                            }
+                            },
+                            onSelectionChange: updateTranscriptSelection
                         )
                         .id(turn.id)
                     }
@@ -875,10 +878,19 @@ public struct NativeUnifiedAssistantView: View {
         }
     }
 
-    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+    private func updateTranscriptSelection(messageId: String, selection: QuoteReplyItem?) {
+        if selection != nil, selectedTranscriptMessageId != messageId {
+            selectedTranscriptMessageId = messageId
+        } else if selection == nil, selectedTranscriptMessageId == messageId {
+            selectedTranscriptMessageId = nil
+        }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool, preserveSelection: Bool = false) {
         guard let threadId = coordinator.assistantState.activeThread?.id else { return }
         DispatchQueue.main.async {
-            guard coordinator.assistantState.activeThread?.id == threadId else { return }
+            guard coordinator.assistantState.activeThread?.id == threadId,
+                  !preserveSelection || selectedTranscriptMessageId == nil else { return }
             if animated {
                 withAnimation(.easeOut(duration: 0.22)) {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -1000,55 +1012,6 @@ public struct NativeUnifiedAssistantView: View {
 
     private var assistantComposerDock: some View {
         VStack(spacing: 7) {
-            // Floating selection quote pill
-            if let rawSelection = coordinator.assistantLiveSelection,
-               !rawSelection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let trimmed = rawSelection.trimmingCharacters(in: .whitespacesAndNewlines)
-                let preview = trimmed
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                HStack(spacing: 8) {
-                    Image(systemName: "quote.opening")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HubTheme.accent)
-                    Text(preview)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HubTheme.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        coordinator.appendAssistantQuote(roleLabel: "消息片段", text: trimmed)
-                        composerFocused = true
-                    } label: {
-                        Label("引用回复", systemImage: "arrowshape.turn.up.left.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HubTheme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(HubTheme.accent.opacity(0.16)))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        coordinator.assistantLiveSelection = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HubTheme.textTertiary)
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(HubTheme.surfaceElevated)
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(HubTheme.accent.opacity(0.32), lineWidth: 1))
-                )
-                .padding(.horizontal, 10)
-            }
-
             // Isolated Assistant Quote chips
             if !coordinator.assistantQuotes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1449,6 +1412,7 @@ private struct AssistantTurnCardView: View {
     let turn: AssistantTurnItem
     let isLatestTurn: Bool
     let onFocusComposer: () -> Void
+    let onSelectionChange: (String, QuoteReplyItem?) -> Void
 
     @State private var userPromptExpanded: Bool = false
     @State private var routeDetailsExpanded: Bool
@@ -1460,13 +1424,15 @@ private struct AssistantTurnCardView: View {
         threadId: String,
         turn: AssistantTurnItem,
         isLatestTurn: Bool,
-        onFocusComposer: @escaping () -> Void
+        onFocusComposer: @escaping () -> Void,
+        onSelectionChange: @escaping (String, QuoteReplyItem?) -> Void
     ) {
         self.coordinator = coordinator
         self.threadId = threadId
         self.turn = turn
         self.isLatestTurn = isLatestTurn
         self.onFocusComposer = onFocusComposer
+        self.onSelectionChange = onSelectionChange
         self._routeDetailsExpanded = State(initialValue: turn.isAwaitingConfirm)
     }
 
@@ -1528,12 +1494,22 @@ private struct AssistantTurnCardView: View {
             }
 
             if !displayBody.isEmpty {
-                Text(displayBody)
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(HubTheme.textPrimary)
-                    .lineLimit(isLongPrompt && !userPromptExpanded ? 8 : nil)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                let messageId = "ast-user:\(turn.id)"
+                let collapsed = isLongPrompt && !userPromptExpanded
+                let selectionText = collapsed ? String(displayBody.split(separator: "\n", omittingEmptySubsequences: false)
+                    .prefix(8).joined(separator: "\n").prefix(420)) + "…" : displayBody
+                SelectableQuoteTextView(
+                    text: selectionText,
+                    sourceLabel: "你的指令",
+                    messageId: messageId,
+                    renderInlineMarkdown: false,
+                    fontSize: 14.5,
+                    textColor: UIColor(HubTheme.textPrimary),
+                    enableQuoteAction: false,
+                    onSelectionDraftChange: { onSelectionChange(messageId, $0) }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onDisappear { onSelectionChange(messageId, nil) }
 
                 if isLongPrompt {
                     Button {
@@ -1732,11 +1708,12 @@ private struct AssistantTurnCardView: View {
     // MARK: Assistant Reply Card
 
     private var assistantReplyCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let messageId = "ast-reply:\(turn.id)"
+        return VStack(alignment: .leading, spacing: 8) {
             RichMarkdownView(
                 text: turn.assistantReply,
                 sourceLabel: "统一助手",
-                messageId: "ast-reply:\(turn.id)",
+                messageId: messageId,
                 allowPartialQuote: true,
                 loadImage: { path in
                     await coordinator.loadAuthenticatedMediaData(path: path)
@@ -1745,10 +1722,9 @@ private struct AssistantTurnCardView: View {
                     coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
                     onFocusComposer()
                 },
-                onSelectionDraftChange: { draft in
-                    coordinator.assistantLiveSelection = draft?.selectedText
-                }
+                onSelectionDraftChange: { onSelectionChange(messageId, $0) }
             )
+            .onDisappear { onSelectionChange(messageId, nil) }
 
             HStack(spacing: 8) {
                 if !turn.masterModelUsed.isEmpty {
@@ -2184,7 +2160,8 @@ private struct AssistantTurnCardView: View {
                     turnId: turn.id,
                     dispatch: dispatch,
                     defaultExpanded: isLastDispatch,
-                    onFocusComposer: onFocusComposer
+                    onFocusComposer: onFocusComposer,
+                    onSelectionChange: onSelectionChange
                 )
             } else if dispatch.status == "completed" && !effectiveRunning && !effectiveWaiting && dispatch.replyImagesCount == 0 {
                 Text("子会话已结束但未输出正文内容")
@@ -2514,6 +2491,7 @@ private struct AssistantDispatchReplyDisclosure: View {
     let turnId: String
     let dispatch: AssistantDispatchSummary
     let onFocusComposer: () -> Void
+    let onSelectionChange: (String, QuoteReplyItem?) -> Void
 
     @State private var isExpanded: Bool
 
@@ -2522,62 +2500,80 @@ private struct AssistantDispatchReplyDisclosure: View {
         turnId: String,
         dispatch: AssistantDispatchSummary,
         defaultExpanded: Bool,
-        onFocusComposer: @escaping () -> Void
+        onFocusComposer: @escaping () -> Void,
+        onSelectionChange: @escaping (String, QuoteReplyItem?) -> Void
     ) {
         self.coordinator = coordinator
         self.turnId = turnId
         self.dispatch = dispatch
         self.onFocusComposer = onFocusComposer
+        self.onSelectionChange = onSelectionChange
         self._isExpanded = State(initialValue: defaultExpanded)
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                RichMarkdownView(
-                    text: dispatch.replyPreview,
-                    sourceLabel: "子会话 #\(dispatch.attempt)",
-                    messageId: "ast-dispatch:\(turnId):\(dispatch.attempt)",
-                    allowPartialQuote: true,
-                    loadImage: { path in
-                        await coordinator.loadAuthenticatedMediaData(path: path)
-                    },
-                    onQuoteReply: { item in
-                        coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                        onFocusComposer()
-                    },
-                    onSelectionDraftChange: { draft in
-                        coordinator.assistantLiveSelection = draft?.selectedText
-                    }
-                )
-
-                HStack {
-                    Spacer()
-                    Button {
-                        UIPasteboard.general.string = dispatch.replyPreview
-                        coordinator.triggerHaptic(.light)
-                        coordinator.showToast("已复制子会话输出")
-                    } label: {
-                        Label("复制输出", systemImage: "doc.on.doc")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(HubTheme.textSecondary)
-                    }
-                    .buttonStyle(.plain)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("子会话输出预览")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer(minLength: 0)
                 }
-            }
-            .padding(9)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(HubTheme.surface)
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
-            )
-            .padding(.top, 6)
-        } label: {
-            Text("子会话输出预览")
-                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(HubTheme.textSecondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                let messageId = "ast-dispatch:\(turnId):\(dispatch.attempt)"
+                expandedBody(messageId: messageId)
+                    .onDisappear { onSelectionChange(messageId, nil) }
+            }
         }
-        .tint(HubTheme.accent)
+    }
+
+    private func expandedBody(messageId: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RichMarkdownView(
+                text: dispatch.replyPreview,
+                sourceLabel: "子会话 #\(dispatch.attempt)",
+                messageId: messageId,
+                allowPartialQuote: true,
+                loadImage: { path in
+                    await coordinator.loadAuthenticatedMediaData(path: path)
+                },
+                onQuoteReply: { item in
+                    coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                    onFocusComposer()
+                },
+                onSelectionDraftChange: { onSelectionChange(messageId, $0) }
+            )
+
+            HStack {
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = dispatch.replyPreview
+                    coordinator.triggerHaptic(.light)
+                    coordinator.showToast("已复制子会话输出")
+                } label: {
+                    Label("复制输出", systemImage: "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(HubTheme.surface)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
+        )
+        .padding(.top, 6)
     }
 }
 

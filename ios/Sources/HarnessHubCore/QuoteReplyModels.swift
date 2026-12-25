@@ -1,5 +1,26 @@
 import Foundation
 
+public enum HubQuoteSelection {
+    public static func snippet(in text: String, range: NSRange) -> String? {
+        let value = text as NSString
+        guard range.location >= 0, range.location <= value.length,
+              range.length > 0, range.length <= value.length - range.location,
+              value.rangeOfComposedCharacterSequences(for: range) == range else { return nil }
+        let snippet = value.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        return snippet.isEmpty ? nil : snippet
+    }
+
+    public static func retainedRange(_ range: NSRange, from oldText: String, to newText: String) -> NSRange? {
+        guard range.location >= 0, range.location <= min(oldText.utf16.count, newText.utf16.count),
+              range.length >= 0, range.length <= min(oldText.utf16.count, newText.utf16.count) - range.location else { return nil }
+        let end = range.location + range.length
+        // If preceding text changes, the same offsets can identify a different passage.
+        guard oldText.utf16.prefix(end).elementsEqual(newText.utf16.prefix(end)) else { return nil }
+        if range.length > 0, (newText as NSString).rangeOfComposedCharacterSequences(for: range) != range { return nil }
+        return range
+    }
+}
+
 public struct QuoteReplyItem: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var sourceLabel: String

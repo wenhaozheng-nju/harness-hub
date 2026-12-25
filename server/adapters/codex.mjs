@@ -236,14 +236,34 @@ function parseRequestUserInputOutput(rawOutput) {
   if (!trimmed) return { answers: null, note: "" };
   try {
     const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && parsed.answers && typeof parsed.answers === "object") {
-      return { answers: parsed.answers, note: "" };
+    if (parsed && typeof parsed === "object") {
+      if (parsed.answers && typeof parsed.answers === "object") return { answers: parsed.answers, note: "" };
+      if (parsed.accepted === true) return { answers: null, note: "Sent to the originating client" };
     }
   } catch {}
   return { answers: null, note: scrubSecrets(sanitizeToolText(trimmed)).slice(0, 400) };
 }
 
-export function formatRequestUserInputMessage(parsedArgs, rawOutput = null) {
+function parseAsyncQuestionReplies(text, questionItemsByCallId) {
+  const wrapper = text.trim().match(/^<send_user_message_question_reply>\s*([\s\S]+?)\s*<\/send_user_message_question_reply>$/);
+  if (!wrapper) return null;
+  let rows;
+  try { rows = JSON.parse(wrapper[1]); } catch { return null; }
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const replies = [];
+  for (const row of rows) {
+    let key;
+    try { key = JSON.parse(row?.questionItemId); } catch { return null; }
+    if (!Array.isArray(key) || key.length !== 3 || key[0] !== "request_user_input_async" ||
+        !Number.isSafeInteger(key[2]) || key[2] < 0 || typeof row?.answer !== "string") return null;
+    const question = questionItemsByCallId.get(key[1]);
+    if (!question?.isAsync || !question.parsedArgs.questions?.[key[2]]) return null;
+    replies.push({ question, questionIndex: key[2], answer: scrubSecrets(sanitizeToolText(row.answer).trim()) });
+  }
+  return replies;
+}
+
+export function formatRequestUserInputMessage(parsedArgs, rawOutput = null, asyncAnswers = null) {
   const questions = Array.isArray(parsedArgs?.questions) ? parsedArgs.questions : [];
   const { answers, note } = parseRequestUserInputOutput(rawOutput);
   const lines = ["**Interactive Question**"];
@@ -255,18 +275,18 @@ export function formatRequestUserInputMessage(parsedArgs, rawOutput = null) {
       const q = questions[idx] || {};
       const qId = String(q.id || `q${idx + 1}`);
       const header = q.header ? `[${String(q.header)}] ` : "";
-      const qText = String(q.question || "").trim();
-      lines.push(`${idx + 1}. ${header}${qText}`);
+      const qText = scrubSecrets(sanitizeToolText(String(q.question || q.title || "")).trim());
+      lines.push(`${idx + 1}. ${header}${qText || "Requested user input."}`);
       const opts = Array.isArray(q.options) ? q.options : [];
       for (const opt of opts) {
-        const label = String(opt?.label || "").trim();
+        const label = scrubSecrets(sanitizeToolText(typeof opt === "string" ? opt : String(opt?.label || "")).trim());
         const desc = String(opt?.description || "").trim();
         if (label) {
           lines.push(`   - **${label}**${desc ? ` — ${desc}` : ""}`);
         }
       }
-      if (answers && answers[qId] !== undefined) {
-        const ansObj = answers[qId];
+      const ansObj = asyncAnswers?.get(idx) ?? answers?.[qId];
+      if (ansObj !== undefined) {
         const list = Array.isArray(ansObj?.answers)
           ? ansObj.answers
           : Array.isArray(ansObj)
@@ -280,7 +300,7 @@ export function formatRequestUserInputMessage(parsedArgs, rawOutput = null) {
     }
   }
 
-  if (note) {
+  if (note && !asyncAnswers?.size) {
     lines.push(`\n> Status: ${note}`);
   }
   return lines.join("\n");
@@ -764,7 +784,16 @@ export function parseCodexRollout(rawText, fileInfo) {
     } else if (obj.type === "response_item" && obj.payload) {
       const p = obj.payload;
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
-        const text = sanitizeMessageText(extractTextFromContent(p.content), { role: p.role }).trim();
+        const rawText = extractTextFromContent(p.content);
+        const questionReplies = p.role === "user" ? parseAsyncQuestionReplies(rawText, questionItemsByCallId) : null;
+        if (questionReplies) {
+          for (const { question, questionIndex, answer } of questionReplies) {
+            question.answers.set(questionIndex, answer);
+            question.item.text = formatRequestUserInputMessage(question.parsedArgs, question.output, question.answers);
+          }
+          continue;
+        }
+        const text = sanitizeMessageText(rawText, { role: p.role }).trim();
         if (text) {
           if (p.role === "user" && !title) title = text.slice(0, 72);
           messages.push({
@@ -805,6 +834,8 @@ export function parseCodexRollout(rawText, fileInfo) {
           const qItem = {
             id: p.call_id || `tool_${messages.length + 1}`,
             role: "assistant",
+            phase: "interaction",
+            isInteractionPrompt: true,
             title: "Interactive Question",
             text: formatRequestUserInputMessage(parsedArgs, null),
             ...(currentTurnId ? { turnId: currentTurnId } : {}),
@@ -814,7 +845,7 @@ export function parseCodexRollout(rawText, fileInfo) {
           };
           messages.push(qItem);
           if (p.call_id) {
-            questionItemsByCallId.set(p.call_id, { item: qItem, parsedArgs });
+            questionItemsByCallId.set(p.call_id, { item: qItem, parsedArgs, isAsync: bareName === "request_user_input_async", answers: new Map() });
           }
         } else {
           const toolItem = {
@@ -834,7 +865,8 @@ export function parseCodexRollout(rawText, fileInfo) {
         const callId = p.call_id || "";
         if (callId && questionItemsByCallId.has(callId)) {
           const recQ = questionItemsByCallId.get(callId);
-          recQ.item.text = formatRequestUserInputMessage(recQ.parsedArgs, p.output);
+          recQ.output = p.output;
+          recQ.item.text = formatRequestUserInputMessage(recQ.parsedArgs, recQ.output, recQ.answers);
         } else if (callId && toolItemsByCallId.has(callId)) {
           const toolItem = toolItemsByCallId.get(callId);
           const output = typeof p.output === "string" ? p.output :

@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+# Exercise the production UIKit view using the desktop UIKit runtime. Requires
+# a signed-in macOS GUI session. Hardware iPad events are tested on device.
+ios_dir="$(cd "$(dirname "$0")/.." && pwd)"
+sdk="$(xcrun --sdk macosx --show-sdk-path)"
+if [[ ! -d "$sdk/System/iOSSupport/System/Library/Frameworks/UIKit.framework" ]]; then
+    echo "The macOS SDK does not contain the UIKit Catalyst framework" >&2
+    exit 1
+fi
+
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/harness-hub-selection.XXXXXX")"
+trap 'rm -rf "$work_dir"' EXIT
+app="$work_dir/SelectionQA.app"
+mkdir -p "$app/Contents/MacOS"
+
+# Compile the unchanged production text view through its next section marker.
+# The sections after it bring in the rest of the iOS UI and its build macros.
+awk '/^\/\/ MARK: - Rich Native Markdown View/ { print "#endif"; found=1; exit } { print } END { if (!found) exit 1 }' \
+    "$ios_dir/Sources/HarnessHubApp/SelectableQuoteTextView.swift" > "$work_dir/SelectableQuoteTextView.swift"
+
+cat > "$app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>io.harnesshub.native-selection-qa</string>
+    <key>CFBundleExecutable</key><string>SelectionQA</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleName</key><string>Harness Hub Selection QA</string>
+    <key>LSUIElement</key><true/>
+    <key>UIApplicationSceneManifest</key><dict>
+        <key>UIApplicationSupportsMultipleScenes</key><false/>
+    </dict>
+</dict></plist>
+EOF
+
+xcrun swiftc -sdk "$sdk" -target "$(uname -m)-apple-ios17.0-macabi" \
+    -F "$sdk/System/iOSSupport/System/Library/Frameworks" \
+    -L "$sdk/System/iOSSupport/usr/lib/swift" -parse-as-library \
+    "$ios_dir/Sources/HarnessHubCore/QuoteReplyModels.swift" \
+    "$ios_dir/Sources/HarnessHubApp/AppTheme.swift" \
+    "$work_dir/SelectableQuoteTextView.swift" \
+    "$ios_dir/tests/test-native-text-selection.swift" \
+    -o "$app/Contents/MacOS/SelectionQA"
+codesign -f -s - "$app"
+"$app/Contents/MacOS/SelectionQA"

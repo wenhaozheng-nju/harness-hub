@@ -198,3 +198,29 @@ test("rollout request_user_input calls and outputs render readable Q&A summaries
   assert.match(detail.messages[1].text, /1\. Provide release tag/);
   assert.match(detail.messages[1].text, /- Answer: v1\.4\.0-rc1/);
 });
+
+test("async questions display native titles, string options, and their matched answer", async (t) => {
+  const { archivedRoot, addThread, codex } = await createFixture(t);
+  const rolloutPath = path.join(archivedRoot, "rollout-async-qna.jsonl");
+  const item = (payload) => JSON.stringify({ type: "response_item", payload });
+  const reply = (callId, answer) => ({ type: "message", role: "user", id: `reply-${callId}`, content: [{ type: "input_text",
+    text: `<send_user_message_question_reply>\n${JSON.stringify([{ questionItemId: JSON.stringify(["request_user_input_async", callId, 0]), answer }])}\n</send_user_message_question_reply>`,
+  }] });
+  const prompt = item({ type: "function_call", name: "request_user_input_async", call_id: "async-call", arguments: JSON.stringify({ questions: [{ title: "Which device can run the UI test?", options: ["Phone", "Tablet"] }] }) });
+  const ack = item({ type: "function_call_output", call_id: "async-call", output: '{"accepted":true}' });
+  await fs.writeFile(rolloutPath, [prompt, ack].join("\n"));
+  addThread("async-qna-thread", rolloutPath, 0);
+
+  let detail = await codex.getSessionDetail("async-qna-thread");
+  assert.equal(detail.messages[0].phase, "interaction");
+  assert.match(detail.messages[0].text, /Which device can run the UI test\?[\s\S]+\*\*Tablet\*\*/);
+  assert.match(detail.messages[0].text, /Sent to the originating client/);
+  assert.doesNotMatch(detail.messages[0].text, /\{"accepted":true\}/);
+
+  await fs.appendFile(rolloutPath, "\n" + [item(reply("async-call", "Tablet")), item(reply("different-call", "Phone"))].join("\n"));
+  detail = await codex.getSessionDetail("async-qna-thread");
+  assert.match(detail.messages[0].text, /Answer: Tablet/);
+  assert.doesNotMatch(detail.messages[0].text, /Answer: Phone|Sent to the originating client/);
+  assert.ok(!detail.messages.some((message) => message.id === "reply-async-call"));
+  assert.ok(detail.messages.some((message) => message.id === "reply-different-call"));
+});

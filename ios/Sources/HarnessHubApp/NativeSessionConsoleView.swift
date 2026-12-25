@@ -1498,6 +1498,7 @@ public struct SessionChatDetailView: View {
     @State private var hasNewProgressBelow: Bool = false
     @State private var initialScrollDone: Bool = false
     @State private var pendingScrollTargetId: String? = nil
+    @State private var pendingSteeringRevealId: String?
 
     // Sheets & alerts
     @State private var showRenameAlert = false
@@ -1510,6 +1511,7 @@ public struct SessionChatDetailView: View {
     @State private var showSlashAssistSheet = false
     @State private var showMentionAssistSheet = false
     @State private var showPhotoPicker = false
+    @State private var showPendingInteractions = false
 
     // UI expansion state
     @State private var isPlanExpanded = false
@@ -1517,6 +1519,7 @@ public struct SessionChatDetailView: View {
     @State private var expandedUserMessageIds: Set<String> = []
     @State private var expandedStepGroupIds: Set<String> = []
     @State private var copiedMessageId: String? = nil
+    @State private var selectedTranscriptMessageId: String?
 
     public init(coordinator: AppCoordinator, initialSummary: HubSessionSummary) {
         self.coordinator = coordinator
@@ -1562,8 +1565,7 @@ public struct SessionChatDetailView: View {
         var combined: [HubPendingInteraction] = []
         var seen = Set<String>()
         for item in coordinator.pendingInteractions {
-            if item.harness == session.harness && item.sessionId == session.sessionId,
-               seen.insert(item.requestId).inserted {
+            if item.belongs(to: session), seen.insert(item.requestId).inserted {
                 combined.append(item)
             }
         }
@@ -1594,7 +1596,15 @@ public struct SessionChatDetailView: View {
     }
 
     private var userMessages: [HubMessageItem] {
-        (activeDetail?.messages ?? []).filter { $0.role == "user" }
+        visibleTranscriptMessages.filter { $0.role == "user" }
+    }
+
+    private var visibleTranscriptMessages: [HubMessageItem] {
+        activeDetail.map { coordinator.transcriptMessages($0) } ?? []
+    }
+
+    private var latestSteeringId: String? {
+        userMessages.last { $0.id.hasPrefix("optimistic-user-") }?.id
     }
 
     private var effectiveExternalUrl: String {
@@ -1604,7 +1614,7 @@ public struct SessionChatDetailView: View {
     }
 
     private var transcriptUnits: [TranscriptDisplayUnit] {
-        buildTranscriptUnits(from: activeDetail?.messages ?? [])
+        buildTranscriptUnits(from: visibleTranscriptMessages)
     }
 
     private var loadMediaClosure: (@Sendable (String) async -> Data?)? {
@@ -1624,8 +1634,8 @@ public struct SessionChatDetailView: View {
         let effort = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
         if !effort.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(effort)) }
         let syncText: String = {
-            if let dt = activeDetail?.desktopSyncText, !dt.isEmpty { return dt }
             if !sessionInteractions.isEmpty || session.isWaitingInput { return "等待确认" }
+            if let dt = activeDetail?.desktopSyncText, !dt.isEmpty { return dt }
             if isSessionBusy { return "运行中" }
             if coordinator.isOfflineFallback { return "离线快照" }
             return coordinator.sseConnected ? "实时同步" : "已同步"
@@ -1651,8 +1661,8 @@ public struct SessionChatDetailView: View {
 
                 if !sessionInteractions.isEmpty {
                     PendingInteractionDockView(
-                        coordinator: coordinator,
-                        interactions: sessionInteractions
+                        interactions: sessionInteractions,
+                        onOpen: { showPendingInteractions = true }
                     )
                 }
 
@@ -1810,13 +1820,17 @@ public struct SessionChatDetailView: View {
             }
             syncOverridesFromSession(session)
         }
-        .onDisappear {
-            coordinator.sessionLiveSelection = nil
-        }
+        .onDisappear { selectedTranscriptMessageId = nil }
         .onChange(of: activeDetail?.session) { _, updated in
             if let updated {
                 syncOverridesFromSession(updated)
             }
+        }
+        .onChange(of: sessionInteractions.isEmpty) { _, isEmpty in
+            if isEmpty { showPendingInteractions = false }
+        }
+        .sheet(isPresented: $showPendingInteractions) {
+            PendingInteractionsSheet(coordinator: coordinator, interactions: sessionInteractions)
         }
         .sheet(isPresented: $showPhotoPicker) {
             let remaining = max(1, HubComposerImageProcessor.maxImages - coordinator.sessionImages.count)
@@ -2063,7 +2077,11 @@ public struct SessionChatDetailView: View {
                                     LiveStreamingTurnCardView(
                                         harness: session.harness,
                                         stream: coordinator.liveStreamState,
-                                        loadImage: loadMediaClosure
+                                        loadImage: loadMediaClosure,
+                                        onSelectionChange: updateTranscriptSelection,
+                                        onQuoteReply: { item in
+                                            coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                                        }
                                     )
                                     .id("live-stream-card")
                                 }
@@ -2084,13 +2102,24 @@ public struct SessionChatDetailView: View {
                 .refreshable {
                     await coordinator.openSession(session, pushIfNeeded: false, fresh: true)
                 }
+                .onChange(of: latestSteeringId) { _, id in
+                    guard let id else { return }
+                    pendingSteeringRevealId = "msg-\(id)"
+                }
                 .onChange(of: lastUnitId, initial: true) { _, lastId in
                     guard lastId != nil else { return }
+                    guard pendingSteeringRevealId == nil else { return }
+                    guard selectedTranscriptMessageId == nil else {
+                        hasNewProgressBelow = true
+                        return
+                    }
                     if !initialScrollDone || isNearBottom {
                         let initial = !initialScrollDone
                         initialScrollDone = true
                         DispatchQueue.main.async {
-                            guard coordinator.activeDetail?.session.id == initialSummary.id else { return }
+                            guard coordinator.activeDetail?.session.id == initialSummary.id,
+                                  selectedTranscriptMessageId == nil,
+                                  pendingSteeringRevealId == nil else { return }
                             withAnimation(initial ? nil : .easeOut(duration: 0.2)) {
                                 proxy.scrollTo("transcript-bottom", anchor: .bottom)
                             }
@@ -2099,9 +2128,19 @@ public struct SessionChatDetailView: View {
                         hasNewProgressBelow = true
                     }
                 }
+                .task(id: pendingSteeringRevealId) {
+                    guard let target = pendingSteeringRevealId else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, pendingSteeringRevealId == target else { return }
+                    defer { pendingSteeringRevealId = nil }
+                    guard coordinator.activeDetail?.session.id == initialSummary.id,
+                          transcriptUnits.contains(where: { $0.id == target }) else { return }
+                    initialScrollDone = true
+                    proxy.scrollTo(target, anchor: .bottom)
+                }
                 .onChange(of: coordinator.liveStreamState.liveText.count) { _, _ in
                     guard matchesLiveStream else { return }
-                    if isNearBottom {
+                    if isNearBottom && selectedTranscriptMessageId == nil && pendingSteeringRevealId == nil {
                         proxy.scrollTo("transcript-bottom", anchor: .bottom)
                     } else {
                         hasNewProgressBelow = true
@@ -2109,7 +2148,7 @@ public struct SessionChatDetailView: View {
                 }
                 .onChange(of: coordinator.liveStreamState.stepCount) { _, _ in
                     guard matchesLiveStream else { return }
-                    if isNearBottom {
+                    if isNearBottom && selectedTranscriptMessageId == nil && pendingSteeringRevealId == nil {
                         withAnimation(.easeOut(duration: 0.18)) {
                             proxy.scrollTo("transcript-bottom", anchor: .bottom)
                         }
@@ -2125,7 +2164,7 @@ public struct SessionChatDetailView: View {
                     }
                 }
 
-                if !isNearBottom {
+                if selectedTranscriptMessageId == nil && (!isNearBottom || hasNewProgressBelow) {
                     Button {
                         coordinator.triggerHaptic(.light)
                         hasNewProgressBelow = false
@@ -2169,10 +2208,12 @@ public struct SessionChatDetailView: View {
         case .message(let msg):
             if msg.role == "user" {
                 userMessageBubble(msg)
+                    .onDisappear { updateTranscriptSelection(messageId: msg.id, selection: nil) }
             } else if msg.role == "system" || msg.systemContext {
                 systemMessageCard(msg)
             } else {
                 assistantMessageBubble(msg)
+                    .onDisappear { updateTranscriptSelection(messageId: msg.id, selection: nil) }
             }
         case .singleStep(let step):
             singleStepDisclosureCard(step)
@@ -2233,8 +2274,9 @@ public struct SessionChatDetailView: View {
                         text: displayBody,
                         sourceLabel: "你的消息",
                         messageId: msg.id,
-                        allowPartialQuote: false,
-                        loadImage: loadMediaClosure
+                        allowPartialQuote: true,
+                        loadImage: loadMediaClosure,
+                        onSelectionDraftChange: { updateTranscriptSelection(messageId: msg.id, selection: $0) }
                     )
                 }
 
@@ -2350,9 +2392,7 @@ public struct SessionChatDetailView: View {
                     onQuoteReply: { item in
                         coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
                     },
-                    onSelectionDraftChange: { item in
-                        coordinator.sessionLiveSelection = item?.selectedText
-                    }
+                    onSelectionDraftChange: { updateTranscriptSelection(messageId: msg.id, selection: $0) }
                 )
             }
 
@@ -2370,6 +2410,14 @@ public struct SessionChatDetailView: View {
                         .stroke(HubTheme.border, lineWidth: 1)
                 )
         )
+    }
+
+    private func updateTranscriptSelection(messageId: String, selection: QuoteReplyItem?) {
+        if selection != nil, selectedTranscriptMessageId != messageId {
+            selectedTranscriptMessageId = messageId
+        } else if selection == nil, selectedTranscriptMessageId == messageId {
+            selectedTranscriptMessageId = nil
+        }
     }
 
     private func systemMessageCard(_ msg: HubMessageItem) -> some View {
@@ -2424,9 +2472,14 @@ public struct SessionChatDetailView: View {
                             text: cleaned,
                             sourceLabel: step.roleLabel,
                             messageId: step.id,
-                            allowPartialQuote: false,
-                            loadImage: loadMediaClosure
+                            allowPartialQuote: true,
+                            loadImage: loadMediaClosure,
+                            onQuoteReply: { item in
+                                coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                            },
+                            onSelectionDraftChange: { updateTranscriptSelection(messageId: step.id, selection: $0) }
                         )
+                        .onDisappear { updateTranscriptSelection(messageId: step.id, selection: nil) }
                     }
                 }
                 if !step.images.isEmpty {
@@ -2682,46 +2735,6 @@ public struct SessionChatDetailView: View {
 
     private var composerDock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Floating live selection quote chip
-            if let sel = coordinator.sessionLiveSelection?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !sel.isEmpty {
-                HStack(spacing: 8) {
-                    Button {
-                        coordinator.appendSessionQuote(roleLabel: "选中片段", text: sel)
-                        composerFocused = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "quote.opening")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("引用选中内容")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text("· \(sel.replacingOccurrences(of: "\n", with: " "))")
-                                .font(.system(size: 11))
-                                .lineLimit(1)
-                                .frame(maxWidth: 160, alignment: .leading)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(HubTheme.accent))
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Button {
-                        coordinator.sessionLiveSelection = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(HubTheme.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
             // Quote chips strip
             if !coordinator.sessionQuotes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3255,19 +3268,11 @@ private struct LiveStreamingTurnCardView: View {
     let harness: String
     let stream: LiveRunStreamState
     let loadImage: (@Sendable (String) async -> Data?)?
+    let onSelectionChange: (String, QuoteReplyItem?) -> Void
+    let onQuoteReply: (QuoteReplyItem) -> Void
 
     @State private var showReasoning = false
     @State private var showRecentSteps = false
-
-    init(
-        harness: String,
-        stream: LiveRunStreamState,
-        loadImage: (@Sendable (String) async -> Data?)? = nil
-    ) {
-        self.harness = harness
-        self.stream = stream
-        self.loadImage = loadImage
-    }
 
     var body: some View {
         let color = HubTheme.harnessColor(harness)
@@ -3395,13 +3400,17 @@ private struct LiveStreamingTurnCardView: View {
             }
 
             if !stream.liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let messageId = "live-\(stream.activeRunId ?? "run")"
                 RichMarkdownView(
                     text: stream.liveText,
                     sourceLabel: "\(HubTheme.harnessShortTitle(harness)) 实时输出",
-                    messageId: "live-\(stream.activeRunId ?? "run")",
-                    allowPartialQuote: false,
-                    loadImage: loadImage
+                    messageId: messageId,
+                    allowPartialQuote: true,
+                    loadImage: loadImage,
+                    onQuoteReply: onQuoteReply,
+                    onSelectionDraftChange: { onSelectionChange(messageId, $0) }
                 )
+                .onDisappear { onSelectionChange(messageId, nil) }
             }
 
             if let err = stream.errorText, !err.isEmpty {
@@ -3438,25 +3447,71 @@ private struct LiveStreamingTurnCardView: View {
 // MARK: - Full 4-Kind Pending Interaction Dock
 
 private struct PendingInteractionDockView: View {
+    let interactions: [HubPendingInteraction]
+    let onOpen: () -> Void
+
+    var body: some View {
+        if let active = interactions.first {
+            Button(action: onOpen) {
+                HStack(spacing: 9) {
+                    Image(systemName: "questionmark.bubble.fill")
+                        .foregroundStyle(HubTheme.warn)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(interactions.count > 1 ? "有 \(interactions.count) 项待处理" : (active.title.isEmpty ? "需要你的确认" : active.title))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(HubTheme.textPrimary)
+                            .lineLimit(1)
+                        let preview = [active.questions.first?.question ?? "", active.prompt, active.message]
+                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        if let preview {
+                            Text(preview)
+                                .font(.footnote)
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.up")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(HubTheme.surface)
+            .overlay(alignment: .top) { Divider().overlay(HubTheme.warn.opacity(0.5)) }
+            .accessibilityHint("打开待处理问题和确认项")
+        }
+    }
+}
+
+private struct PendingInteractionsSheet: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var coordinator: AppCoordinator
     let interactions: [HubPendingInteraction]
 
     var body: some View {
-        if let active = interactions.first {
+        NavigationStack {
             ScrollView {
-                PendingInteractionCardView(
-                    coordinator: coordinator,
-                    interaction: active,
-                    totalCount: interactions.count
-                )
-                .id(active.requestId)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                VStack(spacing: 12) {
+                    ForEach(interactions) { interaction in
+                        PendingInteractionCardView(coordinator: coordinator, interaction: interaction)
+                    }
+                }
+                .padding(12)
             }
-            .frame(maxHeight: 330)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(HubTheme.surface)
-            .overlay(alignment: .top) { Divider().overlay(HubTheme.warn.opacity(0.5)) }
+            .scrollDismissesKeyboard(.interactively)
+            .background(HubTheme.canvas)
+            .navigationTitle("待处理问题")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
     }
 }
@@ -3464,7 +3519,6 @@ private struct PendingInteractionDockView: View {
 private struct PendingInteractionCardView: View {
     @ObservedObject var coordinator: AppCoordinator
     let interaction: HubPendingInteraction
-    let totalCount: Int
 
     @State private var showDetails = false
     @State private var isSubmitting = false
@@ -3521,9 +3575,6 @@ private struct PendingInteractionCardView: View {
                     .lineLimit(2)
                 Spacer(minLength: 4)
                 HubPillTag(kindBadgeMeta.badge, color: HubTheme.warn)
-                if totalCount > 1 {
-                    HubPillTag("1/\(totalCount)", color: HubTheme.accent)
-                }
             }
 
             switch normalizedKind {
