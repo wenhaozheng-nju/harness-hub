@@ -305,6 +305,7 @@ let selectionQuotePopover = null;
 let attentionTracker = null;
 let followupQueue = null;
 let followupSubmitInFlight = false;
+const followupPayloadSendLocks = new Set();
 let followupSteeringKey = "";
 const pendingQueueCompletions = new Map();
 let draftHistoryStore = null;
@@ -3593,6 +3594,13 @@ function renderComposerPermissionNotice(role) {
   notice.hidden = !text;
 }
 
+function syncFollowupSendDisabled(btn) {
+  if (!btn) return;
+  const activeSessionId = state.activeSession?.id;
+  btn.disabled = !activeSessionId || state.chatDetail?.session?.id !== activeSessionId ||
+    followupSubmitInFlight || followupPayloadSendLocks.size > 0;
+}
+
 async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {}) {
   if (!params?.harness || !params?.id || (!params.prompt && !params.images?.length)) return false;
   const {
@@ -3616,7 +3624,11 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
   // Keep the Copilot composer available while an earlier queued message is acknowledged.
   const sendBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSend");
   const steerBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSteer");
-  if (sendBtn) sendBtn.disabled = true;
+  const sendLock = Symbol();
+  if (sendBtn) {
+    followupPayloadSendLocks.add(sendLock);
+    syncFollowupSendDisabled(sendBtn);
+  }
   if (steerBtn) steerBtn.disabled = true;
   let accepted = false;
   try {
@@ -3788,7 +3800,10 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     toast("发送失败：" + err.message);
     return false;
   } finally {
-    if (sendBtn) sendBtn.disabled = false;
+    if (sendBtn) {
+      followupPayloadSendLocks.delete(sendLock);
+      syncFollowupSendDisabled(sendBtn);
+    }
     if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
   }
 }
@@ -4622,9 +4637,12 @@ function loadSessionPreview(key) {
 function showSessionPreview(preview) {
   const viewport = $("messagesViewport");
   // History is readable immediately. Sending and interaction controls wait for live session state.
-  $("btnFollowupSend").disabled = true;
-  $("btnFollowupSteer")?.classList.add("hidden");
-  $("btnFollowupQueue")?.classList.add("hidden");
+  syncFollowupSendDisabled($("btnFollowupSend"));
+  const queueBtn = $("btnFollowupQueue");
+  if (queueBtn) {
+    queueBtn.hidden = true;
+    queueBtn.disabled = true;
+  }
   $("chatControlsBar")?.classList.add("hidden");
   $("liveProgressStrip")?.classList.add("hidden");
   $("chatSyncReceipt").textContent = "";
@@ -5598,6 +5616,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   $("btnStopRun").classList.toggle("hidden", !isRunning);
   $("btnStopRun").dataset.runId = live?.runId || state.chatDetail.liveRun?.runId || s.activeRunId || "";
   const followupBtn = $("btnFollowupSend");
+  if (followupBtn) syncFollowupSendDisabled(followupBtn);
   const queueBtn = $("btnFollowupQueue");
   const steerBtn = $("btnFollowupSteer");
   const queueSendInFlight = harness === "copilot" && Boolean(followupQueue?.isSending(liveKey));
@@ -8230,8 +8249,8 @@ function bindEvents() {
       toast("发送失败：" + err.message);
     } finally {
       followupSubmitInFlight = false;
-      btn.disabled = false;
-      if (queueBtn) queueBtn.disabled = Boolean(queueBtn.hidden);
+      syncFollowupSendDisabled(btn);
+      if (queueBtn) queueBtn.disabled = queueBtn.hidden || btn.disabled;
       if (steerBtn) steerBtn.disabled = Boolean(steerBtn.hidden);
       followupImages.setBusy(false);
       followupQuotes?.setBusy?.(false);
