@@ -27,18 +27,61 @@ extension Bundle {
 }
 SWIFT
 
-sources=()
-while IFS= read -r -d '' source; do
-  sources+=("$source")
-done < <(find "$source_dir/Sources/SwiftMath" -name '*.swift' -print0)
-
 build_key="$(printf '%s\n' "$revision" "$sdk" "$target" "$("$compiler" --version)")"
+if [[ "$target" == *-apple-ios* && "$target" != *-macabi ]]; then
+  build_key="$build_key:graphics-c-api"
+fi
 if [[ ! -s "$build_dir/libSwiftMath.a" || ! -s "$build_dir/SwiftMath.swiftmodule" ||
       ! -f "$build_dir/build-key" || "$(cat "$build_dir/build-key")" != "$build_key" ]]; then
   platform_args=()
+  display_source="$source_dir/Sources/SwiftMath/MathRender/MTMathListDisplay.swift"
   if [[ "$target" == *-macabi ]]; then
     platform_args+=(-F "$sdk/System/iOSSupport/System/Library/Frameworks")
+  elif [[ "$target" == *-apple-ios* ]]; then
+    # Standalone SDKs may omit Swift CoreGraphics overlay symbols. Use their
+    # equivalent public C entry points for the dependency's drawing calls.
+    cat > "$build_dir/module.modulemap" <<'MAP'
+module SwiftMathGraphicsCompat {
+    header "GraphicsCompat.h"
+    export *
+}
+MAP
+    cat > "$build_dir/GraphicsCompat.h" <<'HEADER'
+#include <CoreGraphics/CoreGraphics.h>
+
+static inline void SwiftMathSetTextPosition(CGContextRef context, CGPoint point) {
+    CGContextSetTextPosition(context, point.x, point.y);
+}
+static inline void SwiftMathFillPath(CGContextRef context) {
+    CGContextFillPath(context);
+}
+static inline void SwiftMathSetLineDash(CGContextRef context, const CGFloat *lengths, size_t count) {
+    CGContextSetLineDash(context, 0, lengths, count);
+}
+static inline void SwiftMathMoveTo(CGContextRef context, CGPoint point) {
+    CGContextMoveToPoint(context, point.x, point.y);
+}
+static inline void SwiftMathLineTo(CGContextRef context, CGPoint point) {
+    CGContextAddLineToPoint(context, point.x, point.y);
+}
+HEADER
+    {
+      printf 'import SwiftMathGraphicsCompat\n'
+      sed -E \
+        -e 's/context\.textPosition = (.*)/SwiftMathSetTextPosition(context, \1)/' \
+        -e 's/context\.fillPath\(\)/SwiftMathFillPath(context)/' \
+        -e 's/context\.setLineDash\(phase: 0, lengths: (\[[^]]+\])\)/SwiftMathSetLineDash(context, \1, 2)/' \
+        -e 's/context\.move\(to: ([^)]+)\)/SwiftMathMoveTo(context, \1)/' \
+        -e 's/context\.addLine\(to: ([^)]+)\)/SwiftMathLineTo(context, \1)/' \
+        "$display_source"
+    } > "$build_dir/MTMathListDisplay.swift"
+    display_source="$build_dir/MTMathListDisplay.swift"
+    platform_args+=(-I "$build_dir")
   fi
+  sources=("$display_source")
+  while IFS= read -r -d '' source; do
+    sources+=("$source")
+  done < <(find "$source_dir/Sources/SwiftMath" -name '*.swift' ! -name 'MTMathListDisplay.swift' -print0)
   rm -f "$build_dir/build-key"
   "$compiler" -sdk "$sdk" -target "$target" ${platform_args[@]+"${platform_args[@]}"} \
     -swift-version 5 -O -module-name SwiftMath -emit-module -emit-library -static \
