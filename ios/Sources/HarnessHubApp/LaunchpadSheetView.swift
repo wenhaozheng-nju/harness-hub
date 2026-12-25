@@ -8,7 +8,7 @@ import UIKit
 public struct LaunchpadSheetView: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var promptFocused: Bool
+    @State private var promptFocused = false
 
     @State private var selectedHarness: String = "codex"
     @State private var titleText: String = ""
@@ -933,16 +933,22 @@ public struct LaunchpadSheetView: View {
                 }
             }
 
-            TextField(
-                "向 \(HubTheme.harnessTitle(selectedHarness)) 描述你的目标、背景或具体验收标准…",
+            NativeAssistedComposer(
+                coordinator: coordinator,
+                harness: selectedHarness,
+                cwd: effectiveCwd,
+                isChat: false,
+                isRunning: false,
+                placeholder: "向 \(HubTheme.harnessTitle(selectedHarness)) 描述你的目标、背景或具体验收标准…",
                 text: $promptText,
-                axis: .vertical
+                isFocused: $promptFocused,
+                minHeight: 100,
+                maxHeight: 220,
+                canSubmit: { canLaunch },
+                onSubmit: { Task { await submitLaunch() } },
+                onSlashAction: performSlashAction
             )
-            .font(.system(size: 15))
-            .foregroundStyle(HubTheme.textPrimary)
-            .lineLimit(4...10)
-            .focused($promptFocused)
-            .padding(12)
+            .padding(4)
             .background(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(HubTheme.surface)
@@ -1053,26 +1059,25 @@ public struct LaunchpadSheetView: View {
     }
 
     private func applySlashCommand(_ cmd: HubSlashCommand) {
-        switch cmd.actionKind {
-        case "set_option":
-            let val = cmd.actionOptionValue
-            switch cmd.actionOptionKey {
-            case "model": selectedModel = val
-            case "reasoningEffort", "thinking": selectedEffort = val
-            case "sandbox", "agyPermission", "claudeMode", "permission": selectedPermission = val
-            case "collaborationMode", "copilotMode", "agyMode", "museMode": selectedMode = val
-            case "contextPreset": selectedContextPreset = val
-            default: break
-            }
-            coordinator.triggerHaptic(.light)
-            coordinator.showToast("已设置 \(cmd.label)")
-
-        case "insert_text":
-            insertIntoPrompt(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
-
-        default:
+        if !performSlashAction(cmd) {
             insertIntoPrompt(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
         }
+    }
+
+    private func performSlashAction(_ cmd: HubSlashCommand) -> Bool {
+        guard cmd.actionKind == "set_option" else { return false }
+        let val = cmd.actionOptionValue
+        switch cmd.actionOptionKey {
+        case "model": selectedModel = val
+        case "reasoningEffort", "thinking": selectedEffort = val
+        case "sandbox", "agyPermission", "claudeMode", "permission": selectedPermission = val
+        case "collaborationMode", "copilotMode", "agyMode", "museMode": selectedMode = val
+        case "contextPreset": selectedContextPreset = val
+        default: break
+        }
+        coordinator.triggerHaptic(.light)
+        coordinator.showToast("已设置 \(cmd.label)")
+        return true
     }
 
     private func submitLaunch() async {

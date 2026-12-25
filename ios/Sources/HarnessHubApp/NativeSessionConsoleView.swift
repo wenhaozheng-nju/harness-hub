@@ -7,6 +7,24 @@ import UIKit
 
 public typealias NativeSessionConsoleView = SessionsTabRootView
 
+struct NativeTranscriptBottomAnchor: View {
+    let id: String
+    let onProximityChange: (Bool) -> Void
+
+    var body: some View {
+        Color.clear.frame(height: 1)
+            .id(id)
+            .onGeometryChange(for: Bool.self) { geometry in
+                let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                guard let viewport = geometry.bounds(of: space) else { return true }
+                let bottom = geometry.frame(in: space).maxY
+                return (0...viewport.height + 70).contains(bottom)
+            } action: { isNear in
+                onProximityChange(isNear)
+            }
+    }
+}
+
 // MARK: - Shared Internal Helpers
 
 internal enum HubSessionDisplayHelper {
@@ -1466,7 +1484,7 @@ public struct SessionChatDetailView: View {
     public let initialSummary: HubSessionSummary
 
     @Environment(\.openURL) private var openURL
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
 
     // Per-session composer overrides
     @State private var showControlsBar = false
@@ -2012,71 +2030,70 @@ public struct SessionChatDetailView: View {
     // MARK: Smart Native Transcript
 
     private var transcriptSection: some View {
-        ScrollViewReader { proxy in
+        let units = transcriptUnits
+        let lastUnitId = units.last?.id ?? (matchesLiveStream ? "live-stream-card" : nil)
+        return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if coordinator.isLoadingSessionDetail && activeDetail == nil {
-                            HStack(spacing: 10) {
-                                ProgressView()
-                                Text("正在加载对话记录…")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(HubTheme.textSecondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 48)
-                        } else if transcriptUnits.isEmpty && !matchesLiveStream {
-                            ContentUnavailableView(
-                                "暂无消息记录",
-                                systemImage: "text.bubble",
-                                description: Text("在下方输入框发送第一条消息即可继续对话。")
-                            )
-                            .padding(.top, 40)
-                        } else {
-                            ForEach(transcriptUnits) { unit in
-                                transcriptUnitView(unit)
-                                    .id(unit.id)
-                            }
-
-                            if matchesLiveStream {
-                                LiveStreamingTurnCardView(
-                                    harness: session.harness,
-                                    stream: coordinator.liveStreamState,
-                                    loadImage: loadMediaClosure
+                    VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            if coordinator.isLoadingSessionDetail && activeDetail == nil {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                    Text("正在加载对话记录…")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(HubTheme.textSecondary)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                            } else if transcriptUnits.isEmpty && !matchesLiveStream {
+                                ContentUnavailableView(
+                                    "暂无消息记录",
+                                    systemImage: "text.bubble",
+                                    description: Text("在下方输入框发送第一条消息即可继续对话。")
                                 )
-                                .id("live-stream-card")
-                            }
-                        }
+                                .padding(.top, 40)
+                            } else {
+                                ForEach(units) { unit in
+                                    transcriptUnitView(unit)
+                                        .id(unit.id)
+                                }
 
-                        Color.clear
-                            .frame(height: 1)
-                            .id("transcript-bottom")
-                            .onAppear {
-                                isNearBottom = true
-                                hasNewProgressBelow = false
+                                if matchesLiveStream {
+                                    LiveStreamingTurnCardView(
+                                        harness: session.harness,
+                                        stream: coordinator.liveStreamState,
+                                        loadImage: loadMediaClosure
+                                    )
+                                    .id("live-stream-card")
+                                }
                             }
-                            .onDisappear {
-                                isNearBottom = false
-                            }
+
+                        }
+                        NativeTranscriptBottomAnchor(id: "transcript-bottom") { isNear in
+                            isNearBottom = isNear
+                            if isNear { hasNewProgressBelow = false }
+                        }
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 12)
                     .padding(.bottom, 18)
                 }
+                .id(initialSummary.id)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.openSession(session, pushIfNeeded: false, fresh: true)
                 }
-                .onChange(of: activeDetail?.messages.count ?? 0) { _, count in
-                    guard count > 0 else { return }
-                    if !initialScrollDone {
+                .onChange(of: lastUnitId, initial: true) { _, lastId in
+                    guard lastId != nil else { return }
+                    if !initialScrollDone || isNearBottom {
+                        let initial = !initialScrollDone
                         initialScrollDone = true
                         DispatchQueue.main.async {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                        }
-                    } else if isNearBottom {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                            guard coordinator.activeDetail?.session.id == initialSummary.id else { return }
+                            withAnimation(initial ? nil : .easeOut(duration: 0.2)) {
+                                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+                            }
                         }
                     } else {
                         hasNewProgressBelow = true
@@ -2105,14 +2122,6 @@ public struct SessionChatDetailView: View {
                     pendingScrollTargetId = nil
                     withAnimation(.easeInOut(duration: 0.28)) {
                         proxy.scrollTo(target, anchor: .top)
-                    }
-                }
-                .onAppear {
-                    if !initialScrollDone, let msgs = activeDetail?.messages, !msgs.isEmpty {
-                        initialScrollDone = true
-                        DispatchQueue.main.async {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                        }
                     }
                 }
 
@@ -2879,17 +2888,21 @@ public struct SessionChatDetailView: View {
 
             // Text input + submit/stop/steer/queue buttons
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    isSessionBusy ? "输入中途引导或排队跟进…" : "输入消息、指令或跟进…",
+                NativeAssistedComposer(
+                    coordinator: coordinator,
+                    harness: session.harness,
+                    cwd: session.cwd,
+                    isChat: true,
+                    isRunning: isSessionBusy,
+                    placeholder: isSessionBusy ? "输入中途引导或排队跟进…" : "输入消息、指令或跟进…",
                     text: $coordinator.sessionComposerText,
-                    axis: .vertical
+                    isFocused: $composerFocused,
+                    canSubmit: { hasComposerPayload && !coordinator.isSendingTurn },
+                    onSubmit: { Task { await submitComposerFromQuickCommand() } },
+                    onTextChanged: { _ in coordinator.persistSessionDraftDebounced() },
+                    onSlashAction: performSlashAction
                 )
-                .font(.system(size: 15))
-                .foregroundStyle(HubTheme.textPrimary)
-                .lineLimit(1...6)
-                .focused($composerFocused)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(HubTheme.surfaceElevated)
@@ -2898,9 +2911,6 @@ public struct SessionChatDetailView: View {
                                 .stroke(composerFocused ? HubTheme.accent.opacity(0.65) : HubTheme.border, lineWidth: 1)
                         )
                 )
-                .onChange(of: coordinator.sessionComposerText) { _, _ in
-                    coordinator.persistSessionDraftDebounced()
-                }
 
                 if isSessionBusy {
                     runningSubmitControls
@@ -3184,6 +3194,12 @@ public struct SessionChatDetailView: View {
     }
 
     private func applySlashCommand(_ cmd: HubSlashCommand) {
+        if !performSlashAction(cmd) {
+            insertIntoSessionComposer(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
+        }
+    }
+
+    private func performSlashAction(_ cmd: HubSlashCommand) -> Bool {
         switch cmd.actionKind {
         case "set_option":
             let key = cmd.actionOptionKey
@@ -3203,9 +3219,6 @@ public struct SessionChatDetailView: View {
             showControlsBar = true
             coordinator.triggerHaptic(.light)
             coordinator.showToast("已应用 \(cmd.label)")
-
-        case "insert_text":
-            insertIntoSessionComposer(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
 
         case "open_picker":
             showControlsBar = true
@@ -3230,9 +3243,9 @@ public struct SessionChatDetailView: View {
             }
 
         default:
-            let fallback = cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText
-            insertIntoSessionComposer(fallback)
+            return false
         }
+        return true
     }
 }
 

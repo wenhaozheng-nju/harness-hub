@@ -68,6 +68,7 @@ import { getWorkspaceDiff } from "./lib/workspace-git.mjs";
 import { summarizeModelScores } from "./lib/model-scoring.mjs";
 import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
 import { createMaintenanceGate, isDirectLoopbackRequest } from "./lib/maintenance-gate.mjs";
+import { versionWebCodeUrls } from "./lib/web-code-urls.mjs";
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_EVENT_BUFFER = 500;
@@ -1948,6 +1949,7 @@ export async function createHubServer(opts = {}) {
       : MIME_TYPES[ext] || "application/octet-stream";
     const isHtml = ext === ".html";
     const isVendor = segments[0] === "vendor";
+    const versionCodeUrls = isHtml || ((ext === ".js" || ext === ".mjs") && !isVendor);
     const cacheControl = isServiceWorker
       ? "no-store, no-cache, must-revalidate"
       : isManifest
@@ -1958,7 +1960,7 @@ export async function createHubServer(opts = {}) {
       ? "public, max-age=86400, stale-while-revalidate=604800"
       : "no-cache";
     const mtimeKey = Math.trunc(stat.mtimeMs);
-    const etag = isServiceWorker
+    const etag = isServiceWorker || versionCodeUrls
       ? `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}-${WEB_ASSET_VERSION}"`
       : `W/"${stat.size.toString(16)}-${mtimeKey.toString(16)}"`;
 
@@ -1982,7 +1984,9 @@ export async function createHubServer(opts = {}) {
       const rawFile = fs.readFileSync(resolved);
       const raw = isServiceWorker
         ? Buffer.from(rawFile.toString("utf8").replaceAll(SW_VERSION_PLACEHOLDER, WEB_ASSET_VERSION), "utf8")
-        : rawFile;
+        : versionCodeUrls
+          ? Buffer.from(versionWebCodeUrls(rawFile.toString("utf8"), WEB_ASSET_VERSION, { html: isHtml }), "utf8")
+          : rawFile;
       const gzip =
         STATIC_COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
       entry = { mtimeKey, size: stat.size, version: isServiceWorker ? WEB_ASSET_VERSION : "", raw, gzip };
@@ -2610,7 +2614,8 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && (sendMatch || steerMatch)) {
         const harness = safeHarnessId(safeDecodeSegment((sendMatch || steerMatch)[1]));
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
-          if (!steerMatch && body.expectedTurnId === undefined) {
+          const resolveCopilotSteering = harness === "copilot" && body.steer === true && body.expectedTurnId === undefined;
+          if (!steerMatch && body.expectedTurnId === undefined && !resolveCopilotSteering) {
             const admission = maintenanceGate.admit({ method, pathname });
             if (!admission.allowed) {
               throw Object.assign(makeHttpError(admission.payload.error, admission.status), {
@@ -2628,10 +2633,26 @@ export async function createHubServer(opts = {}) {
               throw makeHttpError("Copilot Desktop steering requires a same-origin JSON request", 403);
             }
           }
-          const expectedTurnId = safeSessionId(String(body.expectedTurnId || ""));
+          const requestedSessionId = steerMatch ? safeDecodeSegment(steerMatch[2]) : String(body.sessionId || "");
+          let turnId = body.expectedTurnId;
+          if (resolveCopilotSteering) {
+            const detail = requestedSessionId
+              ? await adapters.getSessionDetail(harness, safeSessionId(requestedSessionId), { limit: 1 }).catch((error) => {
+                if (error?.statusCode === 404) return null;
+                throw error;
+              })
+              : null;
+            turnId = detail?.activeTurnId;
+            if (!turnId) {
+              throw Object.assign(makeHttpError("No active Copilot turn to steer. Refresh the session and try again.", 409), {
+                code: "COPILOT_ACTIVE_TURN_UNAVAILABLE",
+              });
+            }
+          }
+          const expectedTurnId = safeSessionId(String(turnId || ""));
           const prompt = String(body.prompt || "").trim();
           assertTurnImageSupport(harness, decodedImages, isRemoteHarness(harness));
-          const sessionId = safeSessionId(steerMatch ? safeDecodeSegment(steerMatch[2]) : String(body.sessionId || ""));
+          const sessionId = safeSessionId(requestedSessionId);
           if (!prompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
           if (!adapters.steerTurn) throw makeHttpError("This harness cannot steer an active turn", 409);
           if (harness === "copilot" && decodedImages.length) {
@@ -3535,7 +3556,8 @@ export async function createHubServer(opts = {}) {
         ...(err?.code === "MAINTENANCE_DRAINING" ? { code: err.code, retryAfterSec: err.retryAfterSec } : {}),
         ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") ||
           String(err?.code || "").startsWith("COPILOT_ACP_") ||
-          err?.code === "COPILOT_DESKTOP_TURN_CHANGED"
+          err?.code === "COPILOT_DESKTOP_TURN_CHANGED" ||
+          err?.code === "COPILOT_ACTIVE_TURN_UNAVAILABLE"
           ? { code: err.code }
           : {}),
       });

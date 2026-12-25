@@ -443,6 +443,8 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
   // Fake .hub-steer extension socket reporting turnActive: false initially, then a real new turn.
   const steerSubscribers = new Set();
   const steerSockets = new Set();
+  const steeringRequests = [];
+  let subscribedTurnId = null;
   const steerServer = net.createServer((socket) => {
     steerSockets.add(socket);
     socket.once("close", () => {
@@ -463,12 +465,15 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
             ok: true,
             type: "subscribed",
             sessionId: sid,
-            activeTurnId: null,
-            turnActive: false,
-            canSteer: false,
+            activeTurnId: subscribedTurnId,
+            turnActive: Boolean(subscribedTurnId),
+            canSteer: Boolean(subscribedTurnId),
             hasBackgroundWork: false,
           }) + "\n"
         );
+      } else if (req.prompt) {
+        steeringRequests.push([req.turnId, req.prompt]);
+        socket.end(JSON.stringify({ ok: true, delivery: "steering" }) + "\n");
       } else {
         socket.end(JSON.stringify({ ok: true }) + "\n");
       }
@@ -513,6 +518,7 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
     config: {
       copilotHome: home,
       copilotBin: fakeCli,
+      copilotObserverPollMs: 500,
       stateDir: hubDir,
       workspaces: [home],
       demo: false,
@@ -530,7 +536,8 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  adapter.setLiveEventHandler(() => {});
+  const liveEvents = [];
+  adapter.setLiveEventHandler((event) => liveEvents.push(event));
   adapter.startObserver({ shouldPoll: () => true });
   for (let i = 0; i < 60 && (wsSockets.size === 0 || steerSubscribers.size === 0); i++) {
     await new Promise((r) => setTimeout(r, 25));
@@ -556,6 +563,7 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
         type: "session.event",
         sessionId: sid,
         activeTurnId,
+        canSteer: Boolean(activeTurnId),
         hasBackgroundWork: false,
         event: { type: evtType, data, timestamp: new Date().toISOString() },
       }) + "\n";
@@ -564,9 +572,35 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
   emitSteerEvent("user.message", { interactionId: "fresh-turn", content: "Start real turn" }, "desktop:fresh-turn");
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(await adapter.isSessionIdle(sid), false);
-  assert.equal((await adapter.getSessionDetail(sid)).session.status, "running");
+  const active = await adapter.getSessionDetail(sid);
+  assert.equal(active.session.status, "running");
+  assert.equal(active.canSteer, true);
+
+  subscribedTurnId = "desktop:fresh-turn";
+  for (const socket of steerSubscribers) socket.destroy();
+  await new Promise((r) => setTimeout(r, 50));
+  const disconnected = await adapter.getSessionDetail(sid);
+  assert.equal(disconnected.desktopLiveBridge, false);
+  assert.notEqual(disconnected.canSteer, true);
+  assert.ok(liveEvents.some((event) => event.turnId === subscribedTurnId && event.canSteer === false && event.desktopLiveBridge === false));
+  assert.equal(liveEvents.some((event) => event.type === "turn.completed" && event.turnId === subscribedTurnId), false);
+
+  for (let i = 0; i < 80 && !liveEvents.some((event) => event.turnId === subscribedTurnId && event.desktopLiveBridge === true); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const reconnected = await adapter.getSessionDetail(sid);
+  assert.equal(reconnected.activeTurnId, subscribedTurnId);
+  assert.equal(reconnected.canSteer, true);
+  await assert.rejects(adapter.steerTurn({ sessionId: sid, expectedTurnId: "desktop:stale", prompt: "wrong turn" }), {
+    code: "COPILOT_DESKTOP_TURN_CHANGED",
+  });
+  assert.deepEqual(await adapter.steerTurn({ sessionId: sid, expectedTurnId: subscribedTurnId, prompt: "same turn" }), {
+    sessionId: sid, turnId: subscribedTurnId, steered: true,
+  });
+  assert.deepEqual(steeringRequests, [[subscribedTurnId, "same turn"]]);
 
   // Once the real turn finishes with session.idle, adapter returns to idle.
+  subscribedTurnId = null;
   emitSteerEvent("session.idle", {}, null);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(await adapter.isSessionIdle(sid), true);

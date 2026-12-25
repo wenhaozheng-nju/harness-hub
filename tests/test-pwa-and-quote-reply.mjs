@@ -327,6 +327,13 @@ test("Hub server serves /sw.js, /manifest.json, /icons/*.png, and index CSP head
     const csp = idxRes.headers.get("content-security-policy") || "";
     assert.match(csp, /manifest-src 'self'/);
     assert.match(csp, /worker-src 'self'/);
+    const shell = await idxRes.text();
+    const assetVersion = shell.match(/src="\/app\.js\?v=([a-f0-9]{10})"/)?.[1];
+    assert.ok(assetVersion, "The PWA shell must use the current code-asset version");
+    assert.ok(shell.includes(`href="/styles.css?v=${assetVersion}"`));
+    const app = await fetch(`${base}/app.js?v=${assetVersion}`);
+    assert.equal(app.status, 200);
+    assert.ok((await app.text()).includes(`from "./composer-assist.js?v=${assetVersion}"`));
 
     const swRes = await fetch(`${base}/sw.js`);
     assert.equal(swRes.status, 200);
@@ -336,6 +343,7 @@ test("Hub server serves /sw.js, /manifest.json, /icons/*.png, and index CSP head
     const swBody = await swRes.text();
     assert.doesNotMatch(swBody, /__HH_ASSET_VERSION__/);
     assert.match(swBody, /const ASSET_VERSION = "[0-9a-f]{10}";/);
+    assert.ok(swBody.includes(`const ASSET_VERSION = "${assetVersion}"`));
 
     const mfRes = await fetch(`${base}/manifest.json`);
     assert.equal(mfRes.status, 200);

@@ -202,6 +202,9 @@ public final class AppCoordinator: ObservableObject {
     private var sseLastSeq: Int = 0
     private var toastTask: Task<Void, Never>?
     private var detailRefreshTask: Task<Void, Never>?
+    private var openSessionRevision = 0
+    private var sessionDraftKey: String?
+    private var sessionDrafts: [String: OfflineDraftItem?] = [:]
     private var bootstrapRefreshTask: Task<Void, Never>?
     private var assistantRefreshTask: Task<Void, Never>?
     private var deletedAssistantThreadIDs: Set<String> = []
@@ -557,6 +560,10 @@ public final class AppCoordinator: ObservableObject {
         }
         authenticated = false
         sessions = []
+        openSessionRevision += 1
+        detailRefreshTask?.cancel()
+        sessionDraftKey = nil
+        sessionDrafts.removeAll()
         activeDetail = nil
         sessionNavigationPath = []
         pendingInteractions = []
@@ -637,25 +644,36 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func openSession(_ summary: HubSessionSummary, pushIfNeeded: Bool = true, fresh: Bool = false) async {
+        openSessionRevision += 1
+        let revision = openSessionRevision
+        let isDifferentSession = sessionDraftKey != summary.id
+        sessionDraftKey = summary.id
+        detailRefreshTask?.cancel()
         selectedTab = .sessions
-        if pushIfNeeded {
-            if sessionNavigationPath.last?.id != summary.id {
-                sessionNavigationPath = [summary]
-            }
+        if pushIfNeeded, sessionNavigationPath.last?.id != summary.id {
+            sessionNavigationPath = [summary]
         }
         markSessionRead(summary.id)
+        isLoadingSessionDetail = true
+        defer {
+            if openSessionRevision == revision { isLoadingSessionDetail = false }
+        }
 
-        // Restore draft for this session
-        let draft = await snapshotStore.draft(for: summary.id)
-        sessionComposerText = draft?.text ?? ""
-        sessionQuotes = draft?.quotes ?? []
-        sessionImages = []
-        sessionLiveSelection = nil
+        if isDifferentSession {
+            activeDetail = nil
+            quickCommands = []
+            sessionComposerText = ""
+            sessionQuotes = []
+            sessionImages = []
+            sessionLiveSelection = nil
+            let saved = await snapshotStore.draft(for: summary.id)
+            guard openSessionRevision == revision else { return }
+            let draft = sessionDrafts[summary.id] ?? saved
+            sessionComposerText = draft?.text ?? ""
+            sessionQuotes = draft?.quotes ?? []
+        }
 
-        // Bind session-scoped live stream state
         liveStreamState.bind(harness: summary.harness, sessionId: summary.sessionId)
-
-        // Inform SSE server of focused session for live transcript streaming
         if let cid = sseClientId {
             let ep = activeEndpoint
             let h = summary.harness
@@ -663,14 +681,11 @@ public final class AppCoordinator: ObservableObject {
             Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: h, sessionId: sid) }
         }
 
-        // Show cached transcript immediately if available
-        if activeDetail?.session.id != summary.id,
-           let cached = await snapshotStore.transcript(for: summary.id) {
+        if activeDetail == nil, let cached = await snapshotStore.transcript(for: summary.id) {
+            guard openSessionRevision == revision else { return }
             activeDetail = cached
         }
-
-        isLoadingSessionDetail = true
-        defer { isLoadingSessionDetail = false }
+        guard openSessionRevision == revision else { return }
 
         do {
             let detail = try await apiClient.fetchSessionDetail(
@@ -680,30 +695,36 @@ public final class AppCoordinator: ObservableObject {
                 limit: 0,
                 fresh: fresh
             )
+            guard openSessionRevision == revision else { return }
             activeDetail = detail
-            if !detail.liveRunActive {
-                liveStreamState.reset()
-            }
+            if !detail.liveRunActive { liveStreamState.reset() }
             if !detail.pendingInteractions.isEmpty {
                 mergePendingInteractions(detail.pendingInteractions, forSessionKey: summary.id)
             }
             await snapshotStore.saveTranscript(detail)
-            offlineDatabase = await snapshotStore.snapshot()
-
-            // Load quick commands matching cwd/harness
-            if let cmds = try? await apiClient.fetchQuickCommands(endpoint: activeEndpoint, cwd: detail.session.cwd, harness: detail.session.harness) {
+            let snapshots = await snapshotStore.snapshot()
+            guard openSessionRevision == revision else { return }
+            offlineDatabase = snapshots
+            if let cmds = try? await apiClient.fetchQuickCommands(endpoint: activeEndpoint, cwd: detail.session.cwd, harness: detail.session.harness),
+               openSessionRevision == revision {
                 quickCommands = cmds
             }
         } catch {
+            guard openSessionRevision == revision else { return }
             if let cached = await snapshotStore.transcript(for: summary.id) {
+                guard openSessionRevision == revision else { return }
                 activeDetail = cached
-            } else {
+            } else if openSessionRevision == revision {
                 showToast(error.localizedDescription, isError: true)
             }
         }
     }
 
     public func closeActiveSession() {
+        openSessionRevision += 1
+        detailRefreshTask?.cancel()
+        sessionDraftKey = nil
+        isLoadingSessionDetail = false
         activeDetail = nil
         liveStreamState.unbind()
         if let cid = sseClientId {
@@ -713,10 +734,16 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func persistSessionDraftDebounced() {
-        guard let key = activeDetail?.session.id else { return }
-        let text = sessionComposerText
-        let quotes = sessionQuotes
+        guard let key = sessionDraftKey else { return }
+        updateSessionDraft(key, text: sessionComposerText, quotes: sessionQuotes)
+    }
+
+    private func updateSessionDraft(_ key: String, text: String, quotes: [QuoteReplyItem]) {
+        let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && quotes.isEmpty
+        let draft = empty ? nil : OfflineDraftItem(sessionKey: key, quotes: quotes, text: text)
+        sessionDrafts[key] = .some(draft)
         Task {
+            guard sessionDrafts[key] == .some(draft) else { return }
             await snapshotStore.saveDraftDebounced(sessionKey: key, quotes: quotes, text: text)
         }
     }
@@ -784,7 +811,7 @@ public final class AppCoordinator: ObservableObject {
         overrideMode: String? = nil,
         steer: Bool = false
     ) async {
-        guard let detail = activeDetail else { return }
+        guard !isSendingTurn, let detail = activeDetail, sessionDraftKey == detail.session.id else { return }
         let composed = QuotePromptFormatter.composePrompt(quotes: sessionQuotes, userInput: sessionComposerText)
         let hasImages = !sessionImages.isEmpty
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages else { return }
@@ -814,13 +841,14 @@ public final class AppCoordinator: ObservableObject {
         sessionComposerText = ""
         sessionQuotes = []
         sessionImages = []
+        updateSessionDraft(s.id, text: "", quotes: [])
         isSendingTurn = true
         defer { isSendingTurn = false }
 
         do {
             let resp = try await apiClient.sendTurn(endpoint: activeEndpoint, harness: s.harness, request: req)
             triggerHaptic(.medium)
-            await snapshotStore.saveDraft(sessionKey: s.id, quotes: [], text: "")
+            guard sessionDraftKey == s.id else { return }
             if steer {
                 showToast("已发送中途引导")
             } else if let rid = resp.runId, !rid.isEmpty {
@@ -831,17 +859,22 @@ public final class AppCoordinator: ObservableObject {
                 liveStreamState.startedAt = Date()
             }
             scheduleActiveDetailRefresh()
-        } catch HubAPIError.busy(_, let msg) {
-            // Auto-offer enqueue on busy session
-            sessionComposerText = prevText
-            sessionQuotes = prevQuotes
-            sessionImages = prevImages
-            showToast(msg.isEmpty ? "当前会话忙碌，可点击「排队」" : msg, isError: true)
         } catch {
-            sessionComposerText = prevText
-            sessionQuotes = prevQuotes
-            sessionImages = prevImages
-            showToast(error.localizedDescription, isError: true)
+            if sessionDraftKey == s.id {
+                if sessionComposerText.isEmpty && sessionQuotes.isEmpty && sessionImages.isEmpty {
+                    sessionComposerText = prevText
+                    sessionQuotes = prevQuotes
+                    sessionImages = prevImages
+                    updateSessionDraft(s.id, text: prevText, quotes: prevQuotes)
+                }
+            } else if (sessionDrafts[s.id] ?? nil) == nil {
+                updateSessionDraft(s.id, text: prevText, quotes: prevQuotes)
+            }
+            if case HubAPIError.busy(_, let message) = error {
+                showToast(message.isEmpty ? "当前会话忙碌，可点击「排队」" : message, isError: true)
+            } else {
+                showToast(error.localizedDescription, isError: true)
+            }
         }
     }
 
@@ -1393,6 +1426,7 @@ public final class AppCoordinator: ObservableObject {
             showControlSheet = true
             return
         }
+        guard !isSendingAssistant else { return }
         let bodyText = explicitPrompt ?? assistantComposerText
         let composed = explicitPrompt != nil ? bodyText : QuotePromptFormatter.composePrompt(quotes: assistantQuotes, userInput: bodyText)
         let imagesToSend = explicitPrompt != nil ? [] : assistantImages
@@ -1412,6 +1446,8 @@ public final class AppCoordinator: ObservableObject {
         let prevText = assistantComposerText
         let prevQuotes = assistantQuotes
         let prevImages = assistantImages
+        let selection = assistantSelectionRevision
+        let draftKey = threadId ?? "new"
         if explicitPrompt == nil {
             assistantComposerText = ""
             assistantQuotes = []
@@ -1420,6 +1456,18 @@ public final class AppCoordinator: ObservableObject {
 
         isSendingAssistant = true
         defer { isSendingAssistant = false }
+        if explicitPrompt == nil {
+            await snapshotStore.saveAssistantDraft(threadKey: draftKey, quotes: [], text: "")
+        }
+
+        func restoreFailedDraft() {
+            guard explicitPrompt == nil, selection == assistantSelectionRevision,
+                  assistantComposerText.isEmpty, assistantQuotes.isEmpty, assistantImages.isEmpty else { return }
+            assistantComposerText = prevText
+            assistantQuotes = prevQuotes
+            assistantImages = prevImages
+            persistAssistantDraftDebounced()
+        }
 
         do {
             let thread = try await apiClient.sendAssistantMessage(
@@ -1435,9 +1483,11 @@ public final class AppCoordinator: ObservableObject {
             )
             pendingAssistantClientRequestId = nil
             pendingAssistantDraftDigest = nil
-            guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
+            guard selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(thread.id) else { return }
             assistantState.activeThread = thread
-            await snapshotStore.saveAssistantDraft(threadKey: thread.id, quotes: [], text: "")
+            if threadId == nil, !assistantComposerText.isEmpty || !assistantQuotes.isEmpty {
+                persistAssistantDraftDebounced()
+            }
             triggerHaptic(.medium)
             await refreshAssistantState(threadId: thread.id, probe: false, quiet: true)
         } catch HubAPIError.maintenanceDraining(let retrySec, _) {
@@ -1451,7 +1501,7 @@ public final class AppCoordinator: ObservableObject {
                receipt.accepted, let thread = receipt.thread {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
-                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
+                guard selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 showToast("请求已被服务端接收")
                 return
@@ -1471,16 +1521,12 @@ public final class AppCoordinator: ObservableObject {
             ) {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
-                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
+                guard selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 return
             }
             guard !discardSendToDeletedAssistantThread(threadId) else { return }
-            if explicitPrompt == nil {
-                assistantComposerText = prevText
-                assistantQuotes = prevQuotes
-                assistantImages = prevImages
-            }
+            restoreFailedDraft()
             showToast("桥接仍在维护，请稍后重试", isError: true)
         } catch {
             guard !discardSendToDeletedAssistantThread(threadId) else { return }
@@ -1489,17 +1535,13 @@ public final class AppCoordinator: ObservableObject {
                receipt.accepted, let thread = receipt.thread {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
-                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
+                guard selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 showToast("已恢复发送回执")
                 return
             }
             guard !discardSendToDeletedAssistantThread(threadId) else { return }
-            if explicitPrompt == nil {
-                assistantComposerText = prevText
-                assistantQuotes = prevQuotes
-                assistantImages = prevImages
-            }
+            restoreFailedDraft()
             showToast(error.localizedDescription, isError: true)
         }
     }
@@ -2060,7 +2102,7 @@ public final class AppCoordinator: ObservableObject {
                 harness: current.harness,
                 sessionId: current.sessionId,
                 limit: 0
-            ) {
+            ), !Task.isCancelled, self.activeDetail?.session.id == current.id {
                 self.activeDetail = freshDetail
                 if !freshDetail.liveRunActive {
                     self.liveStreamState.reset()

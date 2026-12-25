@@ -18,7 +18,9 @@ const SLASH_CATEGORIES = [
 
 const TWO_WORD_SLASH_PREFIXES = new Set(["effort", "think"]);
 const AT_BOUNDARY_RE = /[\s,，。、：；！？()（）【】「」\[\]"'<>]/;
-const SLASH_BOUNDARY_RE = /\s/;
+const SLASH_BOUNDARY_RE = /[\s，。、：；！？（【「]/;
+const CJK_MENTION_BOUNDARY_RE = /\p{Script=Han}/u;
+const TRIGGER_CHARACTERS = { "@": "@", "＠": "@", "/": "/", "／": "/", "$": "$", "＄": "$" };
 
 export function detectComposerTrigger(text, cursorPos) {
   const str = String(text ?? "");
@@ -31,18 +33,17 @@ export function detectComposerTrigger(text, cursorPos) {
   const maxLookback = Math.min(before.length, 88);
   for (let offset = 1; offset <= maxLookback; offset++) {
     const idxInBefore = before.length - offset;
-    const ch = before[idxInBefore];
-    if (ch !== "@" && ch !== "/" && ch !== "$") continue;
+    const ch = TRIGGER_CHARACTERS[before[idxInBefore]];
+    if (!ch) continue;
 
     const absStart = lineStart + idxInBefore;
     const prevChar = absStart > 0 ? str[absStart - 1] : "";
     const query = before.slice(idxInBefore + 1);
 
     if (ch === "/") {
-      // Must be at start of text/line or preceded by whitespace
       if (prevChar && !SLASH_BOUNDARY_RE.test(prevChar)) continue;
       // Avoid matching URLs or file paths
-      if (query.includes("/") || query.includes(":")) continue;
+      if (/[/／:]/.test(query)) continue;
       if (/\s/.test(query)) {
         const parts = query.split(/\s+/);
         if (parts.length > 2) continue;
@@ -53,7 +54,7 @@ export function detectComposerTrigger(text, cursorPos) {
 
     if (ch === "@") {
       if (/\s/.test(query)) return null;
-      if (prevChar && !AT_BOUNDARY_RE.test(prevChar)) continue;
+      if (prevChar && !AT_BOUNDARY_RE.test(prevChar) && !CJK_MENTION_BOUNDARY_RE.test(prevChar)) continue;
       return { trigger: "@", start: absStart, end: pos, query };
     }
 
@@ -159,6 +160,7 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
   let debounceTimer = null;
   let abortCtrl = null;
   let remoteCwdLabel = "";
+  let suggestionRevision = 0;
 
   const catalogCache = new Map();
   const mentionCache = new Map();
@@ -204,6 +206,7 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
   }
 
   function close() {
+    suggestionRevision += 1;
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -226,47 +229,33 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
 
   function positionPopover() {
     if (!popoverEl || !activeTextarea || popoverEl.classList.contains("hidden")) return;
-    const anchorEl =
-      activeRole === "followup"
-        ? activeTextarea.closest(".followup-bar") || activeTextarea
-        : activeTextarea;
+    const anchorEl = activeTextarea.closest(".followup-input-row, .ast-composer-box") || activeTextarea;
     const rect = anchorEl.getBoundingClientRect();
     const vv = window.visualViewport;
     const vw = vv ? vv.width : window.innerWidth;
     const vh = vv ? vv.height : window.innerHeight;
+    const vvLeft = vv ? vv.offsetLeft : 0;
     const vvTop = vv ? vv.offsetTop : 0;
     const isMobile = window.innerWidth <= 680;
     const margin = isMobile ? 8 : 12;
-
-    const width = isMobile
-      ? Math.max(260, vw - margin * 2)
-      : Math.min(560, Math.max(300, Math.min(rect.width + 16, vw - margin * 2)));
-    let left = isMobile ? margin : rect.left;
-    if (!isMobile && left + width > vw - margin) {
-      left = Math.max(margin, vw - width - margin);
-    }
-    left = Math.max(margin, left);
-
-    const spaceAbove = rect.top - vvTop - margin;
-    const spaceBelow = vvTop + vh - rect.bottom - margin;
-    const preferAbove =
-      activeRole === "followup" ||
-      document.documentElement.classList.contains("kbd-open") ||
-      (spaceBelow < 210 && spaceAbove > spaceBelow);
-
-    const maxH = Math.max(132, Math.min(340, Math.floor((preferAbove ? spaceAbove : spaceBelow) - 8)));
+    const gap = 6;
+    const minLeft = vvLeft + margin;
+    const minTop = vvTop + margin;
+    const maxBottom = vvTop + vh - margin;
+    const width = Math.max(0, Math.min(vw - margin * 2, isMobile ? vw : Math.min(560, Math.max(300, rect.width + 16))));
+    const left = isMobile ? minLeft : Math.max(minLeft, Math.min(rect.left, vvLeft + vw - width - margin));
+    const spaceAbove = rect.top - minTop - gap;
+    const spaceBelow = maxBottom - rect.bottom - gap;
+    const anchorNearBottom = activeRole !== "launchpad" || document.documentElement.classList.contains("kbd-open");
+    const preferAbove = (anchorNearBottom && spaceAbove >= 132) || (spaceBelow < 210 && spaceAbove > spaceBelow);
+    const maxH = Math.max(0, Math.min(340, maxBottom - minTop, preferAbove ? spaceAbove : spaceBelow));
     popoverEl.style.width = Math.round(width) + "px";
     popoverEl.style.left = Math.round(left) + "px";
     popoverEl.style.maxHeight = Math.round(maxH) + "px";
-
-    if (preferAbove) {
-      popoverEl.style.top = "auto";
-      const refHeight = vv ? vv.height + vvTop : window.innerHeight;
-      popoverEl.style.bottom = Math.max(margin, Math.round(refHeight - rect.top + 6)) + "px";
-    } else {
-      popoverEl.style.bottom = "auto";
-      popoverEl.style.top = Math.round(rect.bottom + 6) + "px";
-    }
+    // Fixed coordinates use the layout viewport even when the keyboard shrinks visualViewport.
+    const height = popoverEl.offsetHeight;
+    const top = preferAbove ? rect.top - height - gap : rect.bottom + gap;
+    popoverEl.style.top = Math.round(Math.max(minTop, Math.min(top, maxBottom - height))) + "px";
   }
 
   function buildLocalMentionCandidates(ctx, q, category) {
@@ -465,7 +454,9 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     }
     const trig = activeTrigger.trigger;
     const q = activeTrigger.query;
-    const cats = trig === "@" ? MENTION_CATEGORIES : trig === "/" ? SLASH_CATEGORIES : [];
+    const cats = trig === "@" ? MENTION_CATEGORIES
+      : trig === "/" ? SLASH_CATEGORIES.filter((category) => !ctx.insertOnly || !["mode", "action"].includes(category.id))
+      : [];
     const headerTitle =
       trig === "/" ? "/ 指令与技能" : trig === "$" ? "$ 技能快捷调用" : "@ 引用上下文";
     const cwdShort = shortHome(remoteCwdLabel || ctx.cwd || "");
@@ -565,8 +556,14 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
 
     el.classList.remove("hidden");
     positionPopover();
+    const list = el.querySelector(".ca-list");
     const activeRow = el.querySelector(".ca-item.is-active");
-    if (activeRow) activeRow.scrollIntoView({ block: "nearest" });
+    if (activeRow && list) {
+      const rowRect = activeRow.getBoundingClientRect();
+      const listRect = list.getBoundingClientRect();
+      if (rowRect.top < listRect.top) list.scrollTop -= listRect.top - rowRect.top;
+      else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom;
+    }
   }
 
   function refreshSuggestions({ immediateRemote = false } = {}) {
@@ -577,24 +574,29 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     const ctx = getContext(activeRole);
     const trig = activeTrigger.trigger;
     const q = activeTrigger.query;
+    const revision = ++suggestionRevision;
+    clearTimeout(debounceTimer);
+    debounceTimer = null;
+    abortCtrl?.abort();
+    abortCtrl = null;
 
     if (trig === "/" || trig === "$") {
       const key = [ctx.harness, ctx.isChat ? 1 : 0, ctx.isRunning ? 1 : 0].join(":");
       const cached = catalogCache.get(key);
-      if (cached) {
-        currentItems = filterSlashItems(cached.commands, q, activeCategory, trig);
-        remoteLoading = false;
-        renderPopover(ctx);
-      } else {
-        currentItems = filterSlashItems(buildFallbackSlashItems(ctx), q, activeCategory, trig);
-        remoteLoading = true;
-        renderPopover(ctx);
+      const filter = (commands) => filterSlashItems(
+        ctx.insertOnly ? commands.filter((item) => item.action?.kind === "insert_text") : commands,
+        q, activeCategory, trig
+      );
+      currentItems = filter(cached?.commands || buildFallbackSlashItems(ctx));
+      remoteLoading = !cached || Date.now() - cached.at >= 30_000;
+      renderPopover(ctx);
+      if (remoteLoading) {
         ensureSlashCatalog(ctx).then((commands) => {
-          if (!activeTrigger || (activeTrigger.trigger !== "/" && activeTrigger.trigger !== "$")) return;
-          currentItems = filterSlashItems(commands, activeTrigger.query, activeCategory, activeTrigger.trigger);
+          if (revision !== suggestionRevision) return;
+          currentItems = filter(commands);
           remoteLoading = false;
           selectedIdx = Math.min(selectedIdx, Math.max(0, currentItems.length - 1));
-          renderPopover(getContext(activeRole));
+          renderPopover(ctx);
         });
       }
       return;
@@ -616,25 +618,20 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     remoteLoading = true;
     renderPopover(ctx);
 
-    if (debounceTimer) clearTimeout(debounceTimer);
     const runFetch = async () => {
-      if (!activeTrigger || activeTrigger.trigger !== "@") return;
-      if (abortCtrl) {
-        try {
-          abortCtrl.abort();
-        } catch {}
-      }
+      if (revision !== suggestionRevision) return;
+      debounceTimer = null;
       abortCtrl = new AbortController();
       try {
         const qs = new URLSearchParams({
           harness: ctx.harness || "codex",
           cwd: ctx.cwd || "",
-          q: activeTrigger.query || "",
+          q,
           category: activeCategory,
           limit: "28",
         });
         const res = await api("/api/assist/mentions?" + qs.toString(), { signal: abortCtrl.signal });
-        if (!activeTrigger || activeTrigger.trigger !== "@") return;
+        if (revision !== suggestionRevision) return;
         const items = (Array.isArray(res?.items) ? res.items : []).map((it) =>
           it && it.kind === "session" && !it.category
             ? { ...it, category: "session" }
@@ -649,11 +646,11 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
         currentItems = items;
         remoteLoading = false;
         selectedIdx = Math.min(selectedIdx, Math.max(0, currentItems.length - 1));
-        renderPopover(getContext(activeRole));
+        renderPopover(ctx);
       } catch (err) {
-        if (err?.name === "AbortError") return;
+        if (err?.name === "AbortError" || revision !== suggestionRevision) return;
         remoteLoading = false;
-        if (activeTrigger?.trigger === "@") renderPopover(getContext(activeRole));
+        renderPopover(ctx);
       }
     };
     if (immediateRemote) runFetch();
@@ -733,12 +730,33 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
 
   function attach(textarea, role) {
     if (!textarea) return;
-    textarea.addEventListener("input", () => handleTextareaInput(textarea, role));
+    let composing = false;
+    textarea.addEventListener("compositionstart", () => {
+      composing = true;
+    });
+    textarea.addEventListener("compositionend", () => {
+      composing = false;
+      handleTextareaInput(textarea, role);
+    });
+    textarea.addEventListener("compositioncancel", () => {
+      composing = false;
+    });
+    textarea.addEventListener("input", (event) => {
+      if (composing && event.isComposing === false && event.inputType !== "insertCompositionText" && event.inputType !== "deleteCompositionText") {
+        composing = false;
+      }
+      if (composing || event.isComposing) {
+        if (isOpen() && activeTextarea === textarea && !textarea.value) close();
+        return;
+      }
+      handleTextareaInput(textarea, role);
+    });
     textarea.addEventListener("click", () => {
       if (activeTextarea === textarea) handleTextareaInput(textarea, role);
     });
     textarea.addEventListener("keydown", (e) => {
       if (!isOpen() || activeTextarea !== textarea) return;
+      if (composing || e.isComposing || e.keyCode === 229 || e.which === 229 || e.key === "Process") return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         if (currentItems.length) {
@@ -755,7 +773,7 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
         }
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.isComposing && e.keyCode !== 229) {
+      if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
         if (currentItems[selectedIdx]) {
           e.preventDefault();
           e.stopPropagation();
@@ -778,7 +796,7 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     });
   }
 
-  function triggerInsert(textarea, role, ch) {
+  function triggerInsert(textarea, ch) {
     if (!textarea) return;
     const start = textarea.selectionStart ?? textarea.value.length;
     const end = textarea.selectionEnd ?? textarea.value.length;
@@ -793,7 +811,7 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     try {
       textarea.setSelectionRange(nextPos, nextPos);
     } catch {}
-    handleTextareaInput(textarea, role);
+    textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: inserted }));
   }
 
   if (typeof window !== "undefined") {
@@ -812,6 +830,9 @@ export function createComposerAssist({ api, esc, getContext, onApplyOption, onOp
     attach,
     triggerInsert,
     close,
+    closeFor(textarea) {
+      if (activeTextarea === textarea) close();
+    },
     isOpen,
     invalidateCaches() {
       catalogCache.clear();

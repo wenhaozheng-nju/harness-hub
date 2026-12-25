@@ -121,6 +121,15 @@ test('Copilot App native detail preserves over 5000 events, steering IDs and ter
     assert.equal(detail.messages[5102].turnId, 'desktop:turn-5099');
     assert.equal(detail.terminalTurnStatus, 'error');
     assert.equal(detail.terminalError, 'fixture terminal failure');
+    for (const sessionId of [undefined, sid, crypto.randomUUID()]) {
+      const steerResponse = await fetch(hub.url + '/api/sessions/copilot/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, steer: true, prompt: '   ' }),
+      });
+      assert.equal(steerResponse.status, 409, 'an unmatched explicit steer never starts a new turn');
+      assert.equal((await steerResponse.json()).code, 'COPILOT_ACTIVE_TURN_UNAVAILABLE');
+    }
   } finally {
     if (hub) await hub.stop();
     fs.rmSync(root, { recursive: true, force: true });

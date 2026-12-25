@@ -38,6 +38,7 @@ const SUITES = [
   { name: "model-scoring", file: "test-model-scoring.mjs" },
   { name: "backend-regressions", file: "test-backend-regressions.mjs" },
   { name: "composer-enter", file: "test-composer-enter.mjs" },
+  { name: "composer-and-transcript-view", file: "test-composer-and-transcript-view.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
   { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },

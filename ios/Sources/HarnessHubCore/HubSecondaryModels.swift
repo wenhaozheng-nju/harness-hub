@@ -947,6 +947,57 @@ public enum HubInteractionResponsePayload: Sendable, Equatable {
 
 // MARK: - 5. Composer Assist
 
+public struct HubComposerTrigger: Hashable, Sendable {
+    public let marker: String
+    public let query: String
+    public let range: NSRange
+    private let literal: String
+
+    private static let patterns = [
+        try! NSRegularExpression(pattern: #"(?:^|[\s,，。、：；！？()（）【】「」\[\]"'<>\p{Han}])([@＠])([^\s@＠$＄]*)\z"#),
+        try! NSRegularExpression(pattern: #"(?:^|\s)([$＄])([^\s@＠$＄]*)\z"#),
+        try! NSRegularExpression(pattern: #"(?:^|[\s，。、：；！？（【「])([/／])([^/／\s:]*|(?:effort|think)[ \t]+[^/／\s:]*)\z"#, options: .caseInsensitive),
+    ]
+    private static let normalizedMarkers = ["＠": "@", "／": "/", "＄": "$"]
+
+    public static func detect(in text: String, selection: NSRange) -> Self? {
+        let value = text as NSString
+        guard selection.length == 0, selection.location > 0, selection.location <= value.length else { return nil }
+        let prefix = value.substring(to: selection.location) as NSString
+        let line = prefix.lineRange(for: NSRange(location: selection.location - 1, length: 0))
+        let matchRange = NSRange(location: line.location, length: selection.location - line.location)
+        let input = prefix.substring(with: matchRange)
+        let candidates = patterns.compactMap { pattern -> Self? in
+            guard let match = pattern.firstMatch(in: input, range: NSRange(location: 0, length: matchRange.length)) else { return nil }
+            let marker = match.range(at: 1)
+            let start = line.location + marker.location
+            guard selection.location - start <= 88 else { return nil }
+            let literal = (input as NSString).substring(with: marker)
+            return Self(
+                marker: normalizedMarkers[literal] ?? literal,
+                query: (input as NSString).substring(with: match.range(at: 2)),
+                range: NSRange(location: start, length: selection.location - start),
+                literal: literal
+            )
+        }
+        return candidates.max { $0.range.location < $1.range.location }
+    }
+
+    public func replacing(in text: String, with insertion: String) -> (text: String, selection: NSRange)? {
+        let value = text as NSString
+        guard NSMaxRange(range) <= value.length, value.substring(with: range) == literal + query else { return nil }
+        let suffix = value.substring(from: NSMaxRange(range))
+        var inserted = insertion
+        if !inserted.isEmpty, inserted.last?.isWhitespace == false, suffix.first?.isWhitespace != true {
+            inserted += " "
+        }
+        return (
+            value.replacingCharacters(in: range, with: inserted),
+            NSRange(location: range.location + inserted.utf16.count, length: 0)
+        )
+    }
+}
+
 public struct HubSlashCommand: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: String
     public var cmd: String

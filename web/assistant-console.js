@@ -1,4 +1,5 @@
 import { bindComposerEnter } from "./composer-enter.js";
+import { scrollTranscriptToBottom } from "./transcript-scroll.js";
 import { mountComposerImages } from "./composer-images.js";
 import { mountComposerQuotes } from "./quote-reply.js";
 import { renderMessageImagesHtml, renderUserMessageContent, buildClampedUserHtml } from "./rich-render.js";
@@ -145,11 +146,13 @@ function isNearBottom(el, threshold = 110) {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
 }
 
-function scrollToBottom(el) {
-  if (!el) return;
-  requestAnimationFrame(() => {
-    el.scrollTop = el.scrollHeight;
-  });
+function scrollToBottom(el, contentReady) {
+  const threadId = ast.activeThreadId;
+  const html = ast.renderedConversationHtml;
+  const pane = document.getElementById("view-assistant");
+  scrollTranscriptToBottom(el, () => ast.activeThreadId === threadId &&
+    ast.renderedConversationHtml === html && pane?.isConnected !== false && !pane?.classList?.contains?.("hidden"),
+  undefined, contentReady);
 }
 
 function getCaps() {
@@ -257,6 +260,7 @@ function selectAssistantThread(threadId, thread) {
     ast.threadSelection += 1;
     ast.overrideDrafts.clear();
     ast.selectingPointer = null;
+    ast.deps?.composerAssist?.closeFor(document.getElementById("astComposerInput"));
     const stream = document.getElementById("astStream");
     if (hasConversationSelection(stream)) document.getSelection?.()?.removeAllRanges?.();
     renderComposerDraft();
@@ -330,7 +334,9 @@ function mountScaffold() {
     '        <button type="button" class="ast-image-btn composer-image-button" id="astBtnImage" title="添加图片" aria-label="添加图片">',
     '          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>',
     '        </button>',
-    '        <textarea class="ast-composer-input" id="astComposerInput" rows="1" enterkeyhint="send" placeholder="直接描述你要解决的问题，主 Agent 会结合难度、实时配额与历史上下文自动选引擎派活并跟踪验收…"></textarea>',
+    '        <button type="button" class="ca-mini-trigger" data-trigger-char="/" data-trigger-role="assistant" title="插入技能或提示词模板" aria-label="插入技能或提示词模板">/</button>',
+    '        <button type="button" class="ca-mini-trigger" data-trigger-char="@" data-trigger-role="assistant" title="引用上下文" aria-label="引用上下文">@</button>',
+    '        <textarea class="ast-composer-input" id="astComposerInput" rows="1" enterkeyhint="send" placeholder="描述要解决的问题（/ 技能和模板，@ 引用）…"></textarea>',
     '        <button type="submit" class="ast-send-btn" id="astBtnSend">发送 ↵</button>',
     '      </div>',
     '      <div class="ast-composer-foot">',
@@ -462,8 +468,10 @@ function bindStaticEvents() {
     else ast.composerDrafts.delete(composerKey());
   });
   bindComposerEnter(ta, form, {
+    handleKeyDown: (event) => Boolean(ast.deps.composerAssist?.isOpen() && !event.metaKey && !event.ctrlKey),
     getSubmitter: () => document.getElementById("astBtnSend"),
   });
+  ast.deps.composerAssist?.attach(ta, "assistant");
 
   form?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -621,11 +629,15 @@ async function submitComposerPrompt(overrideText = "") {
     }
     setPendingMessage(null);
     if (!overrideText) {
+      if ((pending.key === composerKey() ? ta?.value : ast.composerDrafts.get(pending.key) || "") === draft) {
+        ast.composerDrafts.delete(pending.key);
+        if (pending.key === composerKey()) {
+          ast.deps.composerAssist?.closeFor(ta);
+          renderComposerDraft();
+        }
+      }
       ast.composerImages.clear(pending);
       ast.composerQuotes?.clear?.(pendingQuotes);
-      if ((ast.composerDrafts.get(pending.key) || "") === draft) {
-        ast.composerDrafts.delete(pending.key);
-      }
     }
     if (res?.thread) {
       if (ast.deletedThreadIds.has(res.thread.id)) return;
@@ -1802,15 +1814,16 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
   }
   ast.pendingConversationRender = null;
   ast.renderedThreadId = ast.activeThreadId;
+  let contentReady;
   if (!unchanged) {
     stream.innerHTML = html;
     ast.renderedConversationHtml = html;
-    if (turns.length) ast.deps?.hydrateMermaidBlocks?.(stream);
+    if (turns.length) contentReady = ast.deps?.hydrateMermaidBlocks?.(stream);
     if (typeof window !== "undefined") window.__hhEnhanceSelects?.(stream);
   }
 
-  if (scrollBottom || (!unchanged && wasBottom && !preserveScroll)) {
-    scrollToBottom(vp);
+  if (scrollBottom || (!unchanged && (!sameThread || wasBottom) && !preserveScroll)) {
+    scrollToBottom(vp, contentReady);
   } else if (vp && preserveScroll) {
     vp.scrollTop = prevTop;
   }

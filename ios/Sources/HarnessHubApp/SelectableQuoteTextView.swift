@@ -1831,4 +1831,389 @@ private struct LightboxActivitySheet: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
+
+// MARK: - IME-Safe Native Multiline Composer (UIKit UITextView)
+
+final class HubComposerUITextView: UITextView {
+    var onHardwareSubmit: (() -> Void)?
+    var canHardwareSubmit: (() -> Bool)?
+    var maxVisibleHeight: CGFloat = 148
+
+    let placeholderLabel: UILabel = {
+        let label = UILabel()
+        label.numberOfLines = 2
+        label.lineBreakMode = .byTruncatingTail
+        label.isUserInteractionEnabled = false
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }()
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        backgroundColor = .clear
+        isScrollEnabled = false
+        showsVerticalScrollIndicator = true
+        textContainerInset = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        self.textContainer.lineFragmentPadding = 4
+        font = UIFont.systemFont(ofSize: 15)
+        adjustsFontForContentSizeCategory = false
+        addSubview(placeholderLabel)
+        NSLayoutConstraint.activate([
+            placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func syncPlaceholderVisibility() {
+        let hasTextContent = !(text ?? "").isEmpty || markedTextRange != nil
+        placeholderLabel.isHidden = hasTextContent
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // Never steal Return/Enter while an IME (such as Chinese Pinyin) has active marked text.
+        if markedTextRange != nil {
+            super.pressesBegan(presses, with: event)
+            return
+        }
+        for press in presses {
+            guard let key = press.key, key.keyCode == .keyboardReturnOrEnter else { continue }
+            let mods = key.modifierFlags
+            if mods.contains(.shift) || mods.contains(.alternate) || mods.contains(.control) {
+                super.pressesBegan(presses, with: event)
+                return
+            }
+            if canHardwareSubmit?() == true, let submit = onHardwareSubmit {
+                submit()
+                return
+            }
+            if mods.contains(.command) {
+                return
+            }
+        }
+        super.pressesBegan(presses, with: event)
+    }
+}
+
+struct NativeComposerTextView: UIViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var minHeight: CGFloat = 38
+    var maxHeight: CGFloat = 148
+    var fontSize: CGFloat = 15
+    var focusRequestToken: Int = 0
+    var canSubmit: () -> Bool = { false }
+    var onSubmit: (() -> Void)? = nil
+    var onTextChanged: ((String) -> Void)? = nil
+    var selection: Binding<NSRange?>? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> HubComposerUITextView {
+        let tv = HubComposerUITextView()
+        tv.delegate = context.coordinator
+        tv.font = UIFont.systemFont(ofSize: fontSize)
+        tv.textColor = UIColor(HubTheme.textPrimary)
+        tv.tintColor = UIColor(HubTheme.accent)
+        tv.placeholderLabel.font = UIFont.systemFont(ofSize: fontSize)
+        tv.placeholderLabel.textColor = UIColor(HubTheme.textTertiary)
+        tv.placeholderLabel.text = placeholder
+        tv.maxVisibleHeight = maxHeight
+        tv.text = text
+        tv.canHardwareSubmit = canSubmit
+        tv.onHardwareSubmit = onSubmit
+        tv.syncPlaceholderVisibility()
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        context.coordinator.lastFocusToken = focusRequestToken
+        context.coordinator.lastCommittedText = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: HubComposerUITextView, context: Context) {
+        context.coordinator.parent = self
+        uiView.maxVisibleHeight = maxHeight
+        uiView.canHardwareSubmit = canSubmit
+        uiView.onHardwareSubmit = onSubmit
+        uiView.textColor = UIColor(HubTheme.textPrimary)
+        uiView.tintColor = UIColor(HubTheme.accent)
+        if uiView.placeholderLabel.text != placeholder {
+            uiView.placeholderLabel.text = placeholder
+        }
+        uiView.placeholderLabel.textColor = UIColor(HubTheme.textTertiary)
+
+        // Never clobber active IME preedit/marked text during Pinyin composition.
+        if uiView.markedTextRange == nil {
+            context.coordinator.applyModelText(to: uiView)
+        }
+        uiView.syncPlaceholderVisibility()
+
+        if focusRequestToken != context.coordinator.lastFocusToken {
+            context.coordinator.lastFocusToken = focusRequestToken
+            if !uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    uiView.becomeFirstResponder()
+                }
+            }
+        } else if isFocused && !uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                uiView.becomeFirstResponder()
+            }
+        } else if !isFocused && uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                uiView.resignFirstResponder()
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: HubComposerUITextView, context: Context) -> CGSize? {
+        let width = max(120, proposal.width ?? uiView.bounds.width)
+        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let clamped = min(max(fitting.height, minHeight), maxHeight)
+        let needsScroll = fitting.height > maxHeight + 1
+        if uiView.isScrollEnabled != needsScroll {
+            uiView.isScrollEnabled = needsScroll
+        }
+        return CGSize(width: width, height: clamped)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: NativeComposerTextView
+        var lastFocusToken: Int = 0
+        var lastCommittedText: String = ""
+        private var isApplyingModelText = false
+
+        init(parent: NativeComposerTextView) {
+            self.parent = parent
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if !parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = true
+                }
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            applyModelText(to: textView)
+            if parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = false
+                }
+            }
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            if let composerView = textView as? HubComposerUITextView {
+                composerView.syncPlaceholderVisibility()
+            }
+            textView.invalidateIntrinsicContentSize()
+            guard !isApplyingModelText, textView.markedTextRange == nil else {
+                publishSelection(from: textView)
+                return
+            }
+            if parent.text != lastCommittedText {
+                applyModelText(to: textView)
+            } else {
+                let nextText = textView.text ?? ""
+                if parent.text != nextText {
+                    lastCommittedText = nextText
+                    parent.text = nextText
+                    parent.onTextChanged?(nextText)
+                }
+            }
+            publishSelection(from: textView)
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            publishSelection(from: textView)
+        }
+
+        func applyModelText(to textView: UITextView) {
+            let modelText = parent.text
+            lastCommittedText = modelText
+            guard textView.text != modelText else { return }
+            isApplyingModelText = true
+            defer { isApplyingModelText = false }
+            textView.text = modelText
+            if let range = parent.selection?.wrappedValue, NSMaxRange(range) <= modelText.utf16.count {
+                textView.selectedRange = range
+            }
+            textView.invalidateIntrinsicContentSize()
+            (textView as? HubComposerUITextView)?.syncPlaceholderVisibility()
+        }
+
+        private func publishSelection(from textView: UITextView) {
+            guard !isApplyingModelText, let selection = parent.selection else { return }
+            let value = textView.markedTextRange == nil ? textView.selectedRange : nil
+            if selection.wrappedValue != value {
+                selection.wrappedValue = value
+            }
+        }
+    }
+}
+
+struct NativeAssistedComposer: View {
+    let coordinator: AppCoordinator
+    let harness: String
+    let cwd: String
+    let isChat: Bool
+    let isRunning: Bool
+    var insertOnly = false
+    let placeholder: String
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var minHeight: CGFloat = 38
+    var maxHeight: CGFloat = 148
+    var focusRequestToken = 0
+    let canSubmit: () -> Bool
+    let onSubmit: () -> Void
+    var onTextChanged: ((String) -> Void)? = nil
+    let onSlashAction: (HubSlashCommand) -> Bool
+
+    @State private var selection: NSRange?
+    @State private var loadedRequest: Request?
+    @State private var options: [Option] = []
+
+    private struct Request: Equatable {
+        let harness: String
+        let cwd: String
+        let isChat: Bool
+        let isRunning: Bool
+        let mentionQuery: String?
+    }
+
+    private enum Option: Identifiable {
+        case command(HubSlashCommand)
+        case mention(HubMentionItem)
+
+        var id: String {
+            switch self {
+            case .command(let command): command.id
+            case .mention(let item): item.id
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .command(let command): "\(command.cmd)  \(command.label)"
+            case .mention(let item): item.label
+            }
+        }
+    }
+
+    private var trigger: HubComposerTrigger? {
+        guard isFocused, let selection else { return nil }
+        return HubComposerTrigger.detect(in: text, selection: selection)
+    }
+
+    private var request: Request? {
+        guard let trigger else { return nil }
+        return Request(harness: harness, cwd: cwd, isChat: isChat, isRunning: isRunning,
+                       mentionQuery: trigger.marker == "@" ? trigger.query : nil)
+    }
+
+    private var visibleOptions: [Option] {
+        guard let trigger, loadedRequest == request else { return [] }
+        let query = trigger.query.trimmingCharacters(in: .whitespaces)
+        return Array(options.lazy.filter { option in
+            guard case .command(let command) = option else { return true }
+            if insertOnly, command.actionKind != "insert_text" { return false }
+            if trigger.marker == "$", command.category != "skill" { return false }
+            return query.isEmpty || command.cmd.localizedCaseInsensitiveContains(query)
+                || command.label.localizedCaseInsensitiveContains(query)
+        }.prefix(5))
+    }
+
+    var body: some View {
+        let currentRequest = request
+        let choices = visibleOptions
+        VStack(alignment: .leading, spacing: 0) {
+            if currentRequest != nil {
+                if loadedRequest != currentRequest {
+                    ProgressView().controlSize(.small).padding(8)
+                } else if choices.isEmpty {
+                    Text("无匹配补全")
+                        .font(.footnote)
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .padding(8)
+                } else {
+                    ForEach(choices) { option in
+                        Button { choose(option) } label: {
+                            Text(option.label)
+                                .font(.system(size: 13))
+                                .foregroundStyle(HubTheme.textPrimary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Divider()
+            }
+
+            NativeComposerTextView(
+                placeholder: placeholder,
+                text: $text,
+                isFocused: $isFocused,
+                minHeight: minHeight,
+                maxHeight: maxHeight,
+                focusRequestToken: focusRequestToken,
+                canSubmit: { !choices.isEmpty || (currentRequest == nil && canSubmit()) },
+                onSubmit: {
+                    if let first = choices.first {
+                        choose(first)
+                    } else {
+                        onSubmit()
+                    }
+                },
+                onTextChanged: onTextChanged,
+                selection: $selection
+            )
+        }
+        .task(id: currentRequest) {
+            guard let currentRequest else { return }
+            let loaded: [Option]
+            if let query = currentRequest.mentionQuery {
+                if !query.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(140))
+                }
+                guard !Task.isCancelled else { return }
+                loaded = await coordinator.fetchAssistMentions(harness: currentRequest.harness, cwd: currentRequest.cwd, query: query).map(Option.mention)
+            } else {
+                loaded = await coordinator.fetchAssistCatalog(harness: currentRequest.harness, isChat: currentRequest.isChat, isRunning: currentRequest.isRunning).map(Option.command)
+            }
+            guard !Task.isCancelled else { return }
+            options = loaded
+            loadedRequest = currentRequest
+        }
+    }
+
+    private func choose(_ option: Option) {
+        guard let trigger else { return }
+        let insertion: String
+        switch option {
+        case .command(let command):
+            insertion = onSlashAction(command) ? "" : (command.actionInsertText.isEmpty ? command.cmd : command.actionInsertText)
+        case .mention(let item):
+            insertion = item.insertText
+        }
+        guard let result = trigger.replacing(in: text, with: insertion) else { return }
+        selection = result.selection
+        text = result.text
+        onTextChanged?(text)
+    }
+}
 #endif

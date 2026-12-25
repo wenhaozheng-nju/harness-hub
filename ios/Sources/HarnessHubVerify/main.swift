@@ -37,6 +37,32 @@ struct HarnessHubVerifyMain {
         let qLong = QuoteReplyItem(sourceLabel: "Claude", selectedText: longText)
         t.check(qLong.selectedText.contains("已截断局部引用"), "Oversized partial selection truncated safely")
 
+        print("=== Native Composer Triggers ===")
+        func trigger(_ text: String, cursor: Int? = nil, length: Int = 0) -> HubComposerTrigger? {
+            HubComposerTrigger.detect(in: text, selection: NSRange(location: cursor ?? text.utf16.count, length: length))
+        }
+        t.check(trigger("@")?.marker == "@", "Bare @ immediately opens context completion")
+        t.check(trigger("/")?.marker == "/", "Bare / immediately opens command completion")
+        t.check(trigger("请看（@README")?.query == "README", "Mention follows Chinese punctuation")
+        t.check(trigger("查看＠README")?.marker == "@", "Full-width mention works after unspaced Chinese text")
+        t.check(trigger("命令：／plan")?.marker == "/", "Full-width slash works after Chinese punctuation")
+        t.check(trigger("＠")?.replacing(in: "＠", with: "@file:README")?.text == "@file:README ", "Full-width replacement uses the literal source range")
+        t.check(trigger("上一行\n/effort hi")?.query == "effort hi", "Slash completion supports a two-word command on a new line")
+        t.check(trigger("$rev")?.marker == "$", "Skill shorthand uses the same composer")
+        t.check(trigger("person@example.net") == nil, "Email addresses do not trigger mentions")
+        t.check(trigger("https://example.net/docs") == nil, "URLs do not trigger commands")
+        t.check(trigger("打开 /var/log") == nil, "Absolute paths do not trigger commands")
+        t.check(trigger("@read me") == nil, "Whitespace closes a mention")
+        t.check(trigger("@src", cursor: 0, length: 4) == nil, "Selected text does not trigger suggestions")
+        let draft = "🧪 请看 @re 继续原文"
+        let caret = "🧪 请看 @re".utf16.count
+        let completion = trigger(draft, cursor: caret)?.replacing(in: draft, with: "@file:README")
+        t.check(completion?.text == "🧪 请看 @file:README 继续原文", "Completion replaces the trigger at the UTF-16 caret and preserves surrounding text")
+        t.check(completion?.selection.location == "🧪 请看 @file:README".utf16.count, "Caret remains after the inserted reference")
+        t.check(trigger("/pl")?.replacing(in: "/re", with: "/plan") == nil, "A stale choice cannot replace a different trigger")
+        t.check(trigger("说明 /plan")?.replacing(in: "说明 /plan", with: "")?.text == "说明 ", "Applying a mode removes only the command")
+        t.check(trigger("@")?.replacing(in: "@", with: "@file:README")?.text == "@file:README ", "Completion adds a separator when needed")
+
         print("=== 2. Tailscale CGNAT (100.64.0.0/10) & Native Deep Links ===")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.64.0.10"), "100.64.0.10 recognized as Tailscale CGNAT")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.64.0.1"), "100.64.0.1 lower bound recognized")

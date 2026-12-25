@@ -22,6 +22,7 @@ import {
   openGroupManagerDialog,
 } from "./session-groups.js";
 import { createComposerAssist } from "./composer-assist.js";
+import { scrollTranscriptToBottom } from "./transcript-scroll.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import {
@@ -3416,6 +3417,7 @@ function syncAssistantHashRoute(route) {
 function switchToView(view, { syncHash = true } = {}) {
   const target = ["assistant", "launchpad", "runtime", "skills", "kb"].includes(view) ? view : "launchpad";
   closeOptionPicker();
+  composerAssist?.close();
   crossHarnessCtrl?.close?.();
   selectionQuotePopover?.hide?.();
   $("sessionRail")?.classList.remove("is-open");
@@ -3543,6 +3545,20 @@ function collectFollowupSubmissionParams(promptText) {
   };
 }
 
+function clearSentComposerDraft(key, input, sentDraft) {
+  const active = state.activeSession;
+  const isDisplayed = key === "launchpad" || (active && key === active.harness + ":" + active.id);
+  const currentDraft = isDisplayed ? input.value : draftHistoryStore?.loadDraft?.(key) || "";
+  if (currentDraft !== sentDraft) return;
+  draftHistoryStore?.clearDraft?.(key);
+  if (isDisplayed) {
+    input.value = "";
+    input.style.height = "";
+    composerAssist?.closeFor(input);
+    renderComposerPermissionNotice(key === "launchpad" ? "launchpad" : "followup");
+  }
+}
+
 function renderComposerPermissionNotice(role) {
   const followup = role === "followup";
   const notice = $(followup ? "followupPermissionNotice" : "launchPermissionNotice");
@@ -3559,7 +3575,7 @@ function renderComposerPermissionNotice(role) {
   notice.hidden = !text;
 }
 
-async function sendFollowupPayload(params, { fromQueue = false } = {}) {
+async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {}) {
   if (!params?.harness || !params?.id || (!params.prompt && !params.images?.length)) return false;
   const {
     harness,
@@ -3584,6 +3600,7 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
   const steerBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSteer");
   if (sendBtn) sendBtn.disabled = true;
   if (steerBtn) steerBtn.disabled = true;
+  let accepted = false;
   try {
     const turnSettings = expectedTurnId ? { expectedTurnId } : {
       sessionKey,
@@ -3610,7 +3627,11 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
       if ((res.steered !== true && res.accepted !== true) || res.turnId !== expectedTurnId) {
         throw new Error("Copilot 未确认已收到本轮引导，请先核对会话");
       }
-      draftHistoryStore?.pushHistory?.(prompt);
+    }
+    accepted = true;
+    onAccepted?.();
+    draftHistoryStore?.pushHistory?.(prompt);
+    if (copilotSteer) {
       if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
         void refreshActiveSessionInPlace(harness, id);
       }
@@ -3618,7 +3639,6 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
         ? "Copilot App 已将此消息排入下一轮" : "Copilot App 已接收消息，可在会话中查看送达状态");
       return true;
     }
-    draftHistoryStore?.pushHistory?.(prompt);
     if (!expectedTurnId && state.activeSession?.harness === harness && state.activeSession?.id === id) {
       if (!fromQueue) state.followupOverrides = {};
       const permissionControl = getSessionPermissionControl(harness);
@@ -3724,6 +3744,11 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
     renderActiveFollowupQueue();
     return true;
   } catch (err) {
+    if (accepted) {
+      console.warn("Follow-up was accepted but could not be rendered", err);
+      void refreshActiveSessionInPlace(harness, id);
+      return true;
+    }
     const isBusy409 = !expectedTurnId && followupQueue && (
       (harness === "copilot" && err.code === "COPILOT_SESSION_BUSY") ||
       (harness === "openclaw" && err.code === "OPENCLAW_SESSION_BUSY") ||
@@ -3733,6 +3758,7 @@ async function sendFollowupPayload(params, { fromQueue = false } = {}) {
       const key = harness + ":" + id;
       if (fromQueue && err.activeTurnId) followupQueue.bindPendingTurn(key, err.activeTurnId, { replace: true, clearUnknown: true });
       else if (!fromQueue && !enqueueFollowup(params, { afterTurnId: err.activeTurnId })) return false;
+      if (!fromQueue) onAccepted?.();
       renderActiveFollowupQueue();
       if (!fromQueue) {
         const label = harness === "copilot" ? "Copilot" : harness === "openclaw" ? "OpenClaw" : harness;
@@ -3765,7 +3791,8 @@ function applyCopilotSteeringStart(detail, info) {
   if (info.harness !== "copilot") return;
   const native = info.desktopNative === true || isCopilotDesktopTurn(info.turnId);
   if (!Object.hasOwn(info, "canSteer")) detail.canSteer = native;
-  if (native) detail.desktopLiveBridge = true;
+  if (Object.hasOwn(info, "desktopLiveBridge")) detail.desktopLiveBridge = info.desktopLiveBridge === true;
+  else if (native) detail.desktopLiveBridge = true;
 }
 
 function getFollowupSteeringTurn(harness, id) {
@@ -4444,6 +4471,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   if (!sameSession && prevKey && $("followupInput")) {
     draftHistoryStore?.saveDraft?.(prevKey, $("followupInput").value || "");
   }
+  if (!sameSession) composerAssist?.close();
   if (activeSessionAbortCtrl) {
     try {
       activeSessionAbortCtrl.abort();
@@ -4503,7 +4531,10 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       $("followupInput").style.height = "";
     }
     renderActiveFollowupQueue();
-    $("messagesViewport").innerHTML = '<div class="msg-row"><div class="msg-bubble">正在同步会话内容…</div></div>';
+    state.chatDetail = null;
+    const viewport = $("messagesViewport");
+    viewport.innerHTML = '<div class="msg-row"><div class="msg-bubble">正在同步会话内容…</div></div>';
+    viewport.scrollTop = 0;
   }
   const loadTask = (async () => {
     try {
@@ -5931,18 +5962,11 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     renderedChatState.rows = nextRows;
   }
 
-  if (scrollToBottom || (changed && wasNearBottom)) {
-    vp.scrollTop = vp.scrollHeight;
-    renderedChatState.hasUnseenUpdates = false;
-    updateJumpBottomButton({ markNew: false });
-  } else {
-    const hasNewContent = prevSame && changed && (nextRows.length > prevRows.length || commonPrefix < nextRows.length);
-    updateJumpBottomButton({ markNew: hasNewContent });
-  }
   renderInteractionDock();
   renderGlobalInteractionBanner();
+  let contentReady;
   if (changed) {
-    hydrateMermaidBlocks($("messagesViewport")).catch(() => {});
+    contentReady = hydrateMermaidBlocks(vp).catch(() => {});
     const jumpMsgs = msgs.map((m, idx) => {
       if (m.role !== "user") return m;
       const uTxt = String(m.text || "");
@@ -5954,6 +5978,18 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     renderPlanProgressStrip({ containerEl: $("planProgressStrip"), items: planItems });
   }
   renderActiveFollowupQueue();
+  if (scrollToBottom || (changed && wasNearBottom)) {
+    renderedChatState.hasUnseenUpdates = false;
+    const renderedRows = renderedChatState.rows;
+    scrollTranscriptToBottom(vp, () => renderedChatState.sessionKey === currentSessionKey &&
+      renderedChatState.rows === renderedRows && state.activeView === "launchpad",
+    () => updateJumpBottomButton({ markNew: false }), contentReady);
+  } else {
+    const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    if (vp.scrollTop > maxTop) vp.scrollTop = maxTop;
+    const hasNewContent = prevSame && changed && (nextRows.length > prevRows.length || commonPrefix < nextRows.length);
+    updateJumpBottomButton({ markNew: hasNewContent });
+  }
 }
 
 const msgRenderCache = new Map();
@@ -7637,7 +7673,9 @@ function bindEvents() {
 
   $("launchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const prompt = $("inputPrompt").value.trim();
+    const input = $("inputPrompt");
+    const draft = input.value;
+    const prompt = draft.trim();
     const pending = launchImages.snapshot();
     if ((!prompt && !pending.entries.length) || $("btnLaunchSubmit").disabled) return;
     const harness = state.selectedHarness;
@@ -7680,11 +7718,9 @@ function bindEvents() {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      clearSentComposerDraft("launchpad", input, draft);
       launchImages.clear(pending);
-      $("inputPrompt").value = "";
-      renderComposerPermissionNotice("launchpad");
       $("inputTitle").value = "";
-      draftHistoryStore?.clearDraft?.("launchpad");
       draftHistoryStore?.pushHistory?.(prompt);
       if (res.sessionId) {
         const key = harness + ":" + res.sessionId;
@@ -8007,6 +8043,7 @@ function bindEvents() {
       if (!params.expectedTurnId && followupQueue &&
           (queueExplicit || queueFirst || shouldQueue || settlingQueue || followupQueue.isSending(key))) {
         if (!enqueueFollowup(params, { first: queueFirst })) return;
+        clearSentComposerDraft(key, input, draft);
         if (state.activeSession?.harness === harness && state.activeSession.id === id) {
           state.followupOverrides = {};
           if (state.chatControlState?.sessionKey === key) state.chatControlState.dirty = {};
@@ -8021,16 +8058,11 @@ function bindEvents() {
         if ((queueFirst || queueExplicit) && !shouldQueue && !settlingQueue && !followupQueue.isSending(key)) {
           void dispatchNextQueuedFollowup(harness, id);
         }
-      } else if (!(await sendFollowupPayload(params))) {
+      } else if (!(await sendFollowupPayload(params, { onAccepted: () => clearSentComposerDraft(key, input, draft) }))) {
         return;
       }
       followupImages.clear(pending);
       followupQuotes?.clear?.(pendingQuotes);
-      if (state.activeSession?.harness === harness && state.activeSession.id === id && input.value === draft) {
-        input.value = "";
-        input.style.height = "";
-        draftHistoryStore?.clearDraft?.(key);
-      }
     } catch (err) {
       toast("发送失败：" + err.message);
     } finally {
@@ -8325,6 +8357,17 @@ function bindEvents() {
     api,
     esc,
     getContext: (role) => {
+      if (role === "assistant") {
+        return {
+          harness: state.selectedHarness,
+          harnessLabel: "统一助手",
+          insertOnly: true,
+          skills: state.skillsSummary || [],
+          agents: state.openclawAgents || [],
+          workspaces: state.workspaces || [],
+          sessions: state.sessions || [],
+        };
+      }
       const memoryDir = state.memoryDir || state.overview?.memoryDir || "~/.harness-hub/memory";
       if (role === "followup" && state.activeSession) {
         const s = state.chatDetail?.session || {};
@@ -8439,9 +8482,9 @@ function bindEvents() {
     if (!trigBtn) return;
     e.preventDefault();
     const ch = trigBtn.dataset.triggerChar;
-    const role = trigBtn.dataset.triggerRole || "launchpad";
-    const ta = role === "followup" ? $("followupInput") : $("inputPrompt");
-    composerAssist?.triggerInsert(ta, role, ch);
+    const textareaByRole = { launchpad: "inputPrompt", followup: "followupInput", assistant: "astComposerInput" };
+    const ta = $(textareaByRole[trigBtn.dataset.triggerRole || "launchpad"]);
+    composerAssist?.triggerInsert(ta, ch);
   });
 
   // Cmd/Ctrl + K or J opens Jump Palette; Cmd/Ctrl/Alt + 1..6 jumps to Top-6 attention sessions
@@ -8891,6 +8934,7 @@ function bindEvents() {
     openSession: (h, id) => openSession(h, id),
     switchToView: (v, opts) => switchToView(v, opts),
     syncHashRoute: syncAssistantHashRoute,
+    composerAssist,
     getCapabilities: () => state.capabilities || {},
     getLiveSession: (harness, id) =>
       (state.sessions || []).find((s) => s.harness === harness && String(s.id) === String(id)) || null,

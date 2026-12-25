@@ -901,7 +901,8 @@ html[data-theme="light"] .btn-muse-open.is-gemini { color: #2563eb; }
 }
 
 .messages-viewport {
-  flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  flex: 1; min-height: 0; overflow-y: auto;
+  overscroll-behavior-y: contain;
   overflow-anchor: none;
   padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 10px;
 }

@@ -328,7 +328,7 @@ private enum AssistantDisplayMeta {
 public struct NativeUnifiedAssistantView: View {
     @ObservedObject var coordinator: AppCoordinator
 
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @State private var showThreadsSheet: Bool = false
     @State private var showModelScoresSheet: Bool = false
     @State private var showPreferencesSheet: Bool = false
@@ -339,8 +339,6 @@ public struct NativeUnifiedAssistantView: View {
 
     @State private var isNearBottom: Bool = true
     @State private var shouldScrollAfterSend: Bool = false
-    @State private var lastObservedThreadId: String = ""
-    @State private var lastObservedTurnCount: Int = 0
 
     private let bottomAnchorId = "assistant-stream-bottom-anchor"
 
@@ -795,65 +793,26 @@ public struct NativeUnifiedAssistantView: View {
     private var turnsStreamArea: some View {
         let activeThread = coordinator.assistantState.activeThread
         let turns = activeThread?.turns ?? []
+        let lastTurnId = turns.last.map { "\(activeThread?.id ?? ""):\($0.id)" }
 
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(spacing: 14) {
-                        if let thread = activeThread, !thread.turns.isEmpty {
-                            ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
-                                AssistantTurnCardView(
-                                    coordinator: coordinator,
-                                    threadId: thread.id,
-                                    turn: turn,
-                                    isLatestTurn: index == thread.turns.count - 1,
-                                    onFocusComposer: {
-                                        composerFocused = true
-                                    }
-                                )
-                                .id(turn.id)
-                            }
-
-                            Color.clear
-                                .frame(height: 1)
-                                .id(bottomAnchorId)
-                                .onAppear { isNearBottom = true }
-                                .onDisappear { isNearBottom = false }
-                        } else {
-                            welcomeEmptyStateView
-                        }
-                    }
+                    assistantTurnsStackContent(activeThread: activeThread)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 12)
                 }
+                .id(activeThread?.id ?? "__welcome__")
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.refreshAssistantState(probe: false, fresh: true, quiet: false)
                 }
-                .onAppear {
-                    let tid = activeThread?.id ?? ""
-                    lastObservedThreadId = tid
-                    lastObservedTurnCount = turns.count
-                    if !turns.isEmpty {
-                        scrollToBottom(proxy, animated: false)
-                    }
-                }
-                .onChange(of: activeThread?.id ?? "") { _, newId in
-                    let count = coordinator.assistantState.activeThread?.turns.count ?? 0
-                    if newId != lastObservedThreadId {
-                        lastObservedThreadId = newId
-                        lastObservedTurnCount = count
-                        if count > 0 {
-                            scrollToBottom(proxy, animated: false)
-                        }
-                    }
-                }
-                .onChange(of: turns.count) { _, newCount in
-                    let appended = newCount > lastObservedTurnCount
-                    lastObservedTurnCount = newCount
-                    if newCount > 0 && (shouldScrollAfterSend || (appended && isNearBottom)) {
+                .onChange(of: lastTurnId, initial: true) { previous, latest in
+                    guard let latest, let threadId = activeThread?.id else { return }
+                    let sameThread = previous?.hasPrefix("\(threadId):") == true && previous != latest
+                    if !sameThread || shouldScrollAfterSend || isNearBottom {
                         shouldScrollAfterSend = false
-                        scrollToBottom(proxy, animated: true)
+                        scrollToBottom(proxy, animated: sameThread)
                     }
                 }
 
@@ -883,6 +842,35 @@ public struct NativeUnifiedAssistantView: View {
                     .padding(.bottom, 12)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func assistantTurnsStackContent(activeThread: AssistantThreadDetail?) -> some View {
+        let turns = activeThread?.turns ?? []
+        if let thread = activeThread, !turns.isEmpty {
+            VStack(spacing: 0) {
+                LazyVStack(spacing: 14) {
+                    ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
+                        AssistantTurnCardView(
+                            coordinator: coordinator,
+                            threadId: thread.id,
+                            turn: turn,
+                            isLatestTurn: index == turns.count - 1,
+                            onFocusComposer: {
+                                composerFocused = true
+                            }
+                        )
+                        .id(turn.id)
+                    }
+
+                }
+                NativeTranscriptBottomAnchor(id: bottomAnchorId) { isNearBottom = $0 }
+            }
+        } else {
+            VStack(spacing: 14) {
+                welcomeEmptyStateView
             }
         }
     }
@@ -1164,25 +1152,32 @@ public struct NativeUnifiedAssistantView: View {
                 .disabled(remainingSlots == 0 || isEncodingImages || coordinator.isSendingAssistant)
                 .accessibilityLabel("添加图片")
 
-                TextField(
-                    "描述你要解决的问题，主 Agent 自动选引擎派活并验收…",
+                NativeAssistedComposer(
+                    coordinator: coordinator,
+                    harness: "codex",
+                    cwd: "",
+                    isChat: false,
+                    isRunning: false,
+                    insertOnly: true,
+                    placeholder: "描述要解决的问题（/ 技能和模板，@ 引用）…",
                     text: $coordinator.assistantComposerText,
-                    axis: .vertical
+                    isFocused: $composerFocused,
+                    maxHeight: 140,
+                    canSubmit: { !coordinator.isSendingAssistant && !isEncodingImages && hasComposerContent },
+                    onSubmit: {
+                        composerFocused = false
+                        shouldScrollAfterSend = true
+                        Task { await coordinator.sendAssistantMessage() }
+                    },
+                    onTextChanged: { _ in coordinator.persistAssistantDraftDebounced() },
+                    onSlashAction: { _ in false }
                 )
-                .lineLimit(1...5)
-                .focused($composerFocused)
-                .font(.system(size: 15))
-                .foregroundStyle(HubTheme.textPrimary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 16)
                         .fill(HubTheme.surfaceElevated)
                         .overlay(RoundedRectangle(cornerRadius: 16).stroke(HubTheme.border, lineWidth: 1))
                 )
-                .onChange(of: coordinator.assistantComposerText) { _, _ in
-                    coordinator.persistAssistantDraftDebounced()
-                }
 
                 if composerFocused {
                     Button {

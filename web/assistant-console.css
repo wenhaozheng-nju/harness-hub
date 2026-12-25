@@ -446,7 +446,8 @@ html[data-theme="light"] .ast-toggle-chip.is-on {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  overflow-anchor: none;
   padding: 16px 18px 32px;
 }
 
