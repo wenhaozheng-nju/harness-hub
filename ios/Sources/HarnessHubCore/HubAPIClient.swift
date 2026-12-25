@@ -25,6 +25,8 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
     public var reasoningEffort: String
     public var permission: String
     public var canDelete: Bool
+    public var nativeDesktopConnected: Bool?
+    public var nativeDesktopDelivery: String?
 
     public var id: String { "\(harness):\(sessionId)" }
 
@@ -75,7 +77,9 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         activeRunId: String? = nil,
         reasoningEffort: String = "",
         permission: String = "",
-        canDelete: Bool = true
+        canDelete: Bool = true,
+        nativeDesktopConnected: Bool? = nil,
+        nativeDesktopDelivery: String? = nil
     ) {
         self.harness = harness
         self.sessionId = sessionId
@@ -99,12 +103,15 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         self.reasoningEffort = reasoningEffort
         self.permission = permission
         self.canDelete = canDelete
+        self.nativeDesktopConnected = nativeDesktopConnected
+        self.nativeDesktopDelivery = nativeDesktopDelivery
     }
 
     private enum CodingKeys: String, CodingKey {
         case harness, sessionId, title, preview, cwd, model, status, updatedAtMs, pinned
         case sessionKey, agentId, groupId, groupName, groupColor, groupIcon, origin
         case progressText, waitingPrompt, activeRunId, reasoningEffort, permission, canDelete
+        case nativeDesktopConnected, nativeDesktopDelivery
     }
 
     public init(from decoder: Decoder) throws {
@@ -131,6 +138,8 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         self.reasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .reasoningEffort)) ?? ""
         self.permission = (try? c.decodeIfPresent(String.self, forKey: .permission)) ?? ""
         self.canDelete = (try? c.decodeIfPresent(Bool.self, forKey: .canDelete)) ?? true
+        self.nativeDesktopConnected = try? c.decodeIfPresent(Bool.self, forKey: .nativeDesktopConnected)
+        self.nativeDesktopDelivery = try? c.decodeIfPresent(String.self, forKey: .nativeDesktopDelivery)
     }
 
     public static func fromJSON(_ dict: [String: Any]) -> HubSessionSummary? {
@@ -162,7 +171,9 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
             activeRunId: HubJSON.optStr(dict, "activeRunId"),
             reasoningEffort: effort,
             permission: permission,
-            canDelete: HubJSON.bool(dict, "canDelete", default: true)
+            canDelete: HubJSON.bool(dict, "canDelete", default: true),
+            nativeDesktopConnected: HubJSON.optBool(dict, "nativeDesktopConnected"),
+            nativeDesktopDelivery: HubJSON.optStr(dict, "nativeDesktopDelivery")
         )
     }
 }
@@ -851,9 +862,11 @@ public struct HubSendTurnResponse: Equatable, Sendable {
     public var turnId: String?
     public var status: String
     public var steered: Bool
+    public var delivery: String?
     public var canSteer: Bool?
     public var externalUrl: String?
     public var artifactUrl: String?
+    public var steeringConfirmed: Bool { steered && delivery != "held" && delivery != "pending" && delivery != "queued" }
 
     public init(
         sessionId: String,
@@ -862,6 +875,7 @@ public struct HubSendTurnResponse: Equatable, Sendable {
         turnId: String? = nil,
         status: String = "running",
         steered: Bool = false,
+        delivery: String? = nil,
         canSteer: Bool? = nil,
         externalUrl: String? = nil,
         artifactUrl: String? = nil
@@ -872,6 +886,7 @@ public struct HubSendTurnResponse: Equatable, Sendable {
         self.turnId = turnId
         self.status = status
         self.steered = steered
+        self.delivery = delivery
         self.canSteer = canSteer
         self.externalUrl = externalUrl
         self.artifactUrl = artifactUrl
@@ -1384,6 +1399,7 @@ public actor HubAPIClient {
             turnId: HubJSON.optStr(obj, "turnId"),
             status: HubJSON.trimmedStr(obj, "status", default: "running"),
             steered: HubJSON.bool(obj, "steered") || HubJSON.bool(obj, "accepted"),
+            delivery: HubJSON.optStr(obj, "delivery"),
             canSteer: HubJSON.optBool(obj, "canSteer"),
             externalUrl: HubJSON.optStr(obj, "externalUrl", "museUrl"),
             artifactUrl: HubJSON.optStr(obj, "artifactUrl")

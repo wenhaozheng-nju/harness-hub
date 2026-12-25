@@ -915,6 +915,10 @@ public final class AppCoordinator: ObservableObject {
         guard !composed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasImages else { return }
 
         let s = detail.session
+        if hasImages && s.nativeDesktopConnected == true {
+            showToast("Claude Desktop 连接仅接收文字，请在桌面添加图片", isError: true)
+            return
+        }
         var req = HubSendTurnRequest(prompt: composed)
         req.sessionId = s.sessionId
         req.sessionKey = s.sessionKey
@@ -930,7 +934,8 @@ public final class AppCoordinator: ObservableObject {
         }
         req.images = sessionImages
         if steer {
-            let turnId = liveStreamState.activeTurnId ?? detail.activeTurnId
+            let turnId = s.nativeDesktopConnected == true ? detail.activeTurnId
+                : (liveStreamState.activeTurnId ?? detail.activeTurnId)
             guard let turnId, !turnId.isEmpty else {
                 showToast("活动轮次已变化，请刷新会话后再试", isError: true)
                 scheduleActiveDetailRefresh()
@@ -961,7 +966,11 @@ public final class AppCoordinator: ObservableObject {
             triggerHaptic(.medium)
             guard sessionDraftKey == s.id else { return }
             if steer {
-                showToast("已发送中途引导")
+                switch resp.delivery {
+                case "held": showToast("Claude Desktop 暂扣消息，请在桌面确认")
+                case "queued": showToast("已排队，将在当前轮次完成后发送")
+                default: showToast(resp.steeringConfirmed ? "已插话引导当前轮次" : "已发送引导请求，等待原生会话确认")
+                }
             } else if let rid = resp.runId, !rid.isEmpty {
                 liveStreamState.bind(harness: s.harness, sessionId: s.sessionId)
                 liveStreamState.isStreaming = true
@@ -2099,6 +2108,9 @@ public final class AppCoordinator: ObservableObject {
                 }
                 reconcileSteeringTranscript(for: "\(h):\(sid)", with: parsed)
                 activeDetail?.messages = parsed
+                if let canReply = obj["canReply"] as? Bool { activeDetail?.canReply = canReply }
+                if let canSteer = obj["canSteer"] as? Bool { activeDetail?.canSteer = canSteer }
+                if obj["activeTurnId"] != nil { activeDetail?.activeTurnId = obj["activeTurnId"] as? String }
                 if let sDict = obj["session"] as? [String: Any], let s = HubSessionSummary.fromJSON(sDict) {
                     activeDetail?.session = s
                     upsertSessionSummary(s)

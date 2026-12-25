@@ -1757,6 +1757,7 @@ public struct SessionChatDetailView: View {
         let effort = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
         if !effort.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(effort)) }
         let syncText: String = {
+            if session.nativeDesktopDelivery == "held" { return "Claude Desktop 暂扣消息，请在桌面确认" }
             if !sessionInteractions.isEmpty || session.isWaitingInput { return "等待确认" }
             if let dt = activeDetail?.desktopSyncText, !dt.isEmpty { return dt }
             if isSessionBusy { return "运行中" }
@@ -3220,7 +3221,7 @@ public struct SessionChatDetailView: View {
     private var runningSubmitControls: some View {
         HStack(spacing: 6) {
             if hasComposerPayload {
-                if activeDetail?.canSteer == true {
+                if activeDetail?.canSteer == true && (activeDetail?.session.nativeDesktopConnected != true || coordinator.sessionImages.isEmpty) {
                     Button {
                         Task { await sendCurrentTurn(steer: true) }
                     } label: {

@@ -185,6 +185,17 @@ struct HarnessHubVerifyMain {
             t.check(!liveStream.isStreaming, "Live SSE stream marked completed for matching session")
         }
 
+        let desktop = HubSessionSummary.fromJSON([
+            "harness": "claude", "id": "s-desktop", "status": "waiting_input",
+            "nativeDesktopConnected": true, "nativeDesktopDelivery": "held"
+        ])
+        t.check(desktop?.isWaitingInput == true && desktop?.nativeDesktopConnected == true &&
+                desktop?.nativeDesktopDelivery == "held", "Claude Desktop held state survives an App session readback")
+        t.check(!HubSendTurnResponse(sessionId: "s-desktop", steered: true, delivery: "held").steeringConfirmed &&
+                !HubSendTurnResponse(sessionId: "s-desktop", steered: true, delivery: "pending").steeringConfirmed &&
+                HubSendTurnResponse(sessionId: "s-desktop", steered: true, delivery: "steering").steeringConfirmed,
+                "App distinguishes pending Desktop delivery from confirmed steering")
+
         print("=== 4b. Markdown AST, Plan Extractor, Unified Diff & Annotations ===")
         let sampleMd = """
         # 标题一
