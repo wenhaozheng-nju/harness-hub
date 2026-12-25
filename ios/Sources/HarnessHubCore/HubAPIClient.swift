@@ -329,10 +329,14 @@ public struct HubSteeringTranscript: Equatable, Sendable {
             return result
         }
         // A truncated or older snapshot can still omit a prompt that has already been observed.
-        let firstTimestamp = messages.first(where: { $0.createdAtMs > 0 })?.createdAtMs ?? 0
+        let firstTimestamp = messages.first(where: { $0.createdAtMs > 0 })?.createdAtMs
         let unmatched = entries.filter { entry in
             guard let id = entry.canonicalID else { return true }
-            return !liveIDs.contains(id) && firstTimestamp <= entry.prompt.createdAtMs
+            guard !liveIDs.contains(id) else { return false }
+            guard let firstTimestamp, entry.prompt.createdAtMs > 0 else {
+                return messages.isEmpty
+            }
+            return firstTimestamp <= entry.prompt.createdAtMs
         }
         return canonical + unmatched.map(\.prompt)
     }
@@ -1104,8 +1108,9 @@ public enum HubAPIError: LocalizedError, Equatable, Sendable {
 public actor HubAPIClient {
     private static let pathAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
     private let session: URLSession
+    private let sseSession: URLSession
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, sseSession: URLSession? = nil) {
         if let session {
             self.session = session
         } else {
@@ -1117,10 +1122,27 @@ public actor HubAPIClient {
             cfg.timeoutIntervalForResource = 120
             self.session = URLSession(configuration: cfg)
         }
+        if let sseSession {
+            self.sseSession = sseSession
+        } else if let session {
+            self.sseSession = session
+        } else {
+            let sseCfg = URLSessionConfiguration.default
+            sseCfg.httpCookieAcceptPolicy = .always
+            sseCfg.httpShouldSetCookies = true
+            sseCfg.httpCookieStorage = .shared
+            sseCfg.timeoutIntervalForRequest = 60
+            sseCfg.timeoutIntervalForResource = 0
+            self.sseSession = URLSession(configuration: sseCfg)
+        }
     }
 
     public var urlSession: URLSession {
         session
+    }
+
+    public var sseURLSession: URLSession {
+        sseSession
     }
 
     public nonisolated static func isCancellation(_ error: Error) -> Bool {

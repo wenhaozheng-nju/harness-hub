@@ -67,10 +67,13 @@ static inline void SwiftMathLineTo(CGContextRef context, CGPoint point) {
 HEADER
     {
       printf 'import SwiftMathGraphicsCompat\n'
+      printf 'private func _SwiftMathSetLineDash(_ context: CGContext, _ lengths: [CGFloat]) {\n'
+      printf '    lengths.withUnsafeBufferPointer { SwiftMathSetLineDash(context, $0.baseAddress, $0.count) }\n'
+      printf '}\n'
       sed -E \
         -e 's/context\.textPosition = (.*)/SwiftMathSetTextPosition(context, \1)/' \
         -e 's/context\.fillPath\(\)/SwiftMathFillPath(context)/' \
-        -e 's/context\.setLineDash\(phase: 0, lengths: (\[[^]]+\])\)/SwiftMathSetLineDash(context, \1, 2)/' \
+        -e 's/context\.setLineDash\(phase: 0, lengths: (\[[^]]+\])\)/_SwiftMathSetLineDash(context, \1)/' \
         -e 's/context\.move\(to: ([^)]+)\)/SwiftMathMoveTo(context, \1)/' \
         -e 's/context\.addLine\(to: ([^)]+)\)/SwiftMathLineTo(context, \1)/' \
         "$display_source"

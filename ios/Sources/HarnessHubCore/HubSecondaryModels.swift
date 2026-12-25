@@ -3912,7 +3912,7 @@ public struct HubWorkspaceDiffPayload: Codable, Equatable, Sendable {
         }
         let totalFiles = HubJSON.int(dict, "totalFiles", default: files.count)
         return HubWorkspaceDiffPayload(
-            isGitRepo: HubJSON.bool(dict, "isGitRepo", default: true),
+            isGitRepo: HubJSON.bool(dict, "isGitRepo", default: false),
             cwd: HubJSON.trimmedStr(dict, "cwd"),
             repoRoot: HubJSON.trimmedStr(dict, "repoRoot"),
             branch: HubJSON.trimmedStr(dict, "branch"),

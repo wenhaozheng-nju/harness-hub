@@ -227,10 +227,16 @@ else
   cp -f "${IOS_DIR}"/Resources/Icons/*.png "${APP_PATH}/"
   cp -f "${IOS_DIR}/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png" "${APP_PATH}/AppIcon-1024.png"
 
-  /usr/bin/python3 - "${IOS_DIR}/Resources/Info.plist" "${APP_PATH}/Info.plist" "${BUNDLE_ID}" "${APP_VERSION}" "${APP_BUILD}" <<'PY'
+  SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || true)"
+  if [[ -z "${SDK_VER}" ]]; then
+    SDK_VER="$(basename "${IOS_SDK_PATH}" | sed -nE 's/^iPhoneOS([0-9]+(\.[0-9]+)*)\.sdk$/\1/p')"
+  fi
+  SDK_VER="${SDK_VER:-18.5}"
+
+  /usr/bin/python3 - "${IOS_DIR}/Resources/Info.plist" "${APP_PATH}/Info.plist" "${BUNDLE_ID}" "${APP_VERSION}" "${APP_BUILD}" "${SDK_VER}" <<'PY'
 import plistlib, sys
 
-src_plist, dst_plist, bundle_id, short_ver, build_ver = sys.argv[1:6]
+src_plist, dst_plist, bundle_id, short_ver, build_ver, sdk_ver = sys.argv[1:7]
 with open(src_plist, "rb") as fh:
     doc = plistlib.load(fh)
 
@@ -256,8 +262,8 @@ def expand(val):
 
 doc = expand(doc)
 doc["DTPlatformName"] = "iphoneos"
-doc["DTPlatformVersion"] = "18.5"
-doc["DTSDKName"] = "iphoneos18.5"
+doc["DTPlatformVersion"] = sdk_ver
+doc["DTSDKName"] = f"iphoneos{sdk_ver}"
 doc["MinimumOSVersion"] = "17.0"
 doc["UIDeviceFamily"] = [1, 2]
 doc["CFBundleSupportedPlatforms"] = ["iPhoneOS"]

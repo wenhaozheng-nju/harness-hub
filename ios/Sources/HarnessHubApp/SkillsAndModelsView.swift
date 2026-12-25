@@ -106,7 +106,7 @@ public struct SkillsAndModelsView: View {
                     .accessibilityLabel("刷新当前列表")
                 }
             }
-            .task(id: coordinator.authenticated) {
+            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
                 guard coordinator.authenticated else { return }
                 if coordinator.skillsSnapshot == nil {
                     await coordinator.refreshSkills()

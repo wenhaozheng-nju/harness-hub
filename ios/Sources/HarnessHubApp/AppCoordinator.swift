@@ -444,7 +444,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         if let winner {
-            let switched = winner.id != activeEndpoint.id
+            let switched = winner.id != activeEndpoint.id || winner.baseURLString != activeEndpoint.baseURLString
             activeEndpoint = winner
             isOfflineFallback = false
             lastErrorBanner = nil
@@ -1986,7 +1986,7 @@ public final class AppCoordinator: ObservableObject {
                 }
 
                 do {
-                    let session = await self.apiClient.urlSession
+                    let session = await self.apiClient.sseURLSession
                     let (bytes, response) = try await session.bytes(for: req)
                     guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                         if let http = response as? HTTPURLResponse, http.statusCode == 401 {

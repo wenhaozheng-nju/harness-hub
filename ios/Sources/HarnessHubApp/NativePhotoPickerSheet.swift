@@ -38,11 +38,12 @@ public struct HubNativePhotoPickerSheet: UIViewControllerRepresentable {
 
             let allocSel = NSSelectorFromString("alloc")
             let initSel = NSSelectorFromString("initWithConfiguration:")
-            if let allocated = pickerCls.perform(allocSel)?.takeUnretainedValue() {
-                typealias InitFn = @convention(c) (AnyObject, Selector, AnyObject) -> AnyObject?
-                let imp = method_getImplementation(class_getInstanceMethod(pickerCls, initSel)!)
+            if let allocated = pickerCls.perform(allocSel),
+               let initMethod = class_getInstanceMethod(pickerCls, initSel) {
+                typealias InitFn = @convention(c) (UnsafeMutableRawPointer, Selector, AnyObject) -> Unmanaged<AnyObject>?
+                let imp = method_getImplementation(initMethod)
                 let fn = unsafeBitCast(imp, to: InitFn.self)
-                if let vc = fn(allocated, initSel, config) as? UIViewController {
+                if let vc = fn(allocated.toOpaque(), initSel, config)?.takeRetainedValue() as? UIViewController {
                     vc.setValue(context.coordinator, forKey: "delegate")
                     return vc
                 }

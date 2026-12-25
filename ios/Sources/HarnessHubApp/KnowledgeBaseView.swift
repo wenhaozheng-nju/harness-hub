@@ -136,6 +136,7 @@ public struct KnowledgeBaseView: View {
     @State private var selectedDocKey: String = "current"
     @State private var docStates: [String: KBDocAccumulatedState] = [:]
     @State private var isLoadingDoc: Bool = false
+    @State private var docLoadRequestId: UInt64 = 0
     @State private var docErrorMessage: String? = nil
 
     @State private var appendPrefill: KBAppendPrefill? = nil
@@ -224,10 +225,16 @@ public struct KnowledgeBaseView: View {
                     .accessibilityLabel("新增记录")
                 }
             }
-            .task {
+            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
                 if coordinator.authenticated && coordinator.kbSnapshot == nil {
                     await coordinator.refreshKB()
                 }
+            }
+            .onChange(of: coordinator.activeEndpoint.id) { _, _ in
+                docLoadRequestId &+= 1
+                docStates = [:]
+                docErrorMessage = nil
+                isLoadingDoc = false
             }
             .refreshable {
                 await coordinator.refreshKB()
@@ -1415,15 +1422,21 @@ public struct KnowledgeBaseView: View {
     }
 
     private func loadDoc(name: String, append: Bool) async {
-        guard !isLoadingDoc else { return }
+        docLoadRequestId &+= 1
+        let reqId = docLoadRequestId
+        let endpoint = coordinator.activeEndpoint
         isLoadingDoc = true
         docErrorMessage = nil
-        defer { isLoadingDoc = false }
+        defer {
+            if docLoadRequestId == reqId {
+                isLoadingDoc = false
+            }
+        }
 
         let offset = append ? (docStates[name]?.loadedLines ?? 0) : 0
         do {
             let page = try await coordinator.fetchKBDoc(name: name, offset: offset, limit: 400)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, docLoadRequestId == reqId, coordinator.authenticated, endpoint == coordinator.activeEndpoint else { return }
             if append, var existing = docStates[name] {
                 if !page.content.isEmpty {
                     existing.content = existing.content.isEmpty ? page.content : (existing.content + "\n" + page.content)
@@ -1442,7 +1455,7 @@ public struct KnowledgeBaseView: View {
                 )
             }
         } catch {
-            guard !Task.isCancelled, !HubAPIClient.isCancellation(error), selectedDocKey == name else { return }
+            guard !Task.isCancelled, !HubAPIClient.isCancellation(error), docLoadRequestId == reqId, endpoint == coordinator.activeEndpoint, selectedDocKey == name else { return }
             docErrorMessage = "加载 \(name.uppercased()).md 失败：\(error.localizedDescription)"
         }
     }
@@ -1882,6 +1895,8 @@ private struct AppendKBAttemptSheet: View {
                 scope = prefill.scope.isEmpty ? "shared" : prefill.scope
                 if attemptId.isEmpty {
                     let df = DateFormatter()
+                    df.locale = Locale(identifier: "en_US_POSIX")
+                    df.calendar = Calendar(identifier: .gregorian)
                     df.dateFormat = "yyyyMMdd-HHmm"
                     attemptId = "att-\(df.string(from: Date()))"
                 }

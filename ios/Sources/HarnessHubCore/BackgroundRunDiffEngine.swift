@@ -62,7 +62,7 @@ public struct BackgroundRunDiffEngine: Sendable {
                         id: "done-\(s.id)-\(Int(s.updatedAtMs))",
                         title: "\(s.harnessDisplayName) 已完成",
                         body: s.title,
-                        deepLinkHash: "#/session/\(s.harness)/\(s.sessionId)"
+                        deepLinkHash: HubDeepLinkParser.formatHash(.session(harness: s.harness, sessionId: s.sessionId))
                     )
                 )
             } else if prev == "running" && s.status == "error" {
@@ -71,7 +71,7 @@ public struct BackgroundRunDiffEngine: Sendable {
                         id: "err-\(s.id)-\(Int(s.updatedAtMs))",
                         title: "\(s.harnessDisplayName) 运行异常",
                         body: s.title,
-                        deepLinkHash: "#/session/\(s.harness)/\(s.sessionId)"
+                        deepLinkHash: HubDeepLinkParser.formatHash(.session(harness: s.harness, sessionId: s.sessionId))
                     )
                 )
             }
@@ -84,7 +84,7 @@ public struct BackgroundRunDiffEngine: Sendable {
                     id: "iq-\(item.requestId)",
                     title: item.title,
                     body: item.prompt.isEmpty ? "点击打开会话处理待确认事项" : item.prompt,
-                    deepLinkHash: "#/session/\(item.harness)/\(item.sessionId)"
+                    deepLinkHash: HubDeepLinkParser.formatHash(.session(harness: item.harness, sessionId: item.sessionId))
                 )
             )
         }

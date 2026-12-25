@@ -985,6 +985,9 @@ public struct CrossHarnessSheetView: View {
         selectedEffort = ""
         selectedPermission = ""
         selectedMuseMode = ""
+        editableTitle = ""
+        editablePrompt = ""
+        didManuallyEditPrompt = false
         if harness == "openclaw" {
             let agents = availableOpenClawAgents
             selectedAgentId = agents.first(where: { $0.id == "main" })?.id ?? agents.first?.id ?? "main"
@@ -2690,7 +2693,9 @@ public struct ActivityInboxSheet: View {
 
                 Spacer()
 
+                let canJump = !item.sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button {
+                    guard canJump else { return }
                     dismiss()
                     Task {
                         await coordinator.jumpToSessionFromAnywhere(
@@ -2706,6 +2711,7 @@ public struct ActivityInboxSheet: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .tint(HubTheme.accent)
+                .disabled(!canJump)
             }
         }
         .padding(.vertical, 4)

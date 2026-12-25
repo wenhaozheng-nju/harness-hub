@@ -33,15 +33,33 @@ public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, @unch
         return true
     }
 
+    private final class SingleCompletionFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var isDone = false
+
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isDone else { return false }
+            isDone = true
+            return true
+        }
+    }
+
     private func handleBackgroundRefresh(_ task: BGAppRefreshTask) {
         Self.scheduleNextBackgroundRefresh()
+        let completion = SingleCompletionFlag()
         let work = Task { @MainActor [weak self] in
             await self?.coordinator?.performBackgroundCheckOnce()
-            task.setTaskCompleted(success: true)
+            if completion.claim() {
+                task.setTaskCompleted(success: true)
+            }
         }
         task.expirationHandler = {
             work.cancel()
-            task.setTaskCompleted(success: false)
+            if completion.claim() {
+                task.setTaskCompleted(success: false)
+            }
         }
     }
 
@@ -113,22 +131,48 @@ public struct HarnessHubIOSApp: App {
         }
     }
 
+    private final class BackgroundTaskBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            identifier = id
+            lock.unlock()
+        }
+
+        var isValid: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return identifier != .invalid
+        }
+
+        func take() -> UIBackgroundTaskIdentifier {
+            lock.lock()
+            let current = identifier
+            identifier = .invalid
+            lock.unlock()
+            return current
+        }
+    }
+
     private func startShortGraceWindowMonitor() {
-        var bgTask: UIBackgroundTaskIdentifier = .invalid
-        let endTask: @MainActor () -> Void = {
-            if bgTask != .invalid {
-                let id = bgTask
-                bgTask = .invalid
-                UIApplication.shared.endBackgroundTask(id)
+        let app = UIApplication.shared
+        let box = BackgroundTaskBox()
+        let endTask: @Sendable () -> Void = {
+            let id = box.take()
+            if id != .invalid {
+                app.endBackgroundTask(id)
             }
         }
-        bgTask = UIApplication.shared.beginBackgroundTask(withName: "HarnessHubActiveTurnWatch") {
-            Task { @MainActor in endTask() }
+        let id = app.beginBackgroundTask(withName: "HarnessHubActiveTurnWatch") {
+            endTask()
         }
+        box.set(id)
         Task { @MainActor in
             for _ in 0..<2 {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard bgTask != .invalid else { return }
+                guard box.isValid else { return }
                 await coordinator.performBackgroundCheckOnce()
             }
             endTask()

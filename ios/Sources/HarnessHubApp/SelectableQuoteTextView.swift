@@ -2201,20 +2201,30 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
         uiView.syncPlaceholderVisibility()
 
-        if focusRequestToken != context.coordinator.lastFocusToken {
-            context.coordinator.lastFocusToken = focusRequestToken
+        let coord = context.coordinator
+        if focusRequestToken != coord.lastFocusToken {
+            coord.lastFocusToken = focusRequestToken
+            coord.pendingFocusTransition = nil
             if !uiView.isFirstResponder {
                 DispatchQueue.main.async {
+                    if !uiView.isFirstResponder {
+                        uiView.becomeFirstResponder()
+                    }
+                }
+            }
+        } else if coord.pendingFocusTransition != nil {
+            // Wait for SwiftUI state to reflect the synchronous UIKit begin/end editing transition.
+        } else if isFocused && !uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                if coord.parent.isFocused && coord.pendingFocusTransition == nil && !uiView.isFirstResponder {
                     uiView.becomeFirstResponder()
                 }
             }
-        } else if isFocused && !uiView.isFirstResponder {
-            DispatchQueue.main.async {
-                uiView.becomeFirstResponder()
-            }
         } else if !isFocused && uiView.isFirstResponder {
             DispatchQueue.main.async {
-                uiView.resignFirstResponder()
+                if !coord.parent.isFocused && coord.pendingFocusTransition == nil && uiView.isFirstResponder {
+                    uiView.resignFirstResponder()
+                }
             }
         }
     }
@@ -2236,6 +2246,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         var parent: NativeComposerTextView
         var lastFocusToken: Int = 0
         var lastCommittedText: String = ""
+        var pendingFocusTransition: Bool? = nil
         private var isApplyingModelText = false
 
         init(parent: NativeComposerTextView) {
@@ -2244,18 +2255,32 @@ struct NativeComposerTextView: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             if !parent.isFocused {
-                DispatchQueue.main.async {
+                pendingFocusTransition = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     self.parent.isFocused = true
+                    if self.pendingFocusTransition == true {
+                        self.pendingFocusTransition = nil
+                    }
                 }
+            } else {
+                pendingFocusTransition = nil
             }
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
             applyModelText(to: textView)
             if parent.isFocused {
-                DispatchQueue.main.async {
+                pendingFocusTransition = false
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
                     self.parent.isFocused = false
+                    if self.pendingFocusTransition == false {
+                        self.pendingFocusTransition = nil
+                    }
                 }
+            } else {
+                pendingFocusTransition = nil
             }
         }
 

@@ -1089,8 +1089,21 @@ public enum MarkdownBlockParser {
         if trimmed.hasPrefix("|") {
             trimmed.removeFirst()
         }
-        if trimmed.hasSuffix("|") && !trimmed.hasSuffix("\\|") {
-            trimmed.removeLast()
+        if trimmed.hasSuffix("|") {
+            var backslashCount = 0
+            var idx = trimmed.index(before: trimmed.endIndex)
+            while idx > trimmed.startIndex {
+                let prev = trimmed.index(before: idx)
+                if trimmed[prev] == "\\" {
+                    backslashCount += 1
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+            if backslashCount.isMultiple(of: 2) {
+                trimmed.removeLast()
+            }
         }
         var cells: [String] = []
         var current = ""

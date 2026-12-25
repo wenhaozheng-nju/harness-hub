@@ -1073,7 +1073,7 @@ public struct LaunchpadSheetView: View {
         case "sandbox", "agyPermission", "claudeMode", "permission": selectedPermission = val
         case "collaborationMode", "copilotMode", "agyMode", "museMode": selectedMode = val
         case "contextPreset": selectedContextPreset = val
-        default: break
+        default: return false
         }
         coordinator.triggerHaptic(.light)
         coordinator.showToast("已设置 \(cmd.label)")

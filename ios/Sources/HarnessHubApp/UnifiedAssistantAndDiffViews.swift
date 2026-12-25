@@ -457,7 +457,7 @@ public struct NativeUnifiedAssistantView: View {
             .sheet(isPresented: $showPreferencesSheet) {
                 AssistantPreferencesSheet(coordinator: coordinator)
             }
-            .task {
+            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
                 if coordinator.authenticated
                     && coordinator.assistantState.threads.isEmpty
                     && coordinator.assistantState.activeThread == nil {
