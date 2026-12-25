@@ -544,6 +544,17 @@ await test("live isolated Hub HTTP API in --demo mode runs full Assistant lifecy
       method: "DELETE",
     });
     assert.equal(delRes.status, 200);
+    const deletedURL = base + "/api/assistant/threads/" + encodeURIComponent(msgData.threadId);
+    assert.equal((await fetch(deletedURL)).status, 404);
+    const duplicateDelete = await fetch(deletedURL, { method: "DELETE" });
+    assert.equal(duplicateDelete.status, 200);
+    assert.equal((await duplicateDelete.json()).ok, true);
+    const lateSend = await fetch(deletedURL + "/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "Late request for deleted conversation" }),
+    });
+    assert.equal(lateSend.status, 404);
   } finally {
     await server.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -636,6 +647,30 @@ function mockAssistantView({ apiFetch, workerModels = [] }) {
   };
   return { view, stream, master: nodes.get("astMasterModelSelect"), Select, focused, errors, restore };
 }
+
+await test("assistant ignores a delayed state snapshot and replayed summary after deletion", async () => {
+  const thread = { id: "deletion-fixture", title: "Delete-only fixture", turns: [] };
+  let releaseState;
+  const app = mockAssistantView({ apiFetch: async (url) => {
+    if (url.startsWith("/api/assistant/state?")) {
+      return new Promise((resolve) => { releaseState = resolve; });
+    }
+    return { thread };
+  } });
+  try {
+    await app.view.openThread(thread.id);
+    const inFlight = app.view.activate({ force: true });
+    await app.view.handleSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
+    app.view.handleSseEvent({ type: "assistant.thread.updated", thread });
+    releaseState({ ok: true, activeThread: thread, threads: [thread] });
+    await inFlight;
+    const list = app.focused.getElementById("astThreadList");
+    assert.doesNotMatch(list.innerHTML, /Delete-only fixture/);
+    assert.deepEqual(app.errors, []);
+  } finally {
+    app.restore();
+  }
+});
 
 await test("transcript keeps mouse and touch selections through live updates and refreshes when selection clears", async () => {
   const firstTurn = {

@@ -1,4 +1,4 @@
-# Harness Hub iOS (v2.0.0 · Pure Native SwiftUI)
+# Harness Hub iOS
 
 100% 原生 iOS SwiftUI 客户端（零 WebView），完整复刻 Harness Hub 网页版全量功能并针对手机单手操作深度优化。
 
@@ -19,5 +19,7 @@ swift run harness-hub-ios-verify
 node --test tests/test-ios-bridge-and-scripts.mjs
 bash scripts/export-ipa.sh
 ```
+
+发版时在 `AppVersion.xcconfig` 更新版本号并递增构建号。Xcode 和命令行打包共用该文件，导出时核对 IPA 内的版本并写入安装清单。在 App 内打开「连接与控制中心」的「关于」查看当前安装版本。
 
 后续更新无需连 Mac 数据线，在手机上打开 **LiveContainer → `+` → iCloud 云盘 → `HarnessHub-iOS/HarnessHub.ipa`** 覆盖安装即可。

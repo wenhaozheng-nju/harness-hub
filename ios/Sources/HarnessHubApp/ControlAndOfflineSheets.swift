@@ -38,6 +38,13 @@ public struct NativeControlCenterSheet: View {
                 authAndSecuritySection
                 appearanceSection
                 diagnosticsAndOfflineSection
+                Section("关于") {
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                       let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                        LabeledContent("App 版本", value: "\(version) (\(build))")
+                            .monospacedDigit()
+                    }
+                }
             }
             .scrollContentBackground(.hidden)
             .background(HubTheme.canvas.ignoresSafeArea())

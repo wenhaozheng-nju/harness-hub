@@ -888,7 +888,9 @@ public struct NativeUnifiedAssistantView: View {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let threadId = coordinator.assistantState.activeThread?.id else { return }
         DispatchQueue.main.async {
+            guard coordinator.assistantState.activeThread?.id == threadId else { return }
             if animated {
                 withAnimation(.easeOut(duration: 0.22)) {
                     proxy.scrollTo(bottomAnchorId, anchor: .bottom)
@@ -2914,12 +2916,32 @@ private struct AssistantOverrideFormView: View {
 
 // MARK: - Assistant Threads Sheet
 
+private extension View {
+    func assistantThreadDeletionAlert(
+        _ thread: Binding<AssistantThreadSummary?>,
+        coordinator: AppCoordinator
+    ) -> some View {
+        alert("删除助手对话？", isPresented: Binding(
+            get: { thread.wrappedValue != nil },
+            set: { if !$0 { thread.wrappedValue = nil } }
+        ), presenting: thread.wrappedValue) { target in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                Task { await coordinator.deleteAssistantThread(threadId: target.id) }
+            }
+        } message: { target in
+            Text(target.title)
+        }
+    }
+}
+
 public struct AssistantThreadsSheet: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
 
     @State private var searchText: String = ""
     @State private var renamingThread: AssistantThreadSummary? = nil
+    @State private var deletingThread: AssistantThreadSummary? = nil
     @State private var renameDraft: String = ""
 
     public init(coordinator: AppCoordinator) {
@@ -2936,7 +2958,49 @@ public struct AssistantThreadsSheet: View {
 
     public var body: some View {
         NavigationStack {
-            Group {
+            List {
+                ForEach(filteredThreads) { thread in
+                    threadRow(thread)
+                        .listRowBackground(HubTheme.surface)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button {
+                                deletingThread = thread
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .tint(HubTheme.danger)
+
+                            Button {
+                                renamingThread = thread
+                                renameDraft = thread.title
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            .tint(HubTheme.accent)
+                        }
+                        .contextMenu {
+                            Button {
+                                renamingThread = thread
+                                renameDraft = thread.title
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+
+                            Button(role: .destructive) {
+                                deletingThread = thread
+                            } label: {
+                                Label("删除对话", systemImage: "trash")
+                            }
+                        }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(HubTheme.canvas)
+            .refreshable {
+                await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
+            }
+            .overlay {
                 if coordinator.assistantState.threads.isEmpty {
                     ContentUnavailableView {
                         Label("还没有助手对话", systemImage: "sparkles")
@@ -2953,52 +3017,6 @@ public struct AssistantThreadsSheet: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(HubTheme.accent)
-                    }
-                } else {
-                    List {
-                        ForEach(filteredThreads) { thread in
-                            threadRow(thread)
-                                .listRowBackground(HubTheme.surface)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button(role: .destructive) {
-                                        Task {
-                                            await coordinator.deleteAssistantThread(threadId: thread.id)
-                                        }
-                                    } label: {
-                                        Label("删除", systemImage: "trash")
-                                    }
-
-                                    Button {
-                                        renamingThread = thread
-                                        renameDraft = thread.title
-                                    } label: {
-                                        Label("重命名", systemImage: "pencil")
-                                    }
-                                    .tint(HubTheme.accent)
-                                }
-                                .contextMenu {
-                                    Button {
-                                        renamingThread = thread
-                                        renameDraft = thread.title
-                                    } label: {
-                                        Label("重命名", systemImage: "pencil")
-                                    }
-
-                                    Button(role: .destructive) {
-                                        Task {
-                                            await coordinator.deleteAssistantThread(threadId: thread.id)
-                                        }
-                                    } label: {
-                                        Label("删除对话", systemImage: "trash")
-                                    }
-                                }
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    .scrollContentBackground(.hidden)
-                    .background(HubTheme.canvas)
-                    .refreshable {
-                        await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
                     }
                 }
             }
@@ -3048,6 +3066,7 @@ public struct AssistantThreadsSheet: View {
             } message: {
                 Text("修改当前统一助手对话的显示标题。")
             }
+            .assistantThreadDeletionAlert($deletingThread, coordinator: coordinator)
         }
     }
 

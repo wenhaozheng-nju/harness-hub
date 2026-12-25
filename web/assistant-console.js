@@ -65,6 +65,8 @@ const ast = {
   imageHarnesses: [],
   imageHarnessesKnown: false,
   threads: [],
+  deletedThreadIds: new Set(),
+  pendingThreadDeletes: new Set(),
   activeThreadId: "",
   activeThread: null,
   threadSelection: 0,
@@ -626,6 +628,7 @@ async function submitComposerPrompt(overrideText = "") {
       }
     }
     if (res?.thread) {
+      if (ast.deletedThreadIds.has(res.thread.id)) return;
       upsertThreadSummary(res.thread);
       if (selection !== ast.threadSelection && res.thread.id !== ast.activeThreadId) {
         renderThreadList();
@@ -641,7 +644,7 @@ async function submitComposerPrompt(overrideText = "") {
       renderAll({ scrollBottom: true });
     }
   } catch (err) {
-    ast.deps.toast?.("发送失败：" + (err?.message || err));
+    if (!ast.deletedThreadIds.has(pending.key)) ast.deps.toast?.("发送失败：" + (err?.message || err));
   } finally {
     ast.sending = false;
     if (sendBtn) sendBtn.disabled = false;
@@ -1127,13 +1130,17 @@ function renderThreadList() {
       if (delBtn) {
         ev.stopPropagation();
         const delId = delBtn.getAttribute("data-del-thread");
+        if (!delId || ast.pendingThreadDeletes.has(delId) || ast.deletedThreadIds.has(delId)) return;
+        ast.pendingThreadDeletes.add(delId);
         try {
           await ast.deps.api("/api/assistant/threads/" + encodeURIComponent(delId), {
             method: "DELETE",
           });
           await removeAssistantThread(delId);
         } catch (err) {
-          ast.deps.toast?.("删除失败：" + (err?.message || err));
+          if (!ast.deletedThreadIds.has(delId)) ast.deps.toast?.("删除失败：" + (err?.message || err));
+        } finally {
+          ast.pendingThreadDeletes.delete(delId);
         }
         return;
       }
@@ -1824,7 +1831,7 @@ export function getActiveAssistantThreadId() {
 }
 
 export async function openAssistantThread(threadId, { syncHash = false } = {}) {
-  if (!threadId) return;
+  if (!threadId || ast.deletedThreadIds.has(threadId)) return;
   mountScaffold();
   const changed = ast.activeThreadId !== threadId;
   const previous = changed ? null : ast.activeThread;
@@ -1836,13 +1843,15 @@ export async function openAssistantThread(threadId, { syncHash = false } = {}) {
   }
   try {
     const res = await ast.deps.api("/api/assistant/threads/" + encodeURIComponent(threadId));
-    if (res?.thread && selection === ast.threadSelection) {
+    if (res?.thread && !ast.deletedThreadIds.has(threadId) && selection === ast.threadSelection) {
       upsertThreadSummary(res.thread);
       ast.activeThread = res.thread;
       renderAll({ scrollBottom: true });
     }
   } catch (err) {
-    ast.deps.toast?.("读取助手对话失败：" + (err?.message || err));
+    if (!ast.deletedThreadIds.has(threadId) && selection === ast.threadSelection) {
+      ast.deps.toast?.("读取助手对话失败：" + (err?.message || err));
+    }
   }
 }
 
@@ -1880,11 +1889,11 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
         ast.imageHarnesses = res.imageHarnesses;
         ast.imageHarnessesKnown = true;
       }
-      if (Array.isArray(res.threads)) ast.threads = res.threads;
+      if (Array.isArray(res.threads)) ast.threads = res.threads.filter((thread) => !ast.deletedThreadIds.has(thread.id));
       const newDraft = !ast.activeThreadId && hasComposerDraft();
       let openFallbackId = "";
       if (selection === ast.threadSelection && !newDraft) {
-        if (res.activeThread) {
+        if (res.activeThread && !ast.deletedThreadIds.has(res.activeThread.id)) {
           selectAssistantThread(res.activeThread.id, res.activeThread);
         } else if (!ast.activeThreadId && ast.threads[0]?.id) {
           openFallbackId = ast.threads[0].id;
@@ -1906,6 +1915,8 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
 }
 
 async function removeAssistantThread(threadId) {
+  if (ast.deletedThreadIds.has(threadId)) return;
+  ast.deletedThreadIds.add(threadId);
   ast.threads = ast.threads.filter((t) => t.id !== threadId);
   clearThreadDraft(threadId);
   updateTopbarBadge();
@@ -1926,6 +1937,7 @@ async function removeAssistantThread(threadId) {
 
 export function handleAssistantSseEvent(evt) {
   if (!evt || !String(evt.type || "").startsWith("assistant.")) return;
+  if (ast.deletedThreadIds.has(evt.threadId || evt.thread?.id)) return;
   if (evt.type === "assistant.preferences.updated" && evt.preferences) {
     applyAssistantPreferences(evt);
     if (ast.mounted) renderHeaderControls();

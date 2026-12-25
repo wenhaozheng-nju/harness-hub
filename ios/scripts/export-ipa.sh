@@ -19,8 +19,8 @@ ICLOUD_DEFAULT_DIR="${HOME}/Library/Mobile Documents/com~apple~CloudDocs/Harness
 MODE="unsigned"
 TEAM_ID="${HARNESS_HUB_TEAM_ID:-}"
 BUNDLE_ID="${HARNESS_HUB_BUNDLE_ID:-io.harnesshub.ios}"
-APP_VERSION="${HARNESS_HUB_VERSION:-1.1.0}"
-APP_BUILD="${HARNESS_HUB_BUILD_NUMBER:-2}"
+APP_VERSION="$(awk '$1 == "MARKETING_VERSION" && $2 == "=" { print $3 }' "${IOS_DIR}/AppVersion.xcconfig")"
+APP_BUILD="$(awk '$1 == "CURRENT_PROJECT_VERSION" && $2 == "=" { print $3 }' "${IOS_DIR}/AppVersion.xcconfig")"
 DEVICE_UDID="${HARNESS_HUB_DEVICE_UDID:-}"
 CONFIGURATION="Release"
 ICLOUD_TARGET_DIR="${HARNESS_HUB_ICLOUD_DIR:-${ICLOUD_DEFAULT_DIR}}"
@@ -101,6 +101,11 @@ fi
 
 if [[ "${MODE}" == "personal-team" && -z "${EXISTING_APP_BUNDLE}" && -z "${TEAM_ID}" ]]; then
   echo "错误: --mode personal-team 需要提供 --team-id <TEAM_ID>（或设置 HARNESS_HUB_TEAM_ID）" >&2
+  exit 2
+fi
+
+if [[ ! "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "${APP_BUILD}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "错误: AppVersion.xcconfig 需要有效的三段版本号和正整数构建号。" >&2
   exit 2
 fi
 
@@ -260,11 +265,15 @@ PY
   /usr/bin/codesign --force --sign - --timestamp=none "${APP_PATH}"
 fi
 
-# 校验 Info.plist 完整性，禁止残缺包混入 iCloud Drive
-if [[ ! -f "${APP_PATH}/Info.plist" ]]; then
-  echo "错误: ${APP_PATH}/Info.plist 缺失，拒绝打包 IPA" >&2
+# Read the actual bundle before writing the IPA or manifest, including when repackaging.
+BUNDLE_PLIST="${APP_PATH}/Info.plist"
+SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${BUNDLE_PLIST}" 2>/dev/null || true)"
+BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${BUNDLE_PLIST}" 2>/dev/null || true)"
+if [[ "${SHORT_VER}" != "${APP_VERSION}" || "${BUILD_VER}" != "${APP_BUILD}" ]]; then
+  echo "错误: App 包版本 ${SHORT_VER:-缺失} (${BUILD_VER:-缺失}) 与 AppVersion.xcconfig 的 ${APP_VERSION} (${APP_BUILD}) 不一致。" >&2
   exit 1
 fi
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${BUNDLE_PLIST}")"
 
 IPA_BASENAME="HarnessHub.ipa"
 if [[ "${MODE}" == "personal-team" ]]; then
@@ -272,6 +281,24 @@ if [[ "${MODE}" == "personal-team" ]]; then
 fi
 LOCAL_IPA_PATH="${ARTIFACT_ROOT}/out/${IPA_BASENAME}"
 LOCAL_MANIFEST_PATH="${ARTIFACT_ROOT}/out/${IPA_BASENAME%.ipa}.manifest.json"
+
+if [[ "${SYNC_ICLOUD}" -eq 1 ]]; then
+  /usr/bin/python3 - "${ICLOUD_TARGET_DIR}/${IPA_BASENAME%.ipa}.manifest.json" "${SHORT_VER}" "${BUILD_VER}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest = Path(sys.argv[1])
+if manifest.is_file():
+    old = json.loads(manifest.read_text())
+    old_version = tuple(map(int, old["version"].split(".")))
+    version = tuple(map(int, sys.argv[2].split(".")))
+    old_build = int(old["build"])
+    build = int(sys.argv[3])
+    if version < old_version or build < old_build or (version > old_version and build == old_build):
+        sys.exit(f"iOS release {sys.argv[2]} ({build}) would supersede a newer or equal-build release in {manifest}")
+PY
+fi
 
 mkdir -p "${STAGING_DIR}/Payload"
 /usr/bin/ditto --norsrc --noextattr "${APP_PATH}" "${STAGING_DIR}/Payload/HarnessHub.app"
@@ -285,10 +312,6 @@ rm -f "${LOCAL_IPA_PATH}"
 SHA256="$(/usr/bin/shasum -a 256 "${LOCAL_IPA_PATH}" | awk '{print $1}')"
 SIZE_BYTES="$(stat -f%z "${LOCAL_IPA_PATH}")"
 BUILT_AT_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_PATH}/Info.plist" 2>/dev/null || echo '1.1.0')"
-BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${APP_PATH}/Info.plist" 2>/dev/null || echo '2')"
-if [[ "${SHORT_VER}" == *'$('* ]]; then SHORT_VER="${APP_VERSION}"; fi
-if [[ "${BUILD_VER}" == *'$('* ]]; then BUILD_VER="${APP_BUILD}"; fi
 
 read -r PRIMARY_ENDPOINT TAILSCALE_ENDPOINT < <(/usr/bin/python3 - "${IOS_DIR}/Resources/Info.plist" <<'PY'
 import plistlib, sys

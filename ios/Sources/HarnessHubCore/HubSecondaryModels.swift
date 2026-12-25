@@ -2084,6 +2084,14 @@ public struct AssistantStateSnapshot: Codable, Equatable, Sendable {
         self.activeThread = activeThread
     }
 
+    public mutating func removeDeletedThreads(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        threads.removeAll { ids.contains($0.id) }
+        if let id = activeThread?.id, ids.contains(id) {
+            activeThread = nil
+        }
+    }
+
     public static func fromJSON(_ dict: [String: Any]) -> AssistantStateSnapshot {
         let prefsDict = HubJSON.dict(dict, "preferences") ?? dict
         let preferences = AssistantPreferences.fromJSON(prefsDict)

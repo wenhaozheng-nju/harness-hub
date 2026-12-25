@@ -189,6 +189,24 @@ struct HarnessHubVerifyMain {
 
         let workerTurn = AssistantTurnItem.fromJSON(["id": "t2", "status": "worker_running", "userPrompt": "run", "dispatches": [["attempt": 1, "harness": "codex", "sessionId": "s-9", "runId": "r-9", "status": "running"]]])
         t.check(workerTurn.isBusy && workerTurn.canStop && !workerTurn.canEscalate, "Assistant worker_running treated as busy/stoppable")
+        var threadState = AssistantStateSnapshot(
+            threads: [.init(id: "kept", title: "Kept"), .init(id: "deleted", title: "Deleted")],
+            activeThread: .init(id: "kept", title: "Kept")
+        )
+        threadState.removeDeletedThreads(["deleted"])
+        t.check(threadState.threads.map(\.id) == ["kept"] && threadState.activeThread?.id == "kept",
+                "Deleting a background assistant thread leaves the current conversation intact")
+        threadState.removeDeletedThreads(["kept"])
+        threadState.removeDeletedThreads(["kept"])
+        t.check(threadState.threads.isEmpty && threadState.activeThread == nil,
+                "Deleting the last active assistant thread is safe when the reply and SSE both arrive")
+        var staleState = AssistantStateSnapshot.fromJSON([
+            "threads": [["id": "kept"], ["id": "deleted"]],
+            "activeThread": ["id": "deleted"],
+        ])
+        staleState.removeDeletedThreads(["deleted"])
+        t.check(staleState.threads.map(\.id) == ["kept"] && staleState.activeThread == nil,
+                "A delayed assistant state snapshot cannot restore a deleted conversation")
 
         print("=== 5. Offline Snapshot Store v2 Persistence ===")
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("hh-ios-verify-\(UUID().uuidString)", isDirectory: true)

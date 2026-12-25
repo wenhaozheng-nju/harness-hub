@@ -2548,39 +2548,40 @@ export function createUnifiedAssistantManager({
   function deleteThread(threadId) {
     const idx = store.threads.findIndex((t) => t.id === threadId);
     if (idx < 0) {
-      if (!retryImageDeletion(threadId)) return false;
-      emit("assistant.thread.deleted", { threadId });
-      return true;
+      cleanDeletedThreadImages(threadId);
+      return false;
     }
     const [thread] = store.threads.splice(idx, 1);
     const attachedTurns = (thread.turns || []).filter((turn) => turn.images?.length);
+    const hadPendingDeletes = pendingImageDeletes.has(threadId);
+    const prevPendingDeletes = hadPendingDeletes ? [...pendingImageDeletes.get(threadId)] : null;
     if (attachedTurns.length) {
-      pendingImageDeletes.set(
-        threadId,
-        attachedTurns.map((turn) => turn.id)
-      );
+      const merged = [...new Set([...(prevPendingDeletes || []), ...attachedTurns.map((turn) => turn.id)])];
+      pendingImageDeletes.set(threadId, merged);
     }
     try {
-      saveStore({ requirePersistence: attachedTurns.length > 0 });
+      saveStore({ requirePersistence: true });
     } catch (error) {
-      pendingImageDeletes.delete(threadId);
+      if (hadPendingDeletes) pendingImageDeletes.set(threadId, prevPendingDeletes);
+      else pendingImageDeletes.delete(threadId);
       store.threads.splice(idx, 0, thread);
       throw error;
     }
-    if (attachedTurns.length) {
-      try {
-        retryImageDeletion(threadId);
-      } catch (error) {
-        throw Object.assign(
-          new Error(
-            "Image removal is pending; retry deleting this conversation / 图片清理未完成，请重试删除。"
-          ),
-          { statusCode: 507, cause: error }
-        );
-      }
+    for (const [runId, ref] of trackedRuns) {
+      if (ref.threadId === threadId) trackedRuns.delete(runId);
     }
     emit("assistant.thread.deleted", { threadId });
+    cleanDeletedThreadImages(threadId);
     return true;
+  }
+
+  function cleanDeletedThreadImages(threadId) {
+    try {
+      retryImageDeletion(threadId);
+    } catch (error) {
+      // The persisted deletion record retries on another DELETE or Bridge startup.
+      console.warn("[unified-assistant] Attachment cleanup pending:", error.message);
+    }
   }
 
   function getPreferencesSnapshot() {
@@ -3933,6 +3934,9 @@ export function createUnifiedAssistantManager({
     }
     const lang = isZh(body.lang) ? "zh" : "en";
     const existing = threadId ? getThread(threadId) : null;
+    if (threadId && !existing) {
+      throw Object.assign(new Error(L(lang, "Assistant thread not found", "未找到对应的统一助手对话")), { statusCode: 404 });
+    }
     const title = prompt ? buildSessionTitle(prompt, lang) : L(lang, "Image message", "图片消息");
     const th = existing || newThreadRecord(title);
 

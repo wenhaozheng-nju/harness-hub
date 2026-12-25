@@ -2963,8 +2963,8 @@ export async function createHubServer(opts = {}) {
           return;
         }
         if (method === "DELETE") {
-          const ok = unifiedAssistant.deleteThread(tid);
-          sendJson(res, ok ? 200 : 404, { ok, threadId: tid });
+          unifiedAssistant.deleteThread(tid);
+          sendJson(res, 200, { ok: true, threadId: tid });
           return;
         }
       }

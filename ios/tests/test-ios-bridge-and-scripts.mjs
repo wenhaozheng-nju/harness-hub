@@ -6,6 +6,13 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 
 const IOS_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const versionConfig = fs.readFileSync(path.join(IOS_DIR, "AppVersion.xcconfig"), "utf8");
+const version = versionConfig.match(/^MARKETING_VERSION = (.+)$/m)[1];
+const build = versionConfig.match(/^CURRENT_PROJECT_VERSION = (.+)$/m)[1];
+const resolvedPlist = fs.readFileSync(path.join(IOS_DIR, "Resources", "Info.plist"), "utf8")
+  .replace("$(MARKETING_VERSION)", version)
+  .replace("$(CURRENT_PROJECT_VERSION)", build)
+  .replace("$(PRODUCT_BUNDLE_IDENTIFIER)", "io.harnesshub.ios");
 
 test("Pure native iOS architecture enforces zero WKWebView / WebWorkbenchView remnants", () => {
   assert.equal(
@@ -46,15 +53,14 @@ test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-e
     // 1. Prepare mock iOS .app bundle to verify IPA packaging & atomic iCloud sync
     const mockAppDir = path.join(artifactBase, "MockBuild", "HarnessHub.app");
     fs.mkdirSync(mockAppDir, { recursive: true });
-    fs.copyFileSync(path.join(IOS_DIR, "Resources", "Info.plist"), path.join(mockAppDir, "Info.plist"));
+    const mockPlist = path.join(mockAppDir, "Info.plist");
+    fs.writeFileSync(mockPlist, resolvedPlist);
     fs.writeFileSync(path.join(mockAppDir, "HarnessHub"), "mock-arm64-macho-placeholder");
 
     const fakeICloudRoot = path.join(artifactBase, "FakeICloudRoot", "HarnessHub-iOS");
     fs.mkdirSync(path.dirname(fakeICloudRoot), { recursive: true });
 
-    execFileSync(
-      "/bin/bash",
-      [
+    const exportArgs = [
         path.join(IOS_DIR, "scripts", "export-ipa.sh"),
         "--mode",
         "unsigned",
@@ -64,9 +70,9 @@ test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-e
         path.join(artifactBase, "export-work"),
         "--icloud-dir",
         fakeICloudRoot,
-      ],
-      { stdio: "pipe" }
-    );
+    ];
+    const exportIPA = () => execFileSync("/bin/bash", exportArgs, { stdio: "pipe" });
+    exportIPA();
 
     const syncedIpa = path.join(fakeICloudRoot, "HarnessHub.ipa");
     const syncedManifest = path.join(fakeICloudRoot, "HarnessHub.manifest.json");
@@ -78,12 +84,23 @@ test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-e
 
     const manifest = JSON.parse(fs.readFileSync(syncedManifest, "utf8"));
     assert.equal(manifest.mode, "unsigned");
+    assert.equal(manifest.version, version);
+    assert.equal(manifest.build, build);
     assert.ok(manifest.nasPrimaryEndpoint.startsWith("http"), "Manifest includes nasPrimaryEndpoint from Info.plist");
 
     // Verify clean Payload structure and zero AppleDouble ._* entries
     const zipEntries = execFileSync("/usr/bin/unzip", ["-Z1", syncedIpa], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
     assert.ok(zipEntries.includes("Payload/HarnessHub.app/Info.plist"));
     assert.equal(zipEntries.some((e) => path.basename(e).startsWith("._")), false, "IPA must contain zero AppleDouble ._* files");
+    const bundledPlist = execFileSync("/usr/bin/unzip", ["-p", syncedIpa, "Payload/HarnessHub.app/Info.plist"], { encoding: "utf8" });
+    assert.equal(bundledPlist, resolvedPlist);
+
+    fs.writeFileSync(mockPlist, resolvedPlist.replace(`<string>${build}</string>`, "<string>1</string>"));
+    assert.throws(exportIPA, /AppVersion\.xcconfig/);
+    fs.writeFileSync(mockPlist, resolvedPlist);
+    fs.writeFileSync(syncedManifest, JSON.stringify({ ...manifest, build: String(Number(build) + 1) }));
+    assert.throws(exportIPA, /would supersede/);
+    fs.writeFileSync(syncedManifest, JSON.stringify(manifest));
 
     // 2. Test renew-personal-team.sh lock-state deferral & unlocked renewal state machine
     const binMocks = path.join(artifactBase, "mock-bins");
@@ -115,6 +132,8 @@ exit 0
       { mode: 0o755 }
     );
 
+    const resolvedPlistFixture = path.join(artifactBase, "ResolvedInfo.plist");
+    fs.writeFileSync(resolvedPlistFixture, resolvedPlist);
     fs.writeFileSync(
       mockXcodebuild,
       `#!/usr/bin/env bash
@@ -125,7 +144,7 @@ while [[ $# -gt 0 ]]; do
 done
 APP="\${DERIVED}/Build/Products/Release-iphoneos/HarnessHub.app"
 mkdir -p "\${APP}"
-cp "${path.join(IOS_DIR, "Resources", "Info.plist")}" "\${APP}/Info.plist"
+cp "${resolvedPlistFixture}" "\${APP}/Info.plist"
 echo "bin" > "\${APP}/HarnessHub"
 `,
       { mode: 0o755 }

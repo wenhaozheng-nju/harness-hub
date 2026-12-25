@@ -204,6 +204,9 @@ public final class AppCoordinator: ObservableObject {
     private var detailRefreshTask: Task<Void, Never>?
     private var bootstrapRefreshTask: Task<Void, Never>?
     private var assistantRefreshTask: Task<Void, Never>?
+    private var deletedAssistantThreadIDs: Set<String> = []
+    private var pendingAssistantThreadDeletes: Set<String> = []
+    private var assistantSelectionRevision = 0
     private var pendingAssistantClientRequestId: String? = nil
     private var pendingAssistantDraftDigest: String? = nil
     private var drainingQueueSessionKeys: Set<String> = []
@@ -558,6 +561,8 @@ public final class AppCoordinator: ObservableObject {
         sessionNavigationPath = []
         pendingInteractions = []
         assistantState = AssistantStateSnapshot()
+        deletedAssistantThreadIDs.removeAll()
+        assistantSelectionRevision += 1
         overviewSnapshot = nil
         subscriptionsSnapshot = nil
         skillsSnapshot = nil
@@ -1203,25 +1208,37 @@ public final class AppCoordinator: ObservableObject {
     public func refreshAssistantState(threadId: String? = nil, probe: Bool = false, fresh: Bool = false, quiet: Bool = true) async {
         guard authenticated else { return }
         if !quiet { isLoadingAssistant = true }
-        defer { isLoadingAssistant = false }
+        defer { if !quiet { isLoadingAssistant = false } }
         let targetId = threadId ?? assistantState.activeThread?.id ?? ""
+        let selection = assistantSelectionRevision
         do {
-            let state = try await apiClient.fetchAssistantState(
+            var state = try await apiClient.fetchAssistantState(
                 endpoint: activeEndpoint,
                 threadId: targetId,
                 probe: probe,
                 fresh: fresh
             )
+            guard authenticated else { return }
+            state.removeDeletedThreads(deletedAssistantThreadIDs)
+            if selection != assistantSelectionRevision || deletedAssistantThreadIDs.contains(targetId) {
+                state.activeThread = assistantState.activeThread
+            }
             assistantState = state
             await snapshotStore.saveAssistantThreads(state.threads)
         } catch {
-            if !quiet { showToast(error.localizedDescription, isError: true) }
+            if !quiet, selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(targetId) {
+                showToast(error.localizedDescription, isError: true)
+            }
         }
     }
 
     public func selectAssistantThread(_ threadId: String) async {
+        guard !deletedAssistantThreadIDs.contains(threadId) else { return }
+        assistantSelectionRevision += 1
+        let selection = assistantSelectionRevision
         await refreshAssistantState(threadId: threadId, probe: false, fresh: false, quiet: false)
         let draft = await snapshotStore.assistantDraft(for: threadId)
+        guard selection == assistantSelectionRevision, assistantState.activeThread?.id == threadId else { return }
         assistantComposerText = draft?.text ?? ""
         assistantQuotes = draft?.quotes ?? []
         assistantImages = []
@@ -1231,6 +1248,8 @@ public final class AppCoordinator: ObservableObject {
     public func createAssistantThread(title: String = "") async {
         do {
             let thread = try await apiClient.createAssistantThread(endpoint: activeEndpoint, title: title)
+            guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
+            assistantSelectionRevision += 1
             assistantState.activeThread = thread
             assistantComposerText = ""
             assistantQuotes = []
@@ -1260,18 +1279,41 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func deleteAssistantThread(threadId: String) async {
+        guard !deletedAssistantThreadIDs.contains(threadId),
+              pendingAssistantThreadDeletes.insert(threadId).inserted else { return }
+        defer { pendingAssistantThreadDeletes.remove(threadId) }
         do {
             try await apiClient.deleteAssistantThread(endpoint: activeEndpoint, threadId: threadId)
-            assistantState.threads.removeAll { $0.id == threadId }
-            if assistantState.activeThread?.id == threadId {
-                assistantState.activeThread = nil
-                if let next = assistantState.threads.first {
-                    await selectAssistantThread(next.id)
-                }
-            }
+            applyAssistantThreadDeletion(threadId)
             showToast("已删除助手对话")
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            if !deletedAssistantThreadIDs.contains(threadId) {
+                showToast(error.localizedDescription, isError: true)
+            }
+        }
+    }
+
+    private func applyAssistantThreadDeletion(_ threadId: String) {
+        guard authenticated, deletedAssistantThreadIDs.insert(threadId).inserted else { return }
+        let removedActive = assistantState.activeThread?.id == threadId
+        var state = assistantState
+        state.removeDeletedThreads([threadId])
+        assistantState = state
+        if removedActive {
+            assistantSelectionRevision += 1
+            assistantComposerText = ""
+            assistantQuotes = []
+            assistantImages = []
+            assistantLiveSelection = nil
+        }
+        let selection = assistantSelectionRevision
+        Task {
+            if removedActive, selection == assistantSelectionRevision,
+               let next = assistantState.threads.first {
+                await selectAssistantThread(next.id)
+            }
+            await snapshotStore.saveAssistantDraft(threadKey: threadId, quotes: [], text: "")
+            await snapshotStore.saveAssistantThreads(assistantState.threads)
         }
     }
 
@@ -1339,6 +1381,13 @@ public final class AppCoordinator: ObservableObject {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
+    private func discardSendToDeletedAssistantThread(_ id: String?) -> Bool {
+        guard let id, deletedAssistantThreadIDs.contains(id) else { return false }
+        pendingAssistantClientRequestId = nil
+        pendingAssistantDraftDigest = nil
+        return true
+    }
+
     public func sendAssistantMessage(explicitPrompt: String? = nil, preferredHarness: String? = nil) async {
         guard authenticated else {
             showControlSheet = true
@@ -1386,23 +1435,28 @@ public final class AppCoordinator: ObservableObject {
             )
             pendingAssistantClientRequestId = nil
             pendingAssistantDraftDigest = nil
+            guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
             assistantState.activeThread = thread
             await snapshotStore.saveAssistantDraft(threadKey: thread.id, quotes: [], text: "")
             triggerHaptic(.medium)
             await refreshAssistantState(threadId: thread.id, probe: false, quiet: true)
         } catch HubAPIError.maintenanceDraining(let retrySec, _) {
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             // Drain recovery with idempotent receipt check
             let waitSec = min(max(retrySec, 1), 15)
             showToast("桥接维护排空中，\(waitSec) 秒后自动重试…")
             try? await Task.sleep(nanoseconds: UInt64(waitSec) * 1_000_000_000)
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             if let receipt = try? await apiClient.fetchAssistantReceipt(endpoint: activeEndpoint, clientRequestId: reqId),
                receipt.accepted, let thread = receipt.thread {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
+                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 showToast("请求已被服务端接收")
                 return
             }
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             // Retry once with same clientRequestId
             if let thread = try? await apiClient.sendAssistantMessage(
                 endpoint: activeEndpoint,
@@ -1417,9 +1471,11 @@ public final class AppCoordinator: ObservableObject {
             ) {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
+                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 return
             }
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             if explicitPrompt == nil {
                 assistantComposerText = prevText
                 assistantQuotes = prevQuotes
@@ -1427,15 +1483,18 @@ public final class AppCoordinator: ObservableObject {
             }
             showToast("桥接仍在维护，请稍后重试", isError: true)
         } catch {
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             // Check receipt before restoring draft on ambiguous network failure
             if let receipt = try? await apiClient.fetchAssistantReceipt(endpoint: activeEndpoint, clientRequestId: reqId),
                receipt.accepted, let thread = receipt.thread {
                 pendingAssistantClientRequestId = nil
                 pendingAssistantDraftDigest = nil
+                guard !deletedAssistantThreadIDs.contains(thread.id) else { return }
                 assistantState.activeThread = thread
                 showToast("已恢复发送回执")
                 return
             }
+            guard !discardSendToDeletedAssistantThread(threadId) else { return }
             if explicitPrompt == nil {
                 assistantComposerText = prevText
                 assistantQuotes = prevQuotes
@@ -1447,47 +1506,59 @@ public final class AppCoordinator: ObservableObject {
 
     public func confirmAssistantTurn(threadId: String, turnId: String, overrides: AssistantTurnOverrides = AssistantTurnOverrides()) async {
         do {
-            if let updated = try await apiClient.confirmAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides) {
+            let updated = try await apiClient.confirmAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides)
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
+            if let updated, assistantState.activeThread?.id == updated.id {
                 assistantState.activeThread = updated
             }
             triggerNotifyHaptic(.success)
             showToast("已确认并派发给引擎")
         } catch {
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
             showToast(error.localizedDescription, isError: true)
         }
     }
 
     public func escalateAssistantTurn(threadId: String, turnId: String, overrides: AssistantTurnOverrides = AssistantTurnOverrides()) async {
         do {
-            if let updated = try await apiClient.escalateAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides) {
+            let updated = try await apiClient.escalateAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, overrides: overrides)
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
+            if let updated, assistantState.activeThread?.id == updated.id {
                 assistantState.activeThread = updated
             }
             triggerHaptic(.medium)
             showToast("已发起升级重试")
         } catch {
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
             showToast(error.localizedDescription, isError: true)
         }
     }
 
     public func reverifyAssistantTurn(threadId: String, turnId: String, allowAutoEscalate: Bool = false) async {
         do {
-            if let updated = try await apiClient.reverifyAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, allowAutoEscalate: allowAutoEscalate) {
+            let updated = try await apiClient.reverifyAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId, allowAutoEscalate: allowAutoEscalate)
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
+            if let updated, assistantState.activeThread?.id == updated.id {
                 assistantState.activeThread = updated
             }
             showToast("已重新发起验收")
         } catch {
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
             showToast(error.localizedDescription, isError: true)
         }
     }
 
     public func stopAssistantTurn(threadId: String, turnId: String) async {
         do {
-            if let updated = try await apiClient.stopAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId) {
+            let updated = try await apiClient.stopAssistantTurn(endpoint: activeEndpoint, threadId: threadId, turnId: turnId)
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
+            if let updated, assistantState.activeThread?.id == updated.id {
                 assistantState.activeThread = updated
             }
             triggerNotifyHaptic(.warning)
             showToast("已请求停止当前派活")
         } catch {
+            guard !deletedAssistantThreadIDs.contains(threadId) else { return }
             showToast(error.localizedDescription, isError: true)
         }
     }
@@ -1904,7 +1975,8 @@ public final class AppCoordinator: ObservableObject {
         case "assistant.thread.updated":
             if let obj = frame.decodedJSONObject(),
                let tDict = obj["thread"] as? [String: Any],
-               let summary = AssistantThreadSummary.fromJSON(tDict) {
+               let summary = AssistantThreadSummary.fromJSON(tDict),
+               !deletedAssistantThreadIDs.contains(summary.id) {
                 if let idx = assistantState.threads.firstIndex(where: { $0.id == summary.id }) {
                     assistantState.threads[idx] = summary
                 } else {
@@ -1918,10 +1990,7 @@ public final class AppCoordinator: ObservableObject {
 
         case "assistant.thread.deleted":
             if let tid = frame.threadId {
-                assistantState.threads.removeAll { $0.id == tid }
-                if assistantState.activeThread?.id == tid {
-                    assistantState.activeThread = nil
-                }
+                applyAssistantThreadDeletion(tid)
             }
 
         case "assistant.turn.updated", "assistant.acceptance.updated":
