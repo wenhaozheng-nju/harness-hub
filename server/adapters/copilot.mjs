@@ -219,6 +219,7 @@ function parseCopilotEvents(rawText, sessionId, stat) {
       if (desktopTurn) {
         desktopTurn.startedAtMs = desktopTurnState.startedAtMs || 0;
         desktopTurn.settledAtMs = desktopTurnState.settledAtMs || 0;
+        desktopTurn.lastWorkAtMs = desktopTurnState.lastWorkAtMs || 0;
         desktopTurn.waitingInput = Boolean(desktopTurnState.waitingInput);
         desktopTurn.fusionActive = Boolean(desktopTurnState.fusionActive);
         desktopTurn.shutdownConfirmed = Boolean(desktopTurnState.shutdownConfirmed);
@@ -1358,7 +1359,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (!stat?.isFile()) return null;
     return readDatabase(desktopDbPath, (db) => {
       const { selectCols } = inspectDesktopDbSchema(db, stat.mtimeMs);
-      return db.prepare(`SELECT ${selectCols} FROM sessions s WHERE s.id = ?`).get(sid) || null;
+      return (
+        db.prepare(`SELECT ${selectCols} FROM sessions s WHERE s.id = ?`).get(sid) ||
+        db.prepare(`SELECT ${selectCols} FROM sessions s WHERE LOWER(s.id) = LOWER(?)`).get(sid) ||
+        null
+      );
     });
   };
 
@@ -1716,11 +1721,13 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     } catch {}
     if (!sid) return null;
     return readNativeIndex((db) => {
-      const row = db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s WHERE s.id = ?`).get(sid);
+      const row =
+        db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s WHERE s.id = ?`).get(sid) ||
+        db.prepare(`SELECT ${INDEXED_SESSION_COLUMNS} FROM sessions s WHERE LOWER(s.id) = LOWER(?)`).get(sid);
       if (!row) return null;
       const turns = db.prepare(`SELECT turn_index, user_message, assistant_response, timestamp FROM turns
-        WHERE session_id = ? ORDER BY turn_index DESC LIMIT 2500`).all(sid).reverse();
-      return { sid, data: indexedSession(row, turns) };
+        WHERE session_id = ? ORDER BY turn_index DESC LIMIT 2500`).all(row.id).reverse();
+      return { sid: row.id, data: indexedSession(row, turns) };
     });
   };
 

@@ -657,3 +657,8 @@ test("Copilot adapter + Hub server deliver >260 steps (>2MB events.jsonl) intact
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("copilot-desktop-sync supports camelCase msg.sessionId for session WS events", () => {
+  const src = fs.readFileSync(new URL("../server/lib/copilot-desktop-sync.mjs", import.meta.url), "utf8");
+  assert.match(src, /const sid = String\(msg\.session_id \|\| msg\.sessionId \|\| msg\.session\?\.id \|\| ""\)\.toLowerCase\(\);/);
+});

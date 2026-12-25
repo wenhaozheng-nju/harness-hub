@@ -48,8 +48,7 @@ export function mergeTranscriptMessages(previous, incoming) {
     if (
       lastSameRole &&
       lastSameRole.text === msg.text &&
-      (!msg.id || !lastSameRole.id || msg.id === lastSameRole.id ||
-        (msg.createdAtMs && lastSameRole.createdAtMs && Math.abs(Number(msg.createdAtMs) - Number(lastSameRole.createdAtMs)) < 5000))
+      (!msg.id || !lastSameRole.id || msg.id === lastSameRole.id)
     ) {
       continue;
     }
@@ -91,10 +90,16 @@ export function parseBrowserEvalResult(ev, { readFileImpl = fs.readFileSync, all
     if (savedMatch?.[1]) filePath = savedMatch[1].trim();
   }
   if (filePath && allowedDir) {
+    const resolvedAllowed = path.resolve(allowedDir);
     const resolved = path.resolve(String(filePath));
-    if (resolved.startsWith(path.resolve(allowedDir) + path.sep)) {
+    if (resolved.startsWith(resolvedAllowed + path.sep)) {
       try {
-        const fileText = String(readFileImpl(resolved, "utf8"));
+        const realAllowed = fs.realpathSync(resolvedAllowed);
+        const realResolved = fs.realpathSync(resolved);
+        if (!realResolved.startsWith(realAllowed + path.sep)) {
+          throw new Error("Path escapes allowedDir via symlink");
+        }
+        const fileText = String(readFileImpl(realResolved, "utf8"));
         const fileObj = parse(fileText);
         const fileValue = fileObj?.structuredContent?.value ?? (fileObj?.content ? textOf(fileObj) : fileObj);
         const parsed = parse(fileValue);

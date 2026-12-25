@@ -629,3 +629,36 @@ test("Copilot adapter tracks live .hub-steer stream status against stale WS sess
   await turnPromise;
   assert.ok(acpEvents.some((e) => e?.type === "turn.interrupted"), "expected interrupted event after stopObserver()");
 });
+
+test("assistant.turn_start resets activeRootTools on new interactionId and liveConfirmedIdle overrides stale subagents/shells", () => {
+  let turn = null;
+  const apply = (type, data, ts, extra = {}) => {
+    turn = advanceCopilotDesktopTurn(turn, { type, data, ...extra }, ts);
+  };
+  apply("assistant.turn_start", { interactionId: "t-1" }, 1000);
+  apply("tool.execution_start", { toolCallId: "stuck-tool", toolName: "bash" }, 1010);
+  assert.deepEqual(turn.activeRootTools, ["stuck-tool"]);
+
+  apply("assistant.turn_start", { interactionId: "t-2" }, 2000);
+  assert.deepEqual(turn.activeRootTools, [], "new turn interactionId must clear stale activeRootTools");
+
+  apply("subagent.started", { toolCallId: "sub-call-1", agentName: "worker" }, 2050, { agentId: "sub-1" });
+  assert.equal(
+    resolveCopilotDesktopRunning({
+      nativeRunning: false,
+      turn,
+      liveStream: { connected: true, turnActive: false, hasBackgroundWork: false, updatedAtMs: 2040 },
+    }),
+    true,
+    "older live idle must not override newer activeSubagents"
+  );
+  assert.equal(
+    resolveCopilotDesktopRunning({
+      nativeRunning: false,
+      turn,
+      liveStream: { connected: true, turnActive: false, hasBackgroundWork: false, updatedAtMs: 2100 },
+    }),
+    false,
+    "newer liveConfirmedIdle must override stale activeSubagents"
+  );
+});

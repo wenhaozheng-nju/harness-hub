@@ -98,6 +98,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       ...state,
       activeSubagents: addUnique(state.activeSubagents, subKey),
       ...(Object.keys(aliases).length ? { subagentAliases: aliases } : {}),
+      lastWorkAtMs: Math.max(Number(state.lastWorkAtMs || 0), ts),
       settledAtMs: 0,
       endedAtMs: 0,
       shutdownConfirmed: false,
@@ -177,6 +178,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
         next.waitingInput = false;
         next.pendingWaitingIds = [];
         next.activeRootTools = [];
+        next.lastWorkAtMs = ts;
       }
       next.errored = false;
       next.errorText = "";
@@ -198,6 +200,8 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
         next.waitingInput = false;
         next.pendingWaitingIds = [];
         next.abortedInteractionId = "";
+        next.activeRootTools = [];
+        next.lastWorkAtMs = ts;
       }
       next.errored = false;
       next.errorText = "";
@@ -226,7 +230,10 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       if (callId) {
         next.pendingAsyncShellCalls = { ...(state.pendingAsyncShellCalls || {}), [callId]: shId || true };
       }
-      if (shId) next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
+      if (shId) {
+        next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
+        next.lastWorkAtMs = Math.max(Number(state.lastWorkAtMs || 0), ts);
+      }
     } else if (data.toolName === "stop_bash" && callId) {
       const shId = extractShellIdFromEvent(data);
       next.pendingStopShellCalls = { ...(state.pendingStopShellCalls || {}), [callId]: shId || true };
@@ -285,6 +292,7 @@ export function advanceCopilotDesktopTurn(previous, event, timestampMs = 0) {
       const shId = extractShellIdFromEvent(data);
       if (shId) {
         next.activeAttachedShells = addUnique(next.activeAttachedShells, shId);
+        next.lastWorkAtMs = Math.max(Number(state.lastWorkAtMs || 0), ts);
       }
     }
     if (data.toolName === "stop_bash" || wasPendingStopBash || /^<command with id:\s*[a-zA-Z0-9_-]+\s+stopped>/i.test(trimmedResult)) {
@@ -439,10 +447,24 @@ export function resolveCopilotDesktopRunning({
     turn?.id &&
     liveStream.turnId === turn.id
   );
+  const diskTurnActivityAt = Math.max(
+    Number(turn?.settledAtMs || 0),
+    Number(turn?.endedAtMs || 0),
+    Number(turn?.startedAtMs || 0),
+    Number(turn?.lastWorkAtMs || 0)
+  );
+  const liveConfirmedIdle = Boolean(
+    hasLiveStream &&
+    liveTurnActive === false &&
+    !liveHasBackgroundWork &&
+    liveAtOrAfterSettled &&
+    (!diskTurnActivityAt || liveUpdatedAtMs >= diskTurnActivityAt)
+  );
   const hasTurnPendingWork = Boolean(
     !turn?.shutdownConfirmed &&
     !turn?.interrupted &&
     !turn?.errored &&
+    !liveConfirmedIdle &&
     ((turn?.activeSubagents?.length || 0) > 0 ||
       (turn?.activeAttachedShells?.length || 0) > 0 ||
       turn?.waitingInput)
@@ -455,12 +477,6 @@ export function resolveCopilotDesktopRunning({
   ) {
     return true;
   }
-  const liveConfirmedIdle = Boolean(
-    hasLiveStream &&
-    liveTurnActive === false &&
-    !liveHasBackgroundWork &&
-    liveAtOrAfterSettled
-  );
   if (shutdownSettled && liveConfirmedIdle) {
     return false;
   }
