@@ -451,6 +451,7 @@ await test("populateEffortSelect and Assistant live dispatch isolation preserve 
   const {
     initUnifiedAssistant,
     ensureAssistantLoaded,
+    getActiveAssistantThreadId,
     syncAssistantLiveSessions,
     handleAssistantSseEvent,
   } = await import("../web/assistant-console.js");
@@ -470,6 +471,7 @@ await test("populateEffortSelect and Assistant live dispatch isolation preserve 
     ],
   };
   const hashes = [];
+  let stateThread = thread;
   let live = { status: "waiting_input", progressText: "Live status" };
   const listeners = {};
   const noop = () => {};
@@ -529,7 +531,7 @@ await test("populateEffortSelect and Assistant live dispatch isolation preserve 
   globalThis.HTMLSelectElement = class {};
   try {
     initUnifiedAssistant({
-      api: async () => ({ ok: true, activeThread: structuredClone(thread) }),
+      api: async () => ({ ok: true, activeThread: structuredClone(stateThread) }),
       getCapabilities: () => ({
         codex: { models: [{ id: "sample-deep", efforts: ["medium", "xhigh", "max"] }, { id: "sample-plain", efforts: [] }] },
         ollama: { models: [{ id: "sample-local", default: true, efforts: [] }] },
@@ -576,13 +578,27 @@ await test("populateEffortSelect and Assistant live dispatch isolation preserve 
     assert.equal(effort.disabled, true);
     assert.doesNotMatch(effort.innerHTML, /value="max"/);
 
+    const deleteEvent = (threadId) => handleAssistantSseEvent({ type: "assistant.thread.deleted", threadId });
+    assert.equal(getActiveAssistantThreadId(), thread.id);
     viewPane.classList.add("hidden");
-    await handleAssistantSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
+    await deleteEvent(thread.id);
+    assert.equal(getActiveAssistantThreadId(), "");
     assert.deepEqual(hashes, [], "a hidden Assistant must not change the Workspace route");
 
     viewPane.classList.remove("hidden");
     await ensureAssistantLoaded({ force: true, probe: false });
-    await handleAssistantSseEvent({ type: "assistant.thread.deleted", threadId: thread.id });
+    assert.equal(getActiveAssistantThreadId(), "", "a stale state snapshot must not reopen a deleted thread");
+    assert.equal(article("finished"), "", "the deleted transcript must remain removed");
+    await deleteEvent(thread.id);
+    assert.deepEqual(hashes, [], "replaying a hidden deletion must not redirect the visible Assistant");
+
+    stateThread = { id: "visible-thread", turns: [] };
+    await ensureAssistantLoaded({ force: true, probe: false });
+    assert.equal(getActiveAssistantThreadId(), stateThread.id);
+    await deleteEvent(stateThread.id);
+    assert.equal(getActiveAssistantThreadId(), "");
+    assert.deepEqual(hashes, [{ view: "assistant" }]);
+    await deleteEvent(stateThread.id);
     assert.deepEqual(hashes, [{ view: "assistant" }]);
   } finally {
     if (priorDocument === undefined) delete globalThis.document;

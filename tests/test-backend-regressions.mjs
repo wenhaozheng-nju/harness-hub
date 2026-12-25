@@ -195,8 +195,12 @@ test("unified assistant fixes reverifyTurn null crash, confirm/escalate cross-ha
   };
 
   let failRemove = false;
+  const deletedThreadEvents = [];
   const mgr = createUnifiedAssistantManager({
     stateFile,
+    broadcastEvent: (event) => {
+      if (event.type === "assistant.thread.deleted") deletedThreadEvents.push(event.threadId);
+    },
     getRuntimeContext: async () => ({ adapters, models, workspaces: [tmp] }),
     listSessions: async () => [],
     getSessionDetail: async () => ({ session: { id: "s1", status: "idle" }, messages: [] }),
@@ -358,16 +362,41 @@ test("unified assistant fixes reverifyTurn null crash, confirm/escalate cross-ha
   const [, imgId, imgFile] = imgUrl.match(/^\/api\/media\/input\/([a-f0-9]{32})\/(.+)$/);
   assert.ok(imgStore.read(imgId, imgFile));
 
+  // A state write failure must preserve the conversation and must not remove its attachment.
+  const savedState = stateFile + ".test-save";
+  fs.renameSync(stateFile, savedState);
+  fs.mkdirSync(stateFile);
+  try {
+    assert.throws(() => mgr.deleteThread(thImg.id), { statusCode: 507 });
+    assert.ok(mgr.getThread(thImg.id));
+    assert.ok(imgStore.read(imgId, imgFile));
+    assert.deepEqual(deletedThreadEvents, []);
+  } finally {
+    fs.rmdirSync(stateFile);
+    fs.renameSync(savedState, stateFile);
+  }
+
   failRemove = true;
-  assert.throws(() => mgr.deleteThread(thImg.id), { statusCode: 507 });
+  assert.equal(mgr.deleteThread(thImg.id), true);
+  assert.equal(mgr.getThread(thImg.id), null);
+  assert.deepEqual(deletedThreadEvents, [thImg.id]);
+  assert.ok(imgStore.read(imgId, imgFile));
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).pendingImageDeletes, [
+    { threadId: thImg.id, turnIds: [imgSub.turn.id] },
+  ]);
+  assert.equal(mgr.deleteThread(thImg.id), false);
+  assert.deepEqual(deletedThreadEvents, [thImg.id]);
+
   // Simulate restart with deletion unblocked — startup drains pendingImageDeletes
   failRemove = false;
-  createUnifiedAssistantManager({
+  const recovered = createUnifiedAssistantManager({
     stateFile,
     getRuntimeContext: async () => ({ adapters, models, workspaces: [tmp] }),
     removeTurnImages: (_refs, owner) => imgStore.removeSession("assistant", owner.threadId, owner.turnId),
   });
+  assert.equal(recovered.getThread(thImg.id), null);
   assert.equal(imgStore.read(imgId, imgFile), null);
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, "utf8")).pendingImageDeletes, []);
 });
 
 // 2. Interactions, Security, Platform, Cross-Harness, Git, Input-Images
