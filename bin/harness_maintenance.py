@@ -572,7 +572,8 @@ def guard_report(cfg, item, ignore_run_ids=None):
             if res.returncode == 75:
                 custom_busy = True
             elif res.returncode != 0:
-                _record_subprocess_diag(cfg, f"guard:{Path(argv[1]).name if len(argv) > 1 else argv[0]}", res.returncode, res.stderr, res.stdout)
+                script_arg = next((a for a in argv[1:] if a and not a.startswith("-")), argv[0])
+                _record_subprocess_diag(cfg, f"guard:{Path(script_arg).name}", res.returncode, res.stderr, res.stdout)
                 raise GuardUnavailable(f"custom activity check exited {res.returncode}")
 
     report = {
@@ -785,6 +786,8 @@ def _record_subprocess_diag(cfg, label, returncode, stderr="", stdout=""):
         return
     raw = ""
     for stream in (stderr or "", stdout or ""):
+        if isinstance(stream, bytes):
+            stream = stream.decode("utf-8", errors="replace")
         for line in stream.splitlines():
             stripped = line.strip()
             if stripped:
@@ -799,7 +802,19 @@ def _record_subprocess_diag(cfg, label, returncode, stderr="", stdout=""):
                 raw = parsed["error"]
         except ValueError:
             pass
-    redacted = re.sub(r"(?:token|key|secret|password|authorization)\s*[:=]\s*\S+", "<redacted>", raw, flags=re.I)
+    redacted = re.sub(
+        r"([?&](?:access_token|token|key|secret)=)[^&\s]+",
+        r"\1<redacted>",
+        raw,
+        flags=re.I,
+    )
+    redacted = re.sub(
+        r"((?:token|key|secret|password|authorization)\s*[:=]\s*)(?:(?:Bearer|Basic|Token)\s+)?[^\s&]+",
+        r"\1<redacted>",
+        redacted,
+        flags=re.I,
+    )
+    redacted = re.sub(r"\b((?:Bearer|Basic|Token)\s+)\S+", r"\1<redacted>", redacted, flags=re.I)
     summary = re.sub(r"\s+", " ", redacted).strip()[:240]
     try:
         root = path(state_dir)
@@ -1288,6 +1303,9 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
     timeout = int(ext.get("timeout", 600))
     try:
         res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        _record_subprocess_diag(cfg, f"upgrade:{component}", -1, exc.stderr or "", exc.stdout or "")
+        raise GuardUnavailable("external upgrader timed out") from exc
     except OSError as exc:
         raise GuardUnavailable(f"external upgrader could not start: {type(exc).__name__}") from exc
     if res.returncode == 75:
@@ -1312,15 +1330,27 @@ def _run_external_upgrader(cfg, store, item, requested, ignore_run_ids=None, sch
             and post.get("installed") != requested
         )
         reload_failed = requested == "reload" and any(a.get("state") == "reload_needed" for a in post["alerts"])
-        if not failed or version_mismatch or reload_failed or attempt == 2:
+        if (not failed and not version_mismatch and not reload_failed) or attempt == 2:
             break
         time.sleep(5)
     if failed or version_mismatch or reload_failed:
         rollback_ok = True
         if rollback_argv := ext.get("rollbackArgv"):
             rb = [str(path(a)) if a.startswith("~") else a for a in rollback_argv]
-            rb_res = subprocess.run(rb, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
-            rollback_ok = rb_res.returncode == 0
+            try:
+                rb_res = subprocess.run(rb, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+                rollback_ok = rb_res.returncode == 0
+                if not rollback_ok:
+                    _record_subprocess_diag(cfg, f"rollback:{component}", rb_res.returncode, rb_res.stderr, rb_res.stdout)
+            except (OSError, subprocess.SubprocessError) as rb_exc:
+                rollback_ok = False
+                _record_subprocess_diag(
+                    cfg,
+                    f"rollback:{component}",
+                    -1,
+                    getattr(rb_exc, "stderr", "") or str(rb_exc),
+                    getattr(rb_exc, "stdout", "") or "",
+                )
         if not rollback_ok:
             raise ValueError("post-upgrade verification failed and rollback exited non-zero")
         raise ValueError("post-upgrade health or version verification failed")

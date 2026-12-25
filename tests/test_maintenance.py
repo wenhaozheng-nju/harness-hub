@@ -384,6 +384,55 @@ with open(sys.argv[1]) as stream:
         self.assertEqual(res["actions"][0]["result"], "upgraded")
         upg.assert_called_once()
 
+    def test_post_upgrade_retry_precedence_timeout_and_diag_redaction(self):
+        cfg = {"stateDir": str(self.store.root)}
+        item = {
+            "id": "demo-app",
+            "externalUpgrader": {
+                "argv": ["/bin/echo", "{version}"],
+                "rollbackArgv": ["/bin/false"],
+                "timeout": 30,
+                "verifyVersion": True,
+            },
+        }
+        ok_res = subprocess.CompletedProcess(["/bin/echo", "2.0.0"], 0, "", "")
+        mismatch = {"installed": "1.0.0", "alerts": []}
+        matched = {"installed": "2.0.0", "alerts": []}
+        with patch.object(maintenance, "require_idle"), \
+                patch.object(maintenance.subprocess, "run", return_value=ok_res), \
+                patch.object(maintenance, "inspect_item", side_effect=[mismatch, matched]) as insp, \
+                patch.object(maintenance.time, "sleep"):
+            maintenance._run_external_upgrader(cfg, self.store, item, "2.0.0")
+        self.assertEqual(insp.call_count, 2)
+
+        with patch.object(maintenance, "require_idle"), \
+                patch.object(
+                    maintenance.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(
+                        ["/bin/echo", "2.0.0"],
+                        30,
+                        stderr=b"Authorization: Bearer topsecretvalue https://example.com/api?access_token=abc123&ok=1",
+                    ),
+                ):
+            with self.assertRaises(maintenance.GuardUnavailable):
+                maintenance._run_external_upgrader(cfg, self.store, item, "2.0.0")
+        log_text = (self.store.root / "upgrader-errors.log").read_text(encoding="utf-8")
+        self.assertNotIn("topsecretvalue", log_text)
+        self.assertNotIn("abc123", log_text)
+        self.assertIn("&ok=1", log_text)
+
+        with patch.object(maintenance, "require_idle"), \
+                patch.object(
+                    maintenance.subprocess,
+                    "run",
+                    side_effect=[ok_res, OSError("missing rollback")],
+                ), \
+                patch.object(maintenance, "inspect_item", return_value=mismatch), \
+                patch.object(maintenance.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "rollback exited non-zero"):
+                maintenance._run_external_upgrader(cfg, self.store, item, "2.0.0")
+
 
 if __name__ == "__main__":
     unittest.main()
