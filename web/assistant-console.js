@@ -232,13 +232,54 @@ function hasComposerDraft() {
   );
 }
 
-function resizeComposer(input) {
-  input.style.height = "auto";
-  if (!String(input.value || "").trim()) {
-    input.style.height = "36px";
+const _astResizeCache = typeof WeakMap === "function" ? new WeakMap() : null;
+let _astResizeRaf = 0;
+
+function applyComposerResizeNow(input) {
+  if (!input?.style) return;
+  const val = String(input.value || "");
+  const prev = _astResizeCache?.get(input) || { len: 0, newlines: 0, width: 0, heightPx: 36 };
+  if (!val.trim()) {
+    _astResizeCache?.set(input, { len: 0, newlines: 0, width: prev.width || input.clientWidth || 300, heightPx: 36 });
+    if (input.style.height !== "36px") input.style.height = "36px";
     return;
   }
-  input.style.height = Math.min(160, Math.max(36, input.scrollHeight)) + "px";
+  let newlines = 0;
+  for (let i = 0; i < val.length; i++) {
+    if (val.charCodeAt(i) === 10) newlines += 1;
+  }
+  if (newlines === 0 && val.length <= 28 && prev.heightPx <= 36) {
+    _astResizeCache?.set(input, { len: val.length, newlines: 0, width: prev.width, heightPx: 36 });
+    if (input.style.height !== "36px") input.style.height = "36px";
+    return;
+  }
+  const width = prev.width || input.clientWidth || 300;
+  const approxCols = Math.max(10, Math.floor((width - 20) / 16));
+  const shrinking = val.length < prev.len;
+  const atMinAndShrinking = shrinking && newlines === 0 && prev.heightPx <= 36;
+  const atMaxAndGrowing = !shrinking && newlines >= prev.newlines && prev.heightPx >= 160;
+  if (atMinAndShrinking || atMaxAndGrowing || (!shrinking && newlines === prev.newlines && Math.ceil(val.length / approxCols) <= Math.ceil(prev.len / approxCols))) {
+    _astResizeCache?.set(input, { len: val.length, newlines, width, heightPx: prev.heightPx });
+    return;
+  }
+  input.style.height = "auto";
+  const nextPx = Math.min(160, Math.max(36, Number(input.scrollHeight) || 36));
+  _astResizeCache?.set(input, { len: val.length, newlines, width: input.clientWidth || width, heightPx: nextPx });
+  const next = nextPx + "px";
+  if (input.style.height !== next) input.style.height = next;
+}
+
+function resizeComposer(input) {
+  if (!input?.style) return;
+  if (typeof requestAnimationFrame !== "function") {
+    applyComposerResizeNow(input);
+    return;
+  }
+  if (_astResizeRaf) return;
+  _astResizeRaf = requestAnimationFrame(() => {
+    _astResizeRaf = 0;
+    applyComposerResizeNow(input);
+  });
 }
 
 function renderComposerDraft() {
@@ -1825,7 +1866,10 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
   if (scrollBottom || (!unchanged && (!sameThread || wasBottom) && !preserveScroll)) {
     scrollToBottom(vp, contentReady);
   } else if (vp && preserveScroll) {
-    vp.scrollTop = prevTop;
+    const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+    if (vp.scrollTop > maxTop) {
+      vp.scrollTop = maxTop;
+    }
   }
 }
 

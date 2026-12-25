@@ -2269,7 +2269,16 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            applyModelText(to: textView)
+            if textView.markedTextRange == nil {
+                let liveText = textView.text ?? ""
+                if parent.text == lastCommittedText && liveText != lastCommittedText {
+                    lastCommittedText = liveText
+                    parent.text = liveText
+                    parent.onTextChanged?(liveText)
+                } else {
+                    applyModelText(to: textView)
+                }
+            }
             if parent.isFocused {
                 pendingFocusTransition = false
                 DispatchQueue.main.async { [weak self] in
@@ -2312,6 +2321,9 @@ struct NativeComposerTextView: UIViewRepresentable {
 
         func applyModelText(to textView: UITextView) {
             let modelText = parent.text
+            if modelText == lastCommittedText {
+                return
+            }
             lastCommittedText = modelText
             guard textView.text != modelText else { return }
             isApplyingModelText = true

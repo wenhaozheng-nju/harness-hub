@@ -159,8 +159,6 @@ input::placeholder, textarea::placeholder {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
-  background: color-mix(in srgb, var(--bg) 82%, transparent);
-  backdrop-filter: blur(20px) saturate(1.35); -webkit-backdrop-filter: blur(20px) saturate(1.35);
 }
 @media (display-mode: window-controls-overlay) {
   .topbar {
@@ -298,15 +296,13 @@ html[data-theme="light"] .mac-offline-banner {
   width: 276px; flex-shrink: 0; height: 100%; display: flex; flex-direction: column;
   border-right: 1px solid var(--border);
   background: var(--bg-elevated);
-  background: color-mix(in srgb, var(--bg-elevated) 72%, transparent);
-  backdrop-filter: blur(14px);
 }
 .rail-header { padding: 12px 12px 6px; display: flex; flex-direction: column; gap: 8px; }
 .btn-new-launch {
   width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
   background: var(--accent-soft); color: var(--text); font-size: 13px; font-weight: 600;
   display: flex; align-items: center; justify-content: center; gap: 7px; cursor: pointer;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, transform 0.16s ease, border-color 0.16s ease;
 }
 .btn-new-launch:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); transform: translateY(-1px); }
 .rail-search-wrap {
@@ -505,8 +501,8 @@ html[data-theme="light"] .rail-filter-pill.has-waiting { color: #b45309; }
 .harness-card {
   text-align: left; padding: 11px 12px; border-radius: var(--radius);
   border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
-  cursor: pointer; transition: all 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
-  display: flex; flex-direction: column; gap: 6px; backdrop-filter: blur(12px); min-width: 0;
+  cursor: pointer; transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), border-color 0.18s ease, background-color 0.18s ease, box-shadow 0.18s ease;
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
 }
 .harness-card:hover { transform: translateY(-2px); border-color: var(--border-strong); background: var(--bg-card-hover); }
 .harness-card.is-selected {
@@ -914,21 +910,21 @@ html[data-theme="light"] .btn-muse-open.is-gemini { color: #2563eb; }
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: 99px;
   border: 1px solid var(--border-strong); background: var(--bg-elevated); color: var(--text);
   font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); transition: all 0.15s ease;
+  transition: opacity 0.15s ease, transform 0.15s ease, border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 .btn-jump-bottom:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-1px); }
 .btn-jump-bottom.has-new {
   border-color: var(--accent); background: color-mix(in srgb, var(--accent) 20%, var(--bg-elevated));
   color: var(--text); box-shadow: 0 6px 20px -4px var(--accent-glow);
 }
-.msg-row { max-width: 780px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 4px; }
+.msg-row { contain: layout style; max-width: 780px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 4px; }
 .msg-row.user { align-items: flex-end; margin-top: 10px; }
 .msg-row.user:first-child { margin-top: 0; }
 .msg-row:has(> .msg-fold) + .msg-row:has(> .msg-fold) { margin-top: -4px; }
 .msg-bubble {
   padding: 4px 2px 10px; border-radius: 0; border: 0;
   background: transparent; font-size: 14.5px; line-height: 1.68; color: var(--text);
-  max-width: 100%; overflow-x: auto;
+  max-width: 100%; overflow-x: clip;
 }
 .msg-row.system .msg-bubble,
 .msg-bubble.msg-error {

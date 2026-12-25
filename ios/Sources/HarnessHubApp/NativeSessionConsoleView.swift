@@ -2181,7 +2181,7 @@ public struct SessionChatDetailView: View {
             ZStack(alignment: .bottomTrailing) {
                 NativeTranscriptViewport(
                     transcriptID: initialSummary.id,
-                    hasRows: lastUnitId != nil,
+                    hasRows: lastUnitId != nil || isSessionBusy,
                     bottomID: "transcript-bottom",
                     spacing: 12,
                     bottomPadding: 18,
@@ -2711,7 +2711,7 @@ public struct SessionChatDetailView: View {
             guard !pendingSteps.isEmpty else { return }
             if pendingSteps.count >= 2 {
                 let firstId = pendingSteps[0].id
-                units.append(.stepGroup(id: "stepgrp-\(firstId)-\(pendingSteps.count)", steps: pendingSteps))
+                units.append(.stepGroup(id: "stepgrp-\(firstId)", steps: pendingSteps))
             } else {
                 units.append(.singleStep(pendingSteps[0]))
             }

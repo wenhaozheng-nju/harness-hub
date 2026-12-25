@@ -2197,10 +2197,33 @@ export function renderFollowupQueueBar(opts = {}) {
   const list = Array.isArray(queue) ? queue : [];
 
   if (!list.length) {
+    if (containerEl.dataset?.fqSig === "__empty__" && containerEl.classList.contains("hidden")) {
+      return;
+    }
+    if (containerEl.dataset) containerEl.dataset.fqSig = "__empty__";
     containerEl.classList.add("hidden");
     containerEl.innerHTML = "";
     return;
   }
+
+  const fqSig = JSON.stringify([
+    paused ? 1 : 0,
+    String(pauseReason || ""),
+    isRunning ? 1 : 0,
+    canSteer ? 1 : 0,
+    steerWithImages ? 1 : 0,
+    String(steerTitle || ""),
+    sending ? 1 : 0,
+    list.map((item, idx) => [
+      typeof item === "object" && item?.id ? String(item.id) : String(idx),
+      typeof item === "string" ? item : String(item?.text || item?.prompt || ""),
+      Number(item?.payload?.images?.length || 0),
+    ]),
+  ]);
+  if (containerEl.dataset?.fqSig === fqSig && !containerEl.classList.contains("hidden")) {
+    return;
+  }
+  if (containerEl.dataset) containerEl.dataset.fqSig = fqSig;
 
   containerEl.classList.remove("hidden");
 
@@ -2323,6 +2346,15 @@ export function renderPromptJumpRail(opts = {}) {
     });
   });
 
+  const prev = railBindingsMap.get(railEl);
+  if (prev) {
+    railEl.removeEventListener("click", prev.onClick);
+    if (prev.viewportEl && prev.onScroll) {
+      prev.viewportEl.removeEventListener("scroll", prev.onScroll);
+    }
+    railBindingsMap.delete(railEl);
+  }
+
   if (userMsgs.length < 4) {
     railEl.classList.add("hidden");
     railEl.innerHTML = "";
@@ -2362,14 +2394,6 @@ export function renderPromptJumpRail(opts = {}) {
       )
       .join("") +
     "</div>";
-
-  const prev = railBindingsMap.get(railEl);
-  if (prev) {
-    railEl.removeEventListener("click", prev.onClick);
-    if (prev.viewportEl && prev.onScroll) {
-      prev.viewportEl.removeEventListener("scroll", prev.onScroll);
-    }
-  }
 
   const findTargetEl = (msgId, userIdx) => {
     if (!viewportEl) return null;

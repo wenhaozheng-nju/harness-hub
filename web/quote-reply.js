@@ -825,9 +825,9 @@ export function mountSelectionQuotePopover({
   doc.addEventListener("touchend", onTouchEnd, { passive: true });
   doc.addEventListener("keyup", onKeyUp);
   doc.addEventListener("keydown", onKeyDown);
-  doc.addEventListener("scroll", onScroll, true);
+  doc.addEventListener("scroll", onScroll, { capture: true, passive: true });
   doc.addEventListener("pointerdown", onDocPointerDown, true);
-  win.addEventListener("resize", onScroll);
+  win.addEventListener("resize", onScroll, { passive: true });
 
   return {
     hide,

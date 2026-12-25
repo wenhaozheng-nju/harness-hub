@@ -4078,7 +4078,10 @@ let _railFlushTimer = null;
 
 function isRailInteractionBusy() {
   const now = Date.now();
-  return now < _railPointerPressedUntil || now < _railScrollingUntil;
+  const typingBusy = typeof _chatTypingUntil !== "undefined" && now < _chatTypingUntil;
+  const scrollBusy = typeof _chatScrollingUntil !== "undefined" && now < _chatScrollingUntil;
+  const imeBusy = typeof _activeImeComposing !== "undefined" && Boolean(_activeImeComposing);
+  return now < _railPointerPressedUntil || now < _railScrollingUntil || typingBusy || scrollBusy || imeBusy;
 }
 
 function scheduleDeferredRailFlush() {
@@ -5760,6 +5763,13 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   for (const detEl of vp.querySelectorAll("details[data-fold-id][open]")) {
     openStepIds.add(detEl.dataset.foldId);
   }
+  const sessionFoldStore =
+    typeof expandedFoldIdsBySession !== "undefined" && expandedFoldIdsBySession
+      ? expandedFoldIdsBySession.get(currentSessionKey)
+      : null;
+  if (sessionFoldStore) {
+    for (const fid of sessionFoldStore) openStepIds.add(fid);
+  }
 
   const msgs = state.chatDetail.messages || [];
   let lastUserIdxInMsgs = -1;
@@ -5875,7 +5885,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
           : stepRole === "commentary"
           ? '<span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">进展说明</span>'
           : '<span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">工具执行</span>';
-      const foldId = m.id || stepRole + "-" + idx;
+      const foldId = m.id || (stepRole + "-" + String(m.title || "").slice(0, 24) + "-" + String(m.text || "").length);
       const openAttr = openStepIds.has(foldId) ? " open" : "";
       const cleanedFoldText = stripRawProtocolNoise(m.text);
       const hasToolImgs = Array.isArray(m.images) && m.images.length > 0;
@@ -5914,6 +5924,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
         "</div>";
       return {
         key: rowKey,
+        foldId,
         sig: buildFold(""),
         html: buildFold(openAttr),
         isStep: !hasToolImgs,
@@ -5977,8 +5988,27 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
           break;
         }
       }
-      const grpId = "grp-" + anchorKey;
-      const grpOpen = openStepIds.has(grpId) ? " open" : "";
+      const firstStepKey = slice[0]?.foldId || slice[0]?.key || anchorKey;
+      const grpId = "grp-" + firstStepKey;
+      const isTrailingGroup = j >= rawRows.length || (j === rawRows.length - 1 && !rawRows[j].isStep);
+      const anyInnerOpen = slice.some((r) => r.foldId && openStepIds.has(r.foldId));
+      const promotedFromLive =
+        isTrailingGroup &&
+        (!live || live.status !== "running") &&
+        (openStepIds.has("__live_tools__") || openStepIds.has("__live_commentaries__"));
+      const isGrpOpen =
+        openStepIds.has(grpId) ||
+        openStepIds.has("grp-" + anchorKey) ||
+        anyInnerOpen ||
+        promotedFromLive;
+      if (isGrpOpen && typeof rememberOpenFold === "function") {
+        rememberOpenFold(currentSessionKey, grpId);
+        if (promotedFromLive) {
+          forgetOpenFold(currentSessionKey, "__live_tools__");
+          forgetOpenFold(currentSessionKey, "__live_commentaries__");
+        }
+      }
+      const grpOpen = isGrpOpen ? " open" : "";
       const innerHtml = slice.map((r) => r.html).join("");
       const buildGrp = (attr) =>
         '<div class="msg-row msg-row-step"><details class="msg-fold msg-step-group" data-fold-id="' +
@@ -6161,11 +6191,52 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
 }
 
 const msgRenderCache = new Map();
+const expandedFoldIdsBySession = new Map();
 let _rafChatId = 0;
 let _rafRailId = 0;
 let _railCoalesceTimer = null;
+let _chatTypingUntil = 0;
+let _chatScrollingUntil = 0;
+let _activeImeComposing = false;
+let _deferredChatRenderTimer = null;
 
-function scheduleActiveChatRender() {
+function rememberOpenFold(sessionKey, foldId) {
+  if (!sessionKey || !foldId) return;
+  let set = expandedFoldIdsBySession.get(sessionKey);
+  if (!set) {
+    if (expandedFoldIdsBySession.size >= 40) {
+      const oldestKey = expandedFoldIdsBySession.keys().next().value;
+      if (oldestKey !== undefined) expandedFoldIdsBySession.delete(oldestKey);
+    }
+    set = new Set();
+    expandedFoldIdsBySession.set(sessionKey, set);
+  }
+  set.add(foldId);
+}
+
+function forgetOpenFold(sessionKey, foldId) {
+  if (!sessionKey || !foldId) return;
+  expandedFoldIdsBySession.get(sessionKey)?.delete(foldId);
+}
+
+function scheduleActiveChatRender({ immediate = false } = {}) {
+  if (!immediate) {
+    const now = Date.now();
+    const waitUntil = Math.max(_chatTypingUntil, _chatScrollingUntil);
+    if (_activeImeComposing || now < waitUntil) {
+      if (!_deferredChatRenderTimer) {
+        _deferredChatRenderTimer = setTimeout(() => {
+          _deferredChatRenderTimer = null;
+          scheduleActiveChatRender();
+        }, _activeImeComposing ? 220 : Math.max(20, waitUntil - now + 16));
+      }
+      return;
+    }
+  }
+  if (_deferredChatRenderTimer) {
+    clearTimeout(_deferredChatRenderTimer);
+    _deferredChatRenderTimer = null;
+  }
   if (_rafChatId) return;
   _rafChatId = requestAnimationFrame(() => {
     _rafChatId = 0;
@@ -6698,7 +6769,9 @@ function connectSSE() {
     }
 
     state.liveStream.set(key, cur);
-    scheduleRailRender();
+    if (evt.type !== "run.delta" && evt.type !== "run.reasoning") {
+      scheduleRailRender();
+    }
     if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
       scheduleActiveChatRender();
     }
@@ -8357,7 +8430,27 @@ function bindEvents() {
     historyCursor = -1;
     historyDraftBackup = "";
   };
-  $("followupInput").addEventListener("input", () => {
+  $("followupInput").addEventListener("compositionstart", () => {
+    _activeImeComposing = true;
+    _chatTypingUntil = Date.now() + 400;
+  });
+  $("followupInput").addEventListener("compositionupdate", () => {
+    _activeImeComposing = true;
+    _chatTypingUntil = Date.now() + 400;
+  });
+  $("followupInput").addEventListener("compositionend", () => {
+    _activeImeComposing = false;
+    _chatTypingUntil = Date.now() + 260;
+  });
+  $("followupInput").addEventListener("compositioncancel", () => {
+    _activeImeComposing = false;
+  });
+  $("followupInput").addEventListener("blur", () => {
+    _activeImeComposing = false;
+  });
+  $("followupInput").addEventListener("input", (e) => {
+    _chatTypingUntil = Date.now() + 360;
+    if (e?.isComposing) return;
     historyCursor = -1;
     renderComposerPermissionNotice("followup");
     if (state.activeSession) {
@@ -8446,7 +8539,30 @@ function bindEvents() {
     }
   });
 
-  $("messagesViewport")?.addEventListener("scroll", () => updateJumpBottomButton({ markNew: false }), { passive: true });
+  const markViewportScrolling = () => {
+    _chatScrollingUntil = Date.now() + 260;
+  };
+  $("messagesViewport")?.addEventListener("scroll", () => {
+    markViewportScrolling();
+    updateJumpBottomButton({ markNew: false });
+  }, { passive: true });
+  $("messagesViewport")?.addEventListener("wheel", markViewportScrolling, { passive: true });
+  $("messagesViewport")?.addEventListener("touchmove", markViewportScrolling, { passive: true });
+  $("messagesViewport")?.addEventListener(
+    "toggle",
+    (e) => {
+      const det = e.target;
+      if (det && det.tagName === "DETAILS" && det.isConnected) {
+        const foldId = det.getAttribute("data-fold-id");
+        const sKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
+        if (foldId && sKey) {
+          if (det.open) rememberOpenFold(sKey, foldId);
+          else forgetOpenFold(sKey, foldId);
+        }
+      }
+    },
+    true
+  );
   $("btnJumpBottom")?.addEventListener("click", () => {
     const vp = $("messagesViewport");
     if (vp) {
@@ -9373,14 +9489,54 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }, 190);
     });
 
-    const autoGrowTextarea = (ta, maxPx) => {
-      if (!ta) return;
+    const taMeasureCache = typeof WeakMap === "function" ? new WeakMap() : null;
+    let followupGrowRaf = 0;
+    const applyTextareaGrowNow = (ta, maxPx) => {
+      if (!ta?.style) return;
       const minPx = window.innerWidth <= 680 ? 28 : 44;
+      const val = String(ta.value || "");
+      const prev = taMeasureCache?.get(ta) || { len: 0, newlines: 0, width: 0, maxPx: 0, heightPx: 0 };
+      if (!val.trim()) {
+        taMeasureCache?.set(ta, { len: 0, newlines: 0, width: prev.width || ta.clientWidth || 0, maxPx, heightPx: minPx });
+        if (ta.style.height !== "") ta.style.height = "";
+        return;
+      }
+      let newlines = 0;
+      for (let i = 0; i < val.length; i++) {
+        if (val.charCodeAt(i) === 10) newlines += 1;
+      }
+      const width = prev.width || ta.clientWidth || 300;
+      const approxCols = Math.max(10, Math.floor((width - 20) / 16));
+      const shrinking = val.length < prev.len;
+      const atMinAndShrinking = shrinking && newlines === 0 && prev.heightPx <= minPx && prev.heightPx > 0;
+      const atMaxAndGrowing = !shrinking && newlines >= prev.newlines && prev.heightPx >= maxPx && maxPx === prev.maxPx;
+      if (
+        atMinAndShrinking ||
+        atMaxAndGrowing ||
+        (prev.heightPx > 0 && !shrinking && newlines === prev.newlines && maxPx === prev.maxPx && Math.ceil(val.length / approxCols) <= Math.ceil(prev.len / approxCols))
+      ) {
+        taMeasureCache?.set(ta, { len: val.length, newlines, width, maxPx, heightPx: prev.heightPx });
+        return;
+      }
       ta.style.height = "auto";
-      ta.style.height = Math.min(maxPx, Math.max(minPx, ta.scrollHeight)) + "px";
+      const nextPx = Math.min(maxPx, Math.max(minPx, Number(ta.scrollHeight) || minPx));
+      taMeasureCache?.set(ta, { len: val.length, newlines, width: ta.clientWidth || width, maxPx, heightPx: nextPx });
+      const next = nextPx + "px";
+      if (ta.style.height !== next) ta.style.height = next;
+    };
+    const autoGrowTextarea = (ta, maxPx) => {
+      if (!ta || followupGrowRaf) return;
+      followupGrowRaf = requestAnimationFrame(() => {
+        followupGrowRaf = 0;
+        applyTextareaGrowNow(ta, maxPx);
+      });
     };
     $("followupInput")?.addEventListener("input", (e) => {
-      autoGrowTextarea(e.target, window.innerWidth <= 680 ? 104 : 130);
+      if (e?.isComposing) return;
+      autoGrowTextarea(e.target, window.innerWidth <= 680 ? 88 : 130);
+    });
+    $("followupInput")?.addEventListener("compositionend", (e) => {
+      autoGrowTextarea(e.target, window.innerWidth <= 680 ? 88 : 130);
     });
 
     syncViewportHeight();
