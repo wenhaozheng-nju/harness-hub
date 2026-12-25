@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function classifyDispatchFailure({ errorText = '', status = '', isEmptyCompleted = false } = {}) {
+export function classifyDispatchFailure({ errorText = '', status = '', isEmptyCompleted = false, brokenToolBridge = false } = {}) {
+  if (brokenToolBridge) return { category: 'broken_tool_bridge', cooldownMs: 45 * 60_000 };
   if (isEmptyCompleted) return { category: 'empty_output', cooldownMs: 25 * 60_000 };
   if (status === 'interrupted') return { category: 'interrupted', cooldownMs: 0 };
   const text = String(errorText || '');
@@ -40,14 +41,14 @@ export function createModelHealthTracker({ filePath = '', now = () => Date.now()
     if (changed) save();
     return { capturedAtMs: now(), models: Object.fromEntries(models) };
   }
-  function recordFailure({ harness, modelId, errorText = '', status = 'error', isEmptyCompleted = false } = {}) {
-    const info = classifyDispatchFailure({ errorText, status, isEmptyCompleted });
+  function recordFailure({ harness, modelId, errorText = '', status = 'error', isEmptyCompleted = false, brokenToolBridge = false } = {}) {
+    const info = classifyDispatchFailure({ errorText, status, isEmptyCompleted, brokenToolBridge });
     const key = keyFor(harness, modelId);
     if (!key || !info.cooldownMs) return info;
     const prior = models.get(key);
     const consecutive = (prior?.cooldownUntilMs > now() ? prior.consecutiveFailures || 0 : 0) + 1;
     const multiplier = info.category === 'rate_limit' ? 2 ** Math.min(consecutive - 1, 2) : 1;
-    models.set(key, { harness, modelId, category: info.category, consecutiveFailures: consecutive, cooldownBlocked: info.category === 'rate_limit' || consecutive >= 3, cooldownUntilMs: now() + info.cooldownMs * multiplier });
+    models.set(key, { harness, modelId, category: info.category, consecutiveFailures: consecutive, cooldownBlocked: info.category === 'rate_limit' || info.category === 'broken_tool_bridge' || consecutive >= 3, cooldownUntilMs: now() + info.cooldownMs * multiplier });
     save();
     return info;
   }

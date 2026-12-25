@@ -47,3 +47,39 @@ export function replacementForMissingSession(routing, prompt) {
   return { ...routing, action: "create_session", targetSessionId: "", targetSessionTitle: "", promptToWorker: prompt,
     assistantReply: "原生会话已不存在，改为在原工作区新建会话。 / The native session no longer exists; a new session will use the original workspace." };
 }
+
+const SELF_REFERENTIAL_BRIDGE_MENTION_RE =
+  /\b(?:isBrokenWorkerToolBridgeReply|brokenToolBridge|assistant-routing-resilience(?:\.mjs)?)\b|(?:修复|排查|定位)\s*(?:<codex_tool_call>|工具桥接|tool[\s-]*bridge)/i;
+
+export function isBrokenWorkerToolBridgeReply(text, harness = "") {
+  const s = String(text || "").trim();
+  if (!s) return false;
+  if (
+    s.length < 220 &&
+    /^(?:Sorry,\s*|I['’]m sorry,\s*)?(?:I (?:seem to be encountering|encountered) an error(?:\s+doing what you asked)?|Something went wrong|There was an error|An error occurred)[.!?\s]*(?:(?:Can I try something else for you|Could you try again|Please try again(?: later)?)[.!?\s]*)?$/i.test(s)
+  ) {
+    return true;
+  }
+  const withoutFences = s.replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[ \t]*$|$)/gm, " ");
+  const withoutInlineCode = withoutFences.replace(/(`+)([^`\n]+?)\1/g, " ");
+  if (SELF_REFERENTIAL_BRIDGE_MENTION_RE.test(withoutFences)) {
+    return false;
+  }
+  if (/<(?:codex_tool_call|tool_call|invoke\b|function_calls)\b[^>]*>[\s\S]*?<\/(?:codex_tool_call|tool_call|invoke|function_calls)>/i.test(withoutInlineCode)) {
+    return true;
+  }
+  if (!harness || ["codex", "copilot", "claude", "antigravity", "gemini", "openclaw"].includes(harness)) {
+    const unquoted = withoutFences.replace(/`+/g, "");
+    if (
+      /(?:当前运行(?:时|环境)|当前会话|当前环境|本轮运行环境|本轮环境|该模型|当前模型)[^。！？\n]{0,40}(?:没有(?:可用的)?|缺少|不具备|未提供|未挂载|未接入|不支持|无)[^。！？\n]{0,28}(?:(?:本地|本机)[^。！？\n]{0,18}(?:工具|通道|能力|权限|接口)|(?:本地|本机)?(?:命令执行|文件(?:系统)?(?:读取|访问)?|执行|终端|shell|bash|exec)\s*(?:工具|通道|能力|权限)|<codex_tool_call>)/i.test(unquoted) ||
+      /(?:未接入|缺少)宿主的?\s*<codex_tool_call>\s*(?:执行)?回调/i.test(unquoted) ||
+      /无法通过[^。！？\n]{0,36}<codex_tool_call>/i.test(unquoted) ||
+      /(?:没有(?:本地|本机)命令执行工具|无\s*exec\b|缺少(?:本地|本机)\s*exec\b|无法调用(?:本地|本机)命令或文件工具|(?:本轮|当前)?无法(?:直接)?(?:执行(?:本地|本机)命令|访问(?:你)?(?:本地|本机)(?:文件|文件系统|目录)?|读取(?:你)?(?:本地|本机)[^。！？\n]{0,40}(?:内容|文件)|在宿主上实际运行))/i.test(unquoted) ||
+      /\b(?:no local command execution tool|missing local shell\/exec tool|runtime has no exec tool|(?:do not|don['’]t|cannot|can['’]t|unable to)\s+(?:directly\s+)?(?:have access to|access|read|open|execute|run)\s+(?:the\s+|your\s+|a\s+|any\s+)?local\s+(?:files?|filesystem|file\s+system|director(?:y|ies)|commands?|shell|terminal|exec)|no\s+(?:local\s+(?:filesystem|file\s*system|files?|shell|command|exec)|<codex_tool_call>)[^.\n]{0,80}\b(?:access|tool|bridge|callback|available|connected|mounted))\b/i.test(unquoted)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+

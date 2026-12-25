@@ -11,7 +11,13 @@ import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./maste
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
-import { extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "./assistant-routing-resilience.mjs";
+import {
+  extractExplicitWorkspacePath,
+  isBrokenWorkerToolBridgeReply,
+  isMissingCodexResume,
+  matchRequestedModel,
+  replacementForMissingSession,
+} from "./assistant-routing-resilience.mjs";
 import { createModelHealthTracker } from "./assistant-model-health.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
@@ -3180,9 +3186,23 @@ export function createUnifiedAssistantManager({
     }
     const isEmptyCompleted =
       dispatch.status === "completed" && !previewOnly && !String(workerReply || "").trim();
+    const brokenToolBridge =
+      dispatch.status === "completed" &&
+      !previewOnly &&
+      !isEmptyCompleted &&
+      isBrokenWorkerToolBridgeReply(workerReply, dispatch.harness);
+    if (brokenToolBridge) dispatch.brokenToolBridge = true;
+    else delete dispatch.brokenToolBridge;
     if (dispatch.harness && dispatch.model && !dispatch.submissionNotStarted) {
-      if (dispatch.status === "error" || isEmptyCompleted) {
-        modelHealth.recordFailure({ harness: dispatch.harness, modelId: dispatch.model, errorText: dispatch.errorText, status: dispatch.status, isEmptyCompleted });
+      if (dispatch.status === "error" || isEmptyCompleted || brokenToolBridge) {
+        modelHealth.recordFailure({
+          harness: dispatch.harness,
+          modelId: dispatch.model,
+          errorText: dispatch.errorText || (brokenToolBridge ? "Worker runtime missing local tool execution bridge" : ""),
+          status: brokenToolBridge ? "error" : dispatch.status,
+          isEmptyCompleted,
+          brokenToolBridge,
+        });
       } else if (dispatch.status === "completed" && !previewOnly && String(workerReply || "").trim()) {
         modelHealth.recordSuccess({ harness: dispatch.harness, modelId: dispatch.model });
       }
@@ -3194,7 +3214,7 @@ export function createUnifiedAssistantManager({
       adapters: compatibleAdapters,
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
-      failureKind: dispatch.status === "error" || isEmptyCompleted ? "runtime_error" : "reasoning_gap",
+      failureKind: dispatch.status === "error" || isEmptyCompleted || brokenToolBridge ? "runtime_error" : "reasoning_gap",
       lang,
     });
 
@@ -3341,7 +3361,7 @@ export function createUnifiedAssistantManager({
             ? parsed.unmetGaps.map((gap) => safeTrim(gap, 160)).filter(Boolean)
                 .filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)) : [];
           const incompleteRepair = repairGaps.length > 0 || requireRelated && reportedGaps.length > 0;
-          const verdict = isEmptyCompleted && rawVerdict !== "unverified" ? "failed"
+          const verdict = (isEmptyCompleted || brokenToolBridge) && rawVerdict !== "unverified" ? "failed"
             : incompleteRepair && rawVerdict === "passed" ? "partial" : rawVerdict;
           const externalBlocker = requireRelated && [...reportedGaps, safeTrim(parsed?.summary, 420)]
             .some((gap) => EXTERNAL_COMPLETION_BLOCKER_RE.test(gap));
@@ -3349,7 +3369,7 @@ export function createUnifiedAssistantManager({
             reportedGaps.every((gap) => RELATED_COMPLETION_GAP_RE.test(gap)) &&
             repairGaps.length === 1 && !repairEvidence.related &&
             repairEvidence.change && repairEvidence.test && repairEvidence.readback;
-          continueRepair = requireRepair && verdict !== "passed" && !refusesRepairContinuation(taskScopePrompt(turn)) &&
+          continueRepair = !brokenToolBridge && requireRepair && verdict !== "passed" && !refusesRepairContinuation(taskScopePrompt(turn)) &&
             !externalBlocker && (parsed?.continueInSession === true || unattendedRelatedGap);
           if (continueRepair) {
             repairContinuationPrompt = [
@@ -3358,7 +3378,11 @@ export function createUnifiedAssistantManager({
             ].filter(Boolean).join("\n");
           }
           const wantsEscalation =
-            continueRepair ? false : isEmptyCompleted
+            brokenToolBridge
+              ? true
+              : continueRepair
+              ? false
+              : isEmptyCompleted
               ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
               : verdict === "failed"
               ? parsed?.shouldEscalate !== false
@@ -3366,7 +3390,13 @@ export function createUnifiedAssistantManager({
           const escalationPlan = wantsEscalation
             ? buildEscalationPlan(
                 safeTrim(parsed?.escalationReason, 240) ||
-                  (isEmptyCompleted
+                  (brokenToolBridge
+                    ? L(
+                        lang,
+                        "Previous worker runtime lacked local tool execution; switch to a native tool-capable engine/model.",
+                        "上一轮模型工具桥接失效（缺少本地命令执行能力），切换原生工具模型接力解决"
+                      )
+                    : isEmptyCompleted
                     ? L(
                         lang,
                         "Previous worker turn produced no reply output; switch to a reliable backup engine/model.",
@@ -3408,26 +3438,44 @@ export function createUnifiedAssistantManager({
             escalationPlan,
           };
         } catch {
-          if (isEmptyCompleted) {
+          if (isEmptyCompleted || brokenToolBridge) {
             const escalationPlan = buildEscalationPlan(
-              L(
-                lang,
-                "Previous worker turn produced no reply output; switch to a reliable backup engine/model.",
-                "上一轮子会话空输出提前结束，切换更稳妥的引擎或旗舰模型接力解决"
-              ),
+              brokenToolBridge
+                ? L(
+                    lang,
+                    "Previous worker runtime lacked local tool execution; switch to a native tool-capable engine/model.",
+                    "上一轮模型工具桥接失效（缺少本地命令执行能力），切换原生工具模型接力解决"
+                  )
+                : L(
+                    lang,
+                    "Previous worker turn produced no reply output; switch to a reliable backup engine/model.",
+                    "上一轮子会话空输出提前结束，切换更稳妥的引擎或旗舰模型接力解决"
+                  ),
               ""
             );
             dispatch.acceptance = {
               verdict: "failed",
               checkedAtMs: nowMs(),
               verifierModel: "deterministic",
-              summary: L(
-                lang,
-                "Worker turn finished without producing any assistant reply.",
-                "子会话结束时未产生任何有效正文输出，目标尚未完成。"
-              ),
+              summary: brokenToolBridge
+                ? L(
+                    lang,
+                    "Worker runtime lacked local tool execution bridge; goal not completed.",
+                    "子会话模型工具桥接失效，无法执行本地工具，目标尚未完成。"
+                  )
+                : L(
+                    lang,
+                    "Worker turn finished without producing any assistant reply.",
+                    "子会话结束时未产生任何有效正文输出，目标尚未完成。"
+                  ),
               unmetGaps: [
-                L(lang, "Worker exited without reply output", "子会话空输出结束（未返回有效回复正文）"),
+                brokenToolBridge
+                  ? L(
+                      lang,
+                      "Worker lacked local tool execution or leaked raw tool tags",
+                      "子会话模型缺少本地工具执行能力或泄露伪工具标签"
+                    )
+                  : L(lang, "Worker exited without reply output", "子会话空输出结束（未返回有效回复正文）"),
               ],
               shouldEscalate: Boolean(escalationPlan),
               escalationPlan,

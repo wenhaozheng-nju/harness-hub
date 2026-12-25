@@ -1617,6 +1617,39 @@ await test("confirmed Codex repair continuation rolls over a full native context
   }
 });
 
+await test("isBrokenWorkerToolBridgeReply detects canned upstream errors and backticked local-tool refusals", async () => {
+  const { isBrokenWorkerToolBridgeReply } = await import("../server/lib/assistant-routing-resilience.mjs");
+  assert.equal(
+    isBrokenWorkerToolBridgeReply("I seem to be encountering an error. Can I try something else for you?", "codex"),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply("当前环境未提供本地 `exec` / `git diff` 工具，请将文件列表贴出来。", "codex"),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "说明：当前运行时未挂载可用的本地执行通道（并未接入宿主的 `<codex_tool_call>` 执行回调），因此无法在宿主上实际运行命令。",
+      "codex"
+    ),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "I cannot access the local filesystem or run shell commands because no `<codex_tool_call>` execution callback is connected.",
+      "codex"
+    ),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "已修复 `isBrokenWorkerToolBridgeReply`（`assistant-routing-resilience.mjs`），当前环境未提供本地 `exec` 的伪回复现在会触发自动改派。",
+      "codex"
+    ),
+    false
+  );
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log("Unified Assistant suite: " + (results.length - failed.length) + "/" + results.length + " passed");
 if (failed.length > 0) process.exit(1);
