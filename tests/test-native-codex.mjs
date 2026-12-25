@@ -16,7 +16,7 @@ const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
+function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = false, foreignWriter = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
   const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
   const clients = new Set();
   const calls = [];
@@ -48,6 +48,7 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
         if (method === "thread/start") {
           assert.equal(params.ephemeral, false);
           assert.equal(params.approvalPolicy, "never");
+          assert.equal(params.config?.thread_unload_delay_secs, 0);
           return { thread: structuredClone(thread), model: params.model || "fixture-native-model", reasoningEffort: "medium" };
         }
         if (method === "thread/list") return { data: [structuredClone(thread)] };
@@ -58,11 +59,20 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
         }
         if (method === "thread/read" || method === "thread/resume") {
           assert.equal(params.threadId, threadId);
+          if (method === "thread/resume") {
+            assert.equal(params.config?.thread_unload_delay_secs, 0);
+            if (foreignWriter) throw Object.assign(new Error("thread already has a live local writer"), { rpcRejection: true });
+          }
           return {
             thread: structuredClone(thread),
             ...(nativeModel ? { model: nativeModel } : {}),
             ...(nativeReasoningEffort ? { reasoningEffort: nativeReasoningEffort } : {}),
           };
+        }
+        if (method === "thread/unsubscribe") {
+          assert.equal(params.threadId, threadId);
+          events.emit("unsubscribed");
+          return { status: "unsubscribed" };
         }
         if (method === "thread/name/set") {
           assert.equal(params.threadId, threadId);
@@ -79,6 +89,7 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
           }] };
           thread.turns.push(turn);
           thread.status = { type: "active" };
+          broadcast("thread/status/changed", { threadId, status: thread.status });
           // Notifications can arrive before the acknowledgment.
           broadcast("item/completed", { threadId, turnId, item: turn.items[0] });
           dropTurnSocket = disconnect;
@@ -364,6 +375,7 @@ test("focused Codex clients follow a native turn, steer its exact ID, and see na
   const keepAlive = setTimeout(() => {}, 2500);
   try {
     await initialNotice;
+    assert.ok(!app.calls.some(({ method }) => method === "thread/resume"), "idle focus must not claim the writer");
     await native.call("turn/start", {
       threadId, approvalPolicy: "never", sandboxPolicy: { type: "readOnly" },
       input: [{ type: "text", text: "Externally started" }],
@@ -384,7 +396,9 @@ test("focused Codex clients follow a native turn, steer its exact ID, and see na
     assert.equal((await native.call("thread/read", { threadId })).thread.name, "Renamed from Hub");
     await native.call("thread/name/set", { threadId, name: "Renamed from native client" });
     assert.equal((await app.service.getSessionDetail(threadId)).session.title, "Renamed from native client");
+    const detached = once(app.events, "unsubscribed", { signal: deadline });
     app.finish();
+    await detached;
     assert.equal((await app.service.getSessionDetail(threadId)).activeTurnId, null);
     assert.deepEqual(app.calls.filter(({ method }) => method === "turn/steer").map(({ params, passive }) => [params.expectedTurnId, passive]), [[turnId, true]]);
     assert.equal(app.calls.filter(({ method }) => method === "turn/start").length, 1);
@@ -401,13 +415,22 @@ test("Codex does not retry an uncertain accepted turn or dispatch to an archived
   const offline = daemon({ loseAck: true });
   await assert.rejects(offline.service.startTurn({ cwd: workspace, prompt: "Send only once", mode: "read-only" }),
     { statusCode: 504 });
-  assert.deepEqual(offline.calls.map(({ method }) => method), ["thread/start", "turn/start"]);
+  assert.deepEqual(offline.calls.map(({ method }) => method), ["thread/start", "turn/start", "thread/unsubscribe"]);
   await assert.rejects(offline.service.startTurn({ sessionId: threadId, prompt: "Try a follow-up" }), { statusCode: 409 });
   assert.equal(offline.calls.filter(({ method }) => method === "turn/start").length, 1);
 
   const archived = daemon({ archived: true });
   await assert.rejects(archived.service.startTurn({ sessionId: threadId, prompt: "Do not run" }), { statusCode: 409 });
   assert.equal(archived.calls.length, 0);
+});
+
+test("native Codex reports a foreign writer without starting another turn", async () => {
+  const app = daemon({ foreignWriter: true });
+  await assert.rejects(app.service.startTurn({ sessionId: threadId, prompt: "Continue after handoff" }), {
+    statusCode: 409, code: "CODEX_THREAD_WRITER_BUSY", submissionNotStarted: true,
+  });
+  assert.deepEqual(app.calls.map(({ method }) => method), ["thread/read", "thread/resume"]);
+  assert.equal(app.clientCount(), 0);
 });
 
 test("Hub shutdown detaches from a native Codex turn without interrupting the shared thread", async () => {
@@ -1079,6 +1102,10 @@ test("Codex App Server retries once on the same thread when a turn stops after r
               model: "gemini-4-carbon",
               reasoningEffort: "high",
             };
+          }
+          if (method === "thread/unsubscribe") {
+            assert.equal(params.threadId, "reasoning-retry-thread");
+            return { status: "unsubscribed" };
           }
           if (method === "turn/start") {
             turnStarts.push(params);

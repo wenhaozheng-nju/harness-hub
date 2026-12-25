@@ -23,6 +23,7 @@ import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import {
+  CODEX_HANDOFF_CONFIG,
   createCodexAppServer,
   normalizeCodexCollaborationMode,
   sessionFromCodexThread,
@@ -2284,18 +2285,21 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     if (observerState.subscribedThreads.has(threadId)) return true;
     observerState.subscribedThreads.add(threadId);
     try {
-      await client.call("thread/resume", { threadId, excludeTurns: true });
-      return observerState.client === client;
-    } catch (err) {
-      if (
-        observerState.client === client &&
-        (err?.rpcCode === -32602 || /unknown|unexpected|excludeTurns|invalid params/i.test(String(err?.message || "")))
-      ) {
-        try {
-          await client.call("thread/resume", { threadId });
-          return observerState.client === client;
-        } catch {}
+      const params = { threadId, config: CODEX_HANDOFF_CONFIG };
+      const resumed = await client.call("thread/resume", { ...params, excludeTurns: true }).catch((err) => {
+        if (observerState.client === client &&
+            (err?.rpcCode === -32602 || /unknown field.*excludeTurns/i.test(err?.message || ""))) {
+          return client.call("thread/resume", params);
+        }
+        throw err;
+      });
+      if (observerState.client !== client) return false;
+      if (resumed?.thread?.status?.type === "idle") {
+        await unsubscribeObserverThread(client, threadId);
+        return false;
       }
+      return true;
+    } catch {
       if (observerState.client === client) {
         observerState.subscribedThreads.delete(threadId);
       }

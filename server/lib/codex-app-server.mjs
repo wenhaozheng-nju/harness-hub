@@ -23,9 +23,14 @@ const MAX_WATCHED_THREADS = 16;
 const MAX_WATCH_MESSAGES = 40;
 const MAX_WATCH_MESSAGE_TEXT = 64 * 1024;
 const WATCH_RECONNECT_DELAYS = [1000, 5000, 20_000, 60_000];
+export const CODEX_HANDOFF_CONFIG = Object.freeze({ thread_unload_delay_secs: 0 });
 
 function httpError(message, statusCode) {
   return Object.assign(new Error(message), { statusCode });
+}
+
+function unsubscribeThread(client, threadId) {
+  return client.call("thread/unsubscribe", { threadId }, 2000).catch(() => null);
 }
 
 export function normalizeCodexCollaborationMode(value) {
@@ -460,8 +465,40 @@ export function createCodexAppServer({
 
   async function runWatch(watch, attempt = 0) {
     let client;
+    let subscribed = false;
+    let shouldSubscribe = false;
+    let subscription = Promise.resolve();
+    const followTurn = (active) => {
+      if (active === shouldSubscribe) return subscription;
+      shouldSubscribe = active;
+      subscription = subscription.then(async () => {
+        if (watch.stopped || !client || client.isOpen?.() === false) return;
+        if (shouldSubscribe && !subscribed) {
+          const params = { threadId: watch.threadId, config: CODEX_HANDOFF_CONFIG };
+          const resumed = await client.call("thread/resume", { ...params, excludeTurns: true }).catch((err) => {
+            if (err?.rpcCode === -32602 || /unknown field.*excludeTurns/i.test(err?.message || "")) {
+              return client.call("thread/resume", params);
+            }
+            throw err;
+          });
+          subscribed = true;
+          if (resumed?.thread?.status?.type === "idle") shouldSubscribe = false;
+        }
+        if (!shouldSubscribe && subscribed) {
+          subscribed = false;
+          await unsubscribeThread(client, watch.threadId);
+        }
+      }).catch(() => null);
+      return subscription;
+    };
     try {
-      client = await connectClient(config, (method, params) => recordWatchEvent(watch, method, params), { passive: true });
+      client = await connectClient(config, (method, params) => {
+        recordWatchEvent(watch, method, params);
+        if (!watch.ready || watch.stopped || params.threadId !== watch.threadId) return;
+        if (method === "thread/status/changed") void followTurn(params.status?.type === "active");
+        else if (method === "turn/started") void followTurn(true);
+        else if (method === "turn/completed") void followTurn(false);
+      }, { passive: true });
       if (watch.stopped) return;
       watch.client = client;
       if (await readArchived(watch.threadId)) return;
@@ -471,15 +508,7 @@ export function createCodexAppServer({
       if (currentTurn && watch.turnId !== currentTurn) watch.messages.clear();
       watch.turnId = currentTurn || watch.turnId;
       watch.ready = true;
-      try {
-        await client.call("thread/resume", { threadId: watch.threadId, excludeTurns: true });
-      } catch (err) {
-        if (err?.rpcCode === -32602 || /unknown|unexpected|excludeTurns|invalid params/i.test(String(err?.message || ""))) {
-          await client.call("thread/resume", { threadId: watch.threadId });
-        } else {
-          throw err;
-        }
-      }
+      await followTurn(nativeStatus(thread) === "running");
       scheduleWatchNotice(watch);
       await client.unexpectedClose;
     } catch { /* An observation never retries a mutation. */ }
@@ -707,6 +736,7 @@ export function createCodexAppServer({
     let hadToolItem = false;
     let requestSent = false;
     let responseConfirmed = false;
+    let subscribedThreadId = "";
     let queuedBytes = 0;
     let queuedTerminal;
     const queued = [];
@@ -801,7 +831,17 @@ export function createCodexAppServer({
           throw httpError("A shared Codex thread must use its original workspace", 409);
         }
         if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
-        threadResponse = await client.call("thread/resume", { threadId, excludeTurns: true });
+        threadResponse = await client.call("thread/resume", { threadId, excludeTurns: true, config: CODEX_HANDOFF_CONFIG })
+          .catch((error) => {
+            if (error.rpcRejection && /already has (?:an active|a live local) writer/i.test(error.message)) {
+              throw Object.assign(httpError("Another native client still holds this Codex session. Continue here once it releases the session.", 409), {
+                code: "CODEX_THREAD_WRITER_BUSY",
+                submissionNotStarted: true,
+              });
+            }
+            throw error;
+          });
+        subscribedThreadId = threadId;
       } else {
         workingDir = requireWorkspace(String(cwd || config.workspaces?.[0] || process.cwd()));
         const stat = await fs.stat(workingDir).catch(() => null);
@@ -812,9 +852,11 @@ export function createCodexAppServer({
           threadSource: "user",
           sandbox: safeMode,
           approvalPolicy: "never",
+          config: CODEX_HANDOFF_CONFIG,
           ...(requestedModel ? { model: requestedModel } : {}),
         });
         threadId = safeSessionId(threadResponse?.thread?.id);
+        subscribedThreadId = threadId;
       }
       const thread = threadResponse?.thread;
       if (thread?.id !== threadId) throw httpError("Codex App Server returned an unexpected thread", 502);
@@ -962,6 +1004,7 @@ export function createCodexAppServer({
       if (run && activeByThread.get(threadId) === run) activeByThread.delete(threadId);
       activeByRun.delete(key);
       if (client) {
+        if (subscribedThreadId && client.isOpen?.() !== false) await unsubscribeThread(client, subscribedThreadId);
         onClientClosed?.(client, {
           threadId,
           runId: key,
