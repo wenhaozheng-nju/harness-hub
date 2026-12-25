@@ -69,6 +69,7 @@ public enum HubInlineMarkdown {
 
     /// Builds a UIKit NSAttributedString with adaptive dark/light colors and inline Markdown styles
     /// (**bold**, *italic*, ~~strike~~, `code`, [link](url)) suitable for UITextView selection.
+    @MainActor
     public static func nsAttributedString(
         _ raw: String,
         fontSize: CGFloat = 15,
@@ -76,7 +77,8 @@ public enum HubInlineMarkdown {
         textColor: UIColor = .label,
         linkColor: UIColor = defaultLinkColor,
         lineSpacing: CGFloat = 4,
-        preserveLineWrapping: Bool = true
+        preserveLineWrapping: Bool = true,
+        appearance: UIUserInterfaceStyle = .unspecified
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
@@ -94,7 +96,18 @@ public enum HubInlineMarkdown {
             )
         }
 
-        guard let parsed = try? AttributedString(markdown: raw, options: parsingOptions) else {
+        let formulas = MarkdownFormula.inlineMatches(in: raw)
+        var parseSource = raw
+        var markerPrefix = "HHFORMULA"
+        while !formulas.isEmpty && raw.contains(markerPrefix) { markerPrefix += "X" }
+        if !formulas.isEmpty {
+            let protected = NSMutableString(string: raw)
+            for (index, formula) in formulas.enumerated().reversed() {
+                protected.replaceCharacters(in: formula.range, with: "\(markerPrefix)\(index)END")
+            }
+            parseSource = protected as String
+        }
+        guard let parsed = try? AttributedString(markdown: parseSource, options: parsingOptions) else {
             return NSAttributedString(
                 string: raw,
                 attributes: [
@@ -148,6 +161,22 @@ public enum HubInlineMarkdown {
             }
 
             result.append(NSAttributedString(string: segment, attributes: attrs))
+        }
+
+        let traits = UITraitCollection(userInterfaceStyle: appearance)
+        for (index, formula) in formulas.enumerated() {
+            let range = (result.string as NSString).range(of: "\(markerPrefix)\(index)END")
+            guard range.location != NSNotFound else { continue }
+            var attributes = result.attributes(at: range.location, effectiveRange: nil)
+            let color = (attributes[.foregroundColor] as? UIColor ?? textColor).resolvedColor(with: traits)
+            let replacement: String
+            if let (image, descent) = MarkdownMath.image(tex: formula.tex, size: fontSize, color: color, display: formula.display) {
+                attributes[.attachment] = MarkdownMathAttachment(image: image, descent: descent, source: formula.source)
+                replacement = "\u{FFFC}"
+            } else {
+                replacement = formula.source
+            }
+            result.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: attributes))
         }
 
         return result
@@ -356,7 +385,11 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                 uiView.resetKeyboardSelection()
             } else {
                 let content = attributedContent()
-                let retained = HubQuoteSelection.retainedRange(priorRange, from: priorText, to: content.string)
+                let candidate = HubQuoteSelection.retainedRange(priorRange, from: priorText, to: content.string)
+                let retained = candidate.flatMap { range in
+                    MarkdownMath.selectedSource(in: uiView.attributedText, range: range)
+                        == MarkdownMath.selectedSource(in: content, range: range) ? range : nil
+                }
                 uiView.updateContent(content, retaining: retained)
             }
             context.coordinator.isApplyingContent = false
@@ -467,7 +500,8 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                 textColor: textColor,
                 linkColor: linkColor,
                 lineSpacing: lineSpacing,
-                preserveLineWrapping: !preserveHorizontalScrollWidth
+                preserveLineWrapping: !preserveHorizontalScrollWidth,
+                appearance: colorScheme == .dark ? .dark : .light
             )
         }
     }
@@ -487,6 +521,15 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     }
 
     public final class IntrinsicTextView: UITextView, UIGestureRecognizerDelegate {
+        public override func copy(_ sender: Any?) {
+            if let text = attributedText,
+               HubQuoteSelection.snippet(in: text.string, range: selectedRange)?.contains("\u{FFFC}") == true,
+               let source = MarkdownMath.selectedSource(in: text, range: selectedRange) {
+                UIPasteboard.general.string = source
+            } else {
+                super.copy(sender)
+            }
+        }
         public var preferredMaxLayoutWidth: CGFloat = 0
         public var disablesWrapping: Bool = false
         private var lastLayoutWidth: CGFloat = -1
@@ -649,7 +692,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
 
         public func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isApplyingContent else { return }
-            let snippet = HubQuoteSelection.snippet(in: textView.text ?? "", range: textView.selectedRange)
+            let snippet = MarkdownMath.selectedSource(in: textView.attributedText, range: textView.selectedRange)
             guard snippet != lastSnippet else { return }
             lastSnippet = snippet
             parent.onSelectionDraftChange(snippet.map {
@@ -663,7 +706,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
             guard parent.enableQuoteAction,
-                  let snippet = HubQuoteSelection.snippet(in: textView.text ?? "", range: range) else { return nil }
+                  let snippet = MarkdownMath.selectedSource(in: textView.attributedText, range: range) else { return nil }
 
             guard let quoteAction = NativeEditMenuBridge.makeAction(
                 title: "引用回复",
@@ -708,6 +751,7 @@ public struct RichMarkdownView: View {
     public let onSelectionDraftChange: ((QuoteReplyItem?) -> Void)?
 
     @State private var copiedBlockId: String?
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(
         text: String,
@@ -775,8 +819,15 @@ public struct RichMarkdownView: View {
         case let .paragraph(content):
             inlineTextBlock(content, blockId: block.id, fontSize: 15, textColor: textColor)
 
+        case let .displayMath(tex):
+            displayMath(tex, original: block.rawText, blockId: block.id)
+
         case let .codeBlock(language, code):
-            codeBlockCard(id: block.id, language: language, code: code)
+            if let tex = MarkdownMath.fencedFormula(language: language, code: code) {
+                displayMath(tex, original: block.rawText, blockId: block.id)
+            } else {
+                codeBlockCard(id: block.id, language: language, code: code)
+            }
 
         case let .bulletList(items):
             bulletListView(items: items, blockId: block.id)
@@ -833,6 +884,32 @@ public struct RichMarkdownView: View {
     }
 
     @ViewBuilder
+    private func displayMath(_ tex: String, original: String, blockId: String) -> some View {
+        let color = textColor.resolvedColor(with: UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light))
+        if let (image, _) = MarkdownMath.image(tex: tex, size: 17, color: color, display: true) {
+            ScrollView(.horizontal) {
+                Image(uiImage: image)
+                    .accessibilityLabel(Text(verbatim: tex))
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                Button("复制 LaTeX", systemImage: "doc.on.doc") { UIPasteboard.general.string = original }
+                if let onQuoteReply {
+                    Button("引用公式", systemImage: "quote.bubble") {
+                        onQuoteReply(QuoteReplyItem(sourceLabel: sourceLabel, messageId: blockId, selectedText: original))
+                    }
+                }
+            }
+        } else {
+            Text(verbatim: original)
+                .foregroundStyle(Color(uiColor: textColor))
+                .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
     private func inlineTextBlock(
         _ content: String,
         blockId: String,
@@ -841,7 +918,7 @@ public struct RichMarkdownView: View {
         lineSpacing: CGFloat = 4,
         emphasized: UIFont.Weight = .regular
     ) -> some View {
-        if allowPartialQuote {
+        if allowPartialQuote || !MarkdownFormula.inlineMatches(in: content).isEmpty {
             SelectableQuoteTextView(
                 text: content,
                 sourceLabel: sourceLabel,

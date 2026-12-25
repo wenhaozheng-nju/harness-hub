@@ -120,5 +120,31 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
         let emoji = "A👩🏽‍💻B" as NSString
         try expect(HubQuoteSelection.snippet(in: emoji as String, range: emoji.range(of: "👩🏽‍💻")) == "👩🏽‍💻",
                    "the selected hardware range captures a complete Unicode grapheme")
+
+        let source = #"前文 **\( \frac{1}{2} \)** 后文，$x_1$次，$8 and $9。"#
+        controller.rootView = SelectableQuoteTextView(text: source, messageId: "formula")
+        let math = try await loadedTextView(in: controller, text: "前文 \u{FFFC} 后文，\u{FFFC}次，$8 and $9。", messageId: "formula")
+        let fractionRange = (math.text as NSString).range(of: "\u{FFFC}")
+        guard let fraction = math.attributedText.attribute(.attachment, at: fractionRange.location, effectiveRange: nil)
+                as? MarkdownMathAttachment, let image = fraction.image else {
+            throw Failure(description: "the message's real UIKit text contains no formula attachment")
+        }
+        try expect(image.size.height > 14 && image.size.height > image.size.width,
+                   "inline fraction has a stacked numerator and denominator (\(image.size.width) × \(image.size.height) pt)")
+        math.selectedRange = fractionRange
+        try expect(MarkdownMath.selectedSource(in: math.attributedText, range: fractionRange) == #"\( \frac{1}{2} \)"#,
+                   "native selection reconstructs the original inline LaTeX")
+        let clipboard = UIPasteboard.general
+        let previousItems = clipboard.items
+        defer { clipboard.items = previousItems }
+        math.copy(nil)
+        try expect(clipboard.string == #"\( \frac{1}{2} \)"#, "native Copy returns LaTeX instead of an empty image token")
+
+        let display = #"\begin{aligned}\frac{a}{b}&=\sqrt{x}\\x_1&=\sum_{i=1}^n i\end{aligned}"#
+        let layout = MarkdownMath.image(tex: display, size: 17, color: .black, display: true)?.0
+        try expect(layout?.cgImage != nil && (layout?.size.height ?? 0) > 36,
+                   "display math draws a two-row aligned formula (\(layout?.size.height ?? 0) pt)")
+        let invalid = HubInlineMarkdown.nsAttributedString(#"保留 \(\notARealCommand{x}\) 文本"#)
+        try expect(invalid.string == #"保留 \(\notARealCommand{x}\) 文本"#, "unrecognized LaTeX falls back to literal source")
     }
 }

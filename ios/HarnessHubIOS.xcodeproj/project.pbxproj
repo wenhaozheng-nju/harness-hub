@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		AA0000320000000000000001 /* MarkdownMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000320000000000000001 /* MarkdownMath.swift */; };
+		AA0000330000000000000001 /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = EE0000330000000000000001 /* SwiftMath */; };
+		AA0000340000000000000001 /* SwiftMath-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = BB0000340000000000000001 /* SwiftMath-LICENSE.txt */; };
 		AA0000010000000000000001 /* HubEndpointModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000001 /* HubEndpointModels.swift */; };
 		AA0000020000000000000001 /* TailscaleAndNetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000001 /* TailscaleAndNetworkMonitor.swift */; };
 		AA0000030000000000000001 /* EndpointRacer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000030000000000000001 /* EndpointRacer.swift */; };
@@ -37,6 +40,8 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		BB0000320000000000000001 /* MarkdownMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMath.swift; sourceTree = "<group>"; };
+		BB0000340000000000000001 /* SwiftMath-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "SwiftMath-LICENSE.txt"; sourceTree = "<group>"; };
 		BB0000300000000000000001 /* AppVersion.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AppVersion.xcconfig; sourceTree = "<group>"; };
 		BB0000000000000000000001 /* HarnessHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HarnessHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BB0000010000000000000001 /* HubEndpointModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubEndpointModels.swift; sourceTree = "<group>"; };
@@ -74,6 +79,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000330000000000000001 /* SwiftMath in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -123,6 +129,7 @@
 				BB0000110000000000000001 /* AppCoordinator.swift */,
 				BB0000120000000000000001 /* SelectableQuoteTextView.swift */,
 				BB0000290000000000000001 /* MarkdownTableView.swift */,
+				BB0000320000000000000001 /* MarkdownMath.swift */,
 				BB0000130000000000000001 /* NativeSessionConsoleView.swift */,
 				BB0000150000000000000001 /* ControlAndOfflineSheets.swift */,
 				BB0000160000000000000001 /* HarnessHubIOSApp.swift */,
@@ -144,6 +151,7 @@
 			children = (
 				BB0000170000000000000001 /* Assets.xcassets */,
 				BB0000180000000000000001 /* Info.plist */,
+				BB0000340000000000000001 /* SwiftMath-LICENSE.txt */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -172,6 +180,9 @@
 			dependencies = (
 			);
 			name = HarnessHubIOS;
+			packageProductDependencies = (
+				EE0000330000000000000001 /* SwiftMath */,
+			);
 			productName = HarnessHub;
 			productReference = BB0000000000000000000001 /* HarnessHub.app */;
 			productType = "com.apple.product-type.application";
@@ -201,6 +212,9 @@
 				Base,
 			);
 			mainGroup = DD0000010000000000000001;
+			packageReferences = (
+				EE0000320000000000000001 /* XCRemoteSwiftPackageReference "SwiftMath" */,
+			);
 			productRefGroup = DD0000060000000000000001 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -216,6 +230,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000170000000000000001 /* Assets.xcassets in Resources */,
+				AA0000340000000000000001 /* SwiftMath-LICENSE.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -247,6 +262,7 @@
 				AA0000110000000000000001 /* AppCoordinator.swift in Sources */,
 				AA0000120000000000000001 /* SelectableQuoteTextView.swift in Sources */,
 				AA0000290000000000000001 /* MarkdownTableView.swift in Sources */,
+				AA0000320000000000000001 /* MarkdownMath.swift in Sources */,
 				AA0000130000000000000001 /* NativeSessionConsoleView.swift in Sources */,
 				AA0000150000000000000001 /* ControlAndOfflineSheets.swift in Sources */,
 				AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */,
@@ -366,6 +382,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		EE0000320000000000000001 /* XCRemoteSwiftPackageReference "SwiftMath" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mgriebling/SwiftMath.git";
+			requirement = {
+				kind = revision;
+				revision = 404bdc709e43d0940e27969db0d98adc6ff39c4b;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		EE0000330000000000000001 /* SwiftMath */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = EE0000320000000000000001 /* XCRemoteSwiftPackageReference "SwiftMath" */;
+			productName = SwiftMath;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = EE0000000000000000000001 /* Project object */;
 }

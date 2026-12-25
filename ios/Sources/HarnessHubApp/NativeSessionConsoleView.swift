@@ -7,21 +7,61 @@ import UIKit
 
 public typealias NativeSessionConsoleView = SessionsTabRootView
 
-struct NativeTranscriptBottomAnchor: View {
-    let id: String
+struct NativeTranscriptViewport<Rows: View>: View {
+    let transcriptID: String
+    let hasRows: Bool
+    let bottomID: String
+    let spacing: CGFloat
+    let bottomPadding: CGFloat
+    var maxContentWidth: CGFloat = .infinity
     let onProximityChange: (Bool) -> Void
+    @ViewBuilder var rows: () -> Rows
+
+    private struct Identity: Hashable {
+        let transcriptID: String
+        let hasRows: Bool
+    }
 
     var body: some View {
-        Color.clear.frame(height: 1)
-            .id(id)
-            .onGeometryChange(for: Bool.self) { geometry in
-                let space = NamedCoordinateSpace.scrollView(axis: .vertical)
-                guard let viewport = geometry.bounds(of: space) else { return true }
-                let bottom = geometry.frame(in: space).maxY
-                return (0...viewport.height + 70).contains(bottom)
-            } action: { isNear in
-                onProximityChange(isNear)
+        ScrollView {
+            // With one lazy layout, the measured messages and the bottom scroll target
+            // use the same content extent, even before the preceding rows are realized.
+            LazyVStack(alignment: .leading, spacing: spacing) {
+                rows()
+                Color.clear.frame(height: 1)
+                    .padding(.bottom, bottomPadding)
+                    .id(bottomID)
+                    .accessibilityHidden(true)
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .frame(maxWidth: maxContentWidth)
+            .frame(maxWidth: .infinity)
+            .onGeometryChange(for: Bool?.self) { geometry in
+                let space = NamedCoordinateSpace.scrollView(axis: .vertical)
+                guard let viewport = geometry.bounds(of: space),
+                      viewport.height > 0, geometry.size.height > 0 else { return nil }
+                return geometry.size.height - viewport.maxY <= 70
+            } action: { isNear in
+                if let isNear { onProximityChange(isNear) }
+            }
+        }
+        .modifier(InitialTranscriptAnchor(hasRows: hasRows))
+        // Loading/welcome UI can lay out before the first message. Give the populated
+        // transcript its own initial layout so the platform applies the bottom anchor then.
+        .id(Identity(transcriptID: transcriptID, hasRows: hasRows))
+    }
+}
+
+private struct InitialTranscriptAnchor: ViewModifier {
+    let hasRows: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.defaultScrollAnchor(hasRows ? .bottom : nil, for: .initialOffset)
+        } else {
+            content.defaultScrollAnchor(hasRows ? .bottom : nil)
+        }
     }
 }
 
@@ -1496,7 +1536,6 @@ public struct SessionChatDetailView: View {
     // Scroll & bottom tracking (never hijack when scrolled up)
     @State private var isNearBottom: Bool = true
     @State private var hasNewProgressBelow: Bool = false
-    @State private var initialScrollDone: Bool = false
     @State private var pendingScrollTargetId: String? = nil
     @State private var pendingSteeringRevealId: String?
 
@@ -1808,7 +1847,6 @@ public struct SessionChatDetailView: View {
             }
         }
         .task(id: initialSummary.id) {
-            initialScrollDone = false
             selectedModel = initialSummary.model
             selectedEffort = initialSummary.reasoningEffort
             selectedPermission = initialSummary.permission
@@ -2045,59 +2083,57 @@ public struct SessionChatDetailView: View {
 
     private var transcriptSection: some View {
         let units = transcriptUnits
-        let lastUnitId = units.last?.id ?? (matchesLiveStream ? "live-stream-card" : nil)
+        let loadingHistory = coordinator.isLoadingSessionDetail && activeDetail == nil
+        let lastUnitId = loadingHistory ? nil : units.last?.id ?? (matchesLiveStream ? "live-stream-card" : nil)
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            if coordinator.isLoadingSessionDetail && activeDetail == nil {
-                                HStack(spacing: 10) {
-                                    ProgressView()
-                                    Text("正在加载对话记录…")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(HubTheme.textSecondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 48)
-                            } else if transcriptUnits.isEmpty && !matchesLiveStream {
-                                ContentUnavailableView(
-                                    "暂无消息记录",
-                                    systemImage: "text.bubble",
-                                    description: Text("在下方输入框发送第一条消息即可继续对话。")
-                                )
-                                .padding(.top, 40)
-                            } else {
-                                ForEach(units) { unit in
-                                    transcriptUnitView(unit)
-                                        .id(unit.id)
-                                }
-
-                                if matchesLiveStream {
-                                    LiveStreamingTurnCardView(
-                                        harness: session.harness,
-                                        stream: coordinator.liveStreamState,
-                                        loadImage: loadMediaClosure,
-                                        onSelectionChange: updateTranscriptSelection,
-                                        onQuoteReply: { item in
-                                            coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                                        }
-                                    )
-                                    .id("live-stream-card")
-                                }
-                            }
-
+                NativeTranscriptViewport(
+                    transcriptID: initialSummary.id,
+                    hasRows: lastUnitId != nil,
+                    bottomID: "transcript-bottom",
+                    spacing: 12,
+                    bottomPadding: 18,
+                    onProximityChange: { isNear in
+                        isNearBottom = isNear
+                        if isNear { hasNewProgressBelow = false }
+                    }
+                ) {
+                    if loadingHistory {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("正在加载对话记录…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(HubTheme.textSecondary)
                         }
-                        NativeTranscriptBottomAnchor(id: "transcript-bottom") { isNear in
-                            isNearBottom = isNear
-                            if isNear { hasNewProgressBelow = false }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else if units.isEmpty && !matchesLiveStream {
+                        ContentUnavailableView(
+                            "暂无消息记录",
+                            systemImage: "text.bubble",
+                            description: Text("在下方输入框发送第一条消息即可继续对话。")
+                        )
+                        .padding(.top, 40)
+                    } else {
+                        ForEach(units) { unit in
+                            transcriptUnitView(unit)
+                                .id(unit.id)
+                        }
+
+                        if matchesLiveStream {
+                            LiveStreamingTurnCardView(
+                                harness: session.harness,
+                                stream: coordinator.liveStreamState,
+                                loadImage: loadMediaClosure,
+                                onSelectionChange: updateTranscriptSelection,
+                                onQuoteReply: { item in
+                                    coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                                }
+                            )
+                            .id("live-stream-card")
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 12)
-                    .padding(.bottom, 18)
                 }
-                .id(initialSummary.id)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.openSession(session, pushIfNeeded: false, fresh: true)
@@ -2106,21 +2142,19 @@ public struct SessionChatDetailView: View {
                     guard let id else { return }
                     pendingSteeringRevealId = "msg-\(id)"
                 }
-                .onChange(of: lastUnitId, initial: true) { _, lastId in
-                    guard lastId != nil else { return }
+                .onChange(of: lastUnitId) { previous, lastId in
+                    guard previous != nil, lastId != nil else { return }
                     guard pendingSteeringRevealId == nil else { return }
                     guard selectedTranscriptMessageId == nil else {
                         hasNewProgressBelow = true
                         return
                     }
-                    if !initialScrollDone || isNearBottom {
-                        let initial = !initialScrollDone
-                        initialScrollDone = true
+                    if isNearBottom {
                         DispatchQueue.main.async {
                             guard coordinator.activeDetail?.session.id == initialSummary.id,
                                   selectedTranscriptMessageId == nil,
                                   pendingSteeringRevealId == nil else { return }
-                            withAnimation(initial ? nil : .easeOut(duration: 0.2)) {
+                            withAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo("transcript-bottom", anchor: .bottom)
                             }
                         }
@@ -2135,7 +2169,6 @@ public struct SessionChatDetailView: View {
                     defer { pendingSteeringRevealId = nil }
                     guard coordinator.activeDetail?.session.id == initialSummary.id,
                           transcriptUnits.contains(where: { $0.id == target }) else { return }
-                    initialScrollDone = true
                     proxy.scrollTo(target, anchor: .bottom)
                 }
                 .onChange(of: coordinator.liveStreamState.liveText.count) { _, _ in

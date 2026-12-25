@@ -206,6 +206,9 @@ else
   mkdir -p "${APP_PATH}"
 
   echo "==> 正在使用无 Xcode 原生交叉编译管线构建 arm64 iOS 应用 (SDK=$(basename "${IOS_SDK_PATH}"), bundleId=${BUNDLE_ID})..."
+  MATH_BUILD_DIR="${ARTIFACT_ROOT}/SwiftMath"
+  bash "${IOS_DIR}/scripts/build-swift-math.sh" \
+    "${SWIFTC_BIN}" "${IOS_SDK_PATH}" arm64-apple-ios17.0 "${MATH_BUILD_DIR}" "${APP_PATH}"
   "${SWIFTC_BIN}" \
     -sdk "${IOS_SDK_PATH}" \
     -target arm64-apple-ios17.0 \
@@ -213,6 +216,7 @@ else
     -O \
     -module-name HarnessHub \
     -parse-as-library \
+    -I "${MATH_BUILD_DIR}" -L "${MATH_BUILD_DIR}" -lSwiftMath \
     "${IOS_DIR}"/Sources/HarnessHubCore/*.swift \
     "${IOS_DIR}"/Sources/HarnessHubApp/*.swift \
     -o "${APP_PATH}/HarnessHub" 2>&1 | tee "${BUILD_LOG}"

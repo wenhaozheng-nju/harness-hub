@@ -200,6 +200,42 @@ struct HarnessHubVerifyMain {
         t.check(mdBlocks.contains(where: { if case .table(let h, let rows) = $0.kind { return h.count == 2 && rows.count == 1 }; return false }), "Markdown GFM table parsed")
         t.check(mdBlocks.contains(where: { if case .codeBlock("swift", let c) = $0.kind { return c.contains("HubEndpoint.defaultEndpoints") }; return false }), "Markdown fenced Swift block parsed")
 
+        let mathBlocks = MarkdownBlockParser.parse("""
+        前文
+        $$
+        \\frac{1}{2}
+
+        + x_1
+        $$
+        后文
+        \\[x\\]
+
+        \\begin{aligned}
+        a &= b \\\\
+        c &= d
+        \\end{aligned}
+
+        ~~~text
+        $$literal$$
+        ~~~
+        """)
+        let displayTex = mathBlocks.compactMap { block -> String? in
+            if case .displayMath(let tex) = block.kind { return tex }
+            return nil
+        }
+        t.check(displayTex == [#"\frac{1}{2}"# + "\n\n+ x_1", "x", #"\begin{aligned}a &= b \\"# + "\nc &= d" + #"\end{aligned}"#],
+                "Native Markdown protects multiline display math, bracket math and environments before Markdown layout")
+        let unfinishedMath = MarkdownBlockParser.parse("$$\nx+1\n# Subsequent heading")
+        t.check(unfinishedMath.count == 2 && !unfinishedMath.contains(where: { if case .displayMath = $0.kind { return true }; return false }),
+                "An unfinished streaming formula leaves later Markdown blocks intact")
+        let inlineMath = MarkdownFormula.inlineMatches(in: #"单价 $100 and $200，计数$x_1$次，\(a*b\)；"$x$"；$shell；`$raw$`；[link](https://example.com/$path$)"#)
+        t.check(inlineMath.map(\.tex) == ["x_1", "a*b", "x"], "Inline tokenizer distinguishes TeX, CJK, prices, code and link targets")
+        let mathTable = MarkdownBlockParser.parse("|公式|值|\n|---|---|\n|$|x|$|2|")
+        t.check(mathTable.contains(where: {
+            if case let .table(headers, rows) = $0.kind { return headers.count == 2 && rows == [["$|x|$", "2"]] }
+            return false
+        }), "Formula pipes do not create extra native Markdown table columns")
+
         let plan = PlanChecklistExtractor.extract(fromTexts: [sampleMd])
         t.check(plan?.totalCount == 2 && plan?.doneCount == 1, "Plan checklist extracted 1/2 done")
 

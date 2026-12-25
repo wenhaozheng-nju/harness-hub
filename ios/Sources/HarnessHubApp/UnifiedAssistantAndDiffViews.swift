@@ -798,23 +798,30 @@ public struct NativeUnifiedAssistantView: View {
 
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
-                ScrollView {
+                NativeTranscriptViewport(
+                    transcriptID: activeThread?.id ?? "__welcome__",
+                    hasRows: !turns.isEmpty,
+                    bottomID: bottomAnchorId,
+                    spacing: 14,
+                    bottomPadding: 12,
+                    onProximityChange: { isNearBottom = $0 }
+                ) {
                     assistantTurnsStackContent(activeThread: activeThread)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 12)
                 }
-                .id(activeThread?.id ?? "__welcome__")
                 .onDisappear { selectedTranscriptMessageId = nil }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.refreshAssistantState(probe: false, fresh: true, quiet: false)
                 }
-                .onChange(of: lastTurnId, initial: true) { previous, latest in
+                .onChange(of: lastTurnId) { previous, latest in
                     guard let latest, let threadId = activeThread?.id else { return }
-                    let sameThread = previous?.hasPrefix("\(threadId):") == true && previous != latest
-                    if !sameThread || shouldScrollAfterSend || (isNearBottom && selectedTranscriptMessageId == nil) {
+                    if previous?.hasPrefix("\(threadId):") != true {
+                        // The new populated viewport handles its own initial position.
                         shouldScrollAfterSend = false
-                        scrollToBottom(proxy, animated: sameThread, preserveSelection: sameThread)
+                    } else if previous != latest,
+                              shouldScrollAfterSend || (isNearBottom && selectedTranscriptMessageId == nil) {
+                        shouldScrollAfterSend = false
+                        scrollToBottom(proxy, animated: true, preserveSelection: true)
                     }
                 }
 
@@ -852,24 +859,18 @@ public struct NativeUnifiedAssistantView: View {
     private func assistantTurnsStackContent(activeThread: AssistantThreadDetail?) -> some View {
         let turns = activeThread?.turns ?? []
         if let thread = activeThread, !turns.isEmpty {
-            VStack(spacing: 0) {
-                LazyVStack(spacing: 14) {
-                    ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
-                        AssistantTurnCardView(
-                            coordinator: coordinator,
-                            threadId: thread.id,
-                            turn: turn,
-                            isLatestTurn: index == turns.count - 1,
-                            onFocusComposer: {
-                                composerFocused = true
-                            },
-                            onSelectionChange: updateTranscriptSelection
-                        )
-                        .id(turn.id)
-                    }
-
-                }
-                NativeTranscriptBottomAnchor(id: bottomAnchorId) { isNearBottom = $0 }
+            ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
+                AssistantTurnCardView(
+                    coordinator: coordinator,
+                    threadId: thread.id,
+                    turn: turn,
+                    isLatestTurn: index == turns.count - 1,
+                    onFocusComposer: {
+                        composerFocused = true
+                    },
+                    onSelectionChange: updateTranscriptSelection
+                )
+                .id(turn.id)
             }
         } else {
             VStack(spacing: 14) {

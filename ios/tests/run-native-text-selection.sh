@@ -35,10 +35,18 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 </dict></plist>
 EOF
 
-xcrun swiftc -sdk "$sdk" -target "$(uname -m)-apple-ios17.0-macabi" \
+target="$(uname -m)-apple-ios17.0-macabi"
+math_cache="${HARNESS_HUB_MATH_TEST_CACHE:-$work_dir/SwiftMath}"
+bash "$ios_dir/scripts/build-swift-math.sh" "$(xcrun --find swiftc)" "$sdk" "$target" \
+    "$math_cache" "$app/Contents/Resources"
+
+xcrun swiftc -sdk "$sdk" -target "$target" \
     -F "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L "$sdk/System/iOSSupport/usr/lib/swift" -parse-as-library \
+    -I "$math_cache" -L "$math_cache" -lSwiftMath \
+    "$ios_dir/Sources/HarnessHubCore/MarkdownAndDiffModels.swift" \
     "$ios_dir/Sources/HarnessHubCore/QuoteReplyModels.swift" \
+    "$ios_dir/Sources/HarnessHubApp/MarkdownMath.swift" \
     "$ios_dir/Sources/HarnessHubApp/AppTheme.swift" \
     "$work_dir/SelectableQuoteTextView.swift" \
     "$ios_dir/tests/test-native-text-selection.swift" \

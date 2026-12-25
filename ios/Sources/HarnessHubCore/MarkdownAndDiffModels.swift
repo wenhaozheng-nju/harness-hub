@@ -28,7 +28,39 @@ public struct MarkdownOrderedItem: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum MarkdownFormula {
+    public struct Match {
+        public let range: NSRange
+        public let source: String
+        public let tex: String
+        public let display: Bool
+    }
+
+    // Skip code spans and link destinations before looking for TeX delimiters.
+    private static let pattern = try! NSRegularExpression(pattern:
+        #"(?<![\\\x60])(\x60+)(?!\x60)[^\n]*?\1(?!\x60)|(?<=\])\([^\n)]*\)|(?<!\\)\\\(([^\\\n]*(?:\\(?!\))[^\n][^\\\n]*)*)\\\)|(?<!\\)\\\[([^\n]+?)(?<!\\)\\\](?!\()|(?<![\\$])\$\$([^$\n]+?)(?<!\\)\$\$(?!\$)|(?<![\\$])\$(?![$\s])((?:[^\\$\n]|\\[^\n])+?)(?<!\s)\$(?![$A-Za-z0-9_])"#
+    )
+    private static let currencyPrefix = try! NSRegularExpression(pattern:
+        #"^\d[\d.,]*(?:(?:[kKmMbBtT%]|USD|HKD|CNY|RMB)?\s+\p{L}|\s*/(?:mo|yr|year|month|day|hr|hour|user|seat)\b)"#
+    )
+
+    public static func inlineMatches(in raw: String) -> [Match] {
+        guard raw.contains("$") || raw.contains(#"\("#) || raw.contains(#"\["#) else { return [] }
+        let text = raw as NSString
+        return pattern.matches(in: raw, range: NSRange(location: 0, length: text.length)).compactMap { match in
+            guard let group = (2...5).first(where: { match.range(at: $0).location != NSNotFound }) else { return nil }
+            let tex = text.substring(with: match.range(at: group)).trimmingCharacters(in: .whitespaces)
+            guard !tex.isEmpty, group != 3 || !["x", "X"].contains(tex),
+                  group != 5 || currencyPrefix.firstMatch(in: tex, range: NSRange(tex.startIndex..., in: tex)) == nil
+            else { return nil }
+            return Match(range: match.range, source: text.substring(with: match.range), tex: tex,
+                         display: group == 3 || group == 4)
+        }
+    }
+}
+
 public enum MarkdownBlockKind: Sendable, Equatable {
+    case displayMath(tex: String)
     case heading(level: Int, text: String)
     case paragraph(text: String)
     case codeBlock(language: String, code: String)
@@ -355,6 +387,16 @@ public enum MarkdownBlockParser {
                 continue
             }
 
+            if let math = parseDisplayMath(lines, at: i) {
+                blocks.append(MarkdownBlock(
+                    id: nextId("math"),
+                    kind: .displayMath(tex: math.tex),
+                    rawText: lines[i...math.end].joined(separator: "\n")
+                ))
+                i = math.end + 1
+                continue
+            }
+
             // 2. ATX Heading (H1-H6)
             if let heading = parseHeading(line) {
                 blocks.append(
@@ -606,6 +648,7 @@ public enum MarkdownBlockParser {
     private static func startsBlock(_ lines: [String], at index: Int) -> Bool {
         let line = lines[index]
         if parseFenceOpen(line) != nil { return true }
+        if parseDisplayMath(lines, at: index) != nil { return true }
         if parseHeading(line) != nil { return true }
         if isThematicBreak(line) { return true }
         if parseStandaloneImage(line) != nil { return true }
@@ -614,6 +657,49 @@ public enum MarkdownBlockParser {
         if parseBulletListLine(line) != nil { return true }
         if parseOrderedListLine(line) != nil { return true }
         return false
+    }
+
+    private static let displayEnvironments: Set<String> = [
+        "equation", "equation*", "align", "align*", "aligned", "alignedat", "alignat", "alignat*",
+        "gather", "gather*", "gathered", "multline", "multline*", "split", "cases", "dcases", "rcases",
+        "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix", "array", "smallmatrix"
+    ]
+
+    private static func parseDisplayMath(_ lines: [String], at index: Int) -> (tex: String, end: Int)? {
+        let first = lines[index].trimmingCharacters(in: .whitespaces)
+        let opener: String
+        let closer: String
+        let environment: Bool
+        if first.hasPrefix("$$") {
+            (opener, closer, environment) = ("$$", "$$", false)
+        } else if first.hasPrefix(#"\["#) {
+            (opener, closer, environment) = (#"\["#, #"\]"#, false)
+        } else if first.hasPrefix(#"\begin{"#), let brace = first.firstIndex(of: "}") {
+            let name = String(first.dropFirst(7).prefix { $0 != "}" })
+            guard displayEnvironments.contains(name) else { return nil }
+            (opener, closer, environment) = (String(first[...brace]), #"\end{"# + name + "}", true)
+        } else {
+            return nil
+        }
+
+        var texLines: [String] = []
+        for end in index..<lines.count {
+            let line = end == index ? String(first.dropFirst(opener.count)) : lines[end]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // A different block ends an unmatched delimiter during a streamed reply.
+            if end > index && (parseFenceOpen(line) != nil || parseHeading(line) != nil) { return nil }
+            if let closing = trimmed.range(of: closer),
+               trimmed[..<closing.lowerBound].reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2) {
+                guard closing.upperBound == trimmed.endIndex else { return nil }
+                texLines.append(String(trimmed[..<closing.lowerBound]))
+                let inner = texLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !inner.isEmpty else { return nil }
+                return (environment ? opener + inner + closer : inner, end)
+            }
+            if end > index && (trimmed == "$$" || trimmed == #"\["# || trimmed == #"\]"#) { return nil }
+            texLines.append(line)
+        }
+        return nil
     }
 
     private static func startsNonContinuationBlock(_ lines: [String], at index: Int) -> Bool {
@@ -1011,7 +1097,17 @@ public enum MarkdownBlockParser {
         var inCode = false
         var escaped = false
 
-        for ch in trimmed {
+        let mathRanges = MarkdownFormula.inlineMatches(in: trimmed).compactMap { Range($0.range, in: trimmed) }
+        var formulaIndex = 0
+        for index in trimmed.indices {
+            let ch = trimmed[index]
+            if formulaIndex < mathRanges.count, index >= mathRanges[formulaIndex].upperBound {
+                formulaIndex += 1
+            }
+            if formulaIndex < mathRanges.count, mathRanges[formulaIndex].contains(index) {
+                current.append(ch)
+                continue
+            }
             if escaped {
                 if ch == "|" {
                     current.append("|")
