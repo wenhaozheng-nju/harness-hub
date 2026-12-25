@@ -96,7 +96,7 @@ export function stripRawProtocolNoise(raw) {
   s = s.replace(/<\/?prompt-data>/gi, "");
   s = s.replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/gi, "$1");
   s = s.replace(/<shellId:\s*\d+[^>]*>/gi, "");
-  s = s.replace(/\[([^\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)/gi, (_, lbl) => {
+  s = s.replace(/\[([^\[\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)/gi, (_, lbl) => {
     const cleanLbl = String(lbl || "").trim();
     return cleanLbl ? "`" + cleanLbl + "`" : "";
   });
@@ -1070,11 +1070,11 @@ export function renderMarkdown(md, ctx = {}) {
         return stash(buildImageFigureHtml({ alt: rawAlt, title: rawTitle, resolved, inline: true }));
       };
 
-      s = s.replace(/!\[([^\]]*)\]\(\s*<([^>\n]+)>\s*(?:"([^"]*)"\s*)?\)/g, (_, alt, tgt, ttl) =>
+      s = s.replace(/!\[([^\[\]]*)\]\(\s*<([^>\n]+)>\s*(?:"([^"]*)"\s*)?\)/g, (_, alt, tgt, ttl) =>
         renderInlineImage(alt, tgt, ttl || "")
       );
       s = s.replace(
-        /!\[([^\]]*)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"([^"]*)"\s*)?\)/g,
+        /!\[([^\[\]]*)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"([^"]*)"\s*)?\)/g,
         (_, alt, tgt, ttl) => renderInlineImage(alt, tgt, ttl || "")
       );
 
@@ -1108,9 +1108,9 @@ export function renderMarkdown(md, ctx = {}) {
         return stash(labelHtml + " (<code>" + escHtml(target) + "</code>)");
       };
 
-      s = s.replace(/\[([^\]]+)\]\(\s*<([^>\n]+)>\s*(?:"[^"]*"\s*)?\)/g, (_, lbl, tgt) => renderLink(lbl, tgt));
+      s = s.replace(/\[([^\[\]]+)\]\(\s*<([^>\n]+)>\s*(?:"[^"]*"\s*)?\)/g, (_, lbl, tgt) => renderLink(lbl, tgt));
       s = s.replace(
-        /\[([^\]]+)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"[^"]*"\s*)?\)/g,
+        /\[([^\[\]]+)\]\(\s*([^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\s*(?:"[^"]*"\s*)?\)/g,
         (_, lbl, tgt) => renderLink(lbl, tgt)
       );
 
@@ -1638,10 +1638,10 @@ export function toPlainSummary(raw, maxLen = 140) {
   if (!s) return "";
   s = s.replace(/```[a-zA-Z0-9_+.-]*\n([\s\S]*?)```/g, " $1 ");
   s = s.replace(/<br\s*\/?>/gi, " · ");
-  s = s.replace(/!\[([^\]]*)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
-  s = s.replace(/!\[([^\]]*)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
-  s = s.replace(/\[([^\]]+)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, "$1");
-  s = s.replace(/\[([^\]]+)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, "$1");
+  s = s.replace(/!\[([^\[\]]*)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
+  s = s.replace(/!\[([^\[\]]*)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, (_, alt) => (alt && alt.trim() ? "[图:" + alt.trim() + "]" : "[图像]"));
+  s = s.replace(/\[([^\[\]]+)\]\(\s*<[^>\n]+>\s*(?:"[^"]*"\s*)?\)/g, "$1");
+  s = s.replace(/\[([^\[\]]+)\]\(\s*[^\s)]+\s*(?:"[^"]*"\s*)?\)/g, "$1");
   s = s.replace(/<(\/(?:Users|Volumes|opt|private|tmp|Applications|Library)\/[^>\n]+)>/g, (_, p) => {
     const segs = p.split("/").filter(Boolean);
     return segs[segs.length - 1] || p;

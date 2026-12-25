@@ -1445,7 +1445,8 @@ export function validateAndNormalizeRoutingDecision({
   }
   if (!mode && supportedModes.length > 0) {
     if (profile.wantsReadOnly && supportedModes.includes("read-only")) mode = "read-only";
-    else mode = adapterDesc?.defaultMode || supportedModes[0] || "";
+    else mode = intent.refusesFull && supportedModes.includes("default")
+      ? "default" : adapterDesc?.defaultMode || supportedModes[0] || "";
   }
 
   let promptToWorker = safeTrim(d.promptToWorker, 12000) || prompt;

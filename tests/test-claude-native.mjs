@@ -9,7 +9,7 @@ import { writeFileAtomic } from "../server/lib/platform.mjs";
 const attachId = "e38e6c45";
 const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
 
-async function fixture(t, { attach = false } = {}) {
+async function fixture(t, { attach = false, config = {} } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
   const claudeHome = path.join(tmp, "claude");
   const workDir = path.join(tmp, "work");
@@ -57,7 +57,7 @@ if (args[0] === "agents") {
 `, { mode: 0o700 });
   const adapter = createClaudeAdapter({ config: {
     stateDir: path.join(tmp, "state"), claudeHome, claudeBin: cli,
-    claudeNativeAttach: attach, claudeNativePollMs: 20,
+    claudeNativeAttach: attach, claudeNativePollMs: 20, ...config,
   } });
   return { adapter, claudeHome, workDir, transcript, agentState, invocationFile, imageInputFile, releaseFile };
 }
@@ -163,6 +163,16 @@ test("Claude print mode passes explicit bypassPermissions and reasoning effort w
   assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
   assert.equal(args[args.indexOf("--name") + 1], "Synthetic title");
   assert.equal((await f.adapter.getSessionDetail(result.sessionId)).session.reasoningEffort, "xhigh");
+});
+
+test("an explicit host full-access opt-in becomes the Claude default and explicit plan wins", async (t) => {
+  const f = await fixture(t, { config: { claudeAllowFullAccess: true } });
+  assert.equal(f.adapter.getDescriptor().defaultMode, "bypassPermissions");
+  await fs.writeFile(f.releaseFile, "");
+  await f.adapter.startTurn({ cwd: f.workDir, prompt: "Synthetic default work" });
+  await f.adapter.startTurn({ cwd: f.workDir, prompt: "Synthetic plan", mode: "plan" });
+  const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(invocations.map((argv) => argv[argv.indexOf("--permission-mode") + 1]), ["bypassPermissions", "plan"]);
 });
 
 test("a live native Claude session is never resumed in another CLI process", async (t) => {

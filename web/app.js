@@ -4098,9 +4098,14 @@ function scheduleDeferredRailFlush() {
   }, waitMs);
 }
 
-function renderSessionRail({ deferIfBusy = false } = {}) {
+function renderSessionRail({ deferIfBusy = false, selectionOnly = false } = {}) {
   const list = $("sessionList");
   if (!list) return;
+  if (selectionOnly && lastRenderedRailHtml) {
+    syncRailSelection(list);
+    return;
+  }
+  railGroupBySession.clear();
   if (deferIfBusy && isRailInteractionBusy()) {
     scheduleDeferredRailFlush();
     return;
@@ -4193,7 +4198,6 @@ function renderSessionRail({ deferIfBusy = false } = {}) {
   }
 
   const renderSessionCard = (s, { hideGroupChip = false } = {}) => {
-    const isAct = state.activeSession && state.activeSession.harness === s.harness && state.activeSession.id === s.id;
     const liveKey = s.harness + ":" + s.id;
     const liveSt = state.liveStream.get(liveKey)?.status;
     const pendingList = getPendingInteractionsForSession(s.harness, s.id);
@@ -4296,7 +4300,6 @@ function renderSessionRail({ deferIfBusy = false } = {}) {
       "</button>";
     return (
       '<div class="session-item' +
-      (isAct ? " is-active" : "") +
       (s.pinned ? " is-pinned-item" : "") +
       (isWait ? " is-waiting-input" : "") +
       (isUnread ? " is-unread" : "") +
@@ -4359,9 +4362,7 @@ function renderSessionRail({ deferIfBusy = false } = {}) {
         return sec.items.map((s) => renderSessionCard(s)).join("");
       }
       const isCollapsed = !searching && Boolean(state.collapsedGroups?.[sec.key]);
-      const hasActiveChild =
-        state.activeSession &&
-        sec.items.some((s) => s.harness === state.activeSession.harness && s.id === state.activeSession.id);
+      for (const item of sec.items) railGroupBySession.set(item.harness + ":" + item.id, sec.key);
       const bodyHtml = isCollapsed
         ? ""
         : sec.items.length
@@ -4371,7 +4372,6 @@ function renderSessionRail({ deferIfBusy = false } = {}) {
         '<div class="rail-group' +
         (isCollapsed ? " is-collapsed" : "") +
         (sec.kind === "running" ? " is-running-group" : "") +
-        (hasActiveChild ? " has-active" : "") +
         '" data-group-section="' +
         esc(sec.key) +
         '">' +
@@ -4407,7 +4407,33 @@ function renderSessionRail({ deferIfBusy = false } = {}) {
     list.innerHTML = nextRailHtml;
     list.scrollTop = prevRailTop;
   }
+  syncRailSelection(list);
 }
+
+const railGroupBySession = new Map();
+
+function syncRailSelection(list) {
+  const previousCard = list.querySelector?.(".session-item.is-active");
+  const previousGroup = list.querySelector?.(".rail-group.has-active");
+  const current = state.activeSession;
+  let card;
+  let group;
+  if (current && list.querySelector) {
+    const { harness, id } = current;
+    card = list.querySelector(`.session-item[data-harness="${CSS.escape(harness)}"][data-id="${CSS.escape(id)}"]`);
+    const groupKey = railGroupBySession.get(harness + ":" + id);
+    if (groupKey) group = list.querySelector(`[data-group-section="${CSS.escape(groupKey)}"]`);
+  }
+  if (previousCard !== card) {
+    previousCard?.classList.remove("is-active");
+    card?.classList.add("is-active");
+  }
+  if (previousGroup !== group) {
+    previousGroup?.classList.remove("has-active");
+    group?.classList.add("has-active");
+  }
+}
+
 
 function extractMuseUrl(detail) {
   if (!detail) return "";
@@ -4571,7 +4597,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   followupImages?.update();
   followupQuotes?.update?.();
   selectionQuotePopover?.hide?.();
-  attentionTracker?.markRead?.(nextKey);
+  const markedRead = attentionTracker?.markRead?.(nextKey);
   refreshActivityUi();
   sendSseFocus();
   if (syncHash) {
@@ -4582,7 +4608,8 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   $("chatStage").classList.remove("hidden");
   $("sessionRail").classList.remove("is-open");
   $("drawerBackdrop").classList.remove("is-open");
-  renderSessionRail();
+  renderSessionRail({ selectionOnly: true });
+  if (markedRead) scheduleRailRender();
   renderGlobalInteractionBanner();
   renderInteractionDock({ force: !sameSession });
 
@@ -4646,7 +4673,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       cacheSessionDetail(nextKey, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, detail);
-      renderSessionRail();
+      scheduleRailRender();
       renderGlobalInteractionBanner();
       const viewport = $("messagesViewport");
       const preservePreviewOffset = preview && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 96;
@@ -4787,7 +4814,7 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
   if (syncHash && state.activeView === "launchpad") {
     syncHashRoute({ view: "launchpad" });
   }
-  renderSessionRail();
+  renderSessionRail({ selectionOnly: true });
   renderGlobalInteractionBanner();
 }
 

@@ -25,13 +25,15 @@ const TRIGGER_CHARACTERS = { "@": "@", "＠": "@", "/": "/", "／": "/", "$": "$
 export function detectComposerTrigger(text, cursorPos) {
   const str = String(text ?? "");
   const pos = Math.max(0, Math.min(Number(cursorPos ?? str.length), str.length));
-  const lineStart = str.lastIndexOf("\n", pos - 1) + 1;
-  const before = str.slice(lineStart, pos);
+  const scanStart = Math.max(0, pos - 88);
+  const tail = str.slice(scanStart, pos);
+  const lineOffset = tail.lastIndexOf("\n") + 1;
+  const lineStart = scanStart + lineOffset;
+  const before = tail.slice(lineOffset);
   if (!before) return null;
 
   // Scan backwards for the closest valid trigger (@, /, or $)
-  const maxLookback = Math.min(before.length, 88);
-  for (let offset = 1; offset <= maxLookback; offset++) {
+  for (let offset = 1; offset <= before.length; offset++) {
     const idxInBefore = before.length - offset;
     const ch = TRIGGER_CHARACTERS[before[idxInBefore]];
     if (!ch) continue;

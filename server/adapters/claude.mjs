@@ -535,6 +535,11 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     return sanitizeChildEnv(extra);
   };
 
+  const defaultMode = () =>
+    (config.claudeAllowFullAccess === true || config.allowFullAccess === true ||
+      process.env.HARNESS_HUB_ALLOW_FULL_ACCESS === "1") && allowFullAccess()
+      ? "bypassPermissions" : "default";
+
   const resolveSafeMode = (mode) => {
     const norm = String(mode || "").trim();
     if (norm === "bypassPermissions" || norm === "bypass") {
@@ -543,7 +548,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       }
       return "bypassPermissions";
     }
-    return SAFE_MODES.includes(norm) ? norm : "default";
+    return SAFE_MODES.includes(norm) ? norm : defaultMode();
   };
 
   const resolveCliPermissionMode = async (binPath, safeMode) => {
@@ -588,7 +593,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       safeModes: allowFullAccess()
         ? [...SAFE_MODES]
         : SAFE_MODES.filter((m) => m !== "bypassPermissions"),
-      defaultMode: "default",
+      defaultMode: defaultMode(),
       reasoningEfforts: [...REASONING_EFFORTS],
       supportsStreaming: true,
       supportsSessions: true,

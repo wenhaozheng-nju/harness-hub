@@ -180,6 +180,14 @@ await test("app.js adapts soft keyboard via visualViewport across mobile and tab
   assert.ok(appJs.includes("visualViewport"), "app.js must subscribe to window.visualViewport");
 });
 
+await test("incomplete Markdown labels do not block transcript rendering", () => {
+  const malformed = "[".repeat(120_000) + "\n[A link](https://example.com/doc)";
+  const start = performance.now();
+  assert.match(renderMarkdown(malformed), /href="https:\/\/example\.com\/doc"/);
+  assert.ok(performance.now() - start < 1400);
+  assert.match(fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8"), /renderSessionRail\(\{ selectionOnly: true \}\)/);
+});
+
 await test("rich-render.js renders Markdown cleanly and blocks XSS payloads", async () => {
   const rich = await import("../web/rich-render.js");
   const renderMd = rich.renderMarkdown;
