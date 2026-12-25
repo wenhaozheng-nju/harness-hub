@@ -1650,7 +1650,62 @@ await test("isBrokenWorkerToolBridgeReply detects canned upstream errors and bac
   );
 });
 
+await test("manual device checks do not block verified delivery or trigger another native run", async () => {
+  const model = { id: "fixture:master", provider: "fixture", model: "fixture", label: "Fixture" };
+  const deviceCheck = "Pending verification after installing the app on the user's device";
+  const evidence = {
+    change: "Changed widget.mjs",
+    test: "node --test widget.test.mjs: 1 passed",
+    readback: "GET /widget returned 7",
+    related: "Related-path check: GET /widget/fallback returned 409",
+  };
+  for (const requiredTestMissing of [false, true]) {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "hub-manual-check-"));
+    try {
+      const launches = [];
+      const manager = createUnifiedAssistantManager({
+        stateFile: path.join(cwd, "assistant.json"),
+        getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [cwd] }),
+        listSessions: async () => [],
+        getSessionDetail: async () => ({ session: { cwd, status: "idle" }, messages: [] }),
+        discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+        callMasterLlm: async ({ messages }) => ({
+          modelUsed: model.id, text: JSON.stringify(messages[0].content.includes("Outcome Acceptance Reviewer")
+            ? { verdict: "partial", summary: deviceCheck, unmetGaps: [deviceCheck], shouldEscalate: !requiredTestMissing, repairEvidence: evidence }
+            : { action: "create_session", harness: "codex", model: "gpt-5-codex", projectCwd: cwd, outcomeCriteria: [deviceCheck] }),
+        }),
+        launchSessionTurn: async (harness, body) => {
+          launches.push(body);
+          const reply = Object.entries(evidence).filter(([field]) => field !== "test" || !requiredTestMissing).map(([, line]) => line).join("\n");
+          return {
+            started: { sessionId: "fixture-session", harness, runId: "fixture-run" },
+            runRecord: { status: "completed", reply },
+          };
+        },
+      });
+      const run = manager.submitUserMessage("", { prompt: "Fix the save button. Run widget.test.mjs and check the normal endpoint.", dispatchMode: "auto" });
+      await run.done;
+      const [dispatch] = run.turn.dispatches;
+      assert.equal(launches.length, 1);
+      assert.match(launches[0].prompt, /manual follow-up note/);
+      assert.ok(!run.turn.routing.outcomeCriteria.includes(deviceCheck));
+      assert.deepEqual(dispatch.acceptance.manualChecks, [deviceCheck]);
+      assert.match(dispatch.acceptance.summary, /Manual follow-up pending/);
+      if (requiredTestMissing) {
+        assert.equal(dispatch.acceptance.verdict, "partial");
+        assert.ok(dispatch.acceptance.unmetGaps.some((gap) => gap.includes("test")));
+      } else {
+        assert.equal(run.turn.status, "completed", JSON.stringify(dispatch.acceptance));
+        assert.equal(dispatch.acceptance.verdict, "passed");
+        assert.equal(dispatch.acceptance.shouldEscalate, false);
+        assert.deepEqual(dispatch.acceptance.unmetGaps, []);
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log("Unified Assistant suite: " + (results.length - failed.length) + "/" + results.length + " passed");
 if (failed.length > 0) process.exit(1);
-

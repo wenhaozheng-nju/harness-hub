@@ -10,6 +10,7 @@ import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
+import { MANUAL_VERIFICATION_POLICY, explicitManualVerificationGate, manualVerificationOnly, reviewManualVerification } from "./assistant-manual-verification.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
 import {
   extractExplicitWorkspacePath,
@@ -1133,7 +1134,7 @@ export function validateAndNormalizeRoutingDecision({
         safeTrim(d.quotaRationale, 280) ||
         L(lang, "Direct reply avoids spawning a worker session.", "直接回答无需拉起子会话。"),
       outcomeCriteria: Array.isArray(d.outcomeCriteria)
-        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter(Boolean).slice(0, 5)
+        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter((x) => x && !manualVerificationOnly(x, prompt)).slice(0, 5)
         : [],
       guardrailAdjustments: adjustments,
       escalationBackup: null,
@@ -1475,7 +1476,7 @@ export function validateAndNormalizeRoutingDecision({
       formatDefaultUsageRationale(harness, telemetry, lang),
     outcomeCriteria:
       Array.isArray(d.outcomeCriteria) && d.outcomeCriteria.length
-        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter(Boolean).slice(0, 5)
+        ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter((x) => x && !manualVerificationOnly(x, prompt)).slice(0, 5)
         : [
             L(
               lang,
@@ -1709,6 +1710,7 @@ function buildRoutingMessages({
     "Capability scores are advisory estimates weighted for the request. Compare scored models across providers after checking tools, permissions and context.",
     "4. Context Reuse: If an online, capable candidate session already covers the same topic/workspace (especially one recently dispatched from this thread), choose action=\"continue_session\" with exact targetSessionId.",
     "5. Direct Reply: Only use action=\"direct_reply\" for trivial meta-questions or pure chat that requires no workspace or tool execution.",
+    L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
     "6. Write all human-readable fields (rationale, quotaRationale, contextMatchReason, outcomeCriteria, assistantReply, titleForNewSession) in " + responseLang + ".",
     "7. Preserve the user's HTTP(S) URLs verbatim in promptToWorker, including query strings and fragments. Keep URLs out of session titles.",
     "",
@@ -1847,6 +1849,8 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
     "Evaluate strictly whether the worker session actually solved the user's request:",
     "Limit gaps to the user's request and the expected outcome criteria. Accept equivalent evidence when the verification method is unspecified. Optional additional checks may be noted but must not become unmetGaps or trigger another run.",
+    L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
+    "If only deferred manual follow-up remains and executable evidence proves the outcome, pass and record the outstanding manual check in the summary.",
     "If an excerpt omits part of the reply, treat that part as unavailable evidence. The Hub omission marker does not indicate that the worker stopped early.",
     "- passed: Core goal is substantively solved with no unresolved errors or material gaps.",
     "- partial: Only partial progress or advice without concrete completion/verification.",
@@ -1889,7 +1893,7 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     userPrompt,
     "",
     "[Expected Outcome Criteria]",
-    (routing?.outcomeCriteria || []).map((c, i) => i + 1 + ". " + c).join("\n") ||
+    (routing?.outcomeCriteria || []).filter((c) => !manualVerificationOnly(c, userPrompt)).map((c, i) => i + 1 + ". " + c).join("\n") ||
       "Solve the request completely",
     "",
     "[Worker Execution Info]",
@@ -2774,7 +2778,7 @@ export function createUnifiedAssistantManager({
     let taskPrompt = routing.promptToWorker || turn.userPrompt;
     const composeHandoff = isHandoff || Boolean(workerPromptOverride && (requireRepair || turn.repairSourcePrompt));
     if (composeHandoff) {
-      const criteria = (routing.outcomeCriteria || []).filter(Boolean);
+      const criteria = (routing.outcomeCriteria || []).filter((criterion) => !manualVerificationOnly(criterion, taskScopePrompt(turn)));
       taskPrompt = buildAssistantHandoff({
         lang,
         userPrompt: turn.userPrompt,
@@ -2788,6 +2792,7 @@ export function createUnifiedAssistantManager({
         fallbackReference: infraRecoveryReason ? handoffSessionRef(handoffContext.at(-1)) : "",
         instructions: [
           repairInstruction,
+          L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
           criteria.length ? L(lang, "Acceptance criteria", "验收要点") + "\n" +
             criteria.map((criterion) => "- " + criterion).join("\n") : "",
         ].filter(Boolean).join("\n\n"),
@@ -2798,6 +2803,7 @@ export function createUnifiedAssistantManager({
         turn.repairSourcePrompt
           ? L(lang, "Original task and authorization", "同一任务的原始目标与授权") + "\n" + turn.repairSourcePrompt : "",
         repairInstruction,
+        L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
       ].filter(Boolean).join("\n\n");
     }
 
@@ -3357,14 +3363,27 @@ export function createUnifiedAssistantManager({
                 : L(lang, "Missing fresh targeted verification or entry-point readback in this turn", "缺少本轮新的针对性验证或入口读回"));
             }
           }
-          const reportedGaps = Array.isArray(parsed?.unmetGaps)
-            ? parsed.unmetGaps.map((gap) => safeTrim(gap, 160)).filter(Boolean)
-                .filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)) : [];
-          const incompleteRepair = repairGaps.length > 0 || requireRelated && reportedGaps.length > 0;
+          const rawGaps = Array.isArray(parsed?.unmetGaps)
+            ? parsed.unmetGaps.map((gap) => safeTrim(gap)).filter(Boolean) : [];
+          const userPrompt = taskScopePrompt(turn);
+          const manualReview = reviewManualVerification(rawGaps, parsed?.summary, userPrompt);
+          const { manualChecks, remainingSummary } = manualReview;
+          const reportedGaps = [...new Set([
+            ...manualReview.blockingGaps.filter((gap) => !priorNativeChange || !/missing.*(?:change|diff|write)/i.test(gap)),
+            ...manualReview.deliveryGaps,
+          ])];
+          const incompleteRepair = repairGaps.length > 0 || (requireRelated || manualChecks.length > 0) && reportedGaps.length > 0 ||
+            manualReview.deliveryGaps.length > 0 || reportedGaps.some((gap) => explicitManualVerificationGate(gap, userPrompt));
+          const manualChecksDeferred = rawVerdict === "partial" && !repairGaps.length && !reportedGaps.length &&
+            (rawGaps.length ? !manualReview.blockingGaps.length : manualReview.pendingInSummary) &&
+            dispatch.status === "completed" && !previewOnly && !hasTruncationMarker(workerReply) &&
+            !isEmptyCompleted && !brokenToolBridge && !dispatch.requiresNativeReview &&
+            (requireRepair || fallbackRepairEvidence("readback", workerReply, toolSummary));
           const verdict = (isEmptyCompleted || brokenToolBridge) && rawVerdict !== "unverified" ? "failed"
-            : incompleteRepair && rawVerdict === "passed" ? "partial" : rawVerdict;
-          const externalBlocker = requireRelated && [...reportedGaps, safeTrim(parsed?.summary, 420)]
-            .some((gap) => EXTERNAL_COMPLETION_BLOCKER_RE.test(gap));
+            : incompleteRepair && rawVerdict === "passed" ? "partial"
+            : manualChecksDeferred ? "passed" : rawVerdict;
+          const externalBlocker = reportedGaps.some((gap) => explicitManualVerificationGate(gap, userPrompt)) ||
+            requireRelated && [...reportedGaps, safeTrim(remainingSummary, 420)].some((gap) => EXTERNAL_COMPLETION_BLOCKER_RE.test(gap));
           const unattendedRelatedGap = requireRelated && verdict === "partial" &&
             reportedGaps.every((gap) => RELATED_COMPLETION_GAP_RE.test(gap)) &&
             repairGaps.length === 1 && !repairEvidence.related &&
@@ -3373,14 +3392,15 @@ export function createUnifiedAssistantManager({
             !externalBlocker && (parsed?.continueInSession === true || unattendedRelatedGap);
           if (continueRepair) {
             repairContinuationPrompt = [
-              safeTrim(parsed?.handoffPrompt),
+              manualChecks.length ? "" : safeTrim(parsed?.handoffPrompt),
               ...repairGaps,
+              ...(manualChecks.length ? reportedGaps : []),
             ].filter(Boolean).join("\n");
           }
           const wantsEscalation =
             brokenToolBridge
               ? true
-              : continueRepair
+              : continueRepair || externalBlocker || verdict === "passed"
               ? false
               : isEmptyCompleted
               ? rawVerdict === "passed" || parsed?.shouldEscalate !== false
@@ -3411,10 +3431,10 @@ export function createUnifiedAssistantManager({
             verdict,
             checkedAtMs: nowMs(),
             verifierModel: llmRes.modelUsed,
-            summary:
+            summary: (
               (incompleteRepair && rawVerdict === "passed"
                 ? L(lang, "The repair still lacks verifiable evidence.", "修复尚缺少可核对证据。")
-                : safeTrim(parsed?.summary, 420)) ||
+                : safeTrim(remainingSummary, 420)) ||
               L(
                 lang,
                 verdict === "passed"
@@ -3431,8 +3451,11 @@ export function createUnifiedAssistantManager({
                   : shouldEscalate
                   ? "子会话未达验收标准，建议升级重试。"
                   : "子会话未达验收标准。"
-              ),
+              )) + (manualChecks.length
+                ? L(lang, " Manual follow-up pending: ", " 待人工复测：") + safeTrim(manualChecks.join("; "), 240)
+                : ""),
             unmetGaps: [...new Set([...repairGaps, ...reportedGaps])].slice(0, 5),
+            ...(manualChecks.length ? { manualChecks } : {}),
             ...(requireRepair ? { repairEvidence } : {}),
             shouldEscalate,
             escalationPlan,
