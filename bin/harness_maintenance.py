@@ -43,6 +43,39 @@ DONE = {
 }
 HTTP_LIMIT = 16 * 1024 * 1024
 SPARKLE_NS = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+QUARANTINE_TTL_SECONDS = 24 * 3600
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+_DETERMINISTIC_QUARANTINE_RE = re.compile(
+    r"(?:checksum|sha[- ]?(?:256|512)|signature|publisher|patch|anchor|unsupported|invalid|mismatch|unsafe)",
+    re.I,
+)
+
+
+def _is_local_host(host):
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_private or addr.is_loopback or (addr.version == 4 and addr in _TAILSCALE_NET)
+    except ValueError:
+        return False
+
+
+def _lsof_stderr_fatal(stderr):
+    for line in (stderr or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("lsof: WARNING:") or "Output information may be incomplete" in stripped:
+            continue
+        return True
+    return False
+
+
+def _is_deterministic_quarantine_reason(reason):
+    return bool(_DETERMINISTIC_QUARANTINE_RE.search(str(reason or "")))
 
 
 class Blocked(RuntimeError):
@@ -106,11 +139,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def build_http_opener(url, follow_redirects=False):
-    host = urlsplit(url).hostname
-    try:
-        local = ipaddress.ip_address(host).is_private
-    except ValueError:
-        local = host == "localhost"
+    local = _is_local_host(urlsplit(url).hostname)
     handlers = [ProxyHandler({}) if local else ProxyHandler()]
     if not follow_redirects:
         handlers.insert(0, NoRedirect())
@@ -118,11 +147,7 @@ def build_http_opener(url, follow_redirects=False):
 
 
 def request(url, headers=None, limit=HTTP_LIMIT, data=None, method=None, follow_redirects=False, timeout=15):
-    host = urlsplit(url).hostname
-    try:
-        local = ipaddress.ip_address(host).is_private
-    except ValueError:
-        local = host == "localhost"
+    local = _is_local_host(urlsplit(url).hostname)
     merged_headers = dict(headers or {})
     if not local and "User-Agent" not in merged_headers:
         merged_headers["User-Agent"] = "Sparkle/2.6.4 harness-maintenance/1.0"
@@ -143,8 +168,9 @@ def download_file(url, destination, max_bytes=256 * 1024 * 1024, timeout=180):
     opener = build_http_opener(url, follow_redirects=True)
     fd, tmp = tempfile.mkstemp(dir=destination.parent, prefix=destination.name + ".")
     total = 0
+    headers = {} if _is_local_host(urlsplit(url).hostname) else {"User-Agent": "Sparkle/2.6.4 harness-maintenance/1.0"}
     try:
-        with os.fdopen(fd, "wb") as out, opener.open(Request(url), timeout=timeout) as res:
+        with os.fdopen(fd, "wb") as out, opener.open(Request(url, headers=headers), timeout=timeout) as res:
             if res.status != 200:
                 raise ValueError("HTTP " + str(res.status))
             while True:
@@ -530,7 +556,7 @@ def guard_report(cfg, item, ignore_run_ids=None):
         for port in source.get("listenerPorts", []):
             cmd = ["/usr/sbin/lsof", "-nP", "-a", "-iTCP:" + str(port), "-sTCP:ESTABLISHED", "-Fn"]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
-            if result.stderr or result.returncode not in (0, 1):
+            if _lsof_stderr_fatal(result.stderr) or result.returncode not in (0, 1):
                 raise ValueError("established connections could not be inspected")
             connections[str(port)] = sum(
                 line.startswith("n") and line.split("->")[0].endswith(":" + str(port))
@@ -797,9 +823,25 @@ def _cmp_os_version(a, b):
 
 def candidate_quarantine(store, component):
     entry = (store.read("quarantined.json", {}) or {}).get(component)
-    if entry and re.fullmatch(r"custom guard failed exit -?\d+", entry.get("reason", "")):
+    if not entry:
+        return None
+    reason = entry.get("reason", "")
+    if re.fullmatch(r"custom guard failed exit -?\d+", reason):
         # Older runners recorded a preflight failure as a failure of the candidate itself.
         return None
+    is_deterministic = entry.get("deterministic") is True or _is_deterministic_quarantine_reason(reason)
+    if not is_deterministic:
+        recorded_at = entry.get("at")
+        if isinstance(recorded_at, str) and recorded_at:
+            try:
+                parsed = datetime.fromisoformat(recorded_at)
+                if parsed.tzinfo is None:
+                    parsed = parsed.astimezone()
+                age = (datetime.now(parsed.tzinfo) - parsed).total_seconds()
+                if age >= QUARANTINE_TTL_SECONDS:
+                    return None
+            except ValueError:
+                pass
     return entry
 
 
@@ -1455,7 +1497,7 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
                 actions.append({"component": cid, **versions, "result": "current"})
                 continue
 
-            if reload_alert and any(row.get("maintenanceGateAvailable") is False for row in obs.get("checks", [])):
+            if not update_alert and reload_alert and any(row.get("maintenanceGateAvailable") is False for row in obs.get("checks", [])):
                 actions.append({
                     "component": cid, "result": "deferred_check",
                     "reason": "Bridge admission gate is unavailable",
@@ -1496,7 +1538,7 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
                     "result": "deferred_busy",
                     "reason": str(exc)[:200],
                 })
-            except GuardUnavailable as exc:
+            except (GuardUnavailable, URLError, TimeoutError, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
                 actions.append({
                     "component": cid,
                     "from": prior_version,
@@ -1507,7 +1549,12 @@ def maintain(cfg, store, only_component=None, ignore_run_ids=None, scheduled=Fal
             except Exception as exc:
                 reason = probe_error(exc)
                 quarantined = store.read("quarantined.json", {}) or {}
-                quarantined[cid] = {"version": quarantine_key, "at": now(), "reason": reason}
+                quarantined[cid] = {
+                    "version": quarantine_key,
+                    "at": now(),
+                    "reason": reason,
+                    "deterministic": _is_deterministic_quarantine_reason(reason),
+                }
                 store.write("quarantined.json", quarantined)
                 actions.append({
                     "component": cid,

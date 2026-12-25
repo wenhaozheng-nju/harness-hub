@@ -1176,6 +1176,23 @@ export async function createHubServer(opts = {}) {
         sessionId: evt.sessionId || "",
       });
       if (!removed) return;
+      const resolvedRelay =
+        (removed.runId ? relays.get(removed.runId) : null) ||
+        (evt.runId ? relays.get(evt.runId) : null) ||
+        relays.findRunningBySession(removed.harness, removed.sessionId);
+      if (resolvedRelay && !interactions.hasPendingForSession(removed.harness, removed.sessionId)) {
+        const resumed = relays.markInteractionResolved?.(resolvedRelay.runId);
+        if (resumed) {
+          broadcastEvent({
+            type: "relay.updated",
+            harness: removed.harness,
+            sessionId: removed.sessionId,
+            status: resumed.status,
+            runId: resumed.runId,
+            link: resumed.link,
+          });
+        }
+      }
       broadcastEvent({
         type: "interaction.resolved",
         requestId: removed.requestId,
@@ -1712,6 +1729,9 @@ export async function createHubServer(opts = {}) {
     // Pass the run identity alone. An adapter's session fallback can select another
     // concurrent turn when this run has just exited.
     const result = await adapters.interruptTurn(run.harness, { runId, turnId: run.turnId, ...(reason ? { reason } : {}) });
+    if (run.status !== "running") {
+      return { ok: true, alreadyTerminal: true, status: run.status, sessionId: run.sessionId };
+    }
     if (result?.ok !== false) {
       clearRunInteractions(runId, reason || "interrupted");
     }
@@ -2736,6 +2756,14 @@ export async function createHubServer(opts = {}) {
         }
 
         if (method === "DELETE") {
+          for (const run of activeRuns.values()) {
+            if (run.harness === harness && run.sessionId === sid && run.status === "running") {
+              throw Object.assign(
+                makeHttpError("Stop the active run before deleting this session / 该会话仍有运行中的任务，请先停止后再删除。", 409),
+                { code: "ACTIVE_RUN_PRESENT" }
+              );
+            }
+          }
           await withSessionTitleUpdate(harness, sid, async () => {
             const result = await adapters.deleteSession(harness, sid);
             if (result?.ok === false) {
@@ -3265,7 +3293,7 @@ export async function createHubServer(opts = {}) {
           });
           relayPrompt += "\n\n<referenced_sessions>\n" + snippet + "\n</referenced_sessions>";
         }
-        const { started, turnPromise } = await runAdapterTurn(targetHarness, {
+        const { started, turnPromise, runRecord } = await runAdapterTurn(targetHarness, {
           sessionId: body.toSessionId,
           cwd: body.cwd,
           prompt: relayPrompt,
@@ -3313,10 +3341,22 @@ export async function createHubServer(opts = {}) {
         notifyRelay();
         turnPromise.then(
           (result) => {
-            relays.markCompleted(relay.relayId, {
-              sessionId: result?.sessionId || started.sessionId,
-              reply: typeof result?.reply === "string" ? result.reply : "",
-            });
+            if (result?.status === "interrupted" || result?.interrupted || runRecord.status === "interrupted") {
+              relays.markError(relay.relayId, {
+                error: result?.error || runRecord.error || "Relay turn interrupted",
+                sessionId: result?.sessionId || started.sessionId,
+              });
+            } else if (result?.status === "retired" || runRecord.status === "retired") {
+              relays.markError(relay.relayId, {
+                error: result?.error || runRecord.error || "Relay turn retired",
+                sessionId: result?.sessionId || started.sessionId,
+              });
+            } else {
+              relays.markCompleted(relay.relayId, {
+                sessionId: result?.sessionId || started.sessionId,
+                reply: typeof result?.reply === "string" ? result.reply : "",
+              });
+            }
             notifyRelay();
           },
           (err) => {
@@ -3552,7 +3592,18 @@ export async function createHubServer(opts = {}) {
       sendJson(res, status, {
         ok: false,
         error: status >= 500 ? err?.message || "Internal server error" : err?.message || "Request failed",
-        ...(err?.code === "COPILOT_DESKTOP_BUSY" ? { code: err.code, activeTurnId: err.activeTurnId } : {}),
+        ...(/_SESSION_BUSY$/.test(String(err?.code || ""))
+          ? {
+              code: err.code,
+              ...(err.activeTurnId !== undefined
+                ? { activeTurnId: err.activeTurnId || null }
+                : err.code === "COPILOT_SESSION_BUSY"
+                ? { activeTurnId: null }
+                : {}),
+            }
+          : err?.code === "COPILOT_DESKTOP_BUSY"
+          ? { code: err.code, activeTurnId: err.activeTurnId }
+          : {}),
         ...(err?.code === "MAINTENANCE_DRAINING" ? { code: err.code, retryAfterSec: err.retryAfterSec } : {}),
         ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") ||
           String(err?.code || "").startsWith("COPILOT_ACP_") ||

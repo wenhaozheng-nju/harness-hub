@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 
 import { createHubServer } from "../server/index.mjs";
 import {
+  buildDefaultEscalationBackup,
   classifyModelTier,
   extractJsonObjectFromText,
   parseRenderedJsonObject,
@@ -27,7 +28,7 @@ import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/as
 import { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
 import { currentRepairCriteria, requestsImplementedFix, requestsLocalClaude, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
-import { extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
+import { detectRequestedHarness, extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
 import { classifyDispatchFailure, createModelHealthTracker } from "../server/lib/assistant-model-health.mjs";
 
 const results = [];
@@ -1737,6 +1738,72 @@ await test("manual device checks do not block verified delivery or trigger anoth
       fs.rmSync(cwd, { recursive: true, force: true });
     }
   }
+});
+
+await test("detectRequestedHarness, explicitHarness alignment, and escalation excludeAcrossHarnesses", () => {
+  assert.equal(detectRequestedHarness("请让 codex 修一下这个 bug"), "codex");
+  assert.equal(detectRequestedHarness("不要用 copilot，交给反重力做"), "antigravity");
+  assert.equal(detectRequestedHarness("之前为什么用 codex 失败了"), "");
+
+  const aligned = validateAndNormalizeRoutingDecision({
+    rawDecision: { action: "create_session", harness: "codex", promptToWorker: "check status" },
+    prompt: "请交给 copilot 检查状态",
+    adapters: [
+      { id: "codex", name: "Codex", available: true },
+      { id: "copilot", name: "Copilot", available: true },
+    ],
+    modelsByHarness: { codex: [{ id: "gpt-5" }], copilot: [{ id: "claude-sonnet-4.5" }] },
+    workspaces: ["/tmp"],
+  });
+  assert.equal(aligned.harness, "copilot");
+
+  const directLocalClaude = validateAndNormalizeRoutingDecision({
+    rawDecision: { action: "create_session", harness: "codex", promptToWorker: "inspect repo" },
+    prompt: "用本机 claude code 检查仓库",
+    explicitHarness: "claude",
+    adapters: [
+      { id: "codex", name: "Codex", available: true },
+      { id: "claude", name: "Claude Code", available: true },
+    ],
+    modelsByHarness: { codex: [{ id: "gpt-5" }], claude: [{ id: "claude-sonnet-4.6" }] },
+    workspaces: ["/tmp"],
+  });
+  assert.equal(directLocalClaude.harness, "claude");
+
+  const healthEsc = buildDefaultEscalationBackup({
+    currentHarness: "codex",
+    currentModel: "gpt-5",
+    currentEffort: "medium",
+    adapters: [
+      { id: "codex", name: "Codex", available: true },
+      { id: "claude", name: "Claude", available: true },
+    ],
+    modelsByHarness: {
+      codex: [{ id: "gpt-5", healthBlocked: true, efforts: ["low", "medium", "high", "xhigh"] }, { id: "o3" }],
+      claude: [{ id: "claude-sonnet-4.6" }],
+    },
+    failureKind: "reasoning_gap",
+  });
+  assert.notEqual(healthEsc.model, "gpt-5");
+
+  const crossEsc = buildDefaultEscalationBackup({
+    currentHarness: "codex",
+    currentModel: "bad-shared-model",
+    currentEffort: "medium",
+    adapters: [
+      { id: "codex", name: "Codex", available: true },
+      { id: "copilot", name: "Copilot", available: true },
+    ],
+    modelsByHarness: {
+      codex: [{ id: "bad-shared-model" }],
+      copilot: [{ id: "bad-shared-model" }, { id: "good-alt-model" }],
+    },
+    failureKind: "runtime_error",
+    excludeModels: ["bad-shared-model"],
+    excludeAcrossHarnesses: true,
+  });
+  assert.equal(crossEsc.harness, "copilot");
+  assert.equal(crossEsc.model, "good-alt-model");
 });
 
 const failed = results.filter((r) => !r.ok);

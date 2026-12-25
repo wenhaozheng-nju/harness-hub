@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { dispatchDesktopInteraction } from "../bin/copilot-desktop-steer.mjs";
+import { dispatchDesktopInteraction, hasDesktopSteerEndpoint } from "../bin/copilot-desktop-steer.mjs";
 import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 
 const sessionId = "28d12acc-b6cc-41af-a1dd-2d5a1185acd2";
@@ -463,5 +463,57 @@ test("Desktop extension supports bidirectional startTurn, passive live stream, r
   assert.ok(logged.some((l) => l.op === "replyExitPlanMode" && l.response?.approved === true && l.response?.selectedAction === "autopilot"));
   assert.ok(logged.some((l) => l.op === "abort"));
   assert.ok(logged.some((l) => l.op === "updateMetadata" && l.args?.name === "Unified Bidirectional Title"));
+});
+
+test("Desktop extension returns UNCONFIRMED (502) when reply* omits boolean success", async () => {
+  const sid = "88c12acc-b6cc-41af-a1dd-2d5a1185acd8";
+  const tmpRoot = await fs.mkdtemp("/tmp/hhs-amb-");
+  const pkgDir = path.join(tmpRoot, "node_modules", "@microsoft", "copilot-sdk");
+  await fs.mkdir(pkgDir, { recursive: true });
+  await fs.writeFile(path.join(pkgDir, "package.json"), JSON.stringify({ type: "module", exports: { "./extension": "./index.js" } }));
+  await fs.writeFile(path.join(pkgDir, "index.js"), `
+    const keepAlive = setInterval(() => {}, 1000);
+    process.once("SIGTERM", () => clearInterval(keepAlive));
+    export async function joinSession() {
+      return {
+        sessionId: ${JSON.stringify(sid)},
+        on() { return () => {}; },
+        rpc: {
+          ui: { async handlePendingElicitation() { return {}; } },
+        },
+      };
+    }
+  `);
+  const extCopy = path.join(tmpRoot, "extension.mjs");
+  await fs.copyFile(new URL("../bin/copilot-desktop-extension.mjs", import.meta.url), extCopy);
+  const child = spawn(process.execPath, [extCopy], {
+    env: { ...process.env, COPILOT_HOME: tmpRoot },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+  try {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !hasDesktopSteerEndpoint(sid, tmpRoot)) {
+      if (child.exitCode !== null) throw new Error("extension exited early: " + stderr);
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const res = await dispatchDesktopInteraction({
+      sessionId: sid,
+      copilotHome: tmpRoot,
+      operation: "replyElicitation",
+      requestId: "req-1",
+      result: { action: "accept", content: {} },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED");
+    assert.equal(res.statusCode, 502);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => child.once("exit", resolve));
+    }
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });
 

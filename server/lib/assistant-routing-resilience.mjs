@@ -48,6 +48,26 @@ export function replacementForMissingSession(routing, prompt) {
     assistantReply: "原生会话已不存在，改为在原工作区新建会话。 / The native session no longer exists; a new session will use the original workspace." };
 }
 
+export function detectRequestedHarness(prompt) {
+  const text = String(prompt || "");
+  const mentions = text.matchAll(
+    /(?:使用|用|交给|发给|派发?给|委派给?|让|叫|\buse\b|\b(?:send|delegate|dispatch) (?:this |it |the task )?to\b)\s*(codex|(?:github\s+)?copilot|openclaw|antigravity|反重力|claude(?:\s+code)?|gemini|muse|ollama|demo)(?![a-z0-9-])/gi
+  );
+  const match = [...mentions].find((m) => {
+    const index = m.index ?? 0;
+    const preceding = text.slice(0, index);
+    const following = text.slice(index + m[0].length, index + m[0].length + 16);
+    if (/^(?:使用|用)/i.test(m[0]) && /^\s*(?:时的?|的时候|过程|期间)/.test(following)) return false;
+    return !/(?:不|不要|别|禁止|请勿|勿|无需|不必|不能|不得|不允许|don't|do not|never)\s*$/i.test(preceding) &&
+      !/(?:之前|上次|曾经|以前|历史上|先前|原来|过去|为什么|为啥|怎么(?:会|老是|总是|都)?|是不是|是否|previously|last time|why)\s*$/i.test(preceding.slice(-24));
+  });
+  const name = match?.[1].toLowerCase() || "";
+  if (name.includes("copilot")) return "copilot";
+  if (name.includes("claude")) return "claude";
+  if (name === "反重力") return "antigravity";
+  return name;
+}
+
 const SELF_REFERENTIAL_BRIDGE_MENTION_RE =
   /\b(?:isBrokenWorkerToolBridgeReply|brokenToolBridge|assistant-routing-resilience(?:\.mjs)?)\b|(?:修复|排查|定位)\s*(?:<codex_tool_call>|工具桥接|tool[\s-]*bridge)/i;
 

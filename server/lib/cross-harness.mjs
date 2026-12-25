@@ -1077,6 +1077,13 @@ export function createRelayRegistry({ maxEntries = 100 } = {}) {
         pendingInteraction: interaction || null,
         ...(sessionId ? { toSessionId: sessionId, sessionId } : {}),
       }),
+    markInteractionResolved: (id) => {
+      const rec = get(id);
+      if (!rec || rec.status !== "waiting_input") return null;
+      rec.status = "running";
+      rec.pendingInteraction = null;
+      return rec;
+    },
     waitFor,
     waitForRelay,
     formatResponse,

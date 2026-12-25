@@ -291,21 +291,114 @@ function parseWorktrees(raw, currentRepoRootReal) {
   return out;
 }
 
-function stripSensitiveDiffSections(rawDiff) {
-  if (!rawDiff || typeof rawDiff !== "string") return "";
-  const lines = rawDiff.split("\n");
+function unquoteGitPath(rawPath) {
+  const s = String(rawPath || "");
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function stripDiffPrefix(p, prefix) {
+  return prefix && p.startsWith(prefix) ? p.slice(prefix.length) : p;
+}
+
+function parseDiffGitHeaderPaths(headerLine) {
+  const rest = headerLine.slice("diff --git ".length).replace(/\r?\n$/, "");
+  const quotedMatch = /^("(?:[^"\\]|\\.)+") ("(?:[^"\\]|\\.)+")$/.exec(rest);
+  if (quotedMatch) {
+    return [
+      stripDiffPrefix(unquoteGitPath(quotedMatch[1]), "a/"),
+      stripDiffPrefix(unquoteGitPath(quotedMatch[2]), "b/"),
+    ];
+  }
+  if (rest.startsWith("a/")) {
+    let idx = rest.indexOf(" b/", 2);
+    while (idx >= 0) {
+      const left = rest.slice(2, idx);
+      const right = rest.slice(idx + 3);
+      if (left && left === right) return [left];
+      idx = rest.indexOf(" b/", idx + 1);
+    }
+  }
+  return [];
+}
+
+function parseBinaryDiffPaths(line) {
+  const m = /^Binary files (.+) and (.+) differ\r?\n?$/.exec(line);
+  if (!m) return [];
   const out = [];
-  let skip = false;
+  for (const [raw, prefix] of [[m[1], "a/"], [m[2], "b/"]]) {
+    if (raw === "/dev/null" || raw === NULL_DEVICE) continue;
+    const unq = unquoteGitPath(raw);
+    if (unq.startsWith(prefix)) out.push(unq.slice(prefix.length));
+  }
+  return out;
+}
+
+function shouldSkipDiffSection(sectionLines) {
+  const candidatePaths = parseDiffGitHeaderPaths(sectionLines[0] || "");
+  for (let i = 1; i < sectionLines.length; i += 1) {
+    const line = sectionLines[i];
+    if (line.startsWith("@@ ") || line.startsWith("GIT binary patch")) break;
+    if (line.startsWith("Binary files ")) {
+      candidatePaths.push(...parseBinaryDiffPaths(line));
+      break;
+    }
+    const clean = line.replace(/\r?\n$/, "");
+    if (clean.startsWith("rename from ")) {
+      candidatePaths.push(unquoteGitPath(clean.slice("rename from ".length)));
+    } else if (clean.startsWith("rename to ")) {
+      candidatePaths.push(unquoteGitPath(clean.slice("rename to ".length)));
+    } else if (clean.startsWith("copy from ")) {
+      candidatePaths.push(unquoteGitPath(clean.slice("copy from ".length)));
+    } else if (clean.startsWith("copy to ")) {
+      candidatePaths.push(unquoteGitPath(clean.slice("copy to ".length)));
+    } else if (clean.startsWith("--- ")) {
+      const raw = clean.slice(4);
+      if (raw !== "/dev/null" && raw !== NULL_DEVICE) {
+        candidatePaths.push(stripDiffPrefix(unquoteGitPath(raw), "a/"));
+      }
+    } else if (clean.startsWith("+++ ")) {
+      const raw = clean.slice(4);
+      if (raw !== "/dev/null" && raw !== NULL_DEVICE) {
+        candidatePaths.push(stripDiffPrefix(unquoteGitPath(raw), "b/"));
+      }
+    }
+  }
+  // Fail closed when a diff header cannot be parsed into at least one path.
+  if (candidatePaths.length === 0) return true;
+  return candidatePaths.some((p) => !p || isSensitiveFilename(p));
+}
+
+export function stripSensitiveDiffSections(rawDiff) {
+  if (!rawDiff || typeof rawDiff !== "string") return "";
+  const lines = rawDiff.split(/(?<=\n)/);
+  const out = [];
+  let section = null;
+  const flush = () => {
+    if (!section) return;
+    if (!shouldSkipDiffSection(section)) {
+      out.push(...section);
+    }
+    section = null;
+  };
   for (const line of lines) {
     if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/);
-      const p1 = m ? m[1] : "";
-      const p2 = m ? m[2] : "";
-      skip = Boolean((p1 && isSensitiveFilename(p1)) || (p2 && isSensitiveFilename(p2)));
+      flush();
+      section = [line];
+    } else if (section) {
+      section.push(line);
+    } else {
+      out.push(line);
     }
-    if (!skip) out.push(line);
   }
-  return out.join("\n");
+  flush();
+  return out.join("");
 }
 
 function truncateUtf8Diff(text, maxBytes = MAX_DIFF_BYTES) {

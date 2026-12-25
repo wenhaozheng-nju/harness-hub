@@ -56,7 +56,10 @@ function parseArgs(argv) {
         continue;
       }
       const key = arg.slice(2);
-      if (VALUE_FLAGS.has(key) && i + 1 < argv.length) {
+      if (VALUE_FLAGS.has(key)) {
+        if (i + 1 >= argv.length || argv[i + 1] === "--") {
+          throw new Error(`Missing value for flag --${key}`);
+        }
         flags[key] = argv[++i];
       } else {
         flags[key] = true;

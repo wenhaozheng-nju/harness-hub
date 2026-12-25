@@ -349,6 +349,41 @@ with open(sys.argv[1]) as stream:
         self.assertEqual(summary2["actions"][0]["result"], "upgraded")
         upg.assert_called_once()
 
+    def test_quarantine_ttl_local_host_lsof_and_update_with_unavailable_gate(self):
+        old_ts = "2020-01-01T00:00:00+00:00"
+        self.store.write("quarantined.json", {
+            "transient-app": {"version": "2.0.0", "at": old_ts, "reason": "reload timeout", "deterministic": False},
+            "bad-hash-app": {"version": "2.0.0", "at": old_ts, "reason": "checksum mismatch", "deterministic": True},
+        })
+        self.assertIsNone(maintenance.candidate_quarantine(self.store, "transient-app"))
+        self.assertIsNotNone(maintenance.candidate_quarantine(self.store, "bad-hash-app"))
+        self.assertTrue(maintenance._is_local_host("100.64.0.1"))
+        self.assertFalse(maintenance._lsof_stderr_fatal("lsof: WARNING: can't stat() smbfs file system\n"))
+        self.assertTrue(maintenance._lsof_stderr_fatal("lsof: fatal error\n"))
+
+        cfg_up = {
+            "stateDir": str(self.store.root),
+            "items": [{"id": "harness-hub", "autoUpgrade": True, "reloadOnDrift": True}],
+        }
+        obs_both = {
+            "items": [{
+                "id": "harness-hub",
+                "installed": "1.0.0",
+                "latest": "2.0.0",
+                "checks": [{"name": "m", "ok": True, "maintenanceGateAvailable": False}],
+                "alerts": [
+                    {"state": "update_available", "installed": "1.0.0", "latest": "2.0.0"},
+                    {"state": "reload_needed", "targetDigest": "aaaa1111aaaa1111"},
+                ],
+            }],
+            "issues": [],
+        }
+        with patch.object(maintenance, "inspect", return_value=obs_both), \
+                patch.object(maintenance, "upgrade", return_value={"result": "published"}) as upg:
+            res = maintenance.maintain(cfg_up, self.store, scheduled=True)
+        self.assertEqual(res["actions"][0]["result"], "upgraded")
+        upg.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

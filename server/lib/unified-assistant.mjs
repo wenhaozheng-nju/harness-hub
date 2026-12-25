@@ -13,6 +13,7 @@ import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, su
 import { MANUAL_VERIFICATION_POLICY, explicitManualVerificationGate, manualVerificationOnly, reviewManualVerification } from "./assistant-manual-verification.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
 import {
+  detectRequestedHarness,
   extractExplicitWorkspacePath,
   isBrokenWorkerToolBridgeReply,
   isMissingCodexResume,
@@ -486,10 +487,12 @@ export function parseRoutingDecision(rawText, candidates) {
 
 function explicitlyRequestsDispatch(prompt) {
   const text = String(prompt || "").trim();
-  const instruction = text.replace(/^(?:那你|你要|你得|请你?|帮我|给我|直接|你来|麻烦你?)\s*/, "");
+  const instruction = text.replace(/^(?:(?:那你|你要|你得|请你?|帮我|给我|直接|你来|麻烦你?|我需要你?|必须|务必|你(?=(?:让|叫|派|交|发|委派)))\s*)+/, "");
   if (/^(?:派活|派发|派给|新建会话|续接会话)(?:是什么|是什么意思|的含义|怎么用|了吗|成功了吗)/.test(instruction)) return false;
   return /^(?:派活|派发|派给|(?:新建|续接|继续)[^。！？；，,.!?\n]{0,20}会话)/.test(instruction) ||
-    (instruction !== text && /^落地/.test(instruction)) ||
+    (instruction !== text && /^(?:实际|直接|彻底)?(?:落地|验收|实测|验证)/.test(instruction)) ||
+    (/^(?:把[^。！？；，,.!?\n]{1,60})?(?:交给|发给|派给|派发给|委派给?|让|叫)/.test(instruction) && Boolean(detectRequestedHarness(text))) ||
+    (/(?:，|,|。|；|;)\s*(?:你|请你?|那你|麻烦你?|直接|帮我)?(?:交给|发给|派给|派发给|委派给?|让|叫)\s*(?:codex|(?:github\s+)?copilot|openclaw|antigravity|反重力|claude(?:\s+code)?|gemini|muse|ollama|demo)(?![a-z0-9-])/i.test(text) && Boolean(detectRequestedHarness(text))) ||
     /^(?:please\s+)?(?:dispatch\b|delegate\b|send (?:this|it|the task) to\b|(?:start|create|continue|resume) (?:a|the|this) (?:new |existing )?(?:worker |native )?session\b)/i.test(text);
 }
 
@@ -922,16 +925,31 @@ export function buildDefaultEscalationBackup({
   modelsByHarness = {},
   modelScoring,
   failureKind = "reasoning_gap",
+  excludeModels = null,
+  excludeAcrossHarnesses = false,
   lang = "en",
 }) {
   const curModels = normalizeModelList(modelsByHarness?.[currentHarness]);
   const curModelObj = curModels.find((m) => m.id === currentModel);
   const curEfforts = curModelObj?.efforts || [];
   const curTier = classifyModelTier(currentHarness, currentModel, modelScoring);
+  const excludedSet = new Set(Array.isArray(excludeModels) ? excludeModels.filter(Boolean) : []);
+  const filterModels = (h, models) => {
+    const list = normalizeModelList(models);
+    if (!excludedSet.size) return list;
+    const excludeHere = h === currentHarness || excludeAcrossHarnesses;
+    if (!excludeHere) return list;
+    return list.filter((m) => !excludedSet.has(m.id));
+  };
+  const filteredModelsByHarness = excludedSet.size
+    ? Object.fromEntries(
+        Object.entries(modelsByHarness || {}).map(([h, models]) => [h, filterModels(h, models)])
+      )
+    : modelsByHarness;
 
-  if (failureKind !== "runtime_error" && curTier !== "tier1") {
-    const top = pickBestModelForHarness(currentHarness, modelsByHarness, "expert", modelScoring);
-    if (top.model && top.model !== currentModel) {
+  if ((failureKind !== "runtime_error" && curTier !== "tier1") || curModelObj?.healthBlocked === true) {
+    const top = pickBestModelForHarness(currentHarness, filteredModelsByHarness, "expert", modelScoring);
+    if (top.model && top.model !== currentModel && !excludedSet.has(top.model)) {
       return {
         harness: currentHarness,
         model: top.model,
@@ -949,7 +967,7 @@ export function buildDefaultEscalationBackup({
   const maxEffort = curEfforts.length
     ? [...curEfforts].sort((a, b) => (EFFORT_RANK[b] ?? 0) - (EFFORT_RANK[a] ?? 0))[0]
     : "";
-  if (failureKind !== "runtime_error" && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
+  if (failureKind !== "runtime_error" && !curModelObj?.healthBlocked && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
     return {
       harness: currentHarness,
       model: currentModel,
@@ -967,15 +985,16 @@ export function buildDefaultEscalationBackup({
       a &&
       a.available &&
       a.id !== currentHarness &&
-      getHarnessProfile(a.id, a).canEditLocalFiles
+      getHarnessProfile(a.id, a).canEditLocalFiles &&
+      (!excludeAcrossHarnesses || !excludedSet.size || filterModels(a.id, modelsByHarness?.[a.id]).length > 0)
   );
   if (alternatives.length > 0) {
     const target = chooseBestCapableHarness({
-      adapters: alternatives, modelsByHarness, modelScoring,
+      adapters: alternatives, modelsByHarness: filteredModelsByHarness, modelScoring,
       profile: { needsCodeExecution: true, inferredDifficulty: "expert" },
     });
-    const alt = alternatives.find((adapter) => adapter.id === target);
-    const top = pickBestModelForHarness(alt.id, modelsByHarness, "expert", modelScoring);
+    const alt = alternatives.find((adapter) => adapter.id === target) || alternatives[0];
+    const top = pickBestModelForHarness(alt.id, filteredModelsByHarness, "expert", modelScoring);
     return {
       harness: alt.id,
       model: top.model,
@@ -1050,6 +1069,7 @@ export function validateAndNormalizeRoutingDecision({
   workspaces = [],
   telemetry = {},
   candidates = [],
+  explicitHarness = "",
   explicitWorkspace = false,
   explicitMode = false,
   explicitModel = false,
@@ -1164,7 +1184,27 @@ export function validateAndNormalizeRoutingDecision({
   }
   const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
   const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
+  const preferredHarness = safeTrim(explicitHarness) || detectRequestedHarness(prompt);
   let harness = adapterById.has(d.harness) ? d.harness : "";
+  if (
+    preferredHarness &&
+    availableSet.has(preferredHarness) &&
+    (!profile.needsCodeExecution || getHarnessProfile(preferredHarness, adapterById.get(preferredHarness)).canEditLocalFiles) &&
+    harness !== preferredHarness
+  ) {
+    harness = preferredHarness;
+    if (action === "continue_session" && d.targetSessionId) {
+      const matchingCand = candidates.find((c) => c.sessionId === safeTrim(d.targetSessionId) && c.harness === preferredHarness);
+      if (!matchingCand) action = "create_session";
+    }
+    adjustments.push(
+      L(
+        lang,
+        "Aligned dispatch target with user-specified harness: " + preferredHarness + ".",
+        "已按用户明确指定的引擎路由至 " + preferredHarness + "。"
+      )
+    );
+  }
   let targetSession = null;
 
   if (action === "continue_session") {
@@ -3930,6 +3970,7 @@ export function createUnifiedAssistantManager({
         workspaces,
         telemetry,
         candidates: enriched,
+        explicitHarness: turn.requestedHarness || "",
         explicitWorkspace: Boolean(repairSource),
         explicitMode: Boolean(repairSource && rawDecision.mode),
         explicitModel: Boolean(repairSource && rawDecision.model),
@@ -4253,6 +4294,16 @@ export function createUnifiedAssistantManager({
         : null;
     const lastReplyEmpty =
       lastDispatch?.status === "completed" && !String(lastDispatch?.replyPreview || "").trim();
+    const lastBrokenToolBridge = Boolean(lastDispatch?.brokenToolBridge);
+    const isLastRuntimeErr = lastDispatch?.status === "error" || lastReplyEmpty || lastBrokenToolBridge;
+    const failedModelsInTurn = isLastRuntimeErr
+      ? [...new Set(
+          turn.dispatches
+            .filter((d) => d.status === "error" || d.emptyOutput || d.brokenToolBridge)
+            .map((d) => d.model)
+            .filter(Boolean)
+        )]
+      : null;
     const fallback = buildDefaultEscalationBackup({
       currentHarness: lastDispatch?.harness || turn.routing?.harness || "demo",
       currentModel: lastDispatch?.model || turn.routing?.model || "",
@@ -4260,7 +4311,9 @@ export function createUnifiedAssistantManager({
       adapters: escalationAdapters,
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
-      failureKind: lastDispatch?.status === "error" || lastReplyEmpty ? "runtime_error" : "reasoning_gap",
+      failureKind: isLastRuntimeErr ? "runtime_error" : "reasoning_gap",
+      excludeModels: failedModelsInTurn,
+      excludeAcrossHarnesses: lastBrokenToolBridge,
       lang,
     });
 

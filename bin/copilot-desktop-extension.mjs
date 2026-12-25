@@ -513,6 +513,8 @@ async function handleOperationRequest(socket, request) {
         replyError(socket, "COPILOT_DESKTOP_INTERACTION_GONE", "原生交互请求已结束或已被其他客户端回复。", 404);
         return;
       }
+      replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNCONFIRMED", "Copilot App 未确认原生交互请求，请在 App 内查看。", 502);
+      return;
     }
     replyError(socket, "COPILOT_DESKTOP_INTERACTION_UNSUPPORTED", "当前 Copilot App 未提供原生交互接口。", 501);
   } catch {

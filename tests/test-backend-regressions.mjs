@@ -25,7 +25,8 @@ import {
   createRelayRegistry,
   validateRelayRequest,
 } from "../server/lib/cross-harness.mjs";
-import { getWorkspaceDiff } from "../server/lib/workspace-git.mjs";
+import { getWorkspaceDiff, stripSensitiveDiffSections } from "../server/lib/workspace-git.mjs";
+import { mergeTranscriptMessages, parseBrowserEvalResult } from "../server/adapters/transcript.mjs";
 import {
   canUseFullAccess,
   safeSessionFilename,
@@ -1380,4 +1381,73 @@ test("summarizeAzureUsageDetails reserves VM expenditure from monthly Azure cred
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("stripSensitiveDiffSections handles spaces, quotes, renames, binary headers, and fails closed", () => {
+  const diff = [
+    'diff --git "a/dir with space/.env" "b/dir with space/.env"',
+    "--- \"a/dir with space/.env\"",
+    "+++ \"b/dir with space/.env\"",
+    "@@ -1 +1 @@",
+    "+SECRET=1",
+    "diff --git a/old.txt b/new.txt",
+    "rename from old.txt",
+    "rename to config/id_rsa",
+    "diff --git a/weird header line",
+    "@@ -1 +1 @@",
+    "+UNPARSEABLE=1",
+    "diff --git a/safe file.txt b/safe file.txt",
+    "--- a/safe file.txt",
+    "+++ b/safe file.txt",
+    "@@ -1 +1 @@",
+    "+ok=1",
+    "",
+  ].join("\n");
+  const filtered = stripSensitiveDiffSections(diff);
+  assert.doesNotMatch(filtered, /SECRET=1/);
+  assert.doesNotMatch(filtered, /id_rsa/);
+  assert.doesNotMatch(filtered, /UNPARSEABLE=1/);
+  assert.match(filtered, /safe file\.txt/);
+  assert.match(filtered, /\+ok=1/);
+});
+
+test("mergeTranscriptMessages keeps distinct IDs within 5s and parseBrowserEvalResult blocks symlink escape", () => {
+  const merged = mergeTranscriptMessages(
+    [{ id: "u-1", role: "user", text: "yes", createdAtMs: 1000 }],
+    [{ id: "u-2", role: "user", text: "yes", createdAtMs: 2500 }]
+  );
+  assert.equal(merged.length, 2);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hh-tr-"));
+  try {
+    const allowed = path.join(tmp, "allowed");
+    const outside = path.join(tmp, "outside.json");
+    fs.mkdirSync(allowed);
+    fs.writeFileSync(outside, JSON.stringify({ secret: true }));
+    fs.symlinkSync(outside, path.join(allowed, "link.json"));
+    const parsed = parseBrowserEvalResult(
+      { structuredContent: { path: path.join(allowed, "link.json") } },
+      { allowedDir: allowed }
+    );
+    assert.equal(parsed, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("hub-ask rejects missing flag values", () => {
+  const bin = path.resolve("bin/hub-ask.mjs");
+  assert.throws(() => {
+    execFileSync(process.execPath, [bin, "list", "--limit"], { encoding: "utf8", stdio: "pipe" });
+  }, /Missing value for flag --limit/);
+});
+
+test("markInteractionResolved resumes waiting_input relay records", () => {
+  const reg = createRelayRegistry();
+  const rec = reg.register({ runId: "r-1", toHarness: "codex", toSessionId: "s-1" });
+  reg.markWaitingInput(rec.runId, { interaction: { requestId: "iq-1" } });
+  assert.equal(reg.get(rec.runId).status, "waiting_input");
+  const resumed = reg.markInteractionResolved(rec.runId);
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.pendingInteraction, null);
 });
