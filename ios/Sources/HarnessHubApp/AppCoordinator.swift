@@ -1,6 +1,7 @@
 #if os(iOS)
 import Combine
 import Foundation
+import Observation
 #if canImport(HarnessHubCore)
 import HarnessHubCore
 #endif
@@ -87,6 +88,33 @@ public struct FollowUpQueueItem: Identifiable, Codable, Equatable, Sendable {
 }
 
 @MainActor
+public final class HubComposerState: Observable {
+    private let registrar = ObservationRegistrar()
+    private var draft = ""
+    private var ready = false
+
+    public var text: String {
+        get {
+            registrar.access(self, keyPath: \.text)
+            return draft
+        }
+        set {
+            guard newValue != draft else { return }
+            registrar.withMutation(of: self, keyPath: \.text) { draft = newValue }
+            let hasNewText = newValue.contains { !$0.isWhitespace }
+            if ready != hasNewText {
+                registrar.withMutation(of: self, keyPath: \.hasText) { ready = hasNewText }
+            }
+        }
+    }
+
+    public var hasText: Bool {
+        registrar.access(self, keyPath: \.hasText)
+        return ready
+    }
+}
+
+@MainActor
 public final class AppCoordinator: ObservableObject {
     // MARK: Navigation & Global UI
     @Published public var selectedTab: HubMainTab = .sessions
@@ -147,7 +175,11 @@ public final class AppCoordinator: ObservableObject {
     @Published private var steeringTranscripts: [String: HubSteeringTranscript] = [:]
 
     // Session composer (strictly isolated from Assistant!)
-    @Published public var sessionComposerText: String = ""
+    public let sessionComposer = HubComposerState()
+    public var sessionComposerText: String {
+        get { sessionComposer.text }
+        set { sessionComposer.text = newValue }
+    }
     @Published public var sessionQuotes: [QuoteReplyItem] = []
     @Published public var sessionImages: [HubImageUploadItem] = []
     @Published public var sessionLiveSelection: String? = nil
@@ -162,7 +194,11 @@ public final class AppCoordinator: ObservableObject {
     @Published public var assistantScores: AssistantModelScoresPayload? = nil
     @Published public var isLoadingAssistant = false
     @Published public var isSendingAssistant = false
-    @Published public var assistantComposerText: String = ""
+    public let assistantComposer = HubComposerState()
+    public var assistantComposerText: String {
+        get { assistantComposer.text }
+        set { assistantComposer.text = newValue }
+    }
     @Published public var assistantQuotes: [QuoteReplyItem] = []
     @Published public var assistantImages: [HubImageUploadItem] = []
     @Published public var assistantLiveSelection: String? = nil

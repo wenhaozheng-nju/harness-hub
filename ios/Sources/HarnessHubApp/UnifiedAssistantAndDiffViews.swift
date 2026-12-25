@@ -364,7 +364,7 @@ public struct NativeUnifiedAssistantView: View {
     }
 
     private var hasComposerContent: Bool {
-        !coordinator.assistantComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        coordinator.assistantComposer.hasText
             || !coordinator.assistantQuotes.isEmpty
             || !coordinator.assistantImages.isEmpty
     }
@@ -1124,7 +1124,7 @@ public struct NativeUnifiedAssistantView: View {
                     isRunning: false,
                     insertOnly: true,
                     placeholder: "描述要解决的问题（/ 技能和模板，@ 引用）…",
-                    text: $coordinator.assistantComposerText,
+                    draft: .composer(coordinator.assistantComposer),
                     isFocused: $composerFocused,
                     maxHeight: 140,
                     canSubmit: { !coordinator.isSendingAssistant && !isEncodingImages && hasComposerContent },

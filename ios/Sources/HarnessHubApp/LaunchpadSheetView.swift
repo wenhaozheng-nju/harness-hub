@@ -940,7 +940,7 @@ public struct LaunchpadSheetView: View {
                 isChat: false,
                 isRunning: false,
                 placeholder: "向 \(HubTheme.harnessTitle(selectedHarness)) 描述你的目标、背景或具体验收标准…",
-                text: $promptText,
+                draft: .binding($promptText),
                 isFocused: $promptFocused,
                 minHeight: 100,
                 maxHeight: 220,

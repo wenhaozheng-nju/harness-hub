@@ -22,6 +22,14 @@ private final class TranscriptFixture: ObservableObject {
     @Published var width: CGFloat = 390
     @Published var jump: Int?
     var nearBottom: Bool?
+    let activity = NativeTranscriptScrollActivity()
+}
+
+private final class GestureScrollView: UIScrollView {
+    var simulatesDragging = false
+    var simulatesDecelerating = false
+    override var isDragging: Bool { simulatesDragging }
+    override var isDecelerating: Bool { simulatesDecelerating }
 }
 
 private struct FixtureRow: UIViewRepresentable {
@@ -51,6 +59,7 @@ private struct TranscriptFixtureView: View {
                 bottomID: "end",
                 spacing: 12,
                 bottomPadding: 18,
+                scrollActivity: fixture.activity,
                 onProximityChange: { fixture.nearBottom = $0 }
             ) {
                 if fixture.count == 0 {
@@ -105,6 +114,9 @@ final class TranscriptTestScene: UIResponder, UIWindowSceneDelegate {
         try await until("cold async load, 390 pt: latest message is visible without a scroll gesture", root: root) {
             self.visibleHeight(of: "cold-80", root: root) >= 150 && fixture.nearBottom == true
         }
+        try await until("scroll activity attaches to the current native transcript viewport", root: root) {
+            fixture.activity.scrollView != nil && fixture.activity.scrollView === self.find(UIScrollView.self, in: root)
+        }
         fixture.jump = 45
         try await until("moving to an earlier message reports review position", root: root) {
             fixture.nearBottom == false && self.visibleHeight(of: "cold-45", root: root) >= 100
@@ -131,6 +143,51 @@ final class TranscriptTestScene: UIResponder, UIWindowSceneDelegate {
         try await until("switch from long to one-message session: its only message is visible", root: root) {
             self.visibleHeight(of: "short-1", root: root) >= 40 && fixture.nearBottom == true
         }
+        try await verifyAutomaticFollow()
+    }
+
+    private func verifyAutomaticFollow() async throws {
+        let activity = NativeTranscriptScrollActivity()
+        let scrollView = GestureScrollView()
+        activity.scrollView = scrollView
+        var requests = 0
+        func feedBurst() {
+            for _ in 0..<64 { activity.requestFollow { requests += 1 } }
+        }
+
+        feedBurst()
+        try await Task.sleep(for: .milliseconds(240))
+        guard requests == 1 else {
+            throw Failure(description: "64 updates should cause one auto-follow, got \(requests)")
+        }
+        print("PASS 64 simultaneous progress updates coalesce into one auto-follow")
+
+        feedBurst()
+        // Let the follow run, then queue the next burst within the throttle window.
+        try await Task.sleep(for: .milliseconds(30))
+        feedBurst()
+        scrollView.simulatesDragging = true
+        feedBurst()
+        try await Task.sleep(for: .milliseconds(240))
+        guard requests == 2 else {
+            throw Failure(description: "a delayed follow must not interrupt a new drag, got \(requests)")
+        }
+        scrollView.simulatesDragging = false
+        scrollView.simulatesDecelerating = true
+        feedBurst()
+        try await Task.sleep(for: .milliseconds(30))
+        guard requests == 2 else {
+            throw Failure(description: "a follow must not interrupt scroll deceleration, got \(requests)")
+        }
+        print("PASS pending and incoming auto-follows leave simulated drag and deceleration alone")
+
+        scrollView.simulatesDecelerating = false
+        feedBurst()
+        try await Task.sleep(for: .milliseconds(30))
+        guard requests == 3 else {
+            throw Failure(description: "auto-follow should resume after native scrolling stops, got \(requests)")
+        }
+        print("PASS auto-follow resumes when native scrolling stops")
     }
 
     private func find<T: UIView>(_ type: T.Type, in root: UIView,

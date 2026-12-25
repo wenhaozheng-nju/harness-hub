@@ -14,6 +14,7 @@ struct NativeTranscriptViewport<Rows: View>: View {
     let spacing: CGFloat
     let bottomPadding: CGFloat
     var maxContentWidth: CGFloat = .infinity
+    var scrollActivity: NativeTranscriptScrollActivity? = nil
     let onProximityChange: (Bool) -> Void
     @ViewBuilder var rows: () -> Rows
 
@@ -37,6 +38,11 @@ struct NativeTranscriptViewport<Rows: View>: View {
             .padding(.top, 12)
             .frame(maxWidth: maxContentWidth)
             .frame(maxWidth: .infinity)
+            .background {
+                if let scrollActivity {
+                    TranscriptScrollProbe(activity: scrollActivity)
+                }
+            }
             .onGeometryChange(for: Bool?.self) { geometry in
                 let space = NamedCoordinateSpace.scrollView(axis: .vertical)
                 guard let viewport = geometry.bounds(of: space),
@@ -50,6 +56,81 @@ struct NativeTranscriptViewport<Rows: View>: View {
         // Loading/welcome UI can lay out before the first message. Give the populated
         // transcript its own initial layout so the platform applies the bottom anchor then.
         .id(Identity(transcriptID: transcriptID, hasRows: hasRows))
+    }
+}
+
+/// Keeps automatic following off the drag/deceleration path. UIKit's existing
+/// scroll flags work on iOS 17 without a second gesture recognizer or observer.
+@MainActor
+final class NativeTranscriptScrollActivity {
+    weak var scrollView: UIScrollView?
+    private var pendingFollow: Task<Void, Never>?
+    private var lastFollow: ContinuousClock.Instant?
+
+    var isUserScrolling: Bool {
+        guard let scrollView else { return false }
+        return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
+    }
+
+    func requestFollow(_ follow: @escaping @MainActor () -> Void) {
+        guard !isUserScrolling, pendingFollow == nil else { return }
+        let clock = ContinuousClock()
+        let earliest = lastFollow?.advanced(by: .milliseconds(220)) ?? clock.now
+        pendingFollow = Task { @MainActor [weak self] in
+            // Hop out of the view update, and coalesce tool and text changes
+            // that arrive while the same bottom request is pending.
+            if earliest > clock.now {
+                do { try await clock.sleep(until: earliest) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            pendingFollow = nil
+            guard !isUserScrolling else { return }
+            lastFollow = clock.now
+            follow()
+        }
+    }
+
+    func cancelFollow() {
+        pendingFollow?.cancel()
+        pendingFollow = nil
+    }
+}
+
+private struct TranscriptScrollProbe: UIViewRepresentable {
+    let activity: NativeTranscriptScrollActivity
+
+    func makeUIView(context: Context) -> ProbeView {
+        let probe = ProbeView()
+        probe.isUserInteractionEnabled = false
+        probe.activity = activity
+        return probe
+    }
+
+    func updateUIView(_ view: ProbeView, context: Context) {
+        view.activity = activity
+        view.resolveScrollView()
+    }
+
+    final class ProbeView: UIView {
+        weak var activity: NativeTranscriptScrollActivity?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            resolveScrollView()
+        }
+
+        func resolveScrollView() {
+            guard window != nil, let activity else { return }
+            if let scrollView = activity.scrollView, isDescendant(of: scrollView) { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scrollView = view as? UIScrollView {
+                    activity.scrollView = scrollView
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
     }
 }
 
@@ -1536,6 +1617,7 @@ public struct SessionChatDetailView: View {
     // Scroll & bottom tracking (never hijack when scrolled up)
     @State private var isNearBottom: Bool = true
     @State private var hasNewProgressBelow: Bool = false
+    @State private var transcriptScrollActivity = NativeTranscriptScrollActivity()
     @State private var pendingScrollTargetId: String? = nil
     @State private var pendingSteeringRevealId: String?
 
@@ -1652,8 +1734,10 @@ public struct SessionChatDetailView: View {
         return ""
     }
 
-    private var transcriptUnits: [TranscriptDisplayUnit] {
-        buildTranscriptUnits(from: visibleTranscriptMessages)
+    @State private var transcriptUnits: [TranscriptDisplayUnit] = []
+
+    private func rebuildTranscriptUnits(_ messages: [HubMessageItem]) {
+        transcriptUnits = buildTranscriptUnits(from: messages)
     }
 
     private var loadMediaClosure: (@Sendable (String) async -> Data?)? {
@@ -1853,12 +1937,20 @@ public struct SessionChatDetailView: View {
             selectedMode = ""
             expandedUserMessageIds = []
             expandedStepGroupIds = []
+            rebuildTranscriptUnits(visibleTranscriptMessages)
             if coordinator.activeDetail?.session.id != initialSummary.id {
                 await coordinator.openSession(initialSummary, pushIfNeeded: false)
+                rebuildTranscriptUnits(visibleTranscriptMessages)
             }
             syncOverridesFromSession(session)
         }
-        .onDisappear { selectedTranscriptMessageId = nil }
+        .onDisappear {
+            selectedTranscriptMessageId = nil
+            transcriptScrollActivity.cancelFollow()
+        }
+        .onChange(of: visibleTranscriptMessages) { _, messages in
+            rebuildTranscriptUnits(messages)
+        }
         .onChange(of: activeDetail?.session) { _, updated in
             if let updated {
                 syncOverridesFromSession(updated)
@@ -2093,9 +2185,13 @@ public struct SessionChatDetailView: View {
                     bottomID: "transcript-bottom",
                     spacing: 12,
                     bottomPadding: 18,
+                    scrollActivity: transcriptScrollActivity,
                     onProximityChange: { isNear in
-                        isNearBottom = isNear
-                        if isNear { hasNewProgressBelow = false }
+                        if isNearBottom != isNear { isNearBottom = isNear }
+                        if isNear && hasNewProgressBelow { hasNewProgressBelow = false }
+                        if !isNear && transcriptScrollActivity.isUserScrolling {
+                            transcriptScrollActivity.cancelFollow()
+                        }
                     }
                 ) {
                     if loadingHistory {
@@ -2144,26 +2240,11 @@ public struct SessionChatDetailView: View {
                 }
                 .onChange(of: lastUnitId) { previous, lastId in
                     guard previous != nil, lastId != nil else { return }
-                    guard pendingSteeringRevealId == nil else { return }
-                    guard selectedTranscriptMessageId == nil else {
-                        hasNewProgressBelow = true
-                        return
-                    }
-                    if isNearBottom {
-                        DispatchQueue.main.async {
-                            guard coordinator.activeDetail?.session.id == initialSummary.id,
-                                  selectedTranscriptMessageId == nil,
-                                  pendingSteeringRevealId == nil else { return }
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                            }
-                        }
-                    } else {
-                        hasNewProgressBelow = true
-                    }
+                    requestAutomaticFollow(proxy)
                 }
                 .task(id: pendingSteeringRevealId) {
                     guard let target = pendingSteeringRevealId else { return }
+                    transcriptScrollActivity.cancelFollow()
                     await Task.yield()
                     guard !Task.isCancelled, pendingSteeringRevealId == target else { return }
                     defer { pendingSteeringRevealId = nil }
@@ -2171,26 +2252,17 @@ public struct SessionChatDetailView: View {
                           transcriptUnits.contains(where: { $0.id == target }) else { return }
                     proxy.scrollTo(target, anchor: .bottom)
                 }
-                .onChange(of: coordinator.liveStreamState.liveText.count) { _, _ in
+                .onChange(of: coordinator.liveStreamState.liveText.utf16.count) { _, _ in
                     guard matchesLiveStream else { return }
-                    if isNearBottom && selectedTranscriptMessageId == nil && pendingSteeringRevealId == nil {
-                        proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                    } else {
-                        hasNewProgressBelow = true
-                    }
+                    requestAutomaticFollow(proxy)
                 }
                 .onChange(of: coordinator.liveStreamState.stepCount) { _, _ in
                     guard matchesLiveStream else { return }
-                    if isNearBottom && selectedTranscriptMessageId == nil && pendingSteeringRevealId == nil {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                        }
-                    } else {
-                        hasNewProgressBelow = true
-                    }
+                    requestAutomaticFollow(proxy)
                 }
                 .onChange(of: pendingScrollTargetId) { _, target in
                     guard let target else { return }
+                    transcriptScrollActivity.cancelFollow()
                     pendingScrollTargetId = nil
                     withAnimation(.easeInOut(duration: 0.28)) {
                         proxy.scrollTo(target, anchor: .top)
@@ -2199,6 +2271,7 @@ public struct SessionChatDetailView: View {
 
                 if selectedTranscriptMessageId == nil && (!isNearBottom || hasNewProgressBelow) {
                     Button {
+                        transcriptScrollActivity.cancelFollow()
                         coordinator.triggerHaptic(.light)
                         hasNewProgressBelow = false
                         withAnimation(.easeOut(duration: 0.25)) {
@@ -2232,6 +2305,21 @@ public struct SessionChatDetailView: View {
                     .transition(.scale.combined(with: .opacity))
                 }
             }
+        }
+    }
+
+    private func requestAutomaticFollow(_ proxy: ScrollViewProxy) {
+        guard pendingScrollTargetId == nil, pendingSteeringRevealId == nil else { return }
+        guard isNearBottom, selectedTranscriptMessageId == nil,
+              !transcriptScrollActivity.isUserScrolling else {
+            if !hasNewProgressBelow { hasNewProgressBelow = true }
+            return
+        }
+        transcriptScrollActivity.requestFollow {
+            guard coordinator.activeDetail?.session.id == initialSummary.id,
+                  selectedTranscriptMessageId == nil, pendingScrollTargetId == nil,
+                  pendingSteeringRevealId == nil else { return }
+            proxy.scrollTo("transcript-bottom", anchor: .bottom)
         }
     }
 
@@ -2761,7 +2849,7 @@ public struct SessionChatDetailView: View {
     // MARK: Smart Native Composer
 
     private var hasComposerPayload: Bool {
-        !coordinator.sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        coordinator.sessionComposer.hasText
             || !coordinator.sessionQuotes.isEmpty
             || !coordinator.sessionImages.isEmpty
     }
@@ -2941,7 +3029,7 @@ public struct SessionChatDetailView: View {
                     isChat: true,
                     isRunning: isSessionBusy,
                     placeholder: isSessionBusy ? "输入中途引导或排队跟进…" : "输入消息、指令或跟进…",
-                    text: $coordinator.sessionComposerText,
+                    draft: .composer(coordinator.sessionComposer),
                     isFocused: $composerFocused,
                     canSubmit: { hasComposerPayload && !coordinator.isSendingTurn },
                     onSubmit: { Task { await submitComposerFromQuickCommand() } },

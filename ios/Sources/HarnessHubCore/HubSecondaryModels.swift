@@ -963,15 +963,23 @@ public struct HubComposerTrigger: Hashable, Sendable {
     public static func detect(in text: String, selection: NSRange) -> Self? {
         let value = text as NSString
         guard selection.length == 0, selection.location > 0, selection.location <= value.length else { return nil }
-        let prefix = value.substring(to: selection.location) as NSString
-        let line = prefix.lineRange(for: NSRange(location: selection.location - 1, length: 0))
-        let matchRange = NSRange(location: line.location, length: selection.location - line.location)
-        let input = prefix.substring(with: matchRange)
+        let maxTriggerLength = 88
+        // Only an eligible trigger and its preceding boundary can affect completion.
+        // Two extra UTF-16 units keep supplementary CJK boundary characters intact.
+        var start = max(0, selection.location - maxTriggerLength - 2)
+        if start > 0, (0xDC00...0xDFFF).contains(value.character(at: start)) {
+            start -= 1
+        }
+        let matchRange = NSRange(location: start, length: selection.location - start)
+        let input = value.substring(with: matchRange)
+        guard input.contains("@") || input.contains("＠") || input.contains("/")
+                || input.contains("／") || input.contains("$") || input.contains("＄") else { return nil }
+        let windowStart = start
         let candidates = patterns.compactMap { pattern -> Self? in
             guard let match = pattern.firstMatch(in: input, range: NSRange(location: 0, length: matchRange.length)) else { return nil }
             let marker = match.range(at: 1)
-            let start = line.location + marker.location
-            guard selection.location - start <= 88 else { return nil }
+            let start = windowStart + marker.location
+            guard selection.location - start <= maxTriggerLength else { return nil }
             let literal = (input as NSString).substring(with: marker)
             return Self(
                 marker: normalizedMarkers[literal] ?? literal,

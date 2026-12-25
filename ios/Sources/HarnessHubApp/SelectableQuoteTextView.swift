@@ -741,6 +741,37 @@ public typealias RichMessageBodyView = RichMarkdownView
 /// quote selection, non-wrapping horizontal code blocks, nested/task bullet lists, ordered lists,
 /// blockquotes, horizontally scrollable GFM tables, thematic breaks, and authenticated remote images.
 public struct RichMarkdownView: View {
+    private final class BoxedBlocks: NSObject {
+        let blocks: [MarkdownBlock]
+        init(_ blocks: [MarkdownBlock]) {
+            self.blocks = blocks
+        }
+    }
+
+    nonisolated(unsafe) private static let parsedBlocksCache: NSCache<NSString, BoxedBlocks> = {
+        let cache = NSCache<NSString, BoxedBlocks>()
+        cache.countLimit = 384
+        return cache
+    }()
+
+    private static func cachedBlocks(for text: String, messageId: String, groupParagraphs: Bool) -> [MarkdownBlock] {
+        guard !text.isEmpty else { return [] }
+        func parse() -> [MarkdownBlock] {
+            let blocks = MarkdownBlockParser.parse(text, messageId: messageId)
+            return groupParagraphs ? MarkdownBlock.groupingAdjacentParagraphs(blocks) : blocks
+        }
+        if text.utf16.count <= 32_768 {
+            let key = "\(groupParagraphs ? "quote" : "plain")\0\(messageId)\0\(text)" as NSString
+            if let hit = parsedBlocksCache.object(forKey: key) {
+                return hit.blocks
+            }
+            let parsed = parse()
+            parsedBlocksCache.setObject(BoxedBlocks(parsed), forKey: key)
+            return parsed
+        }
+        return parse()
+    }
+
     public let text: String
     public let sourceLabel: String
     public let messageId: String
@@ -796,8 +827,7 @@ public struct RichMarkdownView: View {
     }
 
     public var body: some View {
-        let parsed = MarkdownBlockParser.parse(text, messageId: messageId)
-        let blocks = allowPartialQuote ? MarkdownBlock.groupingAdjacentParagraphs(parsed) : parsed
+        let blocks = Self.cachedBlocks(for: text, messageId: messageId, groupParagraphs: allowPartialQuote)
         if blocks.isEmpty {
             EmptyView()
         } else {
@@ -2037,7 +2067,7 @@ private struct LightboxActivitySheet: UIViewControllerRepresentable {
 final class HubComposerUITextView: UITextView {
     var onHardwareSubmit: (() -> Void)?
     var canHardwareSubmit: (() -> Bool)?
-    var maxVisibleHeight: CGFloat = 148
+    private var measuredHeights: [CGFloat: CGFloat] = [:]
 
     let placeholderLabel: UILabel = {
         let label = UILabel()
@@ -2072,7 +2102,22 @@ final class HubComposerUITextView: UITextView {
 
     func syncPlaceholderVisibility() {
         let hasTextContent = !(text ?? "").isEmpty || markedTextRange != nil
-        placeholderLabel.isHidden = hasTextContent
+        if placeholderLabel.isHidden != hasTextContent {
+            placeholderLabel.isHidden = hasTextContent
+        }
+    }
+
+    func naturalHeight(for width: CGFloat) -> CGFloat {
+        if let existing = measuredHeights[width] { return existing }
+        let height = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        if measuredHeights.count >= 4 { measuredHeights.removeAll(keepingCapacity: true) }
+        measuredHeights[width] = height
+        return height
+    }
+
+    override func invalidateIntrinsicContentSize() {
+        measuredHeights.removeAll(keepingCapacity: true)
+        super.invalidateIntrinsicContentSize()
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -2126,7 +2171,6 @@ struct NativeComposerTextView: UIViewRepresentable {
         tv.placeholderLabel.font = UIFont.systemFont(ofSize: fontSize)
         tv.placeholderLabel.textColor = UIColor(HubTheme.textTertiary)
         tv.placeholderLabel.text = placeholder
-        tv.maxVisibleHeight = maxHeight
         tv.text = text
         tv.canHardwareSubmit = canSubmit
         tv.onHardwareSubmit = onSubmit
@@ -2139,15 +2183,17 @@ struct NativeComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: HubComposerUITextView, context: Context) {
         context.coordinator.parent = self
-        uiView.maxVisibleHeight = maxHeight
         uiView.canHardwareSubmit = canSubmit
         uiView.onHardwareSubmit = onSubmit
-        uiView.textColor = UIColor(HubTheme.textPrimary)
-        uiView.tintColor = UIColor(HubTheme.accent)
+        if uiView.font?.pointSize != fontSize {
+            let font = UIFont.systemFont(ofSize: fontSize)
+            uiView.font = font
+            uiView.placeholderLabel.font = font
+            uiView.invalidateIntrinsicContentSize()
+        }
         if uiView.placeholderLabel.text != placeholder {
             uiView.placeholderLabel.text = placeholder
         }
-        uiView.placeholderLabel.textColor = UIColor(HubTheme.textTertiary)
 
         // Never clobber active IME preedit/marked text during Pinyin composition.
         if uiView.markedTextRange == nil {
@@ -2174,10 +2220,11 @@ struct NativeComposerTextView: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: HubComposerUITextView, context: Context) -> CGSize? {
-        let width = max(120, proposal.width ?? uiView.bounds.width)
-        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let clamped = min(max(fitting.height, minHeight), maxHeight)
-        let needsScroll = fitting.height > maxHeight + 1
+        let proposedWidth = proposal.width ?? uiView.bounds.width
+        let width = max(120, proposedWidth.isFinite ? proposedWidth : uiView.bounds.width)
+        let height = uiView.naturalHeight(for: width)
+        let clamped = min(max(height, minHeight), maxHeight)
+        let needsScroll = height > maxHeight + 1
         if uiView.isScrollEnabled != needsScroll {
             uiView.isScrollEnabled = needsScroll
         }
@@ -2263,6 +2310,20 @@ struct NativeComposerTextView: UIViewRepresentable {
 }
 
 struct NativeAssistedComposer: View {
+    enum Draft {
+        case composer(HubComposerState)
+        case binding(Binding<String>)
+
+        @MainActor var text: Binding<String> {
+            switch self {
+            case .composer(let model):
+                Bindable(model).text
+            case .binding(let text):
+                text
+            }
+        }
+    }
+
     let coordinator: AppCoordinator
     let harness: String
     let cwd: String
@@ -2270,7 +2331,7 @@ struct NativeAssistedComposer: View {
     let isRunning: Bool
     var insertOnly = false
     let placeholder: String
-    @Binding var text: String
+    let draft: Draft
     @Binding var isFocused: Bool
     var minHeight: CGFloat = 38
     var maxHeight: CGFloat = 148
@@ -2311,19 +2372,19 @@ struct NativeAssistedComposer: View {
         }
     }
 
-    private var trigger: HubComposerTrigger? {
+    private func trigger(in text: String) -> HubComposerTrigger? {
         guard isFocused, let selection else { return nil }
         return HubComposerTrigger.detect(in: text, selection: selection)
     }
 
-    private var request: Request? {
+    private func request(for trigger: HubComposerTrigger?) -> Request? {
         guard let trigger else { return nil }
         return Request(harness: harness, cwd: cwd, isChat: isChat, isRunning: isRunning,
                        mentionQuery: trigger.marker == "@" ? trigger.query : nil)
     }
 
-    private var visibleOptions: [Option] {
-        guard let trigger, loadedRequest == request else { return [] }
+    private func visibleOptions(for trigger: HubComposerTrigger?, request: Request?) -> [Option] {
+        guard let trigger, request != nil, loadedRequest == request else { return [] }
         let query = trigger.query.trimmingCharacters(in: .whitespaces)
         return Array(options.lazy.filter { option in
             guard case .command(let command) = option else { return true }
@@ -2335,8 +2396,10 @@ struct NativeAssistedComposer: View {
     }
 
     var body: some View {
-        let currentRequest = request
-        let choices = visibleOptions
+        let text = draft.text
+        let currentTrigger = trigger(in: text.wrappedValue)
+        let currentRequest = request(for: currentTrigger)
+        let choices = visibleOptions(for: currentTrigger, request: currentRequest)
         VStack(alignment: .leading, spacing: 0) {
             if currentRequest != nil {
                 if loadedRequest != currentRequest {
@@ -2366,7 +2429,7 @@ struct NativeAssistedComposer: View {
 
             NativeComposerTextView(
                 placeholder: placeholder,
-                text: $text,
+                text: text,
                 isFocused: $isFocused,
                 minHeight: minHeight,
                 maxHeight: maxHeight,
@@ -2402,7 +2465,8 @@ struct NativeAssistedComposer: View {
     }
 
     private func choose(_ option: Option) {
-        guard let trigger else { return }
+        let text = draft.text
+        guard let trigger = trigger(in: text.wrappedValue) else { return }
         let insertion: String
         switch option {
         case .command(let command):
@@ -2410,10 +2474,10 @@ struct NativeAssistedComposer: View {
         case .mention(let item):
             insertion = item.insertText
         }
-        guard let result = trigger.replacing(in: text, with: insertion) else { return }
+        guard let result = trigger.replacing(in: text.wrappedValue, with: insertion) else { return }
         selection = result.selection
-        text = result.text
-        onTextChanged?(text)
+        text.wrappedValue = result.text
+        onTextChanged?(result.text)
     }
 }
 #endif

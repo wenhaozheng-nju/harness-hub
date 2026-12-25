@@ -104,6 +104,14 @@ struct HarnessHubVerifyMain {
         t.check(trigger("/pl")?.replacing(in: "/re", with: "/plan") == nil, "A stale choice cannot replace a different trigger")
         t.check(trigger("说明 /plan")?.replacing(in: "说明 /plan", with: "")?.text == "说明 ", "Applying a mode removes only the command")
         t.check(trigger("@")?.replacing(in: "@", with: "@file:README")?.text == "@file:README ", "Completion adds a separator when needed")
+        let pastedPrefix = String(repeating: "往前的内容🙂 /old ", count: 4_000)
+        let maxMention = "＠" + String(repeating: "a", count: 87)
+        t.check(trigger(pastedPrefix + "𠀀" + maxMention)?.range.location == (pastedPrefix + "𠀀").utf16.count,
+                "Long single-line draft preserves a supplementary CJK boundary and exact caret offset")
+        t.check(trigger(pastedPrefix + "a" + maxMention) == nil && trigger(pastedPrefix + maxMention + "b") == nil,
+                "A bounded completion window rejects joined words and overlength triggers")
+        t.check(trigger(pastedPrefix + "\n/effort hi")?.query == "effort hi",
+                "A pasted prefix still permits two-word slash completion on the current line")
 
         print("=== 2. Tailscale CGNAT (100.64.0.0/10) & Native Deep Links ===")
         t.check(TailscaleDetector.isTailscaleCGNATIPv4("100.64.0.10"), "100.64.0.10 recognized as Tailscale CGNAT")
