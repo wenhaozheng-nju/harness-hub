@@ -98,9 +98,32 @@ test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-e
     fs.writeFileSync(mockPlist, resolvedPlist.replace(`<string>${build}</string>`, "<string>1</string>"));
     assert.throws(exportIPA, /AppVersion\.xcconfig/);
     fs.writeFileSync(mockPlist, resolvedPlist);
-    fs.writeFileSync(syncedManifest, JSON.stringify({ ...manifest, build: String(Number(build) + 1) }));
-    assert.throws(exportIPA, /would supersede/);
+    const previousBuild = String(Number(build) - 1);
+    const nextBuild = String(Number(build) + 1);
+    const earlierVersion = "0.0.0";
+    const laterVersion = version.replace(/\d+$/, (patch) => String(Number(patch) + 1));
+    const originalIpa = fs.readFileSync(syncedIpa);
+    for (const published of [
+      { version, build: previousBuild },
+      { version: earlierVersion, build },
+      { version: laterVersion, build: previousBuild },
+      { version: earlierVersion, build: nextBuild },
+    ]) {
+      const oldManifest = JSON.stringify({ ...manifest, ...published });
+      fs.writeFileSync(syncedManifest, oldManifest);
+      assert.throws(exportIPA, /Both marketing version and build number must increase/);
+      assert.equal(fs.readFileSync(syncedManifest, "utf8"), oldManifest);
+      assert.deepEqual(fs.readFileSync(syncedIpa), originalIpa);
+    }
+
+    // Existing releases can be repackaged, and new releases advance both values.
     fs.writeFileSync(syncedManifest, JSON.stringify(manifest));
+    exportIPA();
+    fs.writeFileSync(syncedManifest, JSON.stringify({ ...manifest, version: earlierVersion, build: previousBuild }));
+    exportIPA();
+    const published = JSON.parse(fs.readFileSync(syncedManifest, "utf8"));
+    assert.equal(published.version, version);
+    assert.equal(published.build, build);
 
     // 2. Test renew-personal-team.sh lock-state deferral & unlocked renewal state machine
     const binMocks = path.join(artifactBase, "mock-bins");

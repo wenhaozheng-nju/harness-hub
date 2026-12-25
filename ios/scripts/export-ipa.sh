@@ -305,8 +305,12 @@ if manifest.is_file():
     version = tuple(map(int, sys.argv[2].split(".")))
     old_build = int(old["build"])
     build = int(sys.argv[3])
-    if version < old_version or build < old_build or (version > old_version and build == old_build):
-        sys.exit(f"iOS release {sys.argv[2]} ({build}) would supersede a newer or equal-build release in {manifest}")
+    same_release = version == old_version and build == old_build
+    if not same_release and (version <= old_version or build <= old_build):
+        sys.exit(
+            f"Cannot publish iOS {sys.argv[2]} ({build}) over {old['version']} ({old_build}) in {manifest}. "
+            "Both marketing version and build number must increase for a new release."
+        )
 PY
 fi
 
