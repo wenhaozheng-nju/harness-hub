@@ -23,6 +23,7 @@ import {
 } from "./session-groups.js";
 import { createComposerAssist } from "./composer-assist.js";
 import { scrollTranscriptToBottom } from "./transcript-scroll.js";
+import { clearTranscriptPreview, readTranscriptPreview, refreshSections, saveTranscriptPreview } from "./refresh-content.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import {
@@ -76,6 +77,8 @@ import {
 } from "./session-permissions.js";
 
 const CACHE_KEY = "harness_hub_swr_v7";
+let authenticatedUsername = "";
+let authGeneration = 0;
 const LEGACY_CACHE_KEYS = ["harness_hub_swr_v6", "harness_hub_swr_v5", "harness_hub_swr_v4", "harness_hub_swr_v3", "harness_hub_swr_v2"];
 const THEME_KEY = "harness_hub_theme";
 const SUBSCRIPTIONS_FRESH_MS = 45_000;
@@ -347,6 +350,12 @@ function clearSensitiveUiAndCache() {
   try {
     localStorage.removeItem(CACHE_KEY);
   } catch {}
+  authenticatedUsername = "";
+  authGeneration += 1;
+  sessionLoadSeq += 1;
+  refreshBootstrapInFlight = null;
+  sessionDetailCache.clear();
+  try { clearTranscriptPreview(window.sessionStorage); } catch {}
   stopSSE();
   if (activeSessionAbortCtrl) {
     try {
@@ -547,6 +556,7 @@ async function api(path, opts = {}) {
   const method = String(restOpts.method || "GET").toUpperCase();
   const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
   const csrf = isMutating ? getCsrfToken() : "";
+  const generation = authGeneration;
   const res = await fetch(path, {
     credentials: "same-origin",
     ...restOpts,
@@ -557,10 +567,13 @@ async function api(path, opts = {}) {
     },
   });
   if (res.status === 401 && !path.startsWith("/api/auth/")) {
-    showAuth(true);
+    if (generation === authGeneration) showAuth(true);
     throw new Error("AUTH_REQUIRED");
   }
   const data = await res.json().catch(() => ({}));
+  if (generation !== authGeneration && !path.startsWith("/api/auth/")) {
+    throw new DOMException("Authentication changed", "AbortError");
+  }
   if (data?.csrfToken) {
     setCsrfToken(data.csrfToken);
   }
@@ -3437,15 +3450,20 @@ function switchToView(view, { syncHash = true } = {}) {
     drawerBtn.classList.toggle("no-drawer-view", !hasDrawer);
   }
   if (target === "assistant") {
-    ensureAssistantLoaded({ force: false, probe: true });
+    void ensureAssistantLoaded({ force: false, probe: false });
   } else if (target === "runtime") {
     renderRuntimeView();
     ensureSubscriptionsLoaded({ force: false, silent: true });
     void refreshDiscoverySilent();
+    if (!state.overview) void refreshRuntimeOverview();
   } else if (target === "skills") {
-    ensureSkillsLoaded();
+    void ensureSkillsLoaded().catch((err) => {
+      if (err.message !== "AUTH_REQUIRED") toast("暂未更新技能：" + err.message);
+    });
   } else if (target === "kb") {
-    ensureKbLoaded();
+    void ensureKbLoaded().catch((err) => {
+      if (err.message !== "AUTH_REQUIRED") toast("暂未更新知识库：" + err.message);
+    });
   }
   if (syncHash) {
     if (target === "launchpad" && state.activeSession) {
@@ -4442,6 +4460,7 @@ async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconci
       if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
           state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
       state.chatDetail = detail;
+      cacheSessionDetail(key, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, detail);
       renderSessionRail();
@@ -4499,6 +4518,8 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   renderGlobalInteractionBanner();
   renderInteractionDock({ force: !sameSession });
 
+  const cachedDetail = !sameSession ? sessionDetailCache.get(nextKey) : null;
+  const preview = !sameSession && !cachedDetail ? loadSessionPreview(nextKey) : null;
   if (!sameSession) {
     renderCopilotDesktopLink();
     diffDrawer?.close?.();
@@ -4531,10 +4552,20 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       $("followupInput").style.height = "";
     }
     renderActiveFollowupQueue();
-    state.chatDetail = null;
-    const viewport = $("messagesViewport");
-    viewport.innerHTML = '<div class="msg-row"><div class="msg-bubble">正在同步会话内容…</div></div>';
-    viewport.scrollTop = 0;
+    if (cachedDetail) {
+      state.chatDetail = cachedDetail;
+      reconcileSessionInteractions(harness, id, cachedDetail, interactionRevision);
+      syncLiveStreamFromDetail(harness, id, cachedDetail);
+      renderActiveChat({ scrollToBottom: true });
+    } else {
+      state.chatDetail = null;
+      $("chatTitle").textContent = preview?.title ||
+        state.sessions.find((item) => item.harness === harness && item.id === id)?.title || "会话";
+      showSessionPreview(preview);
+      if (preview) {
+        scrollTranscriptToBottom($("messagesViewport"), () => reqSeq === sessionLoadSeq && !state.chatDetail);
+      }
+    }
   }
   const loadTask = (async () => {
     try {
@@ -4543,14 +4574,28 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       });
       if (reqSeq !== sessionLoadSeq || !state.activeSession || state.activeSession.harness !== harness || state.activeSession.id !== id) return;
       state.chatDetail = detail;
+      cacheSessionDetail(nextKey, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, detail);
       renderSessionRail();
       renderGlobalInteractionBanner();
-      renderActiveChat({ scrollToBottom: !sameSession });
+      const viewport = $("messagesViewport");
+      const preservePreviewOffset = preview && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 96;
+      const oldScrollTop = viewport.scrollTop;
+      renderActiveChat({ scrollToBottom: !sameSession && !cachedDetail && !preservePreviewOffset });
+      if (preservePreviewOffset) viewport.scrollTop = oldScrollTop;
       void reconcileNativeQueue(harness, id, detail);
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== sessionLoadSeq) return;
+      if (state.chatDetail) return;
+      if (preview && err.status !== 404 && err.status !== 403 && err.message !== "AUTH_REQUIRED") {
+        const status = $("chatPreviewStatus");
+        if (status) status.textContent = "暂未同步 · 显示上次读取的记录";
+        return;
+      }
+      if (preview) {
+        try { clearTranscriptPreview(window.sessionStorage); } catch {}
+      }
       renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
       $("messagesViewport").innerHTML =
         '<div class="msg-row"><div class="msg-bubble">读取失败：' + esc(err.message) + "</div></div>";
@@ -4563,6 +4608,51 @@ async function openSession(harness, id, { syncHash = true } = {}) {
     if (activeSessionLoadInFlight.promise === loadTask) {
       activeSessionLoadInFlight = { key: "", promise: null };
     }
+  }
+}
+
+const SESSION_DETAIL_CACHE_MAX = 24;
+const sessionDetailCache = new Map();
+
+function loadSessionPreview(key) {
+  try { return readTranscriptPreview(window.sessionStorage, authenticatedUsername, key); }
+  catch { return null; }
+}
+
+function showSessionPreview(preview) {
+  const viewport = $("messagesViewport");
+  // History is readable immediately. Sending and interaction controls wait for live session state.
+  $("btnFollowupSend").disabled = true;
+  $("btnFollowupSteer")?.classList.add("hidden");
+  $("btnFollowupQueue")?.classList.add("hidden");
+  $("chatControlsBar")?.classList.add("hidden");
+  $("liveProgressStrip")?.classList.add("hidden");
+  $("chatSyncReceipt").textContent = "";
+  $("chatMobileMeta").textContent = "";
+  for (const id of ["btnStopRun", "btnOpenDiff", "btnOpenMuseLink", "btnArtifactsToggle"]) {
+    $(id)?.classList.add("hidden");
+  }
+  const messages = preview?.messages.map(({ role, text }) =>
+    '<div class="msg-row' + (role === "user" ? " user" : "") + '"><div class="msg-bubble markdown-body">' +
+      renderMarkdown(stripRawProtocolNoise(text), { cachePreview: true }) + "</div></div>"
+  ).join("") || "";
+  viewport.innerHTML = messages +
+    '<div class="msg-row"><div class="msg-bubble" id="chatPreviewStatus" role="status">' +
+    (preview ? "显示上次读取的记录 · 正在更新…" : "正在同步会话内容…") + "</div></div>";
+  viewport.scrollTop = 0;
+}
+
+function cacheSessionDetail(key, detail) {
+  if (!key || !detail || typeof detail !== "object") return;
+  if (sessionDetailCache.has(key)) sessionDetailCache.delete(key);
+  sessionDetailCache.set(key, detail);
+  if (state.activeSession && key === state.activeSession.harness + ":" + state.activeSession.id) {
+    try { saveTranscriptPreview(window.sessionStorage, authenticatedUsername, key, detail); } catch {}
+  }
+  while (sessionDetailCache.size > SESSION_DETAIL_CACHE_MAX) {
+    const oldest = sessionDetailCache.keys().next().value;
+    if (oldest === undefined) break;
+    sessionDetailCache.delete(oldest);
   }
 }
 
@@ -6697,15 +6787,10 @@ function renderRuntimeView() {
   $("gatewayCardsGrid").innerHTML = cards
     .map((c) => {
       const ok = c.item ? c.item.online !== false && c.item.ok !== false : false;
-      const valText = ok
-        ? c.item?.latencyMs != null
-          ? c.item.latencyMs + " ms"
-          : c.item?.mode || "运行正常"
-        : c.item
-        ? "离线"
-        : "待探测";
+      const valText = !c.item ? "待更新" : !ok ? "离线" :
+        c.item.latencyMs != null ? c.item.latencyMs + " ms" : c.item.mode || "运行正常";
       return `<div class="probe-card">
-        <div class="pk"><span>${esc(c.title)}</span><span class="status-pill ${ok ? "ok" : "error"}">${ok ? "在线" : "离线"}</span></div>
+        <div class="pk"><span>${esc(c.title)}</span><span class="status-pill ${!c.item ? "" : ok ? "ok" : "error"}">${!c.item ? "待探测" : ok ? "在线" : "离线"}</span></div>
         <div class="pv">${esc(valText)}</div>
         <div class="ps">${esc(c.desc)}</div>
       </div>`;
@@ -6755,6 +6840,19 @@ async function ensureSkillsLoaded() {
     state.skillsData = await api("/api/skills");
   }
   renderSkillsView();
+}
+
+async function refreshRuntimeOverview() {
+  const generation = authGeneration;
+  try {
+    const overview = await api("/api/overview");
+    if (generation !== authGeneration || !state.authenticated) return;
+    if (overview.error && !overview.gateways) return;
+    state.overview = overview;
+    updateSubscriptions(overview.subscriptions);
+    renderProbeBadges();
+    if (state.activeView === "runtime") renderRuntimeView();
+  } catch {}
 }
 
 function renderSkillsView() {
@@ -7034,12 +7132,14 @@ async function probeHealthAndReconnect({ userInitiated = false } = {}) {
     if (userInitiated || !state.es || state.es.readyState !== EventSource.OPEN || Date.now() - state.lastSseEventAt > 20_000) {
       connectSSE();
     }
-    await refreshBootstrapSilent();
-    if (state.activeSession) {
-      await refreshActiveSessionInPlace(state.activeSession.harness, state.activeSession.id);
-    } else if (needsAssistantSnapshot && state.activeView === "assistant") {
-      await ensureAssistantLoaded({ force: true, probe: false });
+    const activeSession = state.activeSession;
+    const sections = [refreshBootstrapSilent];
+    if (activeSession) sections.push(() => activeSessionLoadInFlight.promise ||
+      refreshActiveSessionInPlace(activeSession.harness, activeSession.id));
+    if ((needsAssistantSnapshot || reconnected) && state.activeView === "assistant") {
+      sections.push(() => ensureAssistantLoaded({ force: true, probe: false }));
     }
+    await refreshSections(sections);
     if (userInitiated) toast("已重新建立实时连接");
   } catch {
     clearTimeout(timer);
@@ -7082,7 +7182,7 @@ function applyCurrentHashRoute() {
         openAssistantThread(targetThreadId, { syncHash: false });
       }
     } else {
-      ensureAssistantLoaded({ force: false, probe: true });
+      void ensureAssistantLoaded({ force: false, probe: false });
     }
     return;
   }
@@ -7092,7 +7192,7 @@ function applyCurrentHashRoute() {
   }
 }
 
-function applyBootstrap(data, { fromCache = false, interactionRevision = state.interactionRevision } = {}) {
+function applyBootstrap(data, { fromCache = false, preserveSessions = false, interactionRevision = state.interactionRevision } = {}) {
   if (!data) return;
   if (typeof data.config?.authRequired === "boolean") {
     state.authRequired = data.config.authRequired;
@@ -7123,9 +7223,11 @@ function applyBootstrap(data, { fromCache = false, interactionRevision = state.i
           .map((r) => r.harness + ":" + r.sessionId)
       )
     : null;
-  state.sessions = smartMergeSessions(data.sessions || [], bootActiveKeys);
-  pruneStaleLiveStreams(state.sessions, data.activeRuns || []);
-  syncAttentionAfterSessionsUpdate(state.sessions);
+  if (!preserveSessions && Array.isArray(data.sessions)) {
+    state.sessions = smartMergeSessions(data.sessions, bootActiveKeys);
+    if (!fromCache) pruneStaleLiveStreams(state.sessions, data.activeRuns || []);
+    syncAttentionAfterSessionsUpdate(state.sessions);
+  }
   if (Array.isArray(data.groups)) state.groups = data.groups;
   if (Array.isArray(data.groupColors) && data.groupColors.length) state.groupColors = data.groupColors;
   if (Array.isArray(data.skillsSummary)) state.skillsSummary = data.skillsSummary;
@@ -7171,21 +7273,26 @@ function applyBootstrap(data, { fromCache = false, interactionRevision = state.i
   if (state.activeView === "runtime") renderRuntimeView();
 }
 
-async function refreshBootstrapSilent() {
+async function refreshBootstrapSilent({ preserveSessions = () => false } = {}) {
   if (refreshBootstrapInFlight) return refreshBootstrapInFlight;
   const interactionRevision = state.interactionRevision;
+  const generation = authGeneration;
   const task = (async () => {
     try {
       const data = await api("/api/bootstrap");
-      showAuth(false);
-      applyBootstrap(data, { interactionRevision });
+      if (!state.authenticated || generation !== authGeneration) return;
+      applyBootstrap(data, { interactionRevision, preserveSessions: preserveSessions() });
       ensureSubscriptionsLoaded({ silent: true });
       try {
         const { pendingInteractions, pendingInteractionsSeq, ...cached } = data;
-        const sessions = (cached.sessions || []).map((session) => session.status === "waiting_input" || session.waitingInput
+        const sessions = state.sessions.map((session) => session.status === "waiting_input" || session.waitingInput
           ? { ...session, status: "idle", waitingInput: false, pendingInteractionCount: 0 }
           : session);
-        localStorage.setItem(CACHE_KEY, JSON.stringify({ ...cached, sessions, subscriptions: state.subscriptions }));
+        if (authenticatedUsername) {
+          localStorage.setItem(CACHE_KEY, JSON.stringify({
+            ...cached, username: authenticatedUsername, sessions, subscriptions: state.subscriptions,
+          }));
+        }
       } catch {}
       if (!state.es || state.es.readyState === EventSource.CLOSED) connectSSE();
     } catch (err) {
@@ -7199,6 +7306,61 @@ async function refreshBootstrapSilent() {
     return await task;
   } finally {
     if (refreshBootstrapInFlight === task) refreshBootstrapInFlight = null;
+  }
+}
+
+function restoreAuthenticatedPage(username) {
+  authenticatedUsername = String(username || "");
+  showAuth(false);
+  try {
+    const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
+    if (cached?.username === authenticatedUsername && authenticatedUsername) {
+      applyBootstrap(cached, { fromCache: true });
+    }
+  } catch {}
+  applyCurrentHashRoute();
+}
+
+function loadAuthenticatedSections() {
+  const generation = authGeneration;
+  let sessionDirectoryLoaded = false;
+  return refreshSections([
+    async () => {
+      const data = await api("/api/sessions?limit=120");
+      if (generation !== authGeneration || !state.authenticated || !Array.isArray(data.sessions)) return;
+      sessionDirectoryLoaded = true;
+      state.sessions = smartMergeSessions(data.sessions);
+      syncAttentionAfterSessionsUpdate(state.sessions);
+      renderSessionRail();
+    },
+    () => refreshBootstrapSilent({ preserveSessions: () => sessionDirectoryLoaded }),
+  ]);
+}
+
+async function verifyAndLoadPage() {
+  const generation = authGeneration;
+  try {
+    const response = await fetch("/api/auth/status", {
+      credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(5000),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (generation !== authGeneration || state.authenticated) return;
+    if (data.csrfToken) setCsrfToken(data.csrfToken);
+    if (typeof data.authRequired === "boolean") state.authRequired = data.authRequired;
+    syncAuthControlsVisibility();
+    if (response.ok && (data.authenticated || data.authRequired === false)) {
+      setMacOffline(false);
+      restoreAuthenticatedPage(data.username || (data.authRequired === false ? "local" : ""));
+      void loadAuthenticatedSections();
+    } else if (response.status >= 500) {
+      setMacOffline(true, "统一桥接服务暂未响应，恢复连接后会加载原页面。");
+    } else {
+      showAuth(true);
+    }
+  } catch {
+    if (generation === authGeneration && !state.authenticated) {
+      setMacOffline(true, "暂无法连接桥接服务，请检查网络后重试。");
+    }
   }
 }
 
@@ -7402,7 +7564,8 @@ function bindEvents() {
 
   $("btnJumpPalette")?.addEventListener("click", () => jumpPalette?.toggle?.());
   $("sseStatusPill")?.addEventListener("click", () => probeHealthAndReconnect({ userInitiated: true }));
-  $("btnMacReconnect")?.addEventListener("click", () => probeHealthAndReconnect({ userInitiated: true }));
+  $("btnMacReconnect")?.addEventListener("click", () => state.authenticated
+    ? probeHealthAndReconnect({ userInitiated: true }) : verifyAndLoadPage());
   $("btnLogout")?.addEventListener("click", async () => {
     const btn = $("btnLogout");
     if (btn) btn.disabled = true;
@@ -8945,7 +9108,7 @@ function bindEvents() {
     e.preventDefault();
     $("authError").textContent = "";
     try {
-      await api("/api/auth/login", {
+      const login = await api("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           username: $("authUsername").value.trim(),
@@ -8953,9 +9116,8 @@ function bindEvents() {
         }),
       });
       $("authPassword").value = "";
-      showAuth(false);
-      await refreshBootstrapSilent();
-      applyCurrentHashRoute();
+      restoreAuthenticatedPage(login.username || $("authUsername").value.trim());
+      void loadAuthenticatedSections();
     } catch (err) {
       $("authError").textContent = err.message;
     }
@@ -9130,41 +9292,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
 
     bindEvents();
     setSelectedHarness("codex");
-    (async () => {
-      try {
-        const stRes = await fetch("/api/auth/status", { credentials: "same-origin", cache: "no-store" });
-        const stData = await stRes.json().catch(() => ({}));
-        if (stData?.csrfToken) setCsrfToken(stData.csrfToken);
-        if (typeof stData?.authRequired === "boolean") {
-          state.authRequired = stData.authRequired;
-        }
-        syncAuthControlsVisibility();
-        if (stRes.status === 503 && stData?.macOffline) {
-          state.authenticated = true;
-          setMacOffline(true, stData.error || "统一桥接服务暂未响应，当前展示已缓存内容。");
-          try {
-            const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
-            if (cached) applyBootstrap(cached, { fromCache: true });
-          } catch {}
-          return;
-        }
-        if (stRes.ok && (stData?.authenticated || stData?.authRequired === false)) {
-          state.authenticated = true;
-          showAuth(false);
-          try {
-            const cached = JSON.parse(localStorage.getItem(CACHE_KEY) || "null");
-            if (cached) applyBootstrap(cached, { fromCache: true });
-          } catch {}
-          await refreshBootstrapSilent();
-          applyCurrentHashRoute();
-        } else {
-          showAuth(true);
-        }
-      } catch {
-        setMacOffline(true, "暂无法连接桥接服务，请检查网络后重试。");
-        await refreshBootstrapSilent();
-      }
-    })();
+    void verifyAndLoadPage();
   })();
 }
 

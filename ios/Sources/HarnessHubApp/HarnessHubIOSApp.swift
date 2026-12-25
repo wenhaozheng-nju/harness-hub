@@ -236,7 +236,7 @@ public struct RootShellView: View {
                                     await coordinator.refreshKB()
                                 }
                             case .sessions:
-                                break
+                                await coordinator.refreshSessionsTabIfStale()
                             }
                         }
                     }

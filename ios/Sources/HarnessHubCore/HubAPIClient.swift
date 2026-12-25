@@ -1123,6 +1123,12 @@ public actor HubAPIClient {
         session
     }
 
+    public nonisolated static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let networkError = error as NSError
+        return networkError.domain == NSURLErrorDomain && networkError.code == NSURLErrorCancelled
+    }
+
     // MARK: Auth
 
     public func fetchAuthStatus(endpoint: HubEndpoint) async throws -> HubAuthStatus {

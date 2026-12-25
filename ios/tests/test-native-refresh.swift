@@ -1,0 +1,183 @@
+import Combine
+import Foundation
+import os
+
+private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
+    private struct Arrivals {
+        var requests: [String: [RefreshURLProtocol]] = [:]
+        var waiters: [String: CheckedContinuation<RefreshURLProtocol, Never>] = [:]
+    }
+
+    private static let arrivals = OSAllocatedUnfairLock(initialState: Arrivals())
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let path = request.url!.path
+        let waiting = Self.arrivals.withLock { state -> CheckedContinuation<RefreshURLProtocol, Never>? in
+            if let continuation = state.waiters.removeValue(forKey: path) { return continuation }
+            state.requests[path, default: []].append(self)
+            return nil
+        }
+        waiting?.resume(returning: self)
+    }
+
+    override func stopLoading() {}
+
+    static func nextRequest(_ path: String) async -> RefreshURLProtocol {
+        await withCheckedContinuation { continuation in
+            let request = arrivals.withLock { state -> RefreshURLProtocol? in
+                if state.requests[path]?.isEmpty == false { return state.requests[path]?.removeFirst() }
+                precondition(state.waiters.updateValue(continuation, forKey: path) == nil)
+                return nil
+            }
+            if let request { continuation.resume(returning: request) }
+        }
+    }
+
+    func respond(_ json: String, status: Int = 200) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    func fail(_ error: Error) { client?.urlProtocol(self, didFailWithError: error) }
+}
+
+@main
+private struct NativeRefreshQA {
+    @MainActor
+    static func main() async {
+        let watchdog = Task.detached {
+            try? await Task.sleep(for: .seconds(30))
+            if !Task.isCancelled { fatalError("Timed out waiting for a native refresh request or update") }
+        }
+        defer { watchdog.cancel() }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RefreshURLProtocol.self]
+        let client = HubAPIClient(session: URLSession(configuration: config))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = OfflineSnapshotStore(fileURL: dir.appendingPathComponent("snapshots.json"))
+        let coordinator = AppCoordinator(apiClient: client, snapshotStore: store)
+        coordinator.activeEndpoint = HubEndpoint(id: "fixture", name: "Fixture", baseURLString: "https://fixture.test", healthPath: "/api/bridge-health", kind: .custom)
+        coordinator.authenticated = true
+
+        check(HubAPIClient.isCancellation(CancellationError()), "Swift cancellation classified silently")
+        check(HubAPIClient.isCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)), "NSError network cancellation classified silently")
+        check(!HubAPIClient.isCancellation(URLError(.timedOut)), "A real timeout remains a failure")
+        await verifySessions(coordinator, store: store)
+        await verifyTranscript(coordinator)
+        await verifyOtherRefreshes(coordinator)
+        await verifyRuntime(coordinator)
+        print("Native refresh regression passed")
+    }
+
+    @MainActor
+    private static func verifySessions(_ coordinator: AppCoordinator, store: OfflineSnapshotStore) async {
+        let cachedSession = HubSessionSummary(harness: "codex", sessionId: "cached", title: "Cached history")
+        await store.saveSessions([cachedSession])
+        coordinator.sessions = await store.snapshot().sessions
+
+        let cancelled = Task { await coordinator.refreshSessions() }
+        let pending = await RefreshURLProtocol.nextRequest("/api/sessions")
+        check(coordinator.sessions == [cachedSession], "Pull-to-refresh leaves the cached list visible during the request")
+        check(pending.request.url?.query?.contains("fresh=1") == true, "Pull-to-refresh requests only the fresh session section")
+        pending.fail(URLError(.cancelled))
+        await cancelled.value
+        check(coordinator.toastMessage == nil && coordinator.sessions == [cachedSession], "Network cancellation neither raises a warning nor clears the session list")
+
+        let failed = Task { await coordinator.refreshSessions() }
+        await RefreshURLProtocol.nextRequest("/api/sessions").fail(URLError(.timedOut))
+        await failed.value
+        check(coordinator.toastIsError && coordinator.toastMessage != nil && coordinator.sessions == [cachedSession], "A time-out warns without losing the cached list")
+        coordinator.toastMessage = nil
+
+        let bootstrap = Task { await coordinator.refreshBootstrap() }
+        let slowBootstrap = await RefreshURLProtocol.nextRequest("/api/bootstrap")
+        let revisit = Task { await coordinator.refreshSessionsTabIfStale() }
+        let section = await RefreshURLProtocol.nextRequest("/api/sessions")
+        check(section.request.url?.query?.contains("fresh=1") == false, "Returning to sessions revalidates the cached section")
+        section.respond(#"{"sessions":[{"harness":"codex","id":"newer","title":"Updated"}]}"#)
+        await revisit.value
+        check(coordinator.sessions.map(\.sessionId) == ["newer"], "A section reply updates the list while bootstrap is still pending")
+        slowBootstrap.respond(#"{"sessions":[{"harness":"codex","id":"older","title":"Older"}]}"#)
+        await bootstrap.value
+        let stored = await store.snapshot()
+        check(coordinator.sessions.map(\.sessionId) == ["newer"] && stored.sessions.map(\.sessionId) == ["newer"], "A late bootstrap cannot replace the newer session list or cache")
+    }
+
+    @MainActor
+    private static func verifyTranscript(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "codex", sessionId: "detail", title: "Detail")
+        let firstOpen = Task { await coordinator.openSession(session, pushIfNeeded: false) }
+        await RefreshURLProtocol.nextRequest("/api/sessions/codex/detail").fail(URLError(.cancelled))
+        await firstOpen.value
+        check(coordinator.toastMessage == nil && !coordinator.isLoadingSessionDetail, "Cancelled initial transcript releases the loading state without a warning")
+
+        let open = Task { await coordinator.openSession(session, pushIfNeeded: false) }
+        await RefreshURLProtocol.nextRequest("/api/sessions/codex/detail").respond(#"{"session":{"harness":"codex","id":"detail"},"messages":[{"id":"a","role":"assistant","text":"Cached message"}]}"#)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await open.value
+        let cachedDetail = coordinator.activeDetail
+        check(cachedDetail?.messages.count == 1, "Loaded one real transcript row through the native client")
+
+        let refresh = Task { await coordinator.openSession(session, pushIfNeeded: false, fresh: true) }
+        _ = await RefreshURLProtocol.nextRequest("/api/sessions/codex/detail")
+        check(coordinator.activeDetail == cachedDetail, "Transcript and its rows remain visible while refreshing")
+        refresh.cancel()
+        await refresh.value
+        check(coordinator.toastMessage == nil && coordinator.activeDetail == cachedDetail, "Cancelling the native refresh task preserves the transcript without a warning")
+    }
+
+    @MainActor
+    private static func verifyOtherRefreshes(_ coordinator: AppCoordinator) async {
+        let assistant = Task { await coordinator.refreshAssistantState(fresh: true, quiet: false) }
+        await RefreshURLProtocol.nextRequest("/api/assistant/state").fail(URLError(.cancelled))
+        let assistantSucceeded = await assistant.value
+        check(!assistantSucceeded && coordinator.toastMessage == nil && !coordinator.isLoadingAssistant, "Cancelled Assistant refresh reports neither a warning nor success")
+
+        let skills = Task { await coordinator.refreshSkills() }
+        await RefreshURLProtocol.nextRequest("/api/skills").fail(URLError(.cancelled))
+        await skills.value
+        check(coordinator.toastMessage == nil && !coordinator.isLoadingSkills, "Cancelled skills refresh stays silent")
+
+        let kb = Task { await coordinator.refreshKB() }
+        await RefreshURLProtocol.nextRequest("/api/kb").fail(URLError(.cancelled))
+        await kb.value
+        check(coordinator.toastMessage == nil && !coordinator.isLoadingKB, "Cancelled knowledge-base refresh stays silent")
+
+        let scores = Task { await coordinator.loadAssistantModelScores() }
+        await RefreshURLProtocol.nextRequest("/api/assistant/model-scores").fail(URLError(.cancelled))
+        await scores.value
+        check(coordinator.toastMessage == nil, "Cancelled model-score refresh stays silent")
+    }
+
+    @MainActor
+    private static func verifyRuntime(_ coordinator: AppCoordinator) async {
+        coordinator.overviewSnapshot = HubOverviewSnapshot()
+        let cachedOverview = coordinator.overviewSnapshot
+        let runtime = Task { await coordinator.refreshRuntimeAndSubscriptions(fresh: true) }
+        let overview = await RefreshURLProtocol.nextRequest("/api/overview")
+        let subscriptions = await RefreshURLProtocol.nextRequest("/api/subscriptions")
+        let health = await RefreshURLProtocol.nextRequest("/api/health-metrics")
+        let maintenance = await RefreshURLProtocol.nextRequest("/api/maintenance")
+        var updates = coordinator.$subscriptionsSnapshot.values.makeAsyncIterator()
+        subscriptions.respond("{}")
+        while let next = await updates.next(), next == nil {}
+        check(coordinator.subscriptionsSnapshot != nil && coordinator.isLoadingRuntime && coordinator.bridgeDiagnostics == nil, "The subscriptions section renders before slow diagnostics")
+        check(coordinator.overviewSnapshot == cachedOverview, "Existing runtime overview remains visible while its section is loading")
+        overview.fail(URLError(.timedOut))
+        health.respond("{}")
+        maintenance.respond("{}")
+        await runtime.value
+        check(coordinator.overviewSnapshot == cachedOverview && coordinator.bridgeDiagnostics != nil && !coordinator.isLoadingRuntime, "A failed runtime section retains its cache while diagnostics finish independently")
+    }
+
+    private static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        guard condition() else { fatalError(message) }
+        print("[PASS] \(message)")
+    }
+}

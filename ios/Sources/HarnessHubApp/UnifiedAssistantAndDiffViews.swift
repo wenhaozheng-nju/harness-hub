@@ -573,8 +573,9 @@ public struct NativeUnifiedAssistantView: View {
                 Button {
                     coordinator.triggerHaptic(.light)
                     Task {
-                        await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false)
-                        coordinator.showToast("已刷新主控健康状态与实时配额")
+                        if await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false) {
+                            coordinator.showToast("已刷新主控健康状态与实时配额")
+                        }
                     }
                 } label: {
                     if coordinator.isLoadingAssistant {
@@ -3242,8 +3243,9 @@ public struct AssistantPreferencesSheet: View {
                         Task {
                             isProbing = true
                             defer { isProbing = false }
-                            await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false)
-                            coordinator.showToast("已完成主控健康探测")
+                            if await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false) {
+                                coordinator.showToast("已完成主控健康探测")
+                            }
                         }
                     } label: {
                         HStack(spacing: 8) {

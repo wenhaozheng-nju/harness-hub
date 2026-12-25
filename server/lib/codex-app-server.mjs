@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   canonicalizeExistingPath,
   expandUserPath,
@@ -96,7 +97,7 @@ async function connect(
   function disconnect() {
     if (closed) return;
     closed = true;
-    const err = httpError("Connection to Codex App Server closed", 503);
+    const err = Object.assign(httpError("Connection to Codex App Server closed", 503), { codexTransportClosed: true });
     notifyClose(err);
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer);
@@ -634,6 +635,46 @@ export function createCodexAppServer({
     finally { client.close(); }
   }
 
+  async function recoverDisconnectedTurn(threadId, run, userMessageId = "") {
+    run.recovering = true;
+    const deadline = Date.now() + MAX_TURN_MS;
+    let idleSince = 0;
+    let waitMs = 2500;
+    while (!run.detached && !run.finished && Date.now() < deadline) {
+      let readback;
+      try {
+        readback = await connectClient(config, undefined, { passive: true });
+        const page = await readback.call("thread/turns/list", { threadId, limit: 3, itemsView: "full" }).catch(() => null);
+        const snapshot = Array.isArray(page?.data) ? null : await readThread(readback, threadId);
+        const turn = (page?.data || snapshot?.turns)?.find((candidate) => run.turnId
+          ? candidate.id === run.turnId
+          : userMessageId && candidate.items?.some((item) => item.type === "userMessage" &&
+            (item.clientId === userMessageId || item.id === userMessageId)));
+        if (turn?.id) {
+          run.turnId = safeSessionId(turn.id);
+          if (["completed", "interrupted", "failed"].includes(turn.status)) return turn;
+          idleSince = 0;
+        } else {
+          const thread = snapshot || await readThread(readback, threadId, false);
+          if (thread.status?.type === "idle") {
+            idleSince ||= Date.now();
+            if (Date.now() - idleSince >= 5000) break;
+          } else {
+            idleSince = 0;
+          }
+        }
+      } catch {
+        idleSince = 0;
+      } finally {
+        readback?.close();
+      }
+      if (!run.detached && !run.finished) await delay(waitMs);
+      waitMs = Math.min(waitMs * 2, 10_000);
+    }
+    if (run.detached || run.finished) return null;
+    throw httpError("The Hub lost its connection to Codex and could not confirm this turn. Check the session history before resending.", 503);
+  }
+
   async function startTurn({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, reasoningEffort, collaborationMode, networkAccess, onEvent, validateReasoningEffort }) {
     const emitEvent = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
@@ -820,9 +861,10 @@ export function createCodexAppServer({
       activeByRun.set(key, run);
       requestSent = true;
       const input = codexInput(cleanPrompt, inputImages);
+      const clientUserMessageId = crypto.randomUUID();
       const result = await client.call("turn/start", {
         threadId,
-        clientUserMessageId: crypto.randomUUID(),
+        clientUserMessageId,
         input,
         cwd: workingDir,
         approvalPolicy: "never",
@@ -830,7 +872,11 @@ export function createCodexAppServer({
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effort ? { effort } : {}),
         ...(collaboration ? { collaborationMode: collaboration } : {}),
+      }).catch(async (error) => {
+        if (!error.codexTransportClosed) throw error;
+        return { turn: await recoverDisconnectedTurn(threadId, run, clientUserMessageId) };
       });
+      if (run.detached) return { sessionId: threadId, turnId: run.turnId, detached: true };
       run.turnId = safeSessionId(result?.turn?.id);
       if (effectiveModel) session.model = effectiveModel;
       const effectiveEffort = result?.turn?.reasoningEffort || result?.turn?.effort ||
@@ -840,17 +886,25 @@ export function createCodexAppServer({
       emit({ type: "session.updated", session });
       for (const [method, params] of queued) onNotification(method, params);
       if (queuedTerminal) onNotification(...queuedTerminal);
-      let final = ["completed", "interrupted", "failed"].includes(result?.turn?.status)
-        ? result.turn
-        : await Promise.race([
-            done,
-            client.unexpectedClose.then((err) => { throw err; }),
+      const waitForOutcome = async (turnReply, streamedOutcome) => {
+        if (["completed", "interrupted", "failed"].includes(turnReply?.status)) return turnReply;
+        let waitingForStream = true;
+        try {
+          return await Promise.race([
+            streamedOutcome,
+            client.unexpectedClose.then(() => waitingForStream ? recoverDisconnectedTurn(threadId, run) : null),
             new Promise((_, reject) => {
               turnTimer = setTimeout(() => reject(httpError("Codex turn is still unverified in the App Server", 504)), MAX_TURN_MS);
             }),
           ]);
+        } finally {
+          waitingForStream = false;
+          clearTimeout(turnTimer);
+        }
+      };
+      let final = await waitForOutcome(result?.turn, done);
       const readAssistantReply = (turnObj) =>
-        (turnObj?.items || []).map((item) => messageFromItem(item, Date.now()))
+        (turnObj?.items || []).filter((item) => item.phase !== "commentary").map((item) => messageFromItem(item, Date.now()))
           .filter((message) => message?.role === "assistant").at(-1)?.text ||
         [...run.messages.values()].filter((message) => message.role === "assistant").at(-1)?.text || "";
       const turnItems = Array.isArray(final?.items) ? final.items : [];
@@ -859,7 +913,7 @@ export function createCodexAppServer({
         const t = String(item?.type || "");
         return Boolean(t) && !["agentMessage", "AgentMessage", "userMessage", "UserMessage", "reasoning", "Reasoning"].includes(t);
       });
-      if (final?.status === "completed" && !reply && !readAssistantReply(final) && hasFinalReasoning && !hasFinalTools && !run.detached) {
+      if (final?.status === "completed" && !reply && !readAssistantReply(final) && hasFinalReasoning && !hasFinalTools && !run.detached && client.isOpen?.() !== false) {
         clearTimeout(turnTimer);
         hadReasoningItem = false;
         const retryDone = new Promise((resolve) => { settleTurn = resolve; });
@@ -879,15 +933,7 @@ export function createCodexAppServer({
         }).catch(() => null);
         if (retryResult?.turn?.id) {
           run.turnId = safeSessionId(retryResult.turn.id);
-          final = ["completed", "interrupted", "failed"].includes(retryResult?.turn?.status)
-            ? retryResult.turn
-            : await Promise.race([
-                retryDone,
-                client.unexpectedClose.then((err) => { throw err; }),
-                new Promise((_, reject) => {
-                  turnTimer = setTimeout(() => reject(httpError("Codex turn is still unverified in the App Server", 504)), MAX_TURN_MS);
-                }),
-              ]);
+          final = await waitForOutcome(retryResult.turn, retryDone);
         }
       }
       if (final?.status === "failed") {
@@ -897,8 +943,8 @@ export function createCodexAppServer({
       if (!["completed", "interrupted"].includes(final?.status)) {
         throw httpError("Codex App Server returned an unknown turn state", 502);
       }
-      if (!reply) {
-        reply = readAssistantReply(final);
+      if (run.recovering || !reply) {
+        reply = readAssistantReply(final) || reply;
       }
       emit({ type: final.status === "interrupted" ? "turn.interrupted" : "turn.completed", reply });
       return { sessionId: threadId, turnId: run.turnId, reply };
@@ -911,6 +957,7 @@ export function createCodexAppServer({
       throw error;
     } finally {
       clearTimeout(turnTimer);
+      if (run) run.finished = true;
       if (lockedThread) pendingThreads.delete(lockedThread);
       if (run && activeByThread.get(threadId) === run) activeByThread.delete(threadId);
       activeByRun.delete(key);
@@ -943,8 +990,13 @@ export function createCodexAppServer({
       return { ok: false, detached: true };
     }
     if (!run?.turnId) return { ok: false };
-    await run.client.call("turn/interrupt", { threadId: run.session.id, turnId: run.turnId });
-    return { ok: true };
+    const client = run.client.isOpen?.() === false ? await connectClient(config, undefined, { passive: true }) : run.client;
+    try {
+      await client.call("turn/interrupt", { threadId: run.session.id, turnId: run.turnId });
+      return { ok: true };
+    } finally {
+      if (client !== run.client) client.close();
+    }
   }
 
   async function checkThreadIdle(id) {

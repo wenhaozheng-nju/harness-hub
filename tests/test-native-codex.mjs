@@ -16,10 +16,13 @@ const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
+function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
   const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
   const clients = new Set();
   const calls = [];
+  const events = new EventEmitter();
+  let dropTurnSocket;
+  const disconnectError = () => Object.assign(new Error("Connection lost"), { statusCode: 503, codexTransportClosed: true });
   function broadcast(method, params) {
     for (const listener of clients) listener(method, params);
   }
@@ -32,6 +35,12 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
   }
   async function connectClient(_config, listener = () => {}, { passive = false } = {}) {
     clients.add(listener);
+    let closeUnexpectedly;
+    const unexpectedClose = new Promise((resolve) => { closeUnexpectedly = resolve; });
+    function disconnect() {
+      clients.delete(listener);
+      closeUnexpectedly(disconnectError());
+    }
     return {
       async call(method, params = {}) {
         calls.push({ method, params, passive });
@@ -42,6 +51,11 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
           return { thread: structuredClone(thread), model: params.model || "fixture-native-model", reasoningEffort: "medium" };
         }
         if (method === "thread/list") return { data: [structuredClone(thread)] };
+        if (method === "thread/turns/list") {
+          const data = structuredClone(thread.turns);
+          events.emit("readback");
+          return { data };
+        }
         if (method === "thread/read" || method === "thread/resume") {
           assert.equal(params.threadId, threadId);
           return {
@@ -61,13 +75,18 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
           assert.equal(params.sandboxPolicy.type, sandboxType);
           assert.equal(params.approvalPolicy, "never");
           const turn = { id: turnId, status: "inProgress", items: [{
-            id: "fixture-user", type: "userMessage", content: params.input,
+            id: "fixture-user", type: "userMessage", clientId: params.clientUserMessageId, content: params.input,
           }] };
           thread.turns.push(turn);
           thread.status = { type: "active" };
           // Notifications can arrive before the acknowledgment.
           broadcast("item/completed", { threadId, turnId, item: turn.items[0] });
+          dropTurnSocket = disconnect;
           if (loseAck) throw Object.assign(new Error("Response lost"), { statusCode: 504 });
+          if (loseTransportBeforeAck) {
+            disconnect();
+            throw disconnectError();
+          }
           return { turn: structuredClone(turn) };
         }
         if (method === "turn/steer") {
@@ -86,8 +105,9 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
         }
         throw new Error("Unrecognized fixture method " + method);
       },
-      close: () => clients.delete(listener),
-      unexpectedClose: new Promise(() => {}),
+      close: disconnect,
+      isOpen: () => clients.has(listener),
+      unexpectedClose,
     };
   }
   return {
@@ -96,7 +116,9 @@ function daemon({ loseAck = false, archived = false, sandboxType = "readOnly", n
       resolveNativeId: async (id) => id,
       readArchived: async () => archived,
     }),
-    connectClient, finish, broadcast, calls,
+    connectClient, finish, broadcast, calls, events,
+    dropTurnSocket: () => dropTurnSocket(),
+    addAssistantReply: (text) => thread.turns.at(-1).items.push({ id: "fixture-final", phase: "final_answer", type: "agentMessage", text }),
     clientCount: () => clients.size,
   };
 }
@@ -133,6 +155,31 @@ test("native detail returns a persisted failure only for the requested turn", as
   assert.equal(detail.terminalTurnStatus, "error");
   assert.equal(detail.terminalError, "Codex context window exceeded");
   assert.equal((await app.service.getSessionDetail(threadId, { nativeTurnId: "unrelated-turn" })).terminalTurnStatus, undefined);
+});
+
+test("native Codex reads the exact turn after transport loss without submitting another turn", async (t) => {
+  for (const loseTransportBeforeAck of [false, true]) {
+    await t.test(loseTransportBeforeAck ? "lost acknowledgement" : "lost live stream", { timeout: 9000 }, async () => {
+      const app = daemon({ loseTransportBeforeAck });
+      const readback = once(app.events, "readback");
+      const seen = [];
+      const pending = app.service.startTurn({
+        cwd: workspace, prompt: "Read a fixture", mode: "read-only",
+        onEvent(event) {
+          seen.push(event.type);
+          if (event.type === "turn.started" && !loseTransportBeforeAck) app.dropTurnSocket();
+        },
+      });
+      await readback;
+      app.addAssistantReply("Verified reply after reconnect");
+      app.finish();
+      assert.deepEqual(await pending, { sessionId: threadId, turnId, reply: "Verified reply after reconnect" });
+      assert.equal(app.calls.filter(({ method }) => method === "turn/start").length, 1);
+      assert.ok(app.calls.some(({ method, passive }) => method === "thread/turns/list" && passive));
+      assert.equal(seen.filter((type) => type === "turn.completed").length, 1);
+      assert.equal(app.clientCount(), 0);
+    });
+  }
 });
 
 test("native Codex resume drops stale model reasoning effort when switching models in collaboration mode", async () => {

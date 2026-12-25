@@ -1423,6 +1423,7 @@ public struct KnowledgeBaseView: View {
         let offset = append ? (docStates[name]?.loadedLines ?? 0) : 0
         do {
             let page = try await coordinator.fetchKBDoc(name: name, offset: offset, limit: 400)
+            guard !Task.isCancelled else { return }
             if append, var existing = docStates[name] {
                 if !page.content.isEmpty {
                     existing.content = existing.content.isEmpty ? page.content : (existing.content + "\n" + page.content)
@@ -1441,6 +1442,7 @@ public struct KnowledgeBaseView: View {
                 )
             }
         } catch {
+            guard !Task.isCancelled, !HubAPIClient.isCancellation(error), selectedDocKey == name else { return }
             docErrorMessage = "加载 \(name.uppercased()).md 失败：\(error.localizedDescription)"
         }
     }

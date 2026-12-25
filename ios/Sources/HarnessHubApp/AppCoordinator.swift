@@ -227,9 +227,9 @@ public final class AppCoordinator: ObservableObject {
     @Published public var offlineDatabase: OfflineSnapshotDatabase = OfflineSnapshotDatabase()
 
     // MARK: Services & Internal State
-    public let apiClient = HubAPIClient()
+    public let apiClient: HubAPIClient
     public let authStore = KeychainAuthStore()
-    public let snapshotStore = OfflineSnapshotStore()
+    public let snapshotStore: OfflineSnapshotStore
 
     private let endpointRacer = EndpointRacer()
     private let endpointConfigStore = HubEndpointConfigStore()
@@ -253,6 +253,11 @@ public final class AppCoordinator: ObservableObject {
     private var pendingAssistantDraftDigest: String? = nil
     private var drainingQueueSessionKeys: Set<String> = []
     private var previousRunningKeys: Set<String> = []
+    private var sessionsRefreshSequence: UInt64 = 0
+    private var sessionsRevision: UInt64 = 0
+    private var runtimeRefreshSequence: UInt64 = 0
+    private var kbRefreshSequence: UInt64 = 0
+    private var lastSessionsTabRefreshAt: Date?
 
     private let defaults = UserDefaults.standard
     private let biometricPrefKey = "harness_hub_ios_require_biometric_v1"
@@ -261,7 +266,9 @@ public final class AppCoordinator: ObservableObject {
     private let unreadKeysPrefKey = "harness_hub_ios_unread_v2"
     private let queuePrefKey = "harness_hub_ios_followup_queue_v2"
 
-    public init() {
+    public init(apiClient: HubAPIClient = HubAPIClient(), snapshotStore: OfflineSnapshotStore = OfflineSnapshotStore()) {
+        self.apiClient = apiClient
+        self.snapshotStore = snapshotStore
         let endpointState = endpointConfigStore.load(userDefaults: defaults)
         self.endpoints = endpointState.endpoints
         self.pinnedEndpointId = endpointState.pinnedEndpointId
@@ -340,6 +347,11 @@ public final class AppCoordinator: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
         }
+    }
+
+    private func showRefreshError(_ error: Error) {
+        guard !Task.isCancelled, !HubAPIClient.isCancellation(error) else { return }
+        showToast(error.localizedDescription, isError: true)
     }
 
     // MARK: Appearance & Preferences
@@ -631,26 +643,32 @@ public final class AppCoordinator: ObservableObject {
     public func refreshBootstrap(quiet: Bool = true) async {
         guard authenticated else { return }
         if !quiet { isLoadingBootstrap = true }
-        defer { isLoadingBootstrap = false }
+        defer { if !quiet { isLoadingBootstrap = false } }
+        let endpoint = activeEndpoint
+        let pendingRevision = interactionRevision
+        let listRevision = sessionsRevision
         do {
-            let pendingRevision = interactionRevision
-            let boot = try await apiClient.fetchBootstrap(endpoint: activeEndpoint)
-            applyBootstrap(boot, applyInteractions: pendingRevision == interactionRevision)
+            let boot = try await apiClient.fetchBootstrap(endpoint: endpoint)
+            guard !Task.isCancelled, authenticated, endpoint == activeEndpoint else { return }
+            applyBootstrap(boot, applySessions: listRevision == sessionsRevision, applyInteractions: pendingRevision == interactionRevision)
             lastErrorBanner = nil
             isOfflineFallback = false
         } catch {
+            guard !Task.isCancelled, endpoint == activeEndpoint else { return }
             if case HubAPIError.unauthorized = error {
                 authenticated = false
                 authErrorMessage = "登录已过期，请重新登录"
             } else if !quiet {
-                showToast(error.localizedDescription, isError: true)
+                showRefreshError(error)
             }
         }
     }
 
-    private func applyBootstrap(_ boot: HubBootstrapPayload, applyInteractions: Bool) {
-        updateUnreadFromTransition(newSessions: boot.sessions)
-        sessions = boot.sessions
+    private func applyBootstrap(_ boot: HubBootstrapPayload, applySessions: Bool, applyInteractions: Bool) {
+        if applySessions {
+            updateUnreadFromTransition(newSessions: boot.sessions)
+            if sessions != boot.sessions { sessions = boot.sessions }
+        }
         groups = boot.groups
         if !boot.groupColors.isEmpty { groupColors = boot.groupColors }
         capabilities = boot.capabilities
@@ -663,8 +681,11 @@ public final class AppCoordinator: ObservableObject {
         if let ov = boot.overview { overviewSnapshot = ov }
         if let sub = boot.subscriptions { subscriptionsSnapshot = sub }
 
+        let listRevision = sessionsRevision
         Task {
-            await snapshotStore.saveSessions(boot.sessions)
+            if applySessions, listRevision == sessionsRevision {
+                await snapshotStore.saveSessions(boot.sessions)
+            }
             await snapshotStore.saveGroups(boot.groups)
             if let sub = boot.subscriptions {
                 await snapshotStore.saveSubscriptions(sub)
@@ -674,16 +695,37 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func refreshSessions(fresh: Bool = true) async {
+    public func refreshSessions(fresh: Bool = true, quiet: Bool = false) async {
         guard authenticated else { return }
+        let endpoint = activeEndpoint
+        sessionsRefreshSequence &+= 1
+        let requestSequence = sessionsRefreshSequence
         do {
-            let list = try await apiClient.fetchSessions(endpoint: activeEndpoint, fresh: fresh)
+            let list = try await apiClient.fetchSessions(endpoint: endpoint, fresh: fresh)
+            guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
+                  requestSequence == sessionsRefreshSequence else { return }
+            sessionsRevision &+= 1
             updateUnreadFromTransition(newSessions: list)
-            sessions = list
+            if sessions != list { sessions = list }
             await snapshotStore.saveSessions(list)
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            guard !Task.isCancelled, endpoint == activeEndpoint, requestSequence == sessionsRefreshSequence else { return }
+            if case HubAPIError.unauthorized = error {
+                authenticated = false
+                authErrorMessage = "登录已过期，请重新登录"
+            } else if !quiet {
+                showRefreshError(error)
+            }
         }
+    }
+
+    public func refreshSessionsTabIfStale() async {
+        guard authenticated, !isOfflineFallback else { return }
+        let now = Date()
+        if let lastSessionsTabRefreshAt, now.timeIntervalSince(lastSessionsTabRefreshAt) < 3 { return }
+        lastSessionsTabRefreshAt = now
+        if activeDetail != nil { scheduleActiveDetailRefresh() }
+        await refreshSessions(fresh: false, quiet: true)
     }
 
     public func transcriptMessages(_ detail: HubSessionDetailPayload) -> [HubMessageItem] {
@@ -699,6 +741,7 @@ public final class AppCoordinator: ObservableObject {
     public func openSession(_ summary: HubSessionSummary, pushIfNeeded: Bool = true, fresh: Bool = false) async {
         openSessionRevision += 1
         let revision = openSessionRevision
+        let endpoint = activeEndpoint
         let isDifferentSession = sessionDraftKey != summary.id
         sessionDraftKey = summary.id
         detailRefreshTask?.cancel()
@@ -720,7 +763,7 @@ public final class AppCoordinator: ObservableObject {
             sessionImages = []
             sessionLiveSelection = nil
             let saved = await snapshotStore.draft(for: summary.id)
-            guard openSessionRevision == revision else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             let draft = sessionDrafts[summary.id] ?? saved
             sessionComposerText = draft?.text ?? ""
             sessionQuotes = draft?.quotes ?? []
@@ -735,40 +778,42 @@ public final class AppCoordinator: ObservableObject {
         }
 
         if activeDetail == nil, let cached = await snapshotStore.transcript(for: summary.id) {
-            guard openSessionRevision == revision else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             activeDetail = cached
         }
-        guard openSessionRevision == revision else { return }
+        guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
 
         do {
             let pendingRevision = interactionRevision
             var detail = try await apiClient.fetchSessionDetail(
-                endpoint: activeEndpoint,
+                endpoint: endpoint,
                 harness: summary.harness,
                 sessionId: summary.sessionId,
                 limit: 0,
                 fresh: fresh
             )
-            guard openSessionRevision == revision else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             reconcileDetailInteractions(&detail, requestedAt: pendingRevision)
             reconcileSteeringTranscript(for: detail.session.id, with: detail.messages)
             activeDetail = detail
             if !detail.liveRunActive { liveStreamState.reset() }
             await snapshotStore.saveTranscript(detail)
             let snapshots = await snapshotStore.snapshot()
-            guard openSessionRevision == revision else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             offlineDatabase = snapshots
-            if let cmds = try? await apiClient.fetchQuickCommands(endpoint: activeEndpoint, cwd: detail.session.cwd, harness: detail.session.harness),
-               openSessionRevision == revision {
+            if let cmds = try? await apiClient.fetchQuickCommands(endpoint: endpoint, cwd: detail.session.cwd, harness: detail.session.harness),
+               !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision {
                 quickCommands = cmds
             }
         } catch {
-            guard openSessionRevision == revision else { return }
-            if let cached = await snapshotStore.transcript(for: summary.id) {
-                guard openSessionRevision == revision else { return }
+            guard !Task.isCancelled, !HubAPIClient.isCancellation(error), endpoint == activeEndpoint,
+                  openSessionRevision == revision else { return }
+            if activeDetail == nil, let cached = await snapshotStore.transcript(for: summary.id) {
+                guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
                 activeDetail = cached
-            } else if openSessionRevision == revision {
-                showToast(error.localizedDescription, isError: true)
+            }
+            if fresh || activeDetail == nil {
+                showRefreshError(error)
             }
         }
     }
@@ -1310,30 +1355,34 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: Unified Assistant
 
-    public func refreshAssistantState(threadId: String? = nil, probe: Bool = false, fresh: Bool = false, quiet: Bool = true) async {
-        guard authenticated else { return }
+    @discardableResult
+    public func refreshAssistantState(threadId: String? = nil, probe: Bool = false, fresh: Bool = false, quiet: Bool = true) async -> Bool {
+        guard authenticated else { return false }
         if !quiet { isLoadingAssistant = true }
         defer { if !quiet { isLoadingAssistant = false } }
         let targetId = threadId ?? assistantState.activeThread?.id ?? ""
         let selection = assistantSelectionRevision
+        let endpoint = activeEndpoint
         do {
             var state = try await apiClient.fetchAssistantState(
-                endpoint: activeEndpoint,
+                endpoint: endpoint,
                 threadId: targetId,
                 probe: probe,
                 fresh: fresh
             )
-            guard authenticated else { return }
+            guard !Task.isCancelled, authenticated, endpoint == activeEndpoint else { return false }
             state.removeDeletedThreads(deletedAssistantThreadIDs)
             if selection != assistantSelectionRevision || deletedAssistantThreadIDs.contains(targetId) {
                 state.activeThread = assistantState.activeThread
             }
             assistantState = state
             await snapshotStore.saveAssistantThreads(state.threads)
+            return true
         } catch {
-            if !quiet, selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(targetId) {
-                showToast(error.localizedDescription, isError: true)
+            if !quiet, endpoint == activeEndpoint, selection == assistantSelectionRevision, !deletedAssistantThreadIDs.contains(targetId) {
+                showRefreshError(error)
             }
+            return false
         }
     }
 
@@ -1451,9 +1500,11 @@ public final class AppCoordinator: ObservableObject {
 
     public func loadAssistantModelScores() async {
         do {
-            assistantScores = try await apiClient.fetchAssistantModelScores(endpoint: activeEndpoint)
+            let scores = try await apiClient.fetchAssistantModelScores(endpoint: activeEndpoint)
+            guard !Task.isCancelled else { return }
+            assistantScores = scores
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            showRefreshError(error)
         }
     }
 
@@ -1688,22 +1739,52 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: Runtime, Subscriptions & Bridge Diagnostics
 
+    private enum RuntimeSection: Sendable {
+        case overview(HubOverviewSnapshot)
+        case subscriptions(HubSubscriptionsSnapshot)
+        case diagnostics(HubBridgeDiagnostics)
+    }
+
     public func refreshRuntimeAndSubscriptions(fresh: Bool = false) async {
         guard authenticated else { return }
+        runtimeRefreshSequence &+= 1
+        let requestSequence = runtimeRefreshSequence
+        let endpoint = activeEndpoint
+        let client = apiClient
         isLoadingRuntime = true
-        defer { isLoadingRuntime = false }
+        defer { if requestSequence == runtimeRefreshSequence { isLoadingRuntime = false } }
 
-        async let ovTask: HubOverviewSnapshot? = try? apiClient.fetchOverview(endpoint: activeEndpoint, fresh: fresh)
-        async let subTask: HubSubscriptionsSnapshot? = try? apiClient.fetchSubscriptions(endpoint: activeEndpoint, fresh: fresh)
-        async let diagTask: HubBridgeDiagnostics? = try? apiClient.fetchBridgeDiagnostics(endpoint: activeEndpoint)
-
-        let (ov, sub, diag) = await (ovTask, subTask, diagTask)
-        if let ov { overviewSnapshot = ov }
-        if let sub {
-            subscriptionsSnapshot = sub
-            await snapshotStore.saveSubscriptions(sub)
+        await withTaskGroup(of: RuntimeSection?.self) { group in
+            group.addTask {
+                (try? await client.fetchOverview(endpoint: endpoint, fresh: fresh)).map(RuntimeSection.overview)
+            }
+            group.addTask {
+                (try? await client.fetchSubscriptions(endpoint: endpoint, fresh: fresh)).map(RuntimeSection.subscriptions)
+            }
+            group.addTask {
+                (try? await client.fetchBridgeDiagnostics(endpoint: endpoint)).map(RuntimeSection.diagnostics)
+            }
+            for await section in group {
+                guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
+                      requestSequence == runtimeRefreshSequence else {
+                    group.cancelAll()
+                    return
+                }
+                switch section {
+                case .overview(let overview):
+                    if overviewSnapshot != overview { overviewSnapshot = overview }
+                case .subscriptions(let subscriptions):
+                    if subscriptionsSnapshot != subscriptions {
+                        subscriptionsSnapshot = subscriptions
+                        await snapshotStore.saveSubscriptions(subscriptions)
+                    }
+                case .diagnostics(let diagnostics):
+                    if bridgeDiagnostics != diagnostics { bridgeDiagnostics = diagnostics }
+                case nil:
+                    break
+                }
+            }
         }
-        if let diag { bridgeDiagnostics = diag }
     }
 
     // MARK: Skills Matrix
@@ -1713,9 +1794,11 @@ public final class AppCoordinator: ObservableObject {
         isLoadingSkills = true
         defer { isLoadingSkills = false }
         do {
-            skillsSnapshot = try await apiClient.fetchSkills(endpoint: activeEndpoint)
+            let snapshot = try await apiClient.fetchSkills(endpoint: activeEndpoint)
+            guard !Task.isCancelled else { return }
+            skillsSnapshot = snapshot
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            showRefreshError(error)
         }
     }
 
@@ -1746,19 +1829,26 @@ public final class AppCoordinator: ObservableObject {
         includeNative: Bool = true
     ) async {
         guard authenticated else { return }
+        kbRefreshSequence &+= 1
+        let requestSequence = kbRefreshSequence
+        let endpoint = activeEndpoint
         isLoadingKB = true
-        defer { isLoadingKB = false }
+        defer { if requestSequence == kbRefreshSequence { isLoadingKB = false } }
         do {
-            kbSnapshot = try await apiClient.fetchKB(
-                endpoint: activeEndpoint,
+            let snapshot = try await apiClient.fetchKB(
+                endpoint: endpoint,
                 search: search,
                 domain: domain,
                 kind: kind,
                 harness: harness,
                 includeNative: includeNative
             )
+            guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
+                  requestSequence == kbRefreshSequence else { return }
+            kbSnapshot = snapshot
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            guard endpoint == activeEndpoint, requestSequence == kbRefreshSequence else { return }
+            showRefreshError(error)
         }
     }
 
@@ -1797,10 +1887,11 @@ public final class AppCoordinator: ObservableObject {
         defer { isLoadingKB = false }
         do {
             try await apiClient.refreshKB(endpoint: activeEndpoint)
+            guard !Task.isCancelled else { return }
             showToast("知识库索引已重建")
             await refreshKB()
         } catch {
-            showToast(error.localizedDescription, isError: true)
+            showRefreshError(error)
         }
     }
 

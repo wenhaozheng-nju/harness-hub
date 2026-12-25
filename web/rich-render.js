@@ -162,6 +162,7 @@ export function isImageFileTarget(rawTarget) {
 }
 
 export function resolveImageUrl(rawTarget, ctx = {}) {
+  if (ctx.cachePreview) return null;
   let t = String(rawTarget || "").trim();
   if (!t) return null;
   if (t.startsWith("<") && t.endsWith(">")) {
