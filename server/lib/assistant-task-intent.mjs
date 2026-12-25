@@ -112,3 +112,12 @@ export function requestsRepairVerificationOnly(prompt) {
   return /(?:已(?:完成|落地|应用).{0,30}(?:改动|修复)|already (?:fixed|applied|implemented))/i.test(text) &&
     /(?:保留现状|不再修改|无需再改|不修改任何文件|仅(?:复核|验证|核对)|只(?:复核|验证)|keep (?:the )?current state|verify only|do not modify)/i.test(text);
 }
+
+
+export function requestsLocalClaude(prompt) {
+  const text = String(prompt || "");
+  const mentions = text.matchAll(/(?:派发?给|发给|交给|委派给?|调度|让|叫|使用|用|\buse\b|\b(?:dispatch|delegate|send) (?:this |it )?to\b)\s*(?:(?:mac(?:os)?\s*(?:上的?|本机的?|版的?|local\s*)?|(?:本机|本地)(?:的|上)?)\s*claude(?:\s+code)?|claude-mac|claude(?:\s+code)?\s*[(（]?\s*(?:mac(?:os)?|本地|本机)[)）]?)(?![a-z0-9-])/gi);
+  return [...mentions].some(({ index }) =>
+    !/(?:不|不要|别|禁止|请勿|不能|为什么|为啥|怎么|是否|don't|do not|never|why|how)\s*$/i.test(text.slice(0, index))
+  );
+}

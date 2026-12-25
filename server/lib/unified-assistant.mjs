@@ -22,7 +22,7 @@ import {
 import { createModelHealthTracker } from "./assistant-model-health.mjs";
 import {
   currentRepairCriteria, explicitlyContinuesLinkedWork, inspectTaskIntent, namesWorkspace, refersToAssistantProject,
-  requestsExactOutput, requestsImplementedFix, requestsRepairFollowup, requestsRepairVerificationOnly,
+  requestsExactOutput, requestsImplementedFix, requestsLocalClaude, requestsRepairFollowup, requestsRepairVerificationOnly,
 } from "./assistant-task-intent.mjs";
 import {
   getAssistantDispatchOutcome,
@@ -3777,7 +3777,15 @@ export function createUnifiedAssistantManager({
         listSessions({ limit: 150 }).catch(() => []),
         ensureProviders({ force: false }),
       ]);
-      const adapters = assistantImageAdapters(ctx.adapters || [], turn);
+      const localClaude = turn.requestedHarness === "claude" && requestsLocalClaude(turn.userPrompt);
+      const eligible = localClaude
+        ? (ctx.adapters || []).filter((adapter) => adapter.id === "claude" && adapter.remote !== true && adapter.available)
+        : ctx.adapters || [];
+      if (localClaude && !eligible.length) {
+        throw Object.assign(new Error(L(lang, "Local Claude Code is unavailable.", "本机 Claude Code 当前不可用。")),
+          { statusCode: 503 });
+      }
+      const adapters = assistantImageAdapters(eligible, turn);
       const health = modelHealth.snapshot().models;
       const modelsByHarness = Object.fromEntries(Object.entries(ctx.models || {}).map(([harness, models]) => [harness,
         (Array.isArray(models) ? models : []).map((model) => {
@@ -3903,10 +3911,11 @@ export function createUnifiedAssistantManager({
         });
       }
 
-      if (turn.images?.length) {
+      if (turn.images?.length || localClaude) {
         rawDecision = {
           ...rawDecision,
           action: rawDecision.action === "direct_reply" ? "create_session" : rawDecision.action,
+          ...(localClaude ? { harness: "claude" } : {}),
           assistantReply: "",
           directAnswer: "",
           promptToWorker: turn.userPrompt,
@@ -4040,6 +4049,7 @@ export function createUnifiedAssistantManager({
         images: images.map(({ url, mimeType, bytes, alt }) => ({ url, mimeType, bytes, alt })),
         ...(body.harness ? { requestedHarness: safeTrim(body.harness, 100) } : {}),
       } : {}),
+      ...(!body.harness && requestsLocalClaude(prompt) ? { requestedHarness: "claude" } : {}),
       status: "routing",
       masterModelRequested: masterModel,
       masterModelUsed: "",

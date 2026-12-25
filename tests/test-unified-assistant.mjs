@@ -25,7 +25,7 @@ import {
 } from "../web/assistant-console.js";
 import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/assistant-status.js";
 import { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
-import { currentRepairCriteria, requestsImplementedFix, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
+import { currentRepairCriteria, requestsImplementedFix, requestsLocalClaude, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
 import { extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
 import { classifyDispatchFailure, createModelHealthTracker } from "../server/lib/assistant-model-health.mjs";
@@ -88,6 +88,39 @@ await test("assistant routing resilience handles explicit workspaces, models and
   assert.equal(replacementForMissingSession(routing, "Fix this issue")?.action, "create_session");
   assert.equal(replacementForMissingSession(routing, "Continue the same session"), null);
   assert.equal(replacementForMissingSession(routing, "Fix this issue, do not retry"), null);
+});
+
+await test("explicit local Claude requests route to the native adapter without another harness fallback", async () => {
+  assert.equal(requestsLocalClaude("请派发给 Mac 上的 Claude Code"), true);
+  assert.equal(requestsLocalClaude("Delegate this to Claude Code (Mac)"), true);
+  assert.equal(requestsLocalClaude("用 Windows Claude Code"), false);
+  assert.equal(requestsLocalClaude("不要派发给 Mac Claude Code"), false);
+  const tmp = makeTempDir();
+  try {
+    let online = true;
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant-threads.json"),
+      getRuntimeContext: async () => ({
+        adapters: fixtureAdapters().map((a) => a.id === "claude" ? { ...a, available: online } : a),
+        models: fixtureModels(), workspaces: [tmp],
+      }),
+      listSessions: async () => [],
+    });
+    const body = { prompt: "请派发给 Mac 上的 Claude Code，仅回复确认。", dispatchMode: "plan", masterModel: "builtin:heuristic" };
+    const planned = manager.submitUserMessage("", body);
+    await planned.done;
+    const route = manager.getThread(planned.thread.id).turns[0];
+    assert.equal(route.status, "awaiting_confirm");
+    assert.equal(route.routing.harness, "claude");
+    online = false;
+    const unavailable = manager.submitUserMessage("", body);
+    await unavailable.done;
+    const failed = manager.getThread(unavailable.thread.id).turns[0];
+    assert.equal(failed.status, "error");
+    assert.match(failed.errorText, /Claude Code/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 await test("assistant model health separates rate limits, interruption and empty output", () => {
