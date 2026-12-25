@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import net from "node:net";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -197,4 +201,92 @@ test("Hub shutdown detaches its monitor without stopping the native agent", asyn
   assert.equal(run.events.some((event) => ["turn.completed", "turn.interrupted", "turn.error"].includes(event.type)), false);
   const invocations = (await fs.readFile(f.invocationFile, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
   assert.equal(invocations.some((args) => args[0] === "stop"), false);
+});
+
+test("The local Claude adapter continues and steers a verified Claude Desktop session", {
+  skip: process.platform !== "darwin", timeout: 12000,
+}, async (t) => {
+  const f = await fixture(t);
+  const registry = path.join(f.claudeHome, "sessions");
+  await fs.mkdir(registry, { mode: 0o700 });
+  const socketDir = await fs.mkdtemp("/tmp/hh-ccd-");
+  const inboxDir = path.join(socketDir, "cc-socks");
+  await fs.mkdir(inboxDir, { mode: 0o700 });
+  const worker = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  await once(worker, "spawn");
+  const socketPath = path.join(inboxDir, worker.pid + ".sock");
+  const procStart = execFileSync("/bin/ps", ["-ww", "-p", String(worker.pid), "-o", "lstart="], {
+    encoding: "utf8", env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+  }).trim();
+  const hostSessionId = "local_" + randomUUID();
+  const register = (status, promptedAt) => writeFileAtomic(path.join(registry, worker.pid + ".json"), JSON.stringify({
+    sessionId: nativeId, pid: worker.pid, procStart, pidDomain: process.platform, kind: "interactive",
+    hostSessionId, entrypoint: "claude-desktop-3p", messagingSocketPath: socketPath, peerProtocol: 1,
+    status, promptedAt, startedAt: 1, statusUpdatedAt: Date.now(),
+  }), { mode: 0o600 });
+  const append = (row) => fs.appendFile(f.transcript, JSON.stringify({
+    sessionId: nativeId, cwd: f.workDir, entrypoint: "claude-desktop-3p", timestamp: new Date().toISOString(), ...row,
+  }) + "\n");
+  const key = "4".repeat(32);
+  await fs.writeFile(path.join(registry, worker.pid + "." + createHash("sha256").update(socketPath).digest("hex") + ".key"),
+    JSON.stringify({ peerToken: key, procStart, pidDomain: process.platform }), { mode: 0o600 });
+  const input = "Prompt from Hub";
+  const observed = [];
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+    let data = "";
+    socket.on("data", (buffer) => { data += buffer; });
+    socket.on("end", async () => {
+      socket.end();
+      if (!data.trim()) return;
+      const [auth, message] = data.trim().split("\n").map(JSON.parse);
+      assert.deepEqual(auth, { type: "auth", token: key });
+      assert.equal(message.session_id, nativeId);
+      observed.push(message);
+      if (message.message.content === input) {
+        const id = randomUUID();
+        await register("busy", Date.now());
+        await append({ type: "user", uuid: id, isMeta: true, origin: { kind: "peer", msg_id: message.msg_id },
+          message: { role: "user", content: input } });
+        await append({ type: "assistant", uuid: randomUUID(), parentUuid: id, message: {
+          role: "assistant", model: "sonnet", stop_reason: "end_turn",
+          content: [{ type: "text", text: "Desktop answered" }],
+        } });
+        await register("idle");
+      }
+    });
+  });
+  t.after(async () => {
+    f.adapter.stopObserver();
+    await new Promise(resolve => server.close(resolve));
+    const exited = once(worker, "exit");
+    worker.kill("SIGTERM");
+    await exited;
+    await fs.rm(socketDir, { recursive: true, force: true });
+  });
+  server.listen(socketPath);
+  await once(server, "listening");
+  await fs.chmod(socketPath, 0o600);
+  await append({ type: "user", uuid: randomUUID(), permissionMode: "auto", message: { role: "user", content: "Desktop prompt" } });
+  await register("idle");
+  const idle = await f.adapter.getSessionDetail(nativeId);
+  assert.equal(idle.canReply, true);
+  assert.equal(idle.session.nativeDesktopUrl, "claude://resume?session=" + nativeId);
+  assert.equal(idle.session.nativeDesktopConnected, true);
+  assert.equal(idle.messages[0].text, "Desktop prompt");
+  await assert.rejects(f.adapter.startTurn({ sessionId: nativeId, prompt: "Plan this", claudeMode: "plan" }), { statusCode: 409 });
+
+  const run = waitForStart(f.adapter, { sessionId: nativeId, prompt: input });
+  await run.started;
+  assert.equal((await run.done).reply, "Desktop answered");
+  const synced = await f.adapter.getSessionDetail(nativeId);
+  assert.deepEqual(synced.messages.map(row => row.text), ["Desktop prompt", input, "Desktop answered"]);
+  await register("busy", Date.now());
+  const active = await f.adapter.getSessionDetail(nativeId);
+  assert.equal(active.canSteer, true);
+  await assert.rejects(f.adapter.steerTurn({
+    sessionId: nativeId, expectedTurnId: active.activeTurnId + "-stale", prompt: "Stale"
+  }), { statusCode: 409 });
+  const result = await f.adapter.steerTurn({ sessionId: nativeId, expectedTurnId: active.activeTurnId, prompt: "Insert text" });
+  assert.equal(result.delivery, "pending");
+  assert.deepEqual(observed.map(frame => frame.message.content), [input, "Insert text"]);
 });

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { watch } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,11 @@ import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCliFlagProbe, createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
+import {
+  claudeDesktopResumeUrl, claudeDesktopTurnId, isClaudeDesktopOwner, isClaudeDesktopWaiting,
+  observeClaudeDesktopReply, readClaudeDesktopPeer, readClaudeDesktopPeerInput,
+  stopClaudeDesktopReceiptListeners, submitClaudeDesktopText,
+} from "./claude-desktop-peer.mjs";
 
 const SAFE_MODES = Object.freeze(["plan", "default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -324,6 +330,8 @@ function extractRealUsageTokens(usage) {
 
 function parseClaudeJsonl(rawText, fileInfo) {
   const messages = [];
+  const peerMessages = new Set();
+  let permissionMode = "";
   let sessionId = path.basename(fileInfo.path).replace(/\.jsonl$/i, "");
   let cwd = "";
   let model = "sonnet";
@@ -349,6 +357,17 @@ function parseClaudeJsonl(rawText, fileInfo) {
       if (ts > updatedAtMs) updatedAtMs = ts;
     }
 
+    const peerInput = readClaudeDesktopPeerInput(obj);
+    if (peerInput) {
+      if (!peerMessages.has(peerInput.id)) {
+        peerMessages.add(peerInput.id);
+        messages.push({ id: peerInput.id, role: "user", text: sanitizeMessageText(peerInput.text, { role: "user" }),
+          status: "completed", createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs,
+          ...(peerInput.steering ? { steering: true, delivery: "steering" } : {}) });
+      }
+      continue;
+    }
+    if (obj.type === "user" && !obj.isMeta && SAFE_MODES.includes(obj.permissionMode)) permissionMode = obj.permissionMode;
     const msg = obj.message;
     const isAssistantOrMessage =
       (msg && (msg.role === "assistant" || msg.role === "user")) ||
@@ -412,6 +431,7 @@ function parseClaudeJsonl(rawText, fileInfo) {
       preview: toPlainPreview(lastMsg?.text || "", 140),
       cwd: cwd || process.cwd(),
       model,
+      ...(permissionMode ? { permissionMode } : {}),
       status: "idle",
       createdAtMs,
       updatedAtMs,
@@ -478,6 +498,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
     preview,
     cwd: nativeIsFresher && nativeSession.cwd ? nativeSession.cwd : (hubSession.cwd || nativeSession.cwd || process.cwd()),
     model: nativeIsFresher && nativeSession.model ? nativeSession.model : (hubSession.model || nativeSession.model || "sonnet"),
+    permissionMode: nativeSession.permissionMode || hubSession.permissionMode,
     status: isRunning
       ? "running"
       : (hubSession.status === "error" && !nativeIsFresher ? "error" : (nativeSession.status || hubSession.status || "idle")),
@@ -506,6 +527,9 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   const allowedRoots = [claudeProjectsDir, hubStoreDir];
   const activeProcs = new Map();
   const activeSessions = new Map();
+  const desktopSends = new Set();
+  const sessionsDir = path.join(claudeHome, "sessions");
+  const desktopEnabled = process.platform === "darwin" && (config.mode !== "node" || Boolean(config.nodeToken));
   const probeInputFormatFlag = createCliFlagProbe([], "--input-format");
   const probePermissionModeFlag = createCliFlagProbe([], "--permission-mode");
   const probePermissionPromptsFlag = createCliFlagProbe([], "--permission-prompts");
@@ -567,6 +591,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     hasActiveProcForSession(hubRecord?.session?.id);
 
   const nativeFields = (record) => ({
+    ...(desktopEnabled && record.cliSessionId ? { nativeDesktopUrl: claudeDesktopResumeUrl(record.cliSessionId) } : {}),
     ...(record.cliSessionId ? { nativeSessionId: record.cliSessionId } : {}),
     ...(record.cliSessionId ? {
       nativeClient: "claude-code",
@@ -620,27 +645,43 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       NATIVE_SESSION_ID.test(agent.sessionId) && agent.sessionId.startsWith(backgroundId)) || null;
   }
 
-  async function hasNativeOwner(nativeId) {
-    const sessionsDir = path.join(claudeHome, "sessions");
+  async function listNativeOwners(nativeId) {
+    if (!NATIVE_SESSION_ID.test(nativeId || "")) return [];
+    const owners = [];
     const files = await fs.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
     for (const file of files) {
       if (!file.isFile() || !/^\d+\.json$/i.test(file.name)) continue;
       try {
-        const filePath = assertPathUnderRoots(path.join(sessionsDir, file.name), [sessionsDir]);
+        const candidate = path.join(sessionsDir, file.name);
+        const stat = await fs.lstat(candidate);
+        if (!stat.isFile() || stat.size > 32 * 1024 ||
+            (desktopEnabled && (stat.uid !== process.getuid() || (stat.mode & 0o022)))) continue;
+        const filePath = assertPathUnderRoots(candidate, [sessionsDir]);
         const state = JSON.parse(await readBoundedText(filePath, 32 * 1024));
         if (state.sessionId !== nativeId || state.pid !== Number(file.name.replace(/\.json$/i, "")) ||
-            !Number.isSafeInteger(state.pid) || state.pid < 1) continue;
+            !Number.isSafeInteger(state.pid) || state.pid < 1 || (state.pidDomain && state.pidDomain !== process.platform)) continue;
         try {
           process.kill(state.pid, 0);
-          return true;
         } catch (error) {
-          if (error.code === "EPERM") return true;
+          if (error.code !== "EPERM") continue;
         }
+        if (isClaudeDesktopOwner(state) && desktopEnabled) {
+          const result = await execCliFile("/bin/ps", ["-ww", "-p", String(state.pid), "-o", "lstart="], {
+            timeout: 500, maxBuffer: 4096, env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+          }).catch(() => null);
+          const normalize = (value) => String(value || "").trim().replace(/\s+/g, " ");
+          if (!result?.stdout || !state.procStart || normalize(result.stdout) !== normalize(state.procStart)) continue;
+        }
+        owners.push(state);
       } catch {
         // A stale or incomplete native registration does not own the session.
       }
     }
-    return false;
+    return owners;
+  }
+
+  function desktopOwner(owners) {
+    return desktopEnabled && owners.length === 1 && readClaudeDesktopPeer(owners[0], sessionsDir) ? owners[0] : null;
   }
 
   const scanLocalSessions = async (targetId = "") => {
@@ -716,6 +757,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
         const canonicalId = map.has(nativeId) ? nativeId : aliasToCanonical.get(nativeId);
         const existing = canonicalId ? map.get(canonicalId) : null;
         if (existing?.kind === "hub") {
+          existing.transcriptFile = confined;
           existing.data = mergeHubWithNative(existing.rawHubData, parsed, {
             nativeId,
             isRunning: isHubRecordRunning(existing.rawHubData)
@@ -730,6 +772,11 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       }
     }
     return { map, aliasToCanonical };
+  };
+
+  const findLocalSession = async (sessionId) => {
+    const { map, aliasToCanonical } = await scanLocalSessions(sessionId);
+    return map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
   };
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
@@ -751,25 +798,87 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const maxLimit = Math.max(1, Number(limit) || 200);
-    const { map, aliasToCanonical } = await scanLocalSessions(cleanId);
-    const canonicalId = map.has(cleanId) ? cleanId : aliasToCanonical.get(cleanId);
-    const found = canonicalId ? map.get(canonicalId) : null;
+    const found = await findLocalSession(cleanId);
     if (!found) {
       const err = new Error(`Claude session not found: ${cleanId}`);
       err.statusCode = 404;
       throw err;
     }
     const active = activeSessions.get(found.data.session.id);
-    const liveBackgroundMessages = active?.nativeMode && found.nativeData?.messages?.length
+    const nativeId = found.kind === "native" ? found.data.session.id : found.data.cliSessionId;
+    const owners = await listNativeOwners(nativeId);
+    const owner = desktopOwner(owners);
+    const waiting = Boolean(active?.desktopHeld || (owner && isClaudeDesktopWaiting(owner)));
+    const nativeTurn = claudeDesktopTurnId(owner);
+    const nativeMessages = (owner || active?.nativeMode) && found.nativeData?.messages?.length
       ? found.nativeData.messages : null;
     return {
-      session: { ...found.data.session,
-        ...nativeFields(found.kind === "native" ? { cliSessionId: found.data.session.id } : found.data),
+      session: { ...found.data.session, ...nativeFields({ ...found.data, cliSessionId: nativeId }),
+        ...(owner ? { status: waiting ? "waiting_input" : active || nativeTurn ? "running" : "idle",
+          nativeDesktopConnected: true, nativeResumeMode: "shared",
+          nativeDesktopDelivery: active?.desktopHeld ? "held" : "" } : {}),
       },
-      messages: (liveBackgroundMessages || found.data.messages || []).slice(-maxLimit),
+      messages: (nativeMessages || found.data.messages || []).slice(-maxLimit),
       artifacts: [],
-      canReply: !hasActiveProcForSession(found.data.session.id) && !found.data.backgroundId,
-      activeTurnId: active?.turnId || null
+      canReply: owner ? !waiting : !active && !found.data.backgroundId && owners.length === 0,
+      activeTurnId: nativeTurn || active?.turnId || null,
+      ...(owner ? { externalTurn: true, canSteer: Boolean(nativeTurn && !waiting) } : {}),
+    };
+  };
+
+  const getFreshDesktopOwner = async (nativeId) => desktopOwner(await listNativeOwners(nativeId));
+
+  async function sendDesktopInput(nativeId, options) {
+    // Revalidate after any asynchronous session discovery and before offering the frame.
+    if (desktopSends.has(nativeId)) throw claudeError("Claude Desktop is receiving an earlier message", 409);
+    desktopSends.add(nativeId);
+    try {
+      const before = await getFreshDesktopOwner(nativeId);
+      if (!before) throw claudeError("Claude Desktop session is not connected", 409);
+      return await submitClaudeDesktopText({
+        registry: sessionsDir, sessionId: nativeId, readOwner: () => getFreshDesktopOwner(nativeId),
+        ownerPid: before.pid, ...options,
+      });
+    } finally {
+      desktopSends.delete(nativeId);
+    }
+  }
+
+  const steerTurn = async ({ sessionId, expectedTurnId, prompt, inputImages = [] }) => {
+    if (inputImages.length) throw claudeError("Claude Desktop steering accepts text only", 415);
+    const found = await findLocalSession(sessionId);
+    if (found && config.allowedRoots?.length) assertPathUnderRoots(found.data.session.cwd, config.allowedRoots);
+    const nativeId = found?.data.cliSessionId || found?.data.session.id;
+    if (!nativeId) throw claudeError("Claude Desktop session was not found", 404);
+    let receipt;
+    const submission = await sendDesktopInput(nativeId, { prompt, expectedTurnId, onReceipt: status => { receipt = status; } });
+    try {
+      await delay(150);
+      if (receipt === "denied" || receipt === "expired") throw claudeError("Claude Desktop declined this message", 409);
+      return { sessionId, turnId: expectedTurnId, accepted: true, steered: false,
+        delivery: receipt === "held" ? "held" : "pending", uuid: submission.messageId };
+    } finally {
+      submission.close();
+    }
+  };
+
+  const watchSession = (sessionId, notify) => {
+    let disposed = false;
+    const watchers = [];
+    if (desktopEnabled) void findLocalSession(sessionId).then(found => {
+      const file = found?.transcriptFile || (found?.kind === "native" ? found.filePath : null);
+      if (disposed || !file) return;
+      for (const target of [file, sessionsDir]) {
+        try {
+          const watcher = watch(target, { persistent: false }, notify);
+          watcher.on("error", () => watcher.close());
+          watchers.push(watcher);
+        } catch {}
+      }
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      for (const watcher of watchers) watcher.close();
     };
   };
 
@@ -810,11 +919,11 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     const now = Date.now();
 
     let record;
+    let transcriptFile;
     if (sessionId) {
-      const { map, aliasToCanonical } = await scanLocalSessions(sid);
-      const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
-      const found = canonicalId ? map.get(canonicalId) : null;
+      const found = await findLocalSession(sid);
       if (found) {
+        transcriptFile = found.transcriptFile || (found.kind === "native" ? found.filePath : null);
         if (found.kind === "hub") {
           sid = found.data.session.id;
           record = {
@@ -894,9 +1003,56 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       }
       if (activeProcs.get(activeKey) === entry) activeProcs.delete(activeKey);
     };
-    if (sessionId && await hasNativeOwner(record.cliSessionId)) {
-      release();
-      throw claudeError("Open Claude Code owns this session. Continue it in the native client or detach before resuming here.", 409);
+    const owners = sessionId ? await listNativeOwners(record.cliSessionId) : [];
+    if (owners.length) {
+      try {
+        const owner = desktopOwner(owners);
+        if (!owner || owner.status !== "idle" || !transcriptFile) {
+          throw claudeError("Open Claude Code owns this session. Continue it in the native client or detach before resuming here.", 409);
+        }
+        if (inputImages.length) throw claudeError("An open Claude Desktop session accepts text only", 415);
+        if (config.allowedRoots?.length) assertPathUnderRoots(owner.cwd || record.session.cwd, config.allowedRoots);
+        const existingMode = record.session.permissionMode === "manual" ? "default" : record.session.permissionMode;
+        const requestedMode = cliPermissionMode === "manual" ? "default" : cliPermissionMode;
+        if (((claudeMode || mode) && requestedMode !== existingMode) ||
+            (requestedModel && requestedModel !== record.session.model) ||
+            (effort && effort !== record.session.reasoningEffort)) {
+          throw claudeError("Change the permission mode, model, or effort in Claude Desktop before sending", 409);
+        }
+        entry.desktop = true;
+        const stat = await fs.lstat(transcriptFile);
+        if (!stat.isFile()) throw claudeError("Claude Desktop transcript is not available", 409);
+        const cursor = { inode: stat.ino, offset: stat.size, remainder: Buffer.alloc(0) };
+        let delivery = "";
+        const nativeId = record.cliSessionId;
+        const submission = await sendDesktopInput(nativeId, { prompt: cleanPrompt, starting: true, ownerPid: owner.pid,
+          onReceipt(status) { delivery = status; entry.desktopHeld = status === "held"; } });
+        emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, canSteer: false,
+          model: record.session.model });
+        try {
+          const outcome = await observeClaudeDesktopReply({ file: transcriptFile, cursor, sessionId: nativeId,
+            messageId: submission.messageId, ownerPid: owner.pid, signal: entry.monitor.signal,
+            readOwner: () => getFreshDesktopOwner(nativeId), readDelivery: () => delivery,
+            onDelivery(status) {
+              if (status === "held") emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid,
+                session: { ...record.session, status: "waiting_input", nativeDesktopDelivery: "held" } });
+            },
+          });
+          if (!outcome.text) {
+            throw Object.assign(claudeError("Claude Desktop message: " + outcome.delivery, 409), { requiresNativeReview: true });
+          }
+          emit({ type: "turn.completed", runId: activeKey, harness: "claude", sessionId: sid, reply: outcome.text });
+          return { sessionId: sid, reply: outcome.text };
+        } catch (error) {
+          if (entry.monitor.signal.aborted) return { sessionId: sid, detached: true };
+          error.requiresNativeReview = true;
+          throw error;
+        } finally {
+          submission.close();
+        }
+      } finally {
+        release();
+      }
     }
     const userMsg = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
@@ -1329,6 +1485,10 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   const interruptTurn = async ({ runId, sessionId, reason } = {}) => {
     const entry = runId ? activeProcs.get(runId) : activeSessions.get(sessionId);
     if (!entry) return { ok: false };
+    if (entry.desktop) {
+      if (reason === "shutdown") entry.monitor.abort();
+      return { ok: false, detached: reason === "shutdown" };
+    }
     if (entry.nativeMode && reason === "shutdown") {
       entry.detached = true;
       entry.monitor.abort();
@@ -1394,7 +1554,10 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       return true;
     }
     if (hasActiveProcForSession(cleanId)) return false;
-    if (await hasNativeOwner(cleanId).catch(() => false)) return false;
+    const found = await findLocalSession(cleanId);
+    const nativeId = found?.data.cliSessionId || cleanId;
+    const owners = await listNativeOwners(nativeId);
+    if (owners.length && desktopOwner(owners)?.status !== "idle") return false;
     return true;
   };
 
@@ -1419,6 +1582,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     listSessions,
     getSessionDetail,
     startTurn,
+    ...(desktopEnabled ? { steerTurn, watchSession, stopObserver: stopClaudeDesktopReceiptListeners } : {}),
     interruptTurn,
     respondToInteraction,
     listPendingInteractions,

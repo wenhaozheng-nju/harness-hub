@@ -3634,6 +3634,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
   } = params;
   const key = harness + ":" + id;
   const copilotSteer = harness === "copilot" && Boolean(expectedTurnId);
+  const claudeDesktopSteer = harness === "claude" && /^claude-desktop:/.test(expectedTurnId || "");
   if (copilotSteer && (!prompt || images?.length)) return false;
   // Keep the Copilot composer available while an earlier queued message is acknowledged.
   const sendBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSend");
@@ -3672,19 +3673,21 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
       }),
     });
     const key = harness + ":" + id;
-    if (copilotSteer) {
+    if (copilotSteer || claudeDesktopSteer) {
       if ((res.steered !== true && res.accepted !== true) || res.turnId !== expectedTurnId) {
-        throw new Error("Copilot 未确认已收到本轮引导，请先核对会话");
+        throw new Error("原生会话未确认收到本轮引导，请先核对会话");
       }
     }
     accepted = true;
     onAccepted?.();
     draftHistoryStore?.pushHistory?.(prompt);
-    if (copilotSteer) {
+    if (copilotSteer || claudeDesktopSteer) {
       if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
         void refreshActiveSessionInPlace(harness, id);
       }
-      toast(res.steered === true ? "已引导 Copilot 当前轮次" : res.delivery === "queued"
+      toast(claudeDesktopSteer ? (res.delivery === "held"
+        ? "Claude Desktop 暂扣消息，请在桌面确认" : "已提交插话，等待 Claude Desktop 确认送达")
+        : res.steered === true ? "已引导 Copilot 当前轮次" : res.delivery === "queued"
         ? "Copilot App 已将此消息排入下一轮" : "Copilot App 已接收消息，可在会话中查看送达状态");
       return true;
     }
@@ -3861,6 +3864,7 @@ function getFollowupSteeringTurn(harness, id) {
     const canSteer = detail.canSteer ?? (detail.desktopLiveBridge === true && isCopilotDesktopTurn(turnId));
     return canSteer === true ? turnId : null;
   }
+  if (harness === "claude" && detail.canSteer === true && detail.session.nativeDesktopConnected) return detail.activeTurnId;
   return harness === "codex" ? getFollowupActiveTurn(harness, id) : null;
 }
 
@@ -3868,6 +3872,7 @@ function canDirectSteerFollowup(harness, id, { hasImages = false, queueSendInFli
   const turnId = getFollowupSteeringTurn(harness, id);
   if (!turnId) return false;
   if (harness === "copilot" && (hasImages || queueSendInFlight)) return false;
+  if (harness === "claude" && state.chatDetail?.session?.nativeDesktopConnected && hasImages) return false;
   return true;
 }
 
@@ -5615,7 +5620,10 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     : state.chatDetail.desktopRegistered === false && state.chatDetail.desktopOpenUrl
       ? "可在 Copilot App 打开"
       : "";
-  const desktopSyncLabel = harness === "claude" ? desktopSyncLabels[s.desktopSync?.status] || "" :
+  const desktopSyncLabel = harness === "claude"
+    ? s.nativeDesktopDelivery === "held" ? "Claude Desktop 暂扣消息，请在桌面确认"
+      : s.nativeDesktopConnected ? "Claude Desktop 已连接" : desktopSyncLabels[s.desktopSync?.status] || ""
+    :
     harness === "copilot" ? copilotDesktopLabel : "";
   const receiptHtml =
     '<span class="sync-ok" title="' +
@@ -5626,6 +5634,8 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     (modelBadgeText ? '<span class="chat-model-badge" title="当前会话原生模型（不主动修改则续聊自动保持）">' + esc(modelBadgeText) + "</span>" : "") +
     (agyPermLabel ? '<span class="chat-model-badge" title="反重力权限预设">' + esc("权限: " + agyPermLabel) + "</span>" : "") +
     (desktopSyncLabel ? "<span>" + esc(desktopSyncLabel) + "</span>" : "") +
+    (harness === "claude" && /^claude:\/\/resume\?session=[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(s.nativeDesktopUrl || "")
+      ? '<a class="chat-id-chip" href="' + esc(s.nativeDesktopUrl) + '">在 Claude Desktop 打开</a>' : "") +
     (whereInfo ? '<span class="chat-where-info">' + esc(whereInfo) + "</span>" : "") +
     '<span class="chat-id-chip" title="会话 ID: ' +
     esc(String(id)) +
@@ -5695,7 +5705,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   const isWaiting = activePending.length > 0 || s.status === "waiting_input" || Boolean(s.waitingInput);
   const isRunning = live?.status === "running" || s.status === "running" || isWaiting;
   $("chatHeader")?.classList.toggle("is-running", isRunning);
-  $("btnStopRun").classList.toggle("hidden", !isRunning);
+  $("btnStopRun").classList.toggle("hidden", !isRunning || (harness === "claude" && s.nativeDesktopConnected));
   $("btnStopRun").dataset.runId = live?.runId || state.chatDetail.liveRun?.runId || s.activeRunId || "";
   const followupBtn = $("btnFollowupSend");
   if (followupBtn) syncFollowupSendDisabled(followupBtn);
@@ -8379,8 +8389,7 @@ function bindEvents() {
       !queueExplicit &&
       !queueFirst &&
       !settlingQueue &&
-      Boolean(activeTurnId) &&
-      !(harness === "copilot" && pending.entries.length) &&
+      canDirectSteerFollowup(harness, id, { hasImages: pending.entries.length > 0, queueSendInFlight: queueSendLocked }) &&
       !queueSendLocked;
     const steer = explicitSteer || autoDirectSteer;
     if (explicitSteer && !activeTurnId) {

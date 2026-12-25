@@ -1007,7 +1007,8 @@ export async function createHubServer(opts = {}) {
     return interactions.decorateSession(sanitizeSessionPreview({
       ...decorated,
       projectName: decorated.projectName || (decorated.cwd ? path.basename(decorated.cwd) : ""),
-      ...(run ? { status: "running", activeRunId: run.runId, activeTurnId: run.turnId || session.activeTurnId } : {}),
+      ...(run ? { status: session.status === "waiting_input" ? "waiting_input" : "running",
+        activeRunId: run.runId, activeTurnId: run.turnId || session.activeTurnId } : {}),
     }));
   }
 
@@ -2647,10 +2648,10 @@ export async function createHubServer(opts = {}) {
             const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
             return { ok: true, ...started, ...(images ? { images } : {}) };
           }
-          if (harness === "copilot") {
+          if (harness === "copilot" || harness === "claude") {
             const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
             if (!isJson || isRelayCli || !auth.verifySameOrigin(req).ok) {
-              throw makeHttpError("Copilot Desktop steering requires a same-origin JSON request", 403);
+              throw makeHttpError("Desktop steering requires a same-origin JSON request", 403);
             }
           }
           const requestedSessionId = steerMatch ? safeDecodeSegment(steerMatch[2]) : String(body.sessionId || "");
