@@ -112,6 +112,12 @@ await test("Workbench reply bubbles, execution step folds, and zero-lag refresh 
   assert.ok(appJs.includes('/api/events') && appJs.includes('?format=console'), "app.js must connect to console SSE format");
 });
 
+await test("local Claude workbench grouping uses the platform-independent adapter label", () => {
+  const source = fs.readFileSync(path.join(WEB_DIR, "app.js"), "utf8");
+  assert.match(source, /harnessLabels: \{[\s\S]*?claude: "Claude Code",/);
+  assert.doesNotMatch(source, /claude: "Claude Code \(Win\)"/);
+});
+
 await test("core console modules wire cleanly without personal paths, IPs, or hardcoded proxy ports", async () => {
   for (const modName of [
     "assistant-console.js",

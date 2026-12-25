@@ -4280,7 +4280,7 @@ function renderSessionRail() {
       copilot: "GitHub Copilot",
       antigravity: "反重力 Antigravity",
       muse: "Muse",
-      claude: "Claude Code (Win)",
+      claude: "Claude Code",
       gemini: "Gemini 桌面",
     },
   });
