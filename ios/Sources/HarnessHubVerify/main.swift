@@ -20,6 +20,37 @@ struct TestRunner {
 struct HarnessHubVerifyMain {
     static func main() async {
         var t = TestRunner()
+        print("=== Native cross-harness relay options ===")
+        let relayQuestion: [String: Any] = [
+            "requestId": "request-1", "harness": "copilot", "sessionId": "native-1", "runId": "relay-1",
+            "kind": "user_input", "questions": [["id": "route", "question": "Which route?", "allowFreeform": false,
+                "options": [["label": "Route A", "value": "a"], ["label": "Route B", "value": "native-b"]]],
+                ["id": "extras", "allowEmpty": true, "multiSelect": true, "options": ["Optional"]]],
+        ]
+        let waitingRelay: [String: Any] = [
+            "runId": "relay-1", "harness": "copilot", "sessionId": "native-1", "status": "waiting_input",
+            "pendingInteraction": relayQuestion,
+        ]
+        let relay = HubRelayResult.fromJSON(waitingRelay)
+        t.check(relay.isResumable && relay.pendingInteraction?.requestId == "request-1", "Waiting relay retains the scoped interaction and original run")
+        let relayChoices = relay.pendingInteraction?.questions.first?.options ?? []
+        t.check(relayChoices.map(\.label) == ["Route A", "Route B"], "Native sheet receives both option labels")
+        t.check(relay.pendingInteraction?.questions.first?.allowFreeform == false, "Choices-only prompts preserve the native free-form restriction")
+        t.check(relay.pendingInteraction?.questions.last?.allowEmpty == true, "Optional multi-select questions may submit an empty selection")
+        let chosenValue = relayChoices.first(where: { $0.label == "Route B" })?.value ?? ""
+        let wire = HubInteractionResponsePayload.userInput(answers: ["route": [chosenValue], "extras": []]).toJSON()
+        let sent = wire["answers"] as? [String: [String: [String]]]
+        t.check(sent?["route"]?["answers"] == ["native-b"] && sent?["extras"]?["answers"] == [],
+                "Selected native value and a permitted empty selection are sent in the adapter payload")
+        for (key, wrong) in [("harness", "codex"), ("sessionId", "native-2"), ("runId", "relay-2")] {
+            let mismatched = relayQuestion.merging([key: wrong], uniquingKeysWith: { _, new in new })
+            let response = waitingRelay.merging(["pendingInteraction": mismatched], uniquingKeysWith: { _, new in new })
+            t.check(HubRelayResult.fromJSON(response).pendingInteraction == nil, "Reject a pending option from a different \(key)")
+        }
+        let finished = HubRelayResult.fromJSON(waitingRelay.merging(["status": "completed", "reply": "Selected B"], uniquingKeysWith: { _, new in new }))
+        t.check(finished.reply == "Selected B" && !finished.isResumable && finished.pendingInteraction == nil,
+                "The completed run retains the reply and clears stale choices")
+
         print("=== 1. Partial-Message Quote-Reply Formatter ===")
         let q1 = QuoteReplyItem(
             sourceLabel: "Codex · 助手回复",

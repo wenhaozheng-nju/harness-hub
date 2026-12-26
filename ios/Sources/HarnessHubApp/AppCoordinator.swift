@@ -151,6 +151,24 @@ public final class AppCoordinator: ObservableObject {
     @Published public var showDiffSheet = false
     @Published public var showCrossHarnessSheet = false
     @Published public var crossHarnessInitialTab: Int = 0
+    private var resumableRelays: [String: (result: HubRelayResult, prompt: String)] = [:]
+
+    private func relaySourceKey(_ source: HubSessionSummary?) -> String {
+        "\(activeEndpoint.baseURLString)|\(source?.harness ?? "")|\(source?.sessionId ?? "")"
+    }
+
+    func resumableRelay(from source: HubSessionSummary?) -> (result: HubRelayResult, prompt: String)? {
+        resumableRelays[relaySourceKey(source)]
+    }
+
+    func saveResumableRelay(_ result: HubRelayResult?, prompt: String, from source: HubSessionSummary?) {
+        let key = relaySourceKey(source)
+        if let result, result.isResumable {
+            resumableRelays[key] = (result, prompt)
+        } else {
+            resumableRelays.removeValue(forKey: key)
+        }
+    }
 
     @Published public var toastMessage: String? = nil
     @Published public var toastIsError: Bool = false
@@ -635,6 +653,7 @@ public final class AppCoordinator: ObservableObject {
             authStore.clearCredentials()
         }
         authenticated = false
+        resumableRelays.removeAll()
         lastTabRefresh.removeAll()
         sessions = []
         openSessionRevision += 1
@@ -1401,23 +1420,30 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: Interactions
 
-    public func respondToInteraction(_ item: HubPendingInteraction, payload: HubInteractionResponsePayload) async {
+    @discardableResult
+    public func respondToInteraction(_ item: HubPendingInteraction, payload: HubInteractionResponsePayload) async -> Bool {
+        guard authenticated else { return false }
+        let endpoint = activeEndpoint
         do {
             try await apiClient.respondToInteraction(
-                endpoint: activeEndpoint,
+                endpoint: endpoint,
                 requestId: item.requestId,
                 harness: item.harness,
                 sessionId: item.sessionId,
                 payload: payload
             )
+            guard authenticated, activeEndpoint == endpoint else { return false }
             triggerNotifyHaptic(.success)
             interactionRevision &+= 1
             pendingInteractions.removeAll { $0.requestId == item.requestId }
             activeDetail?.pendingInteractions.removeAll { $0.requestId == item.requestId }
             showToast("已提交确认")
             scheduleActiveDetailRefresh()
+            return true
         } catch {
+            guard !Task.isCancelled, authenticated, activeEndpoint == endpoint else { return false }
             showToast(error.localizedDescription, isError: true)
+            return false
         }
     }
 

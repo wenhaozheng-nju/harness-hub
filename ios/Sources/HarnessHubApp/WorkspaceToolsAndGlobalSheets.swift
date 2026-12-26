@@ -917,6 +917,9 @@ public struct CrossHarnessSheetView: View {
     @State private var relayPrompt: String = ""
     @State private var relayPromptSent: String = ""
     @State private var relayResult: HubRelayResult? = nil
+    @State private var relaySourceSession: HubSessionSummary? = nil
+    @State private var relayEndpoint: HubEndpoint? = nil
+    @State private var answeredRelayRequestId: String? = nil
     @State private var relayError: String? = nil
     @State private var relayElapsedSeconds: Int = 0
     @State private var relayWorkTask: Task<Void, Never>? = nil
@@ -961,9 +964,20 @@ public struct CrossHarnessSheetView: View {
                 }
             }
             .onAppear {
+                relaySourceSession = sourceSession
+                relayEndpoint = coordinator.activeEndpoint
                 initializeDefaultTarget()
+                if coordinator.crossHarnessInitialTab == 1 { restoreRelay() }
+            }
+            .onChange(of: coordinator.crossHarnessInitialTab) { _, tab in
+                if tab == 1 && relayResult == nil && !isRelayInFlight { restoreRelay() }
+            }
+            .onChange(of: coordinator.activeEndpoint) { _, _ in dismiss() }
+            .onChange(of: coordinator.authenticated) { _, authenticated in
+                if !authenticated { dismiss() }
             }
             .onDisappear {
+                relayEndpoint = nil
                 cancelRelayTasks()
             }
         }
@@ -971,13 +985,30 @@ public struct CrossHarnessSheetView: View {
 
     // MARK: - Shared Target Selector & Options
 
+    private var targetHarnesses: [String] {
+        let builtIn = HubHarnessDescriptor.allHarnessIds
+        let extra = coordinator.capabilities.values
+            .filter { $0.online && !builtIn.contains($0.id) }
+            .map(\.id)
+            .sorted()
+        return builtIn + extra
+    }
+
     private func initializeDefaultTarget() {
-        let srcHarness = sourceSession?.harness.lowercased() ?? ""
-        if srcHarness.isEmpty || targetHarness == srcHarness {
-            let preferredOrder = ["codex", "claude", "gemini", "antigravity", "copilot", "openclaw", "muse"]
-            targetHarness = preferredOrder.first(where: { $0 != srcHarness }) ?? "codex"
-        }
+        let sourceHarness = relaySourceSession?.harness
+        targetHarness = targetHarnesses.first { $0 != sourceHarness && isHarnessOnline($0) }
+            ?? targetHarnesses.first { $0 != sourceHarness } ?? "codex"
         resetTargetOptions(for: targetHarness)
+    }
+
+    private func restoreRelay() {
+        guard let stored = coordinator.resumableRelay(from: relaySourceSession) else { return }
+        targetHarness = stored.result.harness
+        resetTargetOptions(for: targetHarness)
+        relayPrompt = stored.prompt
+        relayPromptSent = stored.prompt
+        relayResult = stored.result
+        startContinueWait(runId: stored.result.runId, waitForReply: false)
     }
 
     private func resetTargetOptions(for harness: String) {
@@ -1072,11 +1103,12 @@ public struct CrossHarnessSheetView: View {
                 GridItem(.flexible(), spacing: 8),
             ]
             LazyVGrid(columns: cols, spacing: 8) {
-                ForEach(HubHarnessDescriptor.allHarnessIds, id: \.self) { harness in
+                ForEach(targetHarnesses, id: \.self) { harness in
                     let isSelected = targetHarness == harness
                     let online = isHarnessOnline(harness)
                     let tint = HubTheme.harnessColor(harness)
                     Button {
+                        guard targetHarness != harness else { return }
                         targetHarness = harness
                         resetTargetOptions(for: harness)
                         previewData = nil
@@ -1108,6 +1140,9 @@ public struct CrossHarnessSheetView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(descriptor(for: harness).label)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("cross-harness-target-\(harness)")
                 }
             }
         }
@@ -1660,15 +1695,23 @@ public struct CrossHarnessSheetView: View {
             }
 
             if result.status == "waiting_input" {
-                let detail = result.pendingInteractionTitle.isEmpty
-                    ? "目标引擎需要人工审批或回答问题，请跳转到对方会话继续确认。"
-                    : "目标引擎等待确认：「\(result.pendingInteractionTitle)」"
-                Text(detail)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(HubTheme.warn)
-                    .padding(9)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.warn.opacity(0.12)))
+                if let interaction = result.pendingInteraction, interaction.requestId != answeredRelayRequestId {
+                    PendingInteractionCardView(coordinator: coordinator, interaction: interaction) {
+                        relayInteractionResponded(interaction, in: result)
+                    }
+                    .id(interaction.requestId)
+                    .disabled(isRelayInFlight || !coordinator.authenticated || relayEndpoint != coordinator.activeEndpoint)
+                } else {
+                    let detail = result.pendingInteractionTitle.isEmpty
+                        ? "请前往目标会话查看待处理的问题或确认项。"
+                        : "目标引擎等待确认：「\(result.pendingInteractionTitle)」"
+                    Text(detail)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(HubTheme.warn)
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(HubTheme.warn.opacity(0.12)))
+                }
             } else if result.status == "timeout" {
                 Text("目标引擎仍在后台处理中，你可以点击「继续等待 (+60s)」或直接跳转到对方会话查看实时输出。")
                     .font(.system(size: 12.5))
@@ -1731,11 +1774,12 @@ public struct CrossHarnessSheetView: View {
                 }
 
                 HStack(spacing: 8) {
-                    if (result.status == "timeout" || result.status == "running") && !result.runId.isEmpty {
+                    if result.isResumable {
+                        let waitForReply = result.status != "waiting_input"
                         Button {
-                            startContinueWait(runId: result.runId)
+                            startContinueWait(runId: result.runId, waitForReply: waitForReply)
                         } label: {
-                            Label("继续等待 (+60s)", systemImage: "clock.arrow.circlepath")
+                            Label(waitForReply ? "继续等待 (+60s)" : "刷新回复", systemImage: "clock.arrow.circlepath")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .frame(maxWidth: .infinity)
                         }
@@ -1799,14 +1843,16 @@ public struct CrossHarnessSheetView: View {
 
     private func startRelaySend() {
         let prompt = relayPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
-        cancelRelayTasks()
+        guard !prompt.isEmpty, !isRelayInFlight, coordinator.authenticated,
+              let endpoint = relayEndpoint, endpoint == coordinator.activeEndpoint else { return }
         relayError = nil
         relayResult = nil
+        answeredRelayRequestId = nil
         relayPromptSent = prompt
         startRelayTimer()
 
-        let src = sourceSession
+        let src = relaySourceSession
+        coordinator.saveResumableRelay(nil, prompt: "", from: src)
         let chosenHarness = targetHarness
         let chosenModel = selectedModel
         let chosenEffort = selectedEffort
@@ -1820,22 +1866,21 @@ public struct CrossHarnessSheetView: View {
                !ag.workspace.isEmpty {
                 return ag.workspace
             }
-            return (src?.cwd.isEmpty == false) ? src?.cwd : nil
+            guard let src, !src.cwd.isEmpty, !src.cwd.hasPrefix("__"),
+                  !src.harness.hasPrefix("remote:"), !chosenHarness.hasPrefix("remote:") else { return nil }
+            return src.cwd
         }()
         let needsExtraFields =
             (chosenHarness == "openclaw" && (!chosenAgent.isEmpty || !chosenEffort.isEmpty)) ||
             (chosenHarness == "muse" && !chosenMuseMode.isEmpty)
 
         relayWorkTask = Task {
-            defer {
-                relayTimerTask?.cancel()
-                relayTimerTask = nil
-                relayWorkTask = nil
-            }
+            defer { finishRelayWork() }
             do {
                 let res: HubRelayResult
                 if needsExtraFields {
                     res = try await executeRelayWithExtendedOptions(
+                        endpoint: endpoint,
                         from: src,
                         toHarness: chosenHarness,
                         prompt: prompt,
@@ -1849,7 +1894,7 @@ public struct CrossHarnessSheetView: View {
                     )
                 } else {
                     res = try await coordinator.apiClient.executeRelay(
-                        endpoint: coordinator.activeEndpoint,
+                        endpoint: endpoint,
                         fromHarness: src?.harness ?? "",
                         fromSessionId: src?.sessionId ?? "",
                         toHarness: chosenHarness,
@@ -1865,51 +1910,73 @@ public struct CrossHarnessSheetView: View {
                         permission: chosenPermission.isEmpty ? nil : chosenPermission
                     )
                 }
-                guard !Task.isCancelled else { return }
-                relayResult = res
-                if res.status == "completed" {
-                    coordinator.triggerNotifyHaptic(.success)
-                }
-            } catch is CancellationError {
-                return
+                guard isCurrentRelayEndpoint(endpoint) else { return }
+                applyRelayResult(res)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard isCurrentRelayEndpoint(endpoint) else { return }
                 relayError = "跨端提问失败：\(error.localizedDescription)"
                 coordinator.triggerNotifyHaptic(.error)
             }
         }
     }
 
-    private func startContinueWait(runId: String) {
-        cancelRelayTasks()
+    private func startContinueWait(runId: String, waitForReply: Bool = true) {
+        guard !runId.isEmpty, !isRelayInFlight, coordinator.authenticated,
+              let endpoint = relayEndpoint, endpoint == coordinator.activeEndpoint else { return }
         relayError = nil
         startRelayTimer()
 
         relayWorkTask = Task {
-            defer {
-                relayTimerTask?.cancel()
-                relayTimerTask = nil
-                relayWorkTask = nil
-            }
+            defer { finishRelayWork() }
             do {
                 let res = try await coordinator.apiClient.pollRelay(
-                    endpoint: coordinator.activeEndpoint,
+                    endpoint: endpoint,
                     runId: runId,
-                    wait: true,
+                    wait: waitForReply,
                     timeoutMs: 60_000
                 )
-                guard !Task.isCancelled else { return }
-                relayResult = res
-                if res.status == "completed" {
-                    coordinator.triggerNotifyHaptic(.success)
+                guard isCurrentRelayEndpoint(endpoint) else { return }
+                guard res.runId == runId else {
+                    relayError = "收到的回复与原提问不匹配。"
+                    return
                 }
-            } catch is CancellationError {
-                return
+                applyRelayResult(res)
             } catch {
-                guard !Task.isCancelled else { return }
-                relayError = "继续等待失败：\(error.localizedDescription)"
+                guard isCurrentRelayEndpoint(endpoint) else { return }
+                relayError = "读取跨端回复失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func relayInteractionResponded(_ interaction: HubPendingInteraction, in result: HubRelayResult) {
+        guard let endpoint = relayEndpoint, isCurrentRelayEndpoint(endpoint),
+              relayResult?.runId == result.runId,
+              relayResult?.pendingInteraction?.requestId == interaction.requestId else { return }
+        answeredRelayRequestId = interaction.requestId
+        var resumed = result
+        resumed.status = "running"
+        resumed.pendingInteraction = nil
+        resumed.pendingInteractionTitle = ""
+        applyRelayResult(resumed)
+        startContinueWait(runId: result.runId)
+    }
+
+    private func isCurrentRelayEndpoint(_ endpoint: HubEndpoint) -> Bool {
+        !Task.isCancelled && coordinator.authenticated && coordinator.activeEndpoint == endpoint && relayEndpoint == endpoint
+    }
+
+    private func applyRelayResult(_ result: HubRelayResult) {
+        relayResult = result
+        coordinator.saveResumableRelay(result, prompt: relayPromptSent, from: relaySourceSession)
+        if result.status == "completed" { coordinator.triggerNotifyHaptic(.success) }
+    }
+
+    private func finishRelayWork() {
+        // A cancelled task can finish after a new wait has started.
+        guard !Task.isCancelled else { return }
+        relayTimerTask?.cancel()
+        relayTimerTask = nil
+        relayWorkTask = nil
     }
 
     private func formatRelayInsertText(result: HubRelayResult, harness: String) -> String {
@@ -1982,6 +2049,7 @@ public struct CrossHarnessSheetView: View {
     }
 
     private func executeRelayWithExtendedOptions(
+        endpoint: HubEndpoint,
         from src: HubSessionSummary?,
         toHarness: String,
         prompt: String,
@@ -2019,13 +2087,14 @@ public struct CrossHarnessSheetView: View {
         }
         if !permission.isEmpty { body["permission"] = permission }
 
-        let data = try await postCrossHarnessJSON(path: "/api/cross-harness/relay", body: body, timeout: 135)
+        let data = try await postCrossHarnessJSON(path: "/api/cross-harness/relay", body: body, timeout: 135, endpoint: endpoint)
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         return HubRelayResult.fromJSON(obj)
     }
 
-    private func postCrossHarnessJSON(path: String, body: [String: Any], timeout: TimeInterval) async throws -> Data {
-        guard let baseURL = coordinator.activeEndpoint.baseURL,
+    private func postCrossHarnessJSON(path: String, body: [String: Any], timeout: TimeInterval, endpoint: HubEndpoint? = nil) async throws -> Data {
+        let destination = endpoint ?? coordinator.activeEndpoint
+        guard let baseURL = destination.baseURL,
               var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         else {
             throw HubAPIError.invalidEndpoint
@@ -2039,7 +2108,7 @@ public struct CrossHarnessSheetView: View {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(coordinator.activeEndpoint.originString ?? coordinator.activeEndpoint.baseURLString, forHTTPHeaderField: "Origin")
+        req.setValue(destination.originString ?? destination.baseURLString, forHTTPHeaderField: "Origin")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let session = await coordinator.apiClient.urlSession

@@ -3716,9 +3716,10 @@ private struct PendingInteractionsSheet: View {
     }
 }
 
-private struct PendingInteractionCardView: View {
+struct PendingInteractionCardView: View {
     @ObservedObject var coordinator: AppCoordinator
     let interaction: HubPendingInteraction
+    var onResponded: (() -> Void)? = nil
 
     @State private var showDetails = false
     @State private var isSubmitting = false
@@ -3967,6 +3968,7 @@ private struct PendingInteractionCardView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
                         }
                     }
@@ -3974,7 +3976,12 @@ private struct PendingInteractionCardView: View {
                     if question.allowFreeform || question.options.isEmpty {
                         let binding = Binding<String>(
                             get: { freeformByQ[question.id] ?? "" },
-                            set: { freeformByQ[question.id] = $0 }
+                            set: { text in
+                                freeformByQ[question.id] = text
+                                if !question.multiSelect && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    selectedOptionsByQ[question.id] = []
+                                }
+                            }
                         )
                         Group {
                             if question.isSecret {
@@ -4216,7 +4223,8 @@ private struct PendingInteractionCardView: View {
                 current.append(value)
             }
         } else {
-            current = (current == [value]) ? [] : [value]
+            current = (question.allowEmpty == true && current == [value]) ? [] : [value]
+            freeformByQ[question.id] = ""
         }
         selectedOptionsByQ[question.id] = current
     }
@@ -4235,7 +4243,7 @@ private struct PendingInteractionCardView: View {
             } else {
                 values = chosenOpts
             }
-            if values.isEmpty {
+            if values.isEmpty && q.allowEmpty != true {
                 let label = q.header.isEmpty ? q.question : q.header
                 coordinator.showToast("请先回答：\(label.prefix(24))", isError: true)
                 return
@@ -4274,7 +4282,9 @@ private struct PendingInteractionCardView: View {
         guard !isSubmitting else { return }
         isSubmitting = true
         defer { isSubmitting = false }
-        await coordinator.respondToInteraction(interaction, payload: payload)
+        if await coordinator.respondToInteraction(interaction, payload: payload) {
+            onResponded?()
+        }
     }
 }
 

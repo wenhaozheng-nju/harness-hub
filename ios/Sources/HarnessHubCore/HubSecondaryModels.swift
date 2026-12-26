@@ -796,6 +796,7 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
     public var allowFreeform: Bool
     public var multiSelect: Bool
     public var isSecret: Bool
+    public var allowEmpty: Bool?
 
     public init(
         id: String,
@@ -804,7 +805,8 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
         options: [HubInteractionOption] = [],
         allowFreeform: Bool = true,
         multiSelect: Bool = false,
-        isSecret: Bool = false
+        isSecret: Bool = false,
+        allowEmpty: Bool? = nil
     ) {
         self.id = id
         self.header = header
@@ -813,6 +815,7 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
         self.allowFreeform = allowFreeform
         self.multiSelect = multiSelect
         self.isSecret = isSecret
+        self.allowEmpty = allowEmpty
     }
 
     public static func fromJSON(_ dict: [String: Any], index: Int = 0) -> HubInteractionQuestion {
@@ -839,7 +842,8 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
             options: options,
             allowFreeform: allowFreeform,
             multiSelect: HubJSON.bool(dict, "multiSelect"),
-            isSecret: HubJSON.bool(dict, "isSecret")
+            isSecret: HubJSON.bool(dict, "isSecret"),
+            allowEmpty: HubJSON.optBool(dict, "allowEmpty")
         )
     }
 }
@@ -3921,6 +3925,11 @@ public struct HubRelayResult: Codable, Equatable, Sendable {
     public var reply: String
     public var error: String
     public var pendingInteractionTitle: String
+    public var pendingInteraction: HubPendingInteraction?
+
+    public var isResumable: Bool {
+        !runId.isEmpty && ["running", "timeout", "waiting_input"].contains(status)
+    }
     public var durationMs: Double
     public var link: HubSessionLink?
 
@@ -3933,6 +3942,7 @@ public struct HubRelayResult: Codable, Equatable, Sendable {
         reply: String = "",
         error: String = "",
         pendingInteractionTitle: String = "",
+        pendingInteraction: HubPendingInteraction? = nil,
         durationMs: Double = 0,
         link: HubSessionLink? = nil
     ) {
@@ -3944,6 +3954,7 @@ public struct HubRelayResult: Codable, Equatable, Sendable {
         self.reply = reply
         self.error = error
         self.pendingInteractionTitle = pendingInteractionTitle
+        self.pendingInteraction = pendingInteraction
         self.durationMs = durationMs
         self.link = link
     }
@@ -3952,15 +3963,25 @@ public struct HubRelayResult: Codable, Equatable, Sendable {
         let pendingObj = HubJSON.dict(dict, "pendingInteraction")
         let pendingTitle = pendingObj.map { HubJSON.trimmedStr($0, "title", "message") }
             ?? HubJSON.trimmedStr(dict, "pendingInteractionTitle")
+        let runId = HubJSON.trimmedStr(dict, "runId")
+        let harness = HubJSON.trimmedStr(dict, "harness")
+        let sessionId = HubJSON.trimmedStr(dict, "sessionId")
+        let status = HubJSON.trimmedStr(dict, "status", default: "running")
+        let scopedInteraction = pendingObj.flatMap(HubPendingInteraction.fromJSON).flatMap { item in
+            status == "waiting_input" && !runId.isEmpty && !harness.isEmpty && !sessionId.isEmpty
+                && item.harness == harness && item.sessionId == sessionId
+                && (item.runId.isEmpty || item.runId == runId) ? item : nil
+        }
         return HubRelayResult(
             relayId: HubJSON.trimmedStr(dict, "relayId"),
-            runId: HubJSON.trimmedStr(dict, "runId"),
-            harness: HubJSON.trimmedStr(dict, "harness"),
-            sessionId: HubJSON.trimmedStr(dict, "sessionId"),
-            status: HubJSON.trimmedStr(dict, "status", default: "running"),
+            runId: runId,
+            harness: harness,
+            sessionId: sessionId,
+            status: status,
             reply: HubJSON.str(dict, "reply"),
             error: HubJSON.trimmedStr(dict, "error"),
             pendingInteractionTitle: pendingTitle,
+            pendingInteraction: scopedInteraction,
             durationMs: HubJSON.double(dict, "durationMs"),
             link: HubJSON.dict(dict, "link").flatMap(HubSessionLink.fromJSON)
         )
