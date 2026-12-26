@@ -4622,6 +4622,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
 
   const cachedDetail = !sameSession ? sessionDetailCache.get(nextKey) : null;
   const preview = !sameSession && !cachedDetail ? loadSessionPreview(nextKey) : null;
+  let previewWasScrolled = false;
   if (!sameSession) {
     renderCopilotDesktopLink();
     diffDrawer?.close?.();
@@ -4666,7 +4667,12 @@ async function openSession(harness, id, { syncHash = true } = {}) {
         state.sessions.find((item) => item.harness === harness && item.id === id)?.title || "会话";
       showSessionPreview(preview);
       if (preview) {
-        scrollTranscriptToBottom($("messagesViewport"), () => reqSeq === sessionLoadSeq && !state.chatDetail);
+        const viewport = $("messagesViewport");
+        const markPreviewScrolled = () => { previewWasScrolled = true; };
+        for (const event of ["wheel", "touchmove", "pointerdown", "keydown"]) {
+          viewport.addEventListener(event, markPreviewScrolled, { once: true, passive: true, signal: activeSessionAbortCtrl.signal });
+        }
+        scrollTranscriptToBottom(viewport, () => reqSeq === sessionLoadSeq && !state.chatDetail && !previewWasScrolled);
       }
     }
   }
@@ -4684,7 +4690,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       scheduleRailRender();
       renderGlobalInteractionBanner();
       const viewport = $("messagesViewport");
-      const preservePreviewOffset = preview && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 96;
+      const preservePreviewOffset = preview && previewWasScrolled && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 96;
       const oldScrollTop = viewport.scrollTop;
       renderActiveChat({ scrollToBottom: !sameSession && !cachedDetail && !preservePreviewOffset });
       if (preservePreviewOffset) viewport.scrollTop = oldScrollTop;
@@ -6041,7 +6047,10 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
       }
       msgRenderCache.set(cacheKey, { text: rawTxt, html });
     }
-    return { key: rowKey, sig: html, html, isStep: false };
+    // The disclosure already toggles in the DOM. An unrelated SSE update must
+    // keep that node, including an expanded reply and keyboard focus.
+    const sig = [rowKey, m.role, m.status || "", m.createdAtMs || 0, renderCtx.cwd, imgSig, deferBody, rawTxt].join("\x1f");
+    return { key: rowKey, sig, html, isStep: false };
   });
 
   // Group >= 2 consecutive collapsible commentary/reasoning/tool steps into a native execution timeline
@@ -6322,16 +6331,21 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
       }
       const remainingPrev = prevRows.slice(commonPrefix);
       const remainingNext = nextRows.slice(commonPrefix);
-      if (remainingPrev.length && remainingNext.length &&
-          remainingPrev.every((row) => row.key.startsWith("__live_")) &&
-          remainingNext.every((row) => row.key.startsWith("__live_"))) {
-        const liveNodes = new Map(remainingPrev.map((row, index) => [row.key, { row, node: vp.children[commonPrefix + index] }]));
+      if (remainingPrev.length && remainingNext.length && vp.insertBefore) {
+        const nextByKey = new Map(remainingNext.map((row) => [row.key, row]));
+        const existingNodes = new Map();
+        const existingSuffix = Array.from(vp.children).slice(commonPrefix);
+        for (const [index, row] of remainingPrev.entries()) {
+          const node = existingSuffix[index];
+          if (nextByKey.get(row.key)?.sig === row.sig) existingNodes.set(row.key, node);
+          else node.remove();
+        }
         for (const row of remainingNext) {
-          const entry = liveNodes.get(row.key);
+          const node = existingNodes.get(row.key);
           const cursor = vp.children[commonPrefix];
-          if (entry?.row.sig === row.sig) {
-            if (entry.node !== cursor) vp.insertBefore(entry.node, cursor || null);
-            liveNodes.delete(row.key);
+          if (node) {
+            if (node !== cursor) vp.insertBefore(node, cursor || null);
+            existingNodes.delete(row.key);
           } else {
             const tpl = document.createElement("template");
             tpl.innerHTML = row.html;

@@ -215,6 +215,23 @@ test("a running local Claude session updates without replacing other session car
   await viewport.getByText("Claude streaming reply plus a live delta and after stale refresh", { exact: true }).waitFor();
   assert.equal(await observedOutput.count(), 1, "A late snapshot cannot erase output already shown in the transcript");
 
+  // Editing an earlier message must not replace a later reply the user is reading.
+  await history.locator("summary").click();
+  await history.getByText("Historical reply final line", { exact: true }).waitFor();
+  await history.locator("summary").focus();
+  await history.locator("summary").evaluate((node) => { window.focusedHistorySummary = node; });
+  liveEvent("session.transcript", {
+    session: { ...claude, updatedAtMs: claude.updatedAtMs + 1 },
+    activeTurnId: liveRun.turnId,
+    messages: [{ ...messages[0], text: "Updated earlier prompt" }, ...messages.slice(1),
+      { id: "live", role: "assistant", text: "Claude live transcript update", createdAtMs: Date.now() }],
+  });
+  await viewport.getByText("Updated earlier prompt", { exact: true }).waitFor();
+  assert.ok(await page.evaluate(() => window.focusedHistorySummary.isConnected &&
+    window.focusedHistorySummary === document.activeElement), "Earlier updates preserve an unchanged expanded reply and its focus");
+  assert.equal(await history.locator("h2").count(), 600);
+  await history.locator("summary").click();
+
   Object.assign(claude, { status: "waiting_input", pendingInteractionCount: 1 });
   for (const client of clients) {
     sendEvent(client, { type: "session.snapshot", harness: claude.harness, sessionId: claude.id, session: claude });
@@ -233,5 +250,45 @@ test("a running local Claude session updates without replacing other session car
 
   await rail.locator('.session-item[data-id="fixture-1"]').click();
   await page.waitForFunction(() => document.querySelector("#messagesViewport")?.textContent.includes("Codex still opens"));
+
+  // Navigation flushed Claude's cached preview. Delay its fresh detail on reload
+  // to reproduce a layout change or a deliberate scroll before the live handoff.
+  for (const intentional of [false, true]) {
+    let releaseDetail;
+    const detailGate = new Promise((resolve) => { releaseDetail = resolve; });
+    const routePattern = "**/api/sessions/claude/fixture-0?*";
+    const delay = async (route) => {
+      await detailGate;
+      await route.fallback();
+    };
+    await page.route(routePattern, delay);
+    await page.goto("about:blank");
+    await page.goto(`${origin}/#/session/claude/fixture-0`);
+    try {
+      await page.locator("#chatPreviewStatus").waitFor();
+      await page.waitForFunction(() => {
+        const view = document.querySelector("#messagesViewport");
+        return view.scrollHeight - view.clientHeight > 96;
+      });
+      await viewport.evaluate((node, intentional) => {
+        if (intentional) node.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+        node.scrollTop = 0;
+      }, intentional);
+    } finally {
+      releaseDetail();
+    }
+    await page.locator("#chatPreviewStatus").waitFor({ state: "detached" });
+    if (intentional) {
+      assert.equal(await viewport.evaluate((node) => node.scrollTop), 0, "Preserve the preview position after user scroll");
+    } else {
+      await page.waitForFunction(() => {
+        const view = document.querySelector("#messagesViewport");
+        return view.scrollTop > 0 && view.scrollHeight - view.scrollTop - view.clientHeight < 8;
+      }, undefined, { timeout: 3_000 });
+    }
+    await page.unroute(routePattern, delay);
+    await rail.locator('.session-item[data-id="fixture-1"]').click();
+    await viewport.getByText("Codex still opens", { exact: true }).waitFor();
+  }
   assert.deepEqual(errors, []);
 });
