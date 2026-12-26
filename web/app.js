@@ -24,7 +24,7 @@ import {
 } from "./session-groups.js";
 import { createComposerAssist } from "./composer-assist.js";
 import { scrollTranscriptToBottom } from "./transcript-scroll.js";
-import { clearTranscriptPreview, readTranscriptPreview, refreshSections, saveTranscriptPreview } from "./refresh-content.js";
+import { clearTranscriptPreview, readTranscriptPreview, refreshSections, retainObservedTranscriptTail, saveTranscriptPreview } from "./refresh-content.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import {
@@ -358,6 +358,8 @@ function clearSensitiveUiAndCache() {
   sessionLoadSeq += 1;
   refreshBootstrapInFlight = null;
   sessionDetailCache.clear();
+  _previewPersistPending = null;
+  flushPreviewPersist();
   try { clearTranscriptPreview(window.sessionStorage); } catch {}
   stopSSE();
   if (activeSessionAbortCtrl) {
@@ -4540,7 +4542,7 @@ function applyActiveSessionSummary(session, turnState = {}) {
   if (Object.hasOwn(turnState, "canInterrupt")) state.chatDetail.canInterrupt = turnState.canInterrupt;
   if (Object.hasOwn(turnState, "desktopRegistered")) state.chatDetail.desktopRegistered = turnState.desktopRegistered;
   if (Object.hasOwn(turnState, "desktopLiveBridge")) state.chatDetail.desktopLiveBridge = turnState.desktopLiveBridge;
-  renderActiveChat();
+  scheduleActiveChatRender();
 }
 
 async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconcile = false } = {}) {
@@ -4553,9 +4555,10 @@ async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconci
   const interactionRevision = state.interactionRevision;
   const task = (async () => {
     try {
-      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all");
+      const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all");
       if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
           state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
+      const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
       state.chatDetail = detail;
       cacheSessionDetail(key, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
@@ -4584,6 +4587,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   if (sameSession && activeSessionLoadInFlight.key === nextKey && activeSessionLoadInFlight.promise) {
     return activeSessionLoadInFlight.promise;
   }
+  if (!sameSession) flushPreviewPersist();
   if (!sameSession && prevKey && $("followupInput")) {
     draftHistoryStore?.saveDraft?.(prevKey, $("followupInput").value || "");
   }
@@ -4668,10 +4672,11 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   }
   const loadTask = (async () => {
     try {
-      const detail = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
+      const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
         signal: activeSessionAbortCtrl.signal,
       });
       if (reqSeq !== sessionLoadSeq || !state.activeSession || state.activeSession.harness !== harness || state.activeSession.id !== id) return;
+      const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
       state.chatDetail = detail;
       cacheSessionDetail(nextKey, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
@@ -4713,6 +4718,33 @@ async function openSession(harness, id, { syncHash = true } = {}) {
 const SESSION_DETAIL_CACHE_MAX = 24;
 const sessionDetailCache = new Map();
 
+const PREVIEW_PERSIST_DEBOUNCE_MS = 1500;
+let _previewPersistTimer = null;
+let _previewPersistPending = null;
+
+function flushPreviewPersist() {
+  if (_previewPersistTimer) {
+    clearTimeout(_previewPersistTimer);
+    _previewPersistTimer = null;
+  }
+  const pending = _previewPersistPending;
+  _previewPersistPending = null;
+  if (!pending) return;
+  try { saveTranscriptPreview(window.sessionStorage, authenticatedUsername, pending.key, pending.detail); } catch {}
+}
+
+function schedulePreviewPersist(key, detail) {
+  _previewPersistPending = { key, detail };
+  if (_previewPersistTimer) clearTimeout(_previewPersistTimer);
+  _previewPersistTimer = setTimeout(() => {
+    _previewPersistTimer = null;
+    const pending = _previewPersistPending;
+    _previewPersistPending = null;
+    if (!pending) return;
+    try { saveTranscriptPreview(window.sessionStorage, authenticatedUsername, pending.key, pending.detail); } catch {}
+  }, PREVIEW_PERSIST_DEBOUNCE_MS);
+}
+
 function loadSessionPreview(key) {
   try { return readTranscriptPreview(window.sessionStorage, authenticatedUsername, key); }
   catch { return null; }
@@ -4734,9 +4766,10 @@ function showSessionPreview(preview) {
   for (const id of ["btnStopRun", "btnOpenDiff", "btnOpenMuseLink", "btnArtifactsToggle"]) {
     $(id)?.classList.add("hidden");
   }
-  const messages = preview?.messages.map(({ role, text }) =>
+  const messages = preview?.messages.map(({ role, text, partial }) =>
     '<div class="msg-row' + (role === "user" ? " user" : "") + '"><div class="msg-bubble markdown-body">' +
-      renderMarkdown(stripRawProtocolNoise(text), { cachePreview: true }) + "</div></div>"
+      (partial ? '<p>缓存末尾 · 完整内容正在同步</p><pre>' + esc(text.slice(-2_000)) + '</pre>' :
+        renderMarkdown(text, { cachePreview: true })) + "</div></div>"
   ).join("") || "";
   viewport.innerHTML = messages +
     '<div class="msg-row"><div class="msg-bubble" id="chatPreviewStatus" role="status">' +
@@ -4749,7 +4782,7 @@ function cacheSessionDetail(key, detail) {
   if (sessionDetailCache.has(key)) sessionDetailCache.delete(key);
   sessionDetailCache.set(key, detail);
   if (state.activeSession && key === state.activeSession.harness + ":" + state.activeSession.id) {
-    try { saveTranscriptPreview(window.sessionStorage, authenticatedUsername, key, detail); } catch {}
+    schedulePreviewPersist(key, detail);
   }
   while (sessionDetailCache.size > SESSION_DETAIL_CACHE_MAX) {
     const oldest = sessionDetailCache.keys().next().value;
@@ -5279,7 +5312,13 @@ function buildAssistantBubbleHtml(rawText, roleLabel, timeLabel = "", opts = {})
   const cleanedCopy = stripRawProtocolNoise(rawText);
   const encoded = encodeURIComponent(cleanedCopy);
   const renderCtx = { cwd: opts.cwd || "", harness: opts.harness || "" };
-  const mdHtml = cleanedCopy ? '<div class="markdown-body">' + renderMarkdown(rawText, renderCtx) + "</div>" : "";
+  const mdHtml = opts.deferBody
+    ? '<details class="msg-fold msg-long-reply" data-fold-id="' + esc(opts.rowKey) + '"' +
+      (opts.replyOpen ? " open" : "") + '><summary><span class="fold-kind">完整回复</span>' +
+      '<span class="fold-title">' + esc(toPlainSummary(String(rawText).slice(0, 1600), 180)) + '</span></summary>' +
+      '<div class="fold-body fold-body-md markdown-body"' + (opts.replyOpen ? '>' + renderMarkdown(rawText, renderCtx) :
+        ' data-lazy-fold="' + esc(opts.rowKey) + '">') + '</div></details>'
+    : cleanedCopy ? '<div class="markdown-body">' + renderMarkdown(rawText, renderCtx) + "</div>" : "";
   const mediaHtml = renderMessageImagesHtml(opts.images || [], renderCtx);
   const kicker = roleLabel + (timeLabel ? " · " + timeLabel : "");
   const copyBtnHtml = cleanedCopy
@@ -5795,8 +5834,11 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   const prevSame = renderedChatState.sessionKey === currentSessionKey;
   const wasNearBottom = !prevSame || (vp.scrollHeight - vp.scrollTop - vp.clientHeight < 96);
   const openStepIds = new Set();
-  for (const detEl of vp.querySelectorAll("details[data-fold-id][open]")) {
-    openStepIds.add(detEl.dataset.foldId);
+  if (prevSame) {
+    for (const detEl of vp.querySelectorAll("details[data-fold-id][open]")) {
+      if (detEl.parentElement?.closest("details:not([open])")) continue;
+      openStepIds.add(detEl.dataset.foldId);
+    }
   }
   const sessionFoldStore =
     typeof expandedFoldIdsBySession !== "undefined" && expandedFoldIdsBySession
@@ -5844,6 +5886,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     if (msgs.length > 0) finalizeTurnCheck(msgs.length);
   }
 
+  lazyFoldFactories.clear();
   const rawRows = msgs.map((m, idx) => {
     let rowKey = String(m.id || (m.role + "-" + idx));
     if (m.role === "user") {
@@ -5861,19 +5904,24 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     if (m.role === "user") {
       if (m.systemContext) {
         const foldId = m.id || ("sysctx-" + idx);
-        const openAttr = openStepIds.has(foldId) ? " open" : "";
-        const preview = toPlainSummary(m.text, 78);
-        const buildSysFold = (attr) =>
+        const isOpen = openStepIds.has(foldId);
+        const preview = fastFoldPreview(m.text, 78);
+        const renderSysBody = () =>
+          '<div class="fold-body fold-body-md markdown-body">' +
+          renderMarkdown(m.text, renderCtx) +
+          "</div>";
+        if (!isOpen) lazyFoldFactories.set(foldId, renderSysBody);
+        const html =
           '<div class="msg-row msg-row-step"><details class="msg-fold is-system-ctx" data-fold-id="' +
           esc(foldId) +
           '"' +
-          attr +
+          (isOpen ? " open" : "") +
           '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">系统上下文</span>' +
           (preview ? '<span class="fold-title">' + esc(preview) + "</span>" : "") +
-          '</summary><div class="fold-body fold-body-md markdown-body">' +
-          renderMarkdown(stripRawProtocolNoise(m.text), renderCtx) +
-          "</div></details></div>";
-        return { key: rowKey, sig: buildSysFold(""), html: buildSysFold(openAttr), isStep: false };
+          "</summary>" +
+          (isOpen ? renderSysBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
+          "</details></div>";
+        return { key: rowKey, sig: html, html, isStep: false };
       }
       const clampId = currentSessionKey + ":" + rowKey;
       const isClampedExpanded = expandedUserClampIds.has(clampId);
@@ -5921,67 +5969,77 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
           ? '<span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">进展说明</span>'
           : '<span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">工具执行</span>';
       const foldId = m.id || (stepRole + "-" + String(m.title || "").slice(0, 24) + "-" + String(m.text || "").length);
-      const openAttr = openStepIds.has(foldId) ? " open" : "";
-      const cleanedFoldText = stripRawProtocolNoise(m.text);
+      const isOpen = openStepIds.has(foldId);
       const hasToolImgs = Array.isArray(m.images) && m.images.length > 0;
       const imgBadge = hasToolImgs ? '<span class="fold-badge">' + m.images.length + " 张图</span>" : "";
       const summaryText = m.title
         ? toPlainSummary(m.title, 76)
         : stepRole === "commentary" || stepRole === "reasoning"
-        ? toPlainSummary(cleanedFoldText, 76)
+        ? fastFoldPreview(m.text, 76)
         : "";
-      const foldBodyHtml =
-        stepRole === "reasoning" || stepRole === "commentary"
+      const renderStepBody = () => {
+        const cleanedFoldText = stripRawProtocolNoise(m.text);
+        return stepRole === "reasoning" || stepRole === "commentary"
           ? '<div class="fold-body fold-body-md markdown-body">' +
             renderMarkdown(cleanedFoldText, renderCtx) +
             renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) +
             "</div>"
           : formatToolBodyHtml(cleanedFoldText, renderCtx);
+      };
+      if (!isOpen) lazyFoldFactories.set(foldId, renderStepBody);
       const toolStripHtml =
         stepRole === "tool" && hasToolImgs
           ? '<div class="tool-media-strip">' + renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) + "</div>"
           : "";
-      const buildFold = (attr) =>
+      const html =
         '<div class="msg-row msg-row-step"><details class="msg-fold ' +
         foldKindCls +
         '" data-fold-id="' +
         esc(foldId) +
         '"' +
-        attr +
+        (isOpen ? " open" : "") +
         "><summary>" +
         icon +
         (summaryText ? '<span class="fold-title">' + esc(summaryText) + "</span>" : "") +
         imgBadge +
         "</summary>" +
-        foldBodyHtml +
+        (isOpen ? renderStepBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
         "</details>" +
         toolStripHtml +
         "</div>";
       return {
         key: rowKey,
         foldId,
-        sig: buildFold(""),
-        html: buildFold(openAttr),
+        sig: html,
+        html,
         isStep: !hasToolImgs,
         stepRole,
-        stepPreview: summaryText || toPlainSummary(cleanedFoldText, 64),
+        stepPreview: summaryText || fastFoldPreview(m.text, 64),
       };
     }
     const rawTxt = String(m.text || "");
     const txtLen = rawTxt.length;
-    const txtMid = txtLen > 96 ? rawTxt.slice(Math.floor(txtLen / 2) - 16, Math.floor(txtLen / 2) + 16) : "";
-    const cacheKey = [rowKey, m.role, m.status || "", renderCtx.harness, renderCtx.cwd, imgSig, txtLen, rawTxt.slice(0, 32), txtMid, rawTxt.slice(-48)].join("|");
-    let html = msgRenderCache.get(cacheKey);
+    const activeRunStartedAt = Number(live?.startedAtMs || 0);
+    const messageCreatedAt = Number(m.createdAtMs || 0);
+    // A merge can append cached replies after the current user entry.
+    const historicalReply = idx < lastUserIdxInMsgs ||
+      (isRunning && activeRunStartedAt > 0 && messageCreatedAt > 0 && messageCreatedAt < activeRunStartedAt);
+    const deferBody = m.role === "assistant" && historicalReply && txtLen >= 16_000;
+    const replyOpen = deferBody && openStepIds.has(rowKey);
+    if (deferBody && !replyOpen) lazyFoldFactories.set(rowKey, () => renderMarkdown(rawTxt, renderCtx));
+    const cacheKey = [deferBody, replyOpen, currentSessionKey, rowKey, m.role, m.status || "", renderCtx.harness, renderCtx.cwd, imgSig].join("|");
+    const cached = msgRenderCache.get(cacheKey);
+    let html = cached?.text === rawTxt ? cached.html : null;
     if (html) {
       msgRenderCache.delete(cacheKey);
-      msgRenderCache.set(cacheKey, html);
+      msgRenderCache.set(cacheKey, { text: rawTxt, html });
     } else {
-      html = buildAssistantBubbleHtml(m.text, meta.label, fmtTime(m.createdAtMs), { images: m.images || [], rowKey, ...renderCtx });
+      html = buildAssistantBubbleHtml(m.text, meta.label, fmtTime(m.createdAtMs), { images: m.images || [], rowKey, deferBody, replyOpen, ...renderCtx });
       if (msgRenderCache.size >= 600) {
         const oldestKey = msgRenderCache.keys().next().value;
         if (oldestKey !== undefined) msgRenderCache.delete(oldestKey);
       }
-      msgRenderCache.set(cacheKey, html);
+      msgRenderCache.set(cacheKey, { text: rawTxt, html });
     }
     return { key: rowKey, sig: html, html, isStep: false };
   });
@@ -6044,69 +6102,80 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
         }
       }
       const grpOpen = isGrpOpen ? " open" : "";
-      const innerHtml = slice.map((r) => r.html).join("");
-      const buildGrp = (attr) =>
+      const renderGroupBody = () => slice.map((r) => r.html).join("");
+      if (!isGrpOpen) lazyFoldFactories.set(grpId, renderGroupBody);
+      const summaryInnerHtml =
+        '<span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
+        count + ' 步</span><span class="fold-title">' + esc(titleDesc) + "</span>";
+      const html =
         '<div class="msg-row msg-row-step"><details class="msg-fold msg-step-group" data-fold-id="' +
         esc(grpId) +
         '"' +
-        attr +
-        '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
-        count +
-        ' 步</span><span class="fold-title">' +
-        esc(titleDesc) +
-        '</span></summary><div class="fold-body msg-step-group-body">' +
-        innerHtml +
-        "</div></details></div>";
-      nextRows.push({ key: grpId, sig: buildGrp(""), html: buildGrp(grpOpen) });
+        grpOpen +
+        "><summary>" + summaryInnerHtml + "</summary>" +
+        (isGrpOpen
+          ? '<div class="fold-body msg-step-group-body">' + renderGroupBody() + "</div>"
+          : '<div class="fold-body msg-step-group-body" data-lazy-fold="' + esc(grpId) + '"></div>') +
+        "</details></div>";
+      nextRows.push({
+        key: grpId, sig: html, html, isStepGroup: true, isGrpOpen, summaryInnerHtml, stepRows: slice,
+      });
     }
     i = j - 1;
   }
 
   if (live && live.status === "running") {
     if (Array.isArray(live.commentaries) && live.commentaries.length > 0) {
-      const commItemsHtml = live.commentaries
-        .slice(-6)
-        .map(
-          (c, cIdx) =>
-            '<div class="live-comm-item markdown-body">' +
-            renderMarkdown(stripRawProtocolNoise(c.text), renderCtx) +
-            "</div>" +
-            (cIdx < Math.min(live.commentaries.length, 6) - 1 ? '<hr class="md-hr"/>' : "")
-        )
-        .join("");
       const latestCommPreview = toPlainSummary(live.commentaries[live.commentaries.length - 1].text, 72);
+      const foldId = "__live_commentaries__";
+      const isOpen = openStepIds.has(foldId);
+      const renderCommentaries = () => live.commentaries.map((item) =>
+        '<div class="live-comm-item markdown-body">' + renderMarkdown(item.text, renderCtx) + '</div>'
+      ).join('<hr class="md-hr"/>');
+      if (!isOpen) lazyFoldFactories.set(foldId, renderCommentaries);
       const html =
-        '<div class="msg-row msg-row-step"><details class="msg-fold is-commentary"><summary><span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">阶段进展</span><span class="fold-badge">' +
-        live.commentaries.length +
-        '</span><span class="fold-title">' +
-        esc(latestCommPreview) +
-        '</span></summary><div class="fold-body fold-body-md">' +
-        commItemsHtml +
-        "</div></details></div>";
-      nextRows.push({ key: "__live_commentaries__", sig: html, html });
+        '<div class="msg-row msg-row-step has-fold"><details class="msg-fold is-commentary" data-fold-id="' + foldId +
+        '"' + (isOpen ? " open" : "") + '><summary><span class="fold-dot is-commentary" aria-hidden="true"></span>' +
+        '<span class="fold-kind">阶段进展</span><span class="fold-badge">' + live.commentaries.length +
+        '</span><span class="fold-title">' + esc(latestCommPreview) + '</span></summary>' +
+        '<div class="fold-body fold-body-md"' + (isOpen ? '>' + renderCommentaries() :
+          ' data-lazy-fold="' + foldId + '">') + '</div></details></div>';
+      nextRows.push({ key: foldId, sig: html, html });
     }
     if (live.reasoning) {
+      const foldId = "__live_reasoning__";
+      const manuallyCollapsed = collapsedLiveFoldIds.has(currentSessionKey + ":" + foldId);
+      const isOpen = !manuallyCollapsed && (openStepIds.has(foldId) || live.reasoning.length < 4000);
+      const renderReasoning = () => renderMarkdown(live.reasoning, renderCtx);
+      if (!isOpen) lazyFoldFactories.set(foldId, renderReasoning);
+      // Layout a short, stable heading while a long chain of reasoning is collapsed.
+      const preview = isOpen ? "" : fastFoldPreview(live.reasoning.slice(-500), 76);
+      const reasoningBodyHtml = isOpen ? renderReasoning() : "";
       const html =
-        '<div class="msg-row msg-row-step"><details class="msg-fold is-reasoning" open><summary><span class="fold-dot is-reasoning" aria-hidden="true"></span><span class="fold-kind">正在思考…</span></summary><div class="fold-body fold-body-md markdown-body">' +
-          renderMarkdown(stripRawProtocolNoise(live.reasoning), renderCtx) +
-          "</div></details></div>";
-      nextRows.push({ key: "__live_reasoning__", sig: html, html });
+        '<div class="msg-row msg-row-step has-fold"><details class="msg-fold is-reasoning" data-fold-id="' + foldId +
+        '"' + (isOpen ? " open" : "") + '><summary><span class="fold-dot is-reasoning" aria-hidden="true"></span>' +
+        '<span class="fold-kind">正在思考…</span>' +
+        (preview ? '<span class="fold-title">' + esc(preview) + '</span>' : "") +
+        '</summary><div class="fold-body fold-body-md markdown-body"' +
+        (isOpen ? "" : ' data-lazy-fold="' + foldId + '"') + '>' + reasoningBodyHtml + "</div></details></div>";
+      nextRows.push({ key: foldId, sig: "live_reas|" + (isOpen ? live.reasoning : preview), html });
     }
     if (live.tools?.length) {
-      const latestTools = live.tools
-        .slice(-5)
-        .map((t) => "• " + esc(toPlainSummary(t.title, 90)))
+      const foldId = "__live_tools__";
+      const isOpen = openStepIds.has(foldId);
+      const renderTools = () => live.tools
+        .map((tool) => "• " + esc(toPlainSummary(tool.title, 90)) + (tool.text ? "\n  " + esc(String(tool.text)) : ""))
         .join("\n");
+      if (!isOpen) lazyFoldFactories.set(foldId, renderTools);
       const lastToolTitle = toPlainSummary(live.tools[live.tools.length - 1].title, 68);
       const html =
-        '<div class="msg-row msg-row-step"><details class="msg-fold is-tool"><summary><span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">正在调用工具</span><span class="fold-badge">' +
-          live.tools.length +
-          '</span><span class="fold-title">' +
-          esc(lastToolTitle) +
-          '</span></summary><div class="fold-body">' +
-          latestTools +
-          "</div></details></div>";
-      nextRows.push({ key: "__live_tools__", sig: html, html });
+        '<div class="msg-row msg-row-step has-fold"><details class="msg-fold is-tool" data-fold-id="' + foldId +
+        '"' + (isOpen ? " open" : "") + '><summary><span class="fold-dot is-tool" aria-hidden="true"></span>' +
+        '<span class="fold-kind">正在调用工具</span><span class="fold-badge">' + live.tools.length +
+        '</span><span class="fold-title">' + esc(lastToolTitle) + '</span></summary>' +
+        '<div class="fold-body"' + (isOpen ? '>' + renderTools() : ' data-lazy-fold="' + foldId + '">') +
+        '</div></details></div>';
+      nextRows.push({ key: foldId, sig: html, html });
     }
     const activeStreamText = live.text || live.liveCommentary || "";
     const lastDiskText = msgs.length && msgs[msgs.length - 1].role === "assistant" ? msgs[msgs.length - 1].text : "";
@@ -6168,9 +6237,109 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
     commonPrefix++;
   }
 
+  const firstChangedRow = commonPrefix;
   const changed = !prevSame || commonPrefix !== prevRows.length || nextRows.length !== prevRows.length;
   if (changed) {
-    if (prevSame && commonPrefix > 0 && vp.children.length === prevRows.length) {
+    if (prevSame && vp.children.length === prevRows.length) {
+      // Patch open step-groups in place when new steps append so expanded folds never collapse or flicker.
+      while (
+        commonPrefix < prevRows.length &&
+        commonPrefix < nextRows.length &&
+        prevRows[commonPrefix].key === nextRows[commonPrefix].key
+      ) {
+        const prevRow = prevRows[commonPrefix];
+        const nextRow = nextRows[commonPrefix];
+        const domRow = vp.children[commonPrefix];
+        if (prevRow.sig === nextRow.sig) {
+          commonPrefix += 1;
+          continue;
+        }
+        if (
+          prevRow.isStepGroup &&
+          nextRow.isStepGroup &&
+          nextRow.isGrpOpen &&
+          domRow &&
+          typeof domRow.querySelector === "function" &&
+          Array.isArray(prevRow.stepRows) &&
+          Array.isArray(nextRow.stepRows) &&
+          nextRow.stepRows.length >= prevRow.stepRows.length
+        ) {
+          const detEl = domRow.querySelector("details.msg-step-group");
+          const sumEl = detEl?.querySelector(":scope > summary");
+          const bodyEl = detEl?.querySelector(":scope > .msg-step-group-body");
+          if (detEl && detEl.open && sumEl && bodyEl && !bodyEl.hasAttribute("data-lazy-fold")) {
+            let innerPrefix = 0;
+            while (
+              innerPrefix < prevRow.stepRows.length &&
+              innerPrefix < nextRow.stepRows.length &&
+              prevRow.stepRows[innerPrefix].key === nextRow.stepRows[innerPrefix].key &&
+              prevRow.stepRows[innerPrefix].sig === nextRow.stepRows[innerPrefix].sig
+            ) {
+              innerPrefix += 1;
+            }
+            if (innerPrefix === prevRow.stepRows.length && bodyEl.children.length === prevRow.stepRows.length) {
+              sumEl.innerHTML = nextRow.summaryInnerHtml;
+              if (nextRow.stepRows.length > innerPrefix) {
+                const tplStep = document.createElement("template");
+                tplStep.innerHTML = nextRow.stepRows.slice(innerPrefix).map((r) => r.html).join("");
+                bodyEl.appendChild(tplStep.content);
+              }
+              commonPrefix += 1;
+              continue;
+            }
+          }
+        }
+        // Patch single trailing streaming row in place without detaching the outer .msg-row.
+        if (
+          prevRows.length === nextRows.length &&
+          commonPrefix === nextRows.length - 1 &&
+          domRow &&
+          typeof domRow.querySelector === "function"
+        ) {
+          if (nextRow.key === "__live_text__" && typeof document.createElement === "function") {
+            const tplLive = document.createElement("template");
+            tplLive.innerHTML = nextRow.html;
+            const nextBubble = tplLive.content.firstElementChild?.querySelector?.(".msg-bubble");
+            const curBubble = domRow.querySelector(".msg-bubble");
+            if (nextBubble && curBubble) {
+              curBubble.innerHTML = nextBubble.innerHTML;
+              commonPrefix += 1;
+              continue;
+            }
+          }
+        }
+        if (domRow && nextRow.key.startsWith("__live_")) {
+          const tpl = document.createElement("template");
+          tpl.innerHTML = nextRow.html;
+          const focusedSummary = domRow.contains(document.activeElement) && document.activeElement?.tagName === "SUMMARY";
+          const replacement = tpl.content.firstElementChild;
+          domRow.replaceWith(replacement);
+          if (focusedSummary) replacement.querySelector("summary")?.focus({ preventScroll: true });
+          commonPrefix += 1;
+          continue;
+        }
+        break;
+      }
+      const remainingPrev = prevRows.slice(commonPrefix);
+      const remainingNext = nextRows.slice(commonPrefix);
+      if (remainingPrev.length && remainingNext.length &&
+          remainingPrev.every((row) => row.key.startsWith("__live_")) &&
+          remainingNext.every((row) => row.key.startsWith("__live_"))) {
+        const liveNodes = new Map(remainingPrev.map((row, index) => [row.key, { row, node: vp.children[commonPrefix + index] }]));
+        for (const row of remainingNext) {
+          const entry = liveNodes.get(row.key);
+          const cursor = vp.children[commonPrefix];
+          if (entry?.row.sig === row.sig) {
+            if (entry.node !== cursor) vp.insertBefore(entry.node, cursor || null);
+            liveNodes.delete(row.key);
+          } else {
+            const tpl = document.createElement("template");
+            tpl.innerHTML = row.html;
+            vp.insertBefore(tpl.content, cursor || null);
+          }
+          commonPrefix += 1;
+        }
+      }
       while (vp.children.length > commonPrefix) {
         vp.lastElementChild.remove();
       }
@@ -6196,19 +6365,23 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   renderGlobalInteractionBanner();
   let contentReady;
   if (changed) {
+    // Rebuild transcript-derived controls only when the persisted messages change.
+    if (!prevSame || renderedChatState.messages !== msgs || renderedChatState.messageCount !== msgs.length) {
+      renderedChatState.messages = msgs;
+      renderedChatState.messageCount = msgs.length;
+      const jumpMsgs = msgs.flatMap((message, index) => {
+        if (message.role !== "user" || message.systemContext) return [];
+        const text = String(message.text || "");
+        return [{ ...message, id: "user:" + index + ":" + text.length + ":" + text.slice(0, 24) }];
+      });
+      renderPromptJumpRail({ railEl: $("promptJumpRail"), viewportEl: vp, messages: jumpMsgs });
+      const extractedPlan = extractActivePlanItems(msgs);
+      renderPlanProgressStrip({
+        containerEl: $("planProgressStrip"),
+        items: Array.isArray(extractedPlan) ? extractedPlan : extractedPlan?.items || [],
+      });
+    }
     contentReady = hydrateMermaidBlocks(vp).catch(() => {});
-    const jumpMsgs = msgs
-      .map((m, idx) => {
-        if (m.role !== "user") return m;
-        if (m.systemContext) return null;
-        const uTxt = String(m.text || "");
-        return { ...m, id: "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24) };
-      })
-      .filter(Boolean);
-    renderPromptJumpRail({ railEl: $("promptJumpRail"), viewportEl: vp, messages: jumpMsgs });
-    const extractedPlan = extractActivePlanItems(msgs);
-    const planItems = Array.isArray(extractedPlan) ? extractedPlan : extractedPlan?.items || [];
-    renderPlanProgressStrip({ containerEl: $("planProgressStrip"), items: planItems });
   }
   renderActiveFollowupQueue();
   if (scrollToBottom || (changed && wasNearBottom)) {
@@ -6220,13 +6393,15 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   } else {
     const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
     if (vp.scrollTop > maxTop) vp.scrollTop = maxTop;
-    const hasNewContent = prevSame && changed && (nextRows.length > prevRows.length || commonPrefix < nextRows.length);
+    const hasNewContent = prevSame && changed && (nextRows.length > prevRows.length || firstChangedRow < nextRows.length);
     updateJumpBottomButton({ markNew: hasNewContent });
   }
 }
 
 const msgRenderCache = new Map();
 const expandedFoldIdsBySession = new Map();
+const lazyFoldFactories = new Map();
+const collapsedLiveFoldIds = new Set();
 let _rafChatId = 0;
 let _rafRailId = 0;
 let _railCoalesceTimer = null;
@@ -6253,6 +6428,39 @@ function forgetOpenFold(sessionKey, foldId) {
   if (!sessionKey || !foldId) return;
   expandedFoldIdsBySession.get(sessionKey)?.delete(foldId);
 }
+
+function fastFoldPreview(raw, maxLen = 76) {
+  const s = String(raw || "");
+  if (!s) return "";
+  const sliced = s.length > 2048 ? s.slice(0, 2048) : s;
+  return toPlainSummary(stripRawProtocolNoise(sliced), maxLen);
+}
+
+function hydrateLazyDetailsFold(detailsEl) {
+  if (!detailsEl || !detailsEl.open) return false;
+  const foldId = detailsEl.getAttribute("data-fold-id");
+  if (!foldId) return false;
+  let slot = null;
+  for (const child of detailsEl.children) {
+    if (child.getAttribute?.("data-lazy-fold") === foldId) {
+      slot = child;
+      break;
+    }
+  }
+  if (!slot) return false;
+  const factory = lazyFoldFactories.get(foldId);
+  if (typeof factory !== "function") return false;
+  const rendered = factory();
+  if (slot.classList.contains("fold-lazy-slot")) {
+    slot.outerHTML = rendered;
+  } else {
+    slot.removeAttribute("data-lazy-fold");
+    slot.innerHTML = rendered;
+  }
+  hydrateMermaidBlocks(detailsEl).catch(() => {});
+  return true;
+}
+
 
 function scheduleActiveChatRender({ immediate = false } = {}) {
   if (!immediate) {
@@ -6588,7 +6796,7 @@ function connectSSE() {
         live.status = evt.session.status;
       }
       syncAttentionAfterSessionsUpdate(state.sessions);
-      renderSessionRail();
+      scheduleRailRender();
       renderGlobalInteractionBanner();
       syncAssistantLiveSessions();
       if (isActiveChat) {
@@ -6605,20 +6813,24 @@ function connectSSE() {
       const live = state.liveStream.get(key);
       if ((evt.harness === "codex" || evt.harness === "copilot") && evt.session?.status === "idle" && evt.terminalTurnId &&
           live?.status === "running" && live.turnId && live.turnId !== evt.terminalTurnId) return;
+      const isFocused = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId;
+      const incoming = { ...evt, session: { ...evt.session, harness: evt.harness, id: evt.sessionId } };
+      const observed = isFocused ? retainObservedTranscriptTail(state.chatDetail, incoming) : incoming;
+      if (observed.session !== incoming.session) return;
       const idx = findSessionIdx(evt.harness, evt.sessionId, evt.session);
       if (idx >= 0) state.sessions[idx] = { ...state.sessions[idx], ...evt.session };
       if (evt.session.status && !isActiveJobStatus(evt.session.status)) {
         state.liveStream.delete(key);
       }
       syncAttentionAfterSessionsUpdate(state.sessions);
-      renderSessionRail();
+      scheduleRailRender();
       renderGlobalInteractionBanner();
-      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+      if (isFocused) {
         activeTranscriptSeq += 1;
         state.chatDetail = {
           ...(state.chatDetail || {}),
           session: { ...(state.chatDetail?.session || {}), ...(evt.session || {}) },
-          messages: evt.messages,
+          messages: observed.messages,
           activeTurnId: evt.activeTurnId || null,
           terminalTurnId: evt.terminalTurnId,
           terminalTurnStatus: evt.terminalTurnStatus,
@@ -6630,7 +6842,7 @@ function connectSSE() {
           artifacts: evt.artifacts || state.chatDetail?.artifacts || [],
           ...(evt.links ? { links: evt.links } : {}),
         };
-        renderActiveChat();
+        scheduleActiveChatRender();
       }
       await reconcileNativeQueue(evt.harness, evt.sessionId, evt);
       return;
@@ -8590,8 +8802,23 @@ function bindEvents() {
         const foldId = det.getAttribute("data-fold-id");
         const sKey = state.activeSession ? state.activeSession.harness + ":" + state.activeSession.id : "";
         if (foldId && sKey) {
-          if (det.open) rememberOpenFold(sKey, foldId);
-          else forgetOpenFold(sKey, foldId);
+          if (foldId === "__live_reasoning__") {
+            const key = sKey + ":" + foldId;
+            if (det.open) collapsedLiveFoldIds.delete(key);
+            else collapsedLiveFoldIds.add(key);
+          }
+          if (det.open) {
+            rememberOpenFold(sKey, foldId);
+            hydrateLazyDetailsFold(det);
+          } else {
+            forgetOpenFold(sKey, foldId);
+            if (det.classList.contains("msg-step-group")) {
+              for (const child of det.querySelectorAll("details[data-fold-id][open]")) {
+                forgetOpenFold(sKey, child.dataset.foldId);
+                child.open = false;
+              }
+            }
+          }
         }
       }
     },

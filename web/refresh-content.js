@@ -1,15 +1,19 @@
 const SNAPSHOT_KEY = "harness_hub_transcript_preview_v1";
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const MAX_BYTES = 160_000;
+const MAX_PREVIEWS = 6;
+
+function storedPreviews(storage, username, now) {
+  const cached = JSON.parse(storage.getItem(SNAPSHOT_KEY) || "null");
+  if (!cached || cached.username !== username) return [];
+  return (Array.isArray(cached.entries) ? cached.entries : [cached]).filter((entry) =>
+    Number.isFinite(entry.savedAt) && entry.savedAt <= now && now - entry.savedAt <= MAX_AGE && Array.isArray(entry.messages));
+}
 
 export function readTranscriptPreview(storage, username, key, now = Date.now()) {
   if (!username || !key) return null;
   try {
-    const cached = JSON.parse(storage.getItem(SNAPSHOT_KEY) || "null");
-    if (cached?.username !== username || cached.key !== key ||
-        !Number.isFinite(cached.savedAt) || cached.savedAt > now ||
-        now - cached.savedAt > MAX_AGE || !Array.isArray(cached.messages)) return null;
-    return cached;
+    return storedPreviews(storage, username, now).find((entry) => entry.key === key) || null;
   } catch {
     return null;
   }
@@ -22,21 +26,58 @@ export function saveTranscriptPreview(storage, username, key, detail, now = Date
   for (const item of detail.messages.slice(-100).reverse()) {
     if (!["user", "assistant"].includes(item?.role) || item.systemContext ||
         item.phase === "commentary" || typeof item.text !== "string" || !item.text.trim()) continue;
-    if (item.text.length > 24_000) continue;
-    length += item.text.length;
+    const partial = item.text.length > 24_000;
+    const text = partial ? item.text.slice(-2_000) : item.text;
+    length += text.length;
     if (length > MAX_BYTES) break;
-    messages.unshift({ role: item.role, text: item.text });
+    messages.unshift({ role: item.role, text, ...(partial ? { partial } : {}) });
     if (messages.length === 24) break;
   }
   try {
-    if (!messages.length) {
-      clearTranscriptPreview(storage);
-    } else {
-      storage.setItem(SNAPSHOT_KEY, JSON.stringify({
-        username, key, savedAt: now, title: String(detail.session?.title || "").slice(0, 160), messages,
-      }));
-    }
+    if (!messages.length) return;
+    const previous = storedPreviews(storage, username, now).filter((entry) => entry.key !== key);
+    const snapshot = { key, savedAt: now, title: String(detail.session?.title || "").slice(0, 160), messages };
+    storage.setItem(SNAPSHOT_KEY, JSON.stringify({ username, entries: [snapshot, ...previous].slice(0, MAX_PREVIEWS) }));
   } catch {}
+}
+
+// A native read can lag behind a tail already delivered by the event stream. Only
+// retain an observed tail when the incoming messages prove that they overlap it.
+export function retainObservedTranscriptTail(previous, incoming) {
+  if (!previous?.session || !incoming?.session || previous.session.id !== incoming.session.id ||
+      previous.session.harness !== incoming.session.harness ||
+      !Array.isArray(previous.messages) || !Array.isArray(incoming.messages)) return incoming;
+
+  const last = incoming.messages.at(-1);
+  const known = previous.messages;
+  const matchingIndex = last?.id ? known.findLastIndex((item) => item.id === last.id) : -1;
+  const incomingTime = Number(last?.createdAtMs || 0);
+  const previousTime = Number(known.at(-1)?.createdAtMs || 0);
+  const summaryOlder = Number(incoming.session.updatedAtMs || 0) < Number(previous.session.updatedAtMs || 0);
+  const knownBusy = ["running", "waiting_input"].includes(previous.session.status);
+  const incomingBusy = ["running", "waiting_input"].includes(incoming.session.status);
+  const sameTurn = !previous.activeTurnId || !incoming.activeTurnId || previous.activeTurnId === incoming.activeTurnId;
+  if (!sameTurn || (incoming.terminalTurnId && !summaryOlder)) return incoming;
+
+  const extendsKnown = matchingIndex >= 0 && known[matchingIndex]?.role === last.role &&
+    typeof last.text === "string" && typeof known[matchingIndex].text === "string" &&
+    last.text.length > 0 && known[matchingIndex].text.startsWith(last.text) && known[matchingIndex].text !== last.text;
+  const missingTail = matchingIndex >= 0 && matchingIndex < known.length - 1 &&
+    (summaryOlder || (incomingTime > 0 && previousTime >= incomingTime && (incomingBusy || knownBusy)));
+  const emptyLagging = !incoming.messages.length && known.length > 0 &&
+    (summaryOlder || (incomingBusy && knownBusy && previous.activeTurnId && previous.activeTurnId === incoming.activeTurnId));
+  if (!extendsKnown && !missingTail && !emptyLagging) return incoming;
+
+  const messages = emptyLagging ? known : [...incoming.messages.slice(0, -1), extendsKnown ? known[matchingIndex] : last];
+  if (missingTail) messages.push(...known.slice(matchingIndex + 1));
+  const totalMessageCount = Math.max(messages.length, previous.totalMessageCount || 0, incoming.totalMessageCount || 0);
+  return {
+    ...incoming,
+    session: summaryOlder ? { ...incoming.session, ...previous.session } : incoming.session,
+    messages,
+    totalMessageCount,
+    hasMoreMessages: totalMessageCount > messages.length && Boolean(incoming.hasMoreMessages || previous.hasMoreMessages),
+  };
 }
 
 export function clearTranscriptPreview(storage) {

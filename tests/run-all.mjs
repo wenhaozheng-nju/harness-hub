@@ -40,6 +40,7 @@ const SUITES = [
   { name: "composer-enter", file: "test-composer-enter.mjs" },
   { name: "composer-and-transcript-view", file: "test-composer-and-transcript-view.mjs" },
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
+  { name: "refresh-content", file: "test-refresh-content.mjs" },
   { name: "running-session-browser", file: "test-running-session-browser.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
   { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },

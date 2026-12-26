@@ -4,6 +4,7 @@ import {
   clearTranscriptPreview,
   readTranscriptPreview,
   refreshSections,
+  retainObservedTranscriptTail,
   saveTranscriptPreview,
 } from "../web/refresh-content.js";
 import { renderMarkdown } from "../web/rich-render.js";
@@ -33,7 +34,8 @@ test("a reload restores only the authenticated tab's same-session bounded transc
   }, time);
   const hit = readTranscriptPreview(cache, "test", "codex:local", time + 200);
   assert.equal(hit.title, "Cached session");
-  assert.deepEqual(hit.messages, [{ role: "user", text: "same prompt" }, { role: "assistant", text: "complete reply" }]);
+  assert.deepEqual(hit.messages, [{ role: "user", text: "same prompt" }, { role: "assistant", text: "complete reply" },
+    { role: "assistant", text: "x".repeat(2000), partial: true }]);
   assert.equal(hit.liveRun, undefined);
   assert.equal(readTranscriptPreview(cache, "other", "codex:local", time), null);
   assert.equal(readTranscriptPreview(cache, "", "codex:local", time), null);
@@ -42,6 +44,33 @@ test("a reload restores only the authenticated tab's same-session bounded transc
   assert.equal(readTranscriptPreview(storage(), "test", "codex:local", time), null);
   clearTranscriptPreview(cache);
   assert.equal(readTranscriptPreview(cache, "test", "codex:local", time), null);
+});
+
+test("switching sessions preserves separate previews and reload shows the newest long message tail", () => {
+  const cache = storage();
+  const detail = (text) => ({ messages: [{ role: "assistant", text }] });
+  saveTranscriptPreview(cache, "owner", "claude-mac:one", detail("a".repeat(30_000) + "newest Claude text"), 100);
+  saveTranscriptPreview(cache, "owner", "codex:two", detail("Codex text"), 200);
+  saveTranscriptPreview(cache, "owner", "claude-mac:one", { messages: [] }, 300);
+  assert.match(readTranscriptPreview(cache, "owner", "claude-mac:one", 300).messages[0].text, /newest Claude text$/);
+  assert.equal(readTranscriptPreview(cache, "owner", "codex:two", 300).messages[0].text, "Codex text");
+  assert.equal(readTranscriptPreview(cache, "other", "claude-mac:one", 300), null);
+});
+
+test("an older native response retains already seen output without overriding newer turns or edits", () => {
+  const summary = { harness: "claude-mac", id: "one", status: "running", updatedAtMs: 100 };
+  const base = { id: "base", role: "assistant", text: "Started", createdAtMs: 20 };
+  const suffix = { id: "next", role: "assistant", text: "New Claude output", createdAtMs: 25 };
+  const previous = { session: { ...summary, updatedAtMs: 110 }, activeTurnId: "turn-a", messages: [base, suffix] };
+  const incoming = { session: summary, activeTurnId: "turn-a", messages: [base] };
+  assert.deepEqual(retainObservedTranscriptTail(previous, incoming).messages, [base, suffix]);
+  assert.deepEqual(retainObservedTranscriptTail(previous, { ...incoming, messages: [base, { ...suffix, text: "New Claude" }] }).messages, [base, suffix]);
+  const edited = { ...incoming, session: { ...summary, updatedAtMs: 120 }, messages: [base, { ...suffix, text: "Edited reply" }] };
+  assert.equal(retainObservedTranscriptTail(previous, edited), edited);
+  const completed = { ...incoming, session: { ...summary, updatedAtMs: 120, status: "idle" }, terminalTurnId: "turn-a" };
+  assert.equal(retainObservedTranscriptTail(previous, completed), completed);
+  const newTurn = { ...incoming, activeTurnId: "turn-b" };
+  assert.equal(retainObservedTranscriptTail(previous, newTurn), newTurn);
 });
 
 test("a blocked auxiliary request does not hold the session or directory", async () => {
