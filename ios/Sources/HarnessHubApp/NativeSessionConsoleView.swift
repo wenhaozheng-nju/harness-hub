@@ -3297,7 +3297,8 @@ public struct SessionChatDetailView: View {
     private var runningSubmitControls: some View {
         HStack(spacing: 6) {
             if hasComposerPayload {
-                if activeDetail?.canSteer == true && (activeDetail?.session.nativeDesktopConnected != true || coordinator.sessionImages.isEmpty) {
+                if activeDetail?.canSteer == true &&
+                    ((session.harness != "antigravity" && activeDetail?.session.nativeDesktopConnected != true) || coordinator.sessionImages.isEmpty) {
                     Button {
                         Task { await sendCurrentTurn(steer: true) }
                     } label: {

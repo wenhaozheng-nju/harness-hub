@@ -185,6 +185,9 @@ struct HarnessHubVerifyMain {
             t.check(!liveStream.isStreaming, "Live SSE stream marked completed for matching session")
         }
 
+        let nativeAgySteer = HubSendTurnRequest(sessionId: "s-antigravity", steer: true, prompt: "Continue with this change").toJSON()
+        t.check(nativeAgySteer["steer"] as? Bool == true && nativeAgySteer["expectedTurnId"] == nil &&
+                nativeAgySteer["sessionId"] as? String == "s-antigravity", "Native Antigravity steering needs the session ID but no Hub turn ID")
         let desktop = HubSessionSummary.fromJSON([
             "harness": "claude", "id": "s-desktop", "status": "waiting_input",
             "nativeDesktopConnected": true, "nativeDesktopDelivery": "held"

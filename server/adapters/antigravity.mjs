@@ -50,6 +50,10 @@ function unconfirmedTurn(message, statusCode, nativeSessionId) {
   return Object.assign(httpError(message, statusCode), { requiresNativeReview: true, nativeSessionId });
 }
 
+function nativeConversationIsRunning(conversation, workers, hasPendingWork) {
+  return conversation?.state?.runState === "RUN_STATE_RUNNING" || Boolean(workers?.size || hasPendingWork);
+}
+
 async function readFileTail(filePath, root, limit, tail = false) {
   let handle;
   try {
@@ -145,6 +149,8 @@ export function createAntigravityAdapter({
   const sessions = new Map();
   const watchers = new Map();
   const busyIds = new Set();
+  const steeringIds = new Set();
+  const inputDelivery = new Map();
   const pendingInteractions = new Map();
   const resolvedStepSuppressions = new Set();
   const autoApprovedAttempts = new Map();
@@ -180,6 +186,34 @@ export function createAntigravityAdapter({
       if (entry.interaction.sessionId === conversationId) return true;
     }
     return false;
+  }
+
+  function watcherForConversation(id) {
+    return [...watchers.values()].find((watcher) => watcher.sessionId === id);
+  }
+
+  function canSteerConversation(id, native, workers, hasPendingWork, watcher = watcherForConversation(id)) {
+    return Boolean(native && nativeConversationIsRunning(native, workers, hasPendingWork) &&
+      (!busyIds.has(id) || watcher) && !hasPendingInteractionForConversation(id) &&
+      !interactions?.hasForSession?.("antigravity", id) && !interactions?.hasPendingForSession?.("antigravity", id));
+  }
+
+  async function readInputDelivery(id, steps) {
+    const cache = inputDelivery.get(id) || new Map();
+    const firstUnknown = steps.find((step) => step.type === "USER_INPUT" && step.step_index > 0 && !cache.has(step.step_index));
+    if (!firstUnknown) return cache;
+    const offset = firstUnknown.step_index;
+    const nativeSteps = await getConnection().then((rpc) => readCascadeTrajectorySteps(rpc, id, offset, 2500)).catch(() => []);
+    for (const [index, step] of nativeSteps.entries()) {
+      if (step.userInput && step.status === "CORTEX_STEP_STATUS_DONE") {
+        cache.set(offset + index, step.metadata?.isInterruptingStep === true);
+      }
+    }
+    if (cache.size) {
+      if (!inputDelivery.has(id) && inputDelivery.size >= 128) inputDelivery.delete(inputDelivery.keys().next().value);
+      inputDelivery.set(id, cache);
+    }
+    return cache;
   }
 
   function hasOutstandingCascadeInteraction(conversationId) {
@@ -699,8 +733,13 @@ export function createAntigravityAdapter({
       lastModifiedTime: native?.state?.updateTime,
       createdTime: native?.metadata?.createTime,
     }, steps);
-    const active = [...watchers.values()].find((watcher) => watcher.sessionId === id);
-    const allMessages = steps.map(messageFromStep).filter(Boolean);
+    const active = watcherForConversation(id);
+    const delivery = await readInputDelivery(id, steps);
+    const allMessages = steps.map((step) => {
+      const message = messageFromStep(step);
+      return message?.role === "user" && delivery.get(step.step_index)
+        ? { ...message, steering: true, delivery: "steering" } : message;
+    }).filter(Boolean);
     const maxLimit = limit === Infinity || limit === 0 ? Infinity : Math.min(5000, Math.max(1, Number(limit) || 2000));
     return {
       session: {
@@ -711,6 +750,8 @@ export function createAntigravityAdapter({
       messages: maxLimit === Infinity ? allMessages : allMessages.slice(-maxLimit),
       artifacts: [],
       canReply: Boolean(native),
+      canSteer: canSteerConversation(id, native, swarm, pending, active),
+      supportsSteer: true,
       activeTurnId: active?.turnId || null,
     };
   }
@@ -768,7 +809,7 @@ export function createAntigravityAdapter({
     const requestedPermission = resolveRequestedPermission(mode, agyPermission);
     const callRpc = await getConnection();
     let id = sessionId ? safeSessionId(sessionId) : "";
-    if (id && busyIds.has(id)) throw unconfirmedTurn("This Antigravity conversation already has a Hub turn", 409, id);
+    if (id && (busyIds.has(id) || steeringIds.has(id))) throw unconfirmedTurn("This Antigravity conversation already has a Hub turn", 409, id);
     if (id) busyIds.add(id);
     try {
       const selected = await selectModel(callRpc, model, reasoningEffort, !sessionId);
@@ -783,7 +824,7 @@ export function createAntigravityAdapter({
         const nativeId = response?.conversation?.id || response?.id;
         if (!nativeId) throw httpError("Antigravity desktop did not confirm the new conversation", 502);
         id = safeSessionId(nativeId);
-        if (busyIds.has(id)) {
+        if (busyIds.has(id) || steeringIds.has(id)) {
           // A duplicate ID must never release the other run's lock.
           id = "";
           throw httpError("Antigravity returned a conversation ID already in use", 409);
@@ -839,7 +880,8 @@ export function createAntigravityAdapter({
       sessions.set(id, session);
       const turnId = "antigravity-" + randomUUID();
       const controller = new AbortController();
-      const watcherEntry = { sessionId: id, turnId, controller, cancelled: false };
+      const watcherEntry = { sessionId: id, turnId, controller, cancelled: false,
+        steeringMessageIds: new Set(), steeringSteps: new Set() };
       watchers.set(runId, watcherEntry);
       const emit = (event) => onEvent?.({ ...event, harness: "antigravity", runId, sessionId: id, turnId });
       let deadline = Date.now() + watchMs;
@@ -847,7 +889,7 @@ export function createAntigravityAdapter({
       const emitted = new Map();
       let lastAssistantText = "";
       try {
-        emit({ type: "turn.started" });
+        emit({ type: "turn.started", canSteer: !hasPendingInteractionForConversation(id) });
         emit({ type: "session.updated", session });
         while (Date.now() < deadline) {
           await wait(POLL_INTERVAL_MS, undefined, { signal: controller.signal, ref: false }).catch((error) => {
@@ -878,9 +920,24 @@ export function createAntigravityAdapter({
           if (swarm) deadline = swarmDeadline;
           if (waitingOnInteraction) deadline = Math.max(deadline, Date.now() + watchMs);
           const steps = rows.filter((step) => step.step_index > baseline);
+          if (steeringIds.has(id)) continue;
+          const firstInput = steps.find((step) => step.type === "USER_INPUT");
+          const firstUnclassifiedInput = steps.find((step) => step.type === "USER_INPUT" &&
+            step !== firstInput && !watcherEntry.steeringSteps.has(step.step_index));
+          if (watcherEntry.steeringMessageIds.size && firstUnclassifiedInput) {
+            const offset = firstUnclassifiedInput.step_index;
+            const nativeSteps = await readCascadeTrajectorySteps(callRpc, id, offset).catch(() => null);
+            if (!nativeSteps?.length || steeringIds.has(id)) continue;
+            for (const [index, step] of nativeSteps.entries()) {
+              if (step.metadata?.isInterruptingStep === true &&
+                  watcherEntry.steeringMessageIds.delete(step.userInput?.clientMessageId)) {
+                watcherEntry.steeringSteps.add(offset + index);
+              }
+            }
+          }
           const promptSteps = steps.filter(
             (step) =>
-              step.type === "USER_INPUT" &&
+              step.type === "USER_INPUT" && !watcherEntry.steeringSteps.has(step.step_index) &&
               (String(step.content || "").trim() === text ||
                 normalizeUserStepContent(step.content) === text)
           );
@@ -888,7 +945,8 @@ export function createAntigravityAdapter({
           let anchor = promptSteps[0]?.step_index;
           if (anchor === undefined) {
             const wrappedSteps = steps.filter(
-              (step) => step.type === "USER_INPUT" && normalizeUserStepContent(step.content).includes(text)
+              (step) => step.type === "USER_INPUT" && !watcherEntry.steeringSteps.has(step.step_index) &&
+                normalizeUserStepContent(step.content).includes(text)
             );
             if (wrappedSteps.length === 1) {
               anchor = wrappedSteps[0].step_index;
@@ -902,22 +960,28 @@ export function createAntigravityAdapter({
           if (anchor === undefined) continue;
           const after = steps.filter((step) => step.step_index > anchor);
           const nextUser = after.find((step) =>
-            step.type === "USER_INPUT" || (step.type === "USER_INPUT_REENTRY" && !swarm)
+            (step.type === "USER_INPUT" && !watcherEntry.steeringSteps.has(step.step_index)) ||
+            (step.type === "USER_INPUT_REENTRY" && !swarm)
           );
           const pending =
             current?.state?.runState === "RUN_STATE_IDLE" &&
             (waitingOnInteraction || swarm?.size || (await hasPendingNativeWork(id)));
-          const ownMessages = after
-            .filter((step) => !nextUser || step.step_index < nextUser.step_index)
-            .map(messageFromStep)
-            .filter((msg) => msg?.role === "assistant");
-          for (const message of ownMessages) {
-            lastAssistantText = message.text || lastAssistantText;
+          let latest;
+          for (const step of after) {
+            if (nextUser && step.step_index >= nextUser.step_index) break;
+            if (watcherEntry.steeringSteps.has(step.step_index)) {
+              latest = undefined;
+              lastAssistantText = "";
+            }
+            if (step.type !== "PLANNER_RESPONSE") continue;
+            const message = messageFromStep(step);
+            if (message?.role !== "assistant") continue;
+            latest = message;
+            lastAssistantText = latest.text || lastAssistantText;
             if (emitted.get(message.id) === message.text + message.status) continue;
             emitted.set(message.id, message.text + message.status);
             emit({ type: message.status === "running" ? "message.created" : "message.completed", message });
           }
-          const latest = ownMessages.at(-1);
           if (latest?.status === "error") throw httpError("Antigravity reported an error for this response", 502);
           if (swarm && !nextUser) {
             const lastWake = after.findLast((step) => step.type === "USER_INPUT_REENTRY" ||
@@ -948,6 +1012,49 @@ export function createAntigravityAdapter({
       }
     } finally {
       if (id) busyIds.delete(id);
+    }
+  }
+
+  async function steerTurn({ sessionId, expectedTurnId, prompt, inputImages = [] } = {}) {
+    const id = safeSessionId(sessionId);
+    const text = String(prompt || "").trim();
+    if (inputImages.length) throw httpError("Antigravity steering accepts text only", 415);
+    if (!text) throw httpError("Prompt is required", 400);
+    if (steeringIds.has(id)) throw httpError("Another steering message is being sent to this Antigravity session", 409);
+    steeringIds.add(id);
+    try {
+      const watcher = watcherForConversation(id);
+      if (expectedTurnId !== undefined && safeSessionId(expectedTurnId) !== watcher?.turnId) {
+        throw Object.assign(httpError("The active Antigravity turn changed. Refresh the session and try again.", 409), {
+          code: "ANTIGRAVITY_TURN_CHANGED",
+        });
+      }
+      const callRpc = await getConnection();
+      const [native, workers, pending] = await Promise.all([
+        readConversation(callRpc, id), readSwarm(id), hasPendingNativeWork(id),
+      ]);
+      if (watcher !== watcherForConversation(id) || !canSteerConversation(id, native, workers, pending, watcher)) {
+        throw Object.assign(httpError("No active Antigravity turn is available for steering", 409), {
+          code: "ANTIGRAVITY_TURN_NOT_ACTIVE",
+        });
+      }
+      const clientMessageId = randomUUID();
+      watcher?.steeringMessageIds.add(clientMessageId);
+      try {
+        const accepted = await callRpc(LANGUAGE_SERVER + "SendUserCascadeMessage", {
+          cascadeId: id,
+          items: [{ text }],
+          deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+          clientMessageId,
+        }, 25_000);
+        if (accepted?.error) throw new Error("Send failed");
+      } catch (error) {
+        throw unconfirmedTurn("Antigravity did not confirm the steering message. Check the native conversation before retrying.",
+          error?.statusCode === 504 ? 504 : 502, id);
+      }
+      return { sessionId: id, ...(watcher ? { turnId: watcher.turnId } : {}), steered: true, delivery: "steering", clientMessageId };
+    } finally {
+      steeringIds.delete(id);
     }
   }
 
@@ -1221,7 +1328,7 @@ export function createAntigravityAdapter({
     } catch {
       return true;
     }
-    if (busyIds.has(cleanId)) return false;
+    if (busyIds.has(cleanId) || steeringIds.has(cleanId)) return false;
     if ([...watchers.values()].some((watcher) => watcher.sessionId === cleanId)) return false;
     if (hasPendingInteractionForConversation(cleanId)) return false;
     if (interactions?.hasPendingForSession?.("antigravity", cleanId)) return false;
@@ -1252,6 +1359,7 @@ export function createAntigravityAdapter({
       defaultMode: "default",
       supportsStreaming: true,
       supportsSessions: true,
+      supportsSteer: true,
     };
   }
 
@@ -1262,6 +1370,7 @@ export function createAntigravityAdapter({
     listSessions,
     getSessionDetail,
     startTurn,
+    steerTurn,
     listPendingInteractions,
     respondToInteraction,
     startObserver,

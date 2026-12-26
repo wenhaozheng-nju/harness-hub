@@ -1035,14 +1035,17 @@ public final class AppCoordinator: ObservableObject {
         }
         req.images = sessionImages
         if steer {
-            let turnId = s.nativeDesktopConnected == true ? detail.activeTurnId
+            let isAntigravity = s.harness == "antigravity"
+            let turnId = s.nativeDesktopConnected == true || isAntigravity ? detail.activeTurnId
                 : (liveStreamState.activeTurnId ?? detail.activeTurnId)
-            guard let turnId, !turnId.isEmpty else {
+            if let turnId, !turnId.isEmpty {
+                req.expectedTurnId = turnId
+            } else if !isAntigravity {
                 showToast("活动轮次已变化，请刷新会话后再试", isError: true)
                 scheduleActiveDetailRefresh()
                 return
             }
-            req.expectedTurnId = turnId
+            if isAntigravity { req.steer = true }
         }
 
         let prevText = sessionComposerText

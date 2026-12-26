@@ -3638,11 +3638,14 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     prompt,
     images,
     expectedTurnId,
+    steer: steerFlag,
   } = params;
   const key = harness + ":" + id;
   const copilotSteer = harness === "copilot" && Boolean(expectedTurnId);
   const claudeDesktopSteer = harness === "claude" && /^claude-desktop:/.test(expectedTurnId || "");
-  if (copilotSteer && (!prompt || images?.length)) return false;
+  const antigravitySteer = harness === "antigravity" && Boolean(steerFlag || expectedTurnId);
+  const nativeSteer = copilotSteer || claudeDesktopSteer || antigravitySteer;
+  if ((copilotSteer || antigravitySteer) && (!prompt || images?.length)) return false;
   // Keep the Copilot composer available while an earlier queued message is acknowledged.
   const sendBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSend");
   const steerBtn = fromQueue && harness === "copilot" ? null : $("btnFollowupSteer");
@@ -3662,7 +3665,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     ? (state.chatDetail?.messages || []).filter((message) => message.role === "user").map((message) => message.id)
     : []);
   try {
-    const turnSettings = expectedTurnId ? { expectedTurnId } : {
+    const turnSettings = expectedTurnId ? { expectedTurnId } : steerFlag ? { steer: true } : {
       sessionKey,
       agentId,
       cwd,
@@ -3683,20 +3686,21 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
       }),
     });
     const key = harness + ":" + id;
-    if (copilotSteer || claudeDesktopSteer) {
-      if ((res.steered !== true && res.accepted !== true) || res.turnId !== expectedTurnId) {
+    if (nativeSteer) {
+      if ((res.steered !== true && res.accepted !== true) || (expectedTurnId && res.turnId !== expectedTurnId)) {
         throw new Error("原生会话未确认收到本轮引导，请先核对会话");
       }
     }
     accepted = true;
     onAccepted?.();
     draftHistoryStore?.pushHistory?.(prompt);
-    if (copilotSteer || claudeDesktopSteer) {
+    if (nativeSteer) {
       if (state.activeSession?.harness === harness && state.activeSession?.id === id) {
         void refreshActiveSessionInPlace(harness, id);
       }
       toast(claudeDesktopSteer ? (res.delivery === "held"
         ? "Claude Desktop 暂扣消息，请在桌面确认" : "已提交插话，等待 Claude Desktop 确认送达")
+        : antigravitySteer ? (res.steered === true ? "已插话引导反重力当前轮次" : "已提交反重力插话，等待原生会话确认")
         : res.steered === true ? "已引导 Copilot 当前轮次" : res.delivery === "queued"
         ? "Copilot App 已将此消息排入下一轮" : "Copilot App 已接收消息，可在会话中查看送达状态");
       return true;
@@ -3864,6 +3868,8 @@ function applyCopilotSteeringStart(detail, info) {
   else if (native) detail.desktopLiveBridge = true;
 }
 
+const ANTIGRAVITY_IMPLICIT_STEER_TURN = "__antigravity_active_session__";
+
 function getFollowupSteeringTurn(harness, id) {
   if (state.activeSession?.harness !== harness || state.activeSession?.id !== id) return null;
   const detail = state.chatDetail;
@@ -3875,12 +3881,16 @@ function getFollowupSteeringTurn(harness, id) {
     return canSteer === true ? turnId : null;
   }
   if (harness === "claude" && detail.canSteer === true && detail.session.nativeDesktopConnected) return detail.activeTurnId;
+  if (harness === "antigravity" && detail.canSteer === true) {
+    return detail.activeTurnId || ANTIGRAVITY_IMPLICIT_STEER_TURN;
+  }
   return harness === "codex" ? getFollowupActiveTurn(harness, id) : null;
 }
 
 function canDirectSteerFollowup(harness, id, { hasImages = false, queueSendInFlight = false } = {}) {
   const turnId = getFollowupSteeringTurn(harness, id);
   if (!turnId) return false;
+  if (harness === "antigravity" && hasImages) return false;
   if (harness === "copilot" && (hasImages || queueSendInFlight)) return false;
   if (harness === "claude" && state.chatDetail?.session?.nativeDesktopConnected && hasImages) return false;
   return true;
@@ -4006,7 +4016,7 @@ function renderActiveFollowupQueue() {
     paused,
     isRunning,
     canSteer: !followupSubmitInFlight && Boolean(getFollowupSteeringTurn(harness, id)),
-    steerWithImages: harness !== "copilot",
+    steerWithImages: harness !== "copilot" && harness !== "antigravity",
     steerTitle: harness === "copilot" ? "把这条消息发送到 Copilot App 当前轮次" : undefined,
     sending: sending || followupSteeringKey === key,
     pauseReason: followupQueue.getPauseReason(key),
@@ -4028,9 +4038,10 @@ function renderActiveFollowupQueue() {
       const expectedTurnId = getFollowupSteeringTurn(harness, id);
       if (!item || !expectedTurnId || followupSubmitInFlight || isFollowupQueueSendLocked(key)) return;
       const prompt = item.prompt || item.text || "";
-      if (harness === "copilot" && (!prompt || item.payload?.images?.length)) return;
+      if ((harness === "copilot" || harness === "antigravity") && (!prompt || item.payload?.images?.length)) return;
       await followupQueue.sendItem(key, item.id, () => sendFollowupPayload({
-        harness, id, expectedTurnId, prompt, images: item.payload?.images,
+        harness, id, prompt, images: item.payload?.images,
+        ...(expectedTurnId === ANTIGRAVITY_IMPLICIT_STEER_TURN ? { steer: true } : { expectedTurnId }),
       }, { fromQueue: true }), { onChange: renderActiveFollowupQueue });
       await flushQueueCompletion(harness, id);
     },
@@ -5826,7 +5837,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   }
   if (followupBtn && !followupBtn.disabled) {
     const primaryQueues = !directSteerTurn && (queueSendInFlight || canQueueWhenRunning);
-    followupBtn.textContent = primaryQueues ? "排队 ↵" : "发送 ↵";
+    followupBtn.textContent = directSteerTurn && harness === "antigravity" ? "插话 ↵" : primaryQueues ? "排队 ↵" : "发送 ↵";
     followupBtn.classList.toggle("is-steering", Boolean(directSteerTurn));
     followupBtn.title = directSteerTurn
       ? (harness === "copilot" ? "直接发送到 Copilot 当前运行轮次（回车发送）" : "直接发送到当前运行轮次（回车发送）")
@@ -8743,15 +8754,17 @@ function bindEvents() {
       toast("可引导的轮次已变化，请刷新后重试");
       return;
     }
-    if (explicitSteer && harness === "copilot" && pending.entries.length) {
-      toast("Copilot 当前轮次支持文字引导，带图片的消息可以排队");
+    if (explicitSteer && (harness === "copilot" || harness === "antigravity") && pending.entries.length) {
+      toast("当前轮次支持文字引导，带图片的消息可以排队");
       return;
     }
     if (explicitSteer && queueSendLocked) {
       toast("正在发送队列消息，请稍后再引导");
       return;
     }
-    const params = steer ? { harness, id, prompt: finalPrompt, expectedTurnId: activeTurnId } : collectFollowupSubmissionParams(finalPrompt);
+    const params = steer
+      ? { harness, id, prompt: finalPrompt, ...(activeTurnId === ANTIGRAVITY_IMPLICIT_STEER_TURN ? { steer: true } : { expectedTurnId: activeTurnId }) }
+      : collectFollowupSubmissionParams(finalPrompt);
     followupSubmitInFlight = true;
     if (steer) followupSteeringKey = key;
     btn.disabled = true;
@@ -8767,7 +8780,7 @@ function bindEvents() {
           : state.sessions.find((session) => session.harness === harness && session.id === id) || s;
       const shouldQueue = isSessionRunning(latestSession) &&
         (harness === "codex" || harness === "copilot" || !isSessionWaitingInput(latestSession));
-      if (!params.expectedTurnId && followupQueue &&
+      if (!params.expectedTurnId && !params.steer && followupQueue &&
           (queueExplicit || queueFirst || shouldQueue || settlingQueue || followupQueue.isSending(key))) {
         if (!enqueueFollowup(params, { first: queueFirst })) return;
         clearSentComposerDraft(key, input, draft);

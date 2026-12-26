@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { createAntigravityAdapter } from "../server/adapters/antigravity.mjs";
+import { createHubServer } from "../server/index.mjs";
 
 const sessionId = "desktop-conversation-id";
 const userPrompt = "Evaluate the synthetic example";
@@ -36,6 +37,8 @@ async function fixture(t) {
   let runState = "RUN_STATE_IDLE";
   let rejectSends = false;
   let canCancel = false;
+  let trajectorySteps = null;
+  let beforeNativeSend;
   const calls = [];
   const server = createServer(async (req, res) => {
     try {
@@ -63,7 +66,10 @@ async function fixture(t) {
           ],
         } } };
       } else if (rpcName === "SendUserCascadeMessage" && created && !rejectSends) {
+        await beforeNativeSend?.(body);
         runState = "RUN_STATE_RUNNING";
+      } else if (rpcName === "GetCascadeTrajectorySteps" && trajectorySteps) {
+        result = { steps: trajectorySteps.slice(body.stepOffset || 0) };
       } else if (rpcName === "CancelCascadeInvocation" && canCancel) {
         result = {};
       } else {
@@ -100,10 +106,13 @@ async function fixture(t) {
     adapter,
     calls,
     cwd,
+    temp,
     set created(value) { created = value; },
     set runState(value) { runState = value; },
     set rejectSends(value) { rejectSends = value; },
     set canCancel(value) { canCancel = value; },
+    set trajectorySteps(value) { trajectorySteps = value; },
+    set beforeNativeSend(value) { beforeNativeSend = value; },
     async saveSwarm(workerPhase) {
       await mkdir(swarmDir, { recursive: true });
       await writeFile(path.join(swarmDir, "members.json"), JSON.stringify({
@@ -229,6 +238,120 @@ test("unknown acknowledgement is reported without duplicate submission", { timeo
   assert.deepEqual(state.calls.map(({ rpcName }) => rpcName), ["GetUserStatus", "CreateConversation", "SendUserCascadeMessage"]);
   assert.equal(state.calls[1].body.projectId, undefined);
   assert.equal(state.calls[1].body.model, "example-high");
+});
+
+test("an acknowledged Antigravity insertion keeps its Hub turn open until the corrected reply", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  const { adapter, calls } = state;
+  const { promise: started, resolve } = Promise.withResolvers();
+  const events = [];
+  const running = adapter.startTurn({ prompt: userPrompt, onEvent(event) {
+    events.push(event);
+    if (event.type === "turn.started") resolve(event);
+  } });
+  const { turnId } = await Promise.race([started, running]);
+  const corrected = "Output adjusted by the inserted message";
+  await state.save([step(0, "USER_INPUT", userPrompt), step(1, "PLANNER_RESPONSE", rootReply)]);
+  const detail = await adapter.getSessionDetail(sessionId);
+  assert.equal(detail.canSteer, true);
+  assert.equal(detail.supportsSteer, true);
+  assert.equal(detail.activeTurnId, turnId);
+  assert.equal(adapter.getDescriptor().supportsSteer, true);
+
+  const request = { sessionId, expectedTurnId: turnId, prompt: userPrompt };
+  await assert.rejects(adapter.steerTurn({ ...request, expectedTurnId: "stale-id" }), { statusCode: 409, code: "ANTIGRAVITY_TURN_CHANGED" });
+  await assert.rejects(adapter.steerTurn({ ...request, inputImages: [{}] }), { statusCode: 415 });
+  const { promise: sending, resolve: onSend } = Promise.withResolvers();
+  const { promise: releaseSend, resolve: finishSend } = Promise.withResolvers();
+  state.beforeNativeSend = async (body) => {
+    assert.equal(body.deliveryStrategy, "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION");
+    onSend();
+    await releaseSend;
+  };
+  const insertion = adapter.steerTurn(request);
+  await sending;
+  try {
+    await assert.rejects(adapter.steerTurn(request), { statusCode: 409 });
+  } finally {
+    finishSend();
+  }
+  const receipt = await insertion;
+  assert.deepEqual(receipt, { sessionId, turnId, steered: true, delivery: "steering", clientMessageId: receipt.clientMessageId });
+  const sends = calls.filter(({ rpcName }) => rpcName === "SendUserCascadeMessage");
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].body.clientMessageId, receipt.clientMessageId);
+
+  const sameTurnInput = { status: "CORTEX_STEP_STATUS_DONE",
+    userInput: { clientMessageId: receipt.clientMessageId }, metadata: { isInterruptingStep: true } };
+  state.trajectorySteps = [{}, {}, sameTurnInput];
+  const steps = [step(0, "USER_INPUT", userPrompt), step(1, "PLANNER_RESPONSE", rootReply), step(2, "USER_INPUT", userPrompt)];
+  await state.save(steps);
+  await state.poll();
+  await state.poll();
+  assert.equal(events.some((event) => event.type === "turn.completed"), false);
+  assert.equal((await adapter.getSessionDetail(sessionId)).activeTurnId, turnId);
+
+  await state.save([...steps, step(3, "PLANNER_RESPONSE", corrected), step(4, "USER_INPUT", followupPrompt),
+    step(5, "PLANNER_RESPONSE", followupReply, "RUNNING")]);
+  await state.poll();
+  assert.deepEqual(await running, { sessionId, turnId, reply: corrected });
+  assert.equal(events.some((event) => event.message?.text === followupReply), false);
+  const persisted = await adapter.getSessionDetail(sessionId);
+  assert.equal(persisted.messages.filter((row) => row.role === "user" && row.text === userPrompt).length, 2);
+  assert.equal(persisted.messages.filter((row) => row.steering && row.delivery === "steering").length, 1);
+  assert.equal(persisted.activeTurnId, null);
+});
+
+test("the Hub steering HTTP route accepts an external Antigravity turn without a Hub ID", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  state.created = true;
+  state.runState = "RUN_STATE_RUNNING";
+  await state.save([step(0, "USER_INPUT", userPrompt)]);
+  const { adapter, calls, temp } = state;
+  const adapters = {
+    getAdapter: (id) => id === "antigravity" ? adapter : null,
+    getSessionDetail: (_harness, id, options) => adapter.getSessionDetail(id, options),
+    async steerTurn(harness, params) {
+      assert.equal(harness, "antigravity");
+      return adapter.steerTurn(params);
+    },
+    async startTurn() { assert.fail("A steering request must not start another turn"); },
+  };
+  const hub = await createHubServer({ host: "127.0.0.1", port: 0, dataDir: path.join(temp, "data"),
+    memoryDir: path.join(temp, "memory"), noMdns: true, localOnly: true, discovery: {}, memory: {}, adapters });
+  t.after(() => hub.stop());
+  const detailRoute = "/api/sessions/antigravity/" + sessionId;
+  const read = async () => (await fetch(hub.url + detailRoute)).json();
+  const post = (overrides = {}, origin = hub.url) => fetch(hub.url + "/api/sessions/antigravity/send", {
+    method: "POST", headers: { "content-type": "application/json", origin },
+    body: JSON.stringify({ sessionId, steer: true, prompt: followupPrompt, ...overrides }),
+  });
+  const before = await read();
+  assert.equal(before.canSteer, true);
+  assert.equal(before.activeTurnId, null);
+  assert.equal((await post({}, "https://example.invalid")).status, 403);
+  assert.equal((await post({ expectedTurnId: "stale-hub-id" })).status, 409);
+  const response = await post();
+  assert.equal(response.status, 200);
+  const accepted = await response.json();
+  assert.equal(accepted.steered, true);
+  assert.equal(accepted.delivery, "steering");
+  assert.equal(accepted.sessionId, sessionId);
+  assert.equal(accepted.turnId, undefined);
+  const sends = () => calls.filter(({ rpcName }) => rpcName === "SendUserCascadeMessage");
+  assert.deepEqual(sends().map(({ body }) => body), [{ cascadeId: sessionId, items: [{ text: followupPrompt }],
+    deliveryStrategy: "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION", clientMessageId: accepted.clientMessageId }]);
+
+  state.rejectSends = true;
+  assert.equal((await post({ prompt: "ambiguous send" })).status, 502);
+  assert.equal(sends().length, 2, "an uncertain reply must not trigger a second native send");
+  await state.save([step(0, "USER_INPUT", userPrompt), step(1, "USER_INPUT", followupPrompt), step(2, "PLANNER_RESPONSE", followupReply)]);
+  state.runState = "RUN_STATE_IDLE";
+  assert.equal((await post({ prompt: "idle session" })).status, 409);
+  assert.equal(sends().length, 2);
+  const after = await read();
+  assert.equal(after.canSteer, false);
+  assert.equal(after.messages.filter((row) => row.role === "user" && row.text === followupPrompt).length, 1);
 });
 
 test("two intentional identical prompts remain separate at the same native timestamp", { timeout: 5000 }, async (t) => {

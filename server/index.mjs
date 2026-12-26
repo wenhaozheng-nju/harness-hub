@@ -2687,7 +2687,8 @@ export async function createHubServer(opts = {}) {
         const harness = safeHarnessId(safeDecodeSegment((sendMatch || steerMatch)[1]));
         const result = await withImageTurnBody(req, async (body, decodedImages) => {
           const resolveCopilotSteering = harness === "copilot" && body.steer === true && body.expectedTurnId === undefined;
-          if (!steerMatch && body.expectedTurnId === undefined && !resolveCopilotSteering) {
+          const implicitAntigravitySteering = harness === "antigravity" && (steerMatch || body.steer === true) && body.expectedTurnId === undefined;
+          if (!steerMatch && body.expectedTurnId === undefined && !resolveCopilotSteering && !implicitAntigravitySteering) {
             const admission = maintenanceGate.admit({ method, pathname });
             if (!admission.allowed) {
               throw Object.assign(makeHttpError(admission.payload.error, admission.status), {
@@ -2699,7 +2700,7 @@ export async function createHubServer(opts = {}) {
             const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
             return { ok: true, ...started, ...(images ? { images } : {}) };
           }
-          if (harness === "copilot" || harness === "claude") {
+          if (harness === "copilot" || harness === "claude" || harness === "antigravity") {
             const isJson = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase() === "application/json";
             if (!isJson || isRelayCli || !auth.verifySameOrigin(req).ok) {
               throw makeHttpError("Desktop steering requires a same-origin JSON request", 403);
@@ -2721,7 +2722,7 @@ export async function createHubServer(opts = {}) {
               });
             }
           }
-          const expectedTurnId = safeSessionId(String(turnId || ""));
+          const expectedTurnId = implicitAntigravitySteering ? undefined : safeSessionId(String(turnId || ""));
           const prompt = String(body.prompt || "").trim();
           assertTurnImageSupport(harness, decodedImages, isRemoteHarness(harness));
           const sessionId = safeSessionId(requestedSessionId);
@@ -3708,6 +3709,7 @@ export async function createHubServer(opts = {}) {
         ...(err?.code === "MAINTENANCE_DRAINING" ? { code: err.code, retryAfterSec: err.retryAfterSec } : {}),
         ...(String(err?.code || "").startsWith("COPILOT_DESKTOP_STEER_") ||
           String(err?.code || "").startsWith("COPILOT_ACP_") ||
+          String(err?.code || "").startsWith("ANTIGRAVITY_TURN_") ||
           err?.code === "COPILOT_DESKTOP_TURN_CHANGED" ||
           err?.code === "COPILOT_ACTIVE_TURN_UNAVAILABLE"
           ? { code: err.code }

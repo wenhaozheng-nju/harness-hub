@@ -772,6 +772,7 @@ public struct HubSendTurnRequest: Equatable, Sendable {
     public var contextPreset: String?
     public var networkAccess: Bool?
     public var expectedTurnId: String?
+    public var steer: Bool?
     public var images: [HubImageUploadItem]
     public var prompt: String
 
@@ -797,6 +798,7 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         contextPreset: String? = nil,
         networkAccess: Bool? = nil,
         expectedTurnId: String? = nil,
+        steer: Bool? = nil,
         images: [HubImageUploadItem] = [],
         prompt: String
     ) {
@@ -821,6 +823,7 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         self.contextPreset = contextPreset
         self.networkAccess = networkAccess
         self.expectedTurnId = expectedTurnId
+        self.steer = steer
         self.images = images
         self.prompt = prompt
     }
@@ -848,6 +851,7 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         if let v = contextPreset, !v.isEmpty { body["contextPreset"] = v }
         if let v = networkAccess { body["networkAccess"] = v }
         if let v = expectedTurnId, !v.isEmpty { body["expectedTurnId"] = v }
+        if steer == true { body["steer"] = true }
         if !images.isEmpty {
             body["images"] = images.map { $0.toRequestJSON() }
         }

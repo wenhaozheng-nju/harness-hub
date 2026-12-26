@@ -260,6 +260,7 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
       ...(typeof detail.hasMoreMessages === "boolean" ? { hasMoreMessages: detail.hasMoreMessages } : {}),
       artifacts: Array.isArray(detail.artifacts) ? detail.artifacts : [],
       canReply: Boolean(detail.canReply ?? true),
+      ...(detail.supportsSteer !== undefined ? { supportsSteer: detail.supportsSteer === true } : {}),
       activeTurnId: detail.activeTurnId || null,
       ...(opts.includeNativeMessages && Array.isArray(detail.nativeMessages) ? { nativeMessages: detail.nativeMessages } : {}),
       ...(opts.includeNativeMessages && Number.isFinite(detail.nativeInterruptedAtMs) ? {
@@ -372,7 +373,8 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return adapter.steerTurn({
       ...params,
       sessionId: safeSessionId(params.sessionId),
-      expectedTurnId: safeSessionId(params.expectedTurnId),
+      expectedTurnId: harness === "antigravity" && params.expectedTurnId === undefined
+        ? undefined : safeSessionId(params.expectedTurnId),
     });
   };
 
