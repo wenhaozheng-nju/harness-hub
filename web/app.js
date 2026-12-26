@@ -417,7 +417,7 @@ function clearSensitiveUiAndCache() {
   activityPopover?.close?.();
   quickCommandsCtrl?.close?.();
   diffDrawer?.close?.();
-  crossHarnessCtrl?.close?.();
+  crossHarnessCtrl?.reset?.();
   $("skillModal")?.classList.add("hidden");
   $("chatLineageStrip")?.classList.add("hidden");
   if ($("chatLineageStrip")) $("chatLineageStrip").innerHTML = "";
@@ -8104,6 +8104,10 @@ function bindEvents() {
       getModels: () => state.models,
       getOpenClawAgents: () => state.openclawAgents,
       getHarnessOnline: getHarnessOnlineMap,
+      getExtraHarnesses: () => getExtraActiveHarnesses().map((id) => {
+        const meta = getHarnessMeta(id);
+        return { id, label: meta.label, short: meta.shortLabel, hint: meta.macApp };
+      }),
       onOpenSession: (h, id) => {
         if (!h || !id) return;
         if (state.activeView !== "launchpad") switchToView("launchpad", { syncHash: false });
@@ -8117,7 +8121,11 @@ function bindEvents() {
     });
   }
 
-  $("btnJumpPalette")?.addEventListener("click", () => jumpPalette?.toggle?.());
+  const toggleJumpPalette = () => {
+    if (activePickerSelect) closeOptionPicker();
+    jumpPalette?.toggle?.();
+  };
+  $("btnJumpPalette")?.addEventListener("click", toggleJumpPalette);
   $("sseStatusPill")?.addEventListener("click", () => probeHealthAndReconnect({ userInitiated: true }));
   $("btnMacReconnect")?.addEventListener("click", () => state.authenticated
     ? probeHealthAndReconnect({ userInitiated: true }) : verifyAndLoadPage());
@@ -9297,7 +9305,7 @@ function bindEvents() {
     if ((e.metaKey || e.ctrlKey) && (keyLower === "k" || keyLower === "j")) {
       e.preventDefault();
       if (jumpPalette) {
-        jumpPalette.toggle();
+        toggleJumpPalette();
       } else {
         if (window.innerWidth <= 1080) {
           $("sessionRail")?.classList.add("is-open");

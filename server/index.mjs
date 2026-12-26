@@ -3348,8 +3348,8 @@ export async function createHubServer(opts = {}) {
           fromSessionId: body.fromSessionId,
           toHarness: body.toHarness,
           toSessionId: body.toSessionId,
-          depth: body.depth,
-          chain: body.chain,
+          depth: body.depth ?? body.relayDepth,
+          chain: body.chain ?? body.relayChain,
           activeRelays: relays.activeCount(),
         });
         if (!check.ok) {

@@ -42,6 +42,7 @@ const SUITES = [
   { name: "frontend-responsive", file: "test-frontend-responsive.mjs" },
   { name: "refresh-content", file: "test-refresh-content.mjs" },
   { name: "running-session-browser", file: "test-running-session-browser.mjs" },
+  { name: "cross-harness-return", file: "test-cross-harness-return.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
   { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },
 ];

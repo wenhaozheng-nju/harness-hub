@@ -74,9 +74,13 @@ function escHtml(str) {
 
 function getHarnessMeta(harness) {
   const key = String(harness || "").trim().toLowerCase();
-  if (CROSS_HARNESS_META[key]) return CROSS_HARNESS_META[key];
+  if (Object.hasOwn(CROSS_HARNESS_META, key)) return CROSS_HARNESS_META[key];
   const fallback = String(harness || "未知引擎").trim() || "未知引擎";
   return { id: key || "unknown", label: fallback, short: fallback, hint: "" };
+}
+
+function getHarnessType(id) {
+  return id.startsWith("remote:") ? id.split(":")[2] : id;
 }
 
 function truncateText(text, maxLen = 28) {
@@ -492,6 +496,7 @@ export function createCrossHarnessController({
   getModels,
   getOpenClawAgents,
   getHarnessOnline,
+  getExtraHarnesses,
   onOpenSession,
   onInsertIntoComposer,
 } = {}) {
@@ -545,6 +550,15 @@ export function createCrossHarnessController({
   let relayResult = null;
   let relayPromptSent = "";
   let relayTargetSent = "";
+  const pendingRelaysBySource = new Map();
+
+  function relaySourceKey() {
+    return JSON.stringify([sourceCtx.harness, sourceCtx.sessionId]);
+  }
+
+  function canResumeRelay(result) {
+    return Boolean(result?.runId && ["waiting_input", "timeout", "running"].includes(result.status));
+  }
 
   function stopRelayTimer() {
     if (relayElapsedTimer) {
@@ -588,8 +602,9 @@ export function createCrossHarnessController({
 
   function refreshSourceSnapshot() {
     const active = getActiveSession?.() || null;
-    const detail = getActiveDetail?.() || null;
-    const ds = detail?.session || {};
+    const detail = getActiveDetail?.()?.session;
+    const ds = !active || (detail && detail.id === active.id && (!detail.harness || detail.harness === active.harness))
+      ? detail : null;
     const harness = String(active?.harness || ds?.harness || "").trim().toLowerCase();
     const sessionId = String(active?.id || ds?.id || "").trim();
     const title = String(ds?.title || active?.title || sessionId || "").trim();
@@ -608,6 +623,10 @@ export function createCrossHarnessController({
     return caps[h] && typeof caps[h] === "object" ? caps[h] : {};
   }
 
+  function getEngineMeta(h) {
+    return getExtraHarnesses?.().find((meta) => meta.id === h) || getHarnessMeta(h);
+  }
+
   function isHarnessOnline(h) {
     const map = typeof getHarnessOnline === "function" ? getHarnessOnline() : null;
     if (map && Object.hasOwn(map, h)) return map[h] !== false;
@@ -621,15 +640,16 @@ export function createCrossHarnessController({
     if (Array.isArray(cap.models) && cap.models.length) return cap.models;
     const all = getModels?.() || {};
     if (Array.isArray(all[h]) && all[h].length) return all[h];
-    if (h === "gemini") return FALLBACK_GEMINI_MODELS;
+    if (getHarnessType(h) === "gemini") return FALLBACK_GEMINI_MODELS;
     return [];
   }
 
-  function getAgentsList() {
-    const cap = getTargetCapabilities("openclaw");
+  function getAgentsList(h) {
+    const cap = getTargetCapabilities(h);
+    const localAgents = h === "openclaw" ? getOpenClawAgents?.() : null;
     const list =
       (Array.isArray(cap.agents) && cap.agents.length ? cap.agents : null) ||
-      (Array.isArray(getOpenClawAgents?.()) && getOpenClawAgents().length ? getOpenClawAgents() : null) ||
+      (Array.isArray(localAgents) && localAgents.length ? localAgents : null) ||
       [{ id: "main", name: "Ghost 主助手 (main)", interactive: true }];
     return list;
   }
@@ -643,8 +663,8 @@ export function createCrossHarnessController({
       copilotMode: "",
       museMode: "",
     };
-    if (h === "openclaw") {
-      const agents = getAgentsList();
+    if (getHarnessType(h) === "openclaw") {
+      const agents = getAgentsList(h);
       const primary = agents.find((a) => a.id === "main") || agents.find((a) => a.interactive !== false) || agents[0];
       targetOpts.agentId = primary?.id || "main";
     }
@@ -652,20 +672,23 @@ export function createCrossHarnessController({
 
   function buildTargetOptionsPayload() {
     const payload = {};
+    const harnessType = getHarnessType(targetHarness);
     if (targetOpts.model) payload.model = targetOpts.model;
-    if (targetHarness === "codex" || targetHarness === "copilot" || targetHarness === "antigravity" || targetHarness === "claude") {
+    if (REASONING_EFFORT_HARNESSES.has(harnessType)) {
       if (targetOpts.reasoningEffort) payload.reasoningEffort = targetOpts.reasoningEffort;
     }
-    if (targetHarness === "openclaw") {
+    if (harnessType === "openclaw") {
       if (targetOpts.agentId) payload.agentId = targetOpts.agentId;
       if (targetOpts.thinking) payload.thinking = targetOpts.thinking;
     }
-    const permission = getSessionPermissionControl(targetHarness);
+    const permission = getSessionPermissionControl(harnessType);
     if (permission) payload[permission.field] = targetOpts[permission.field] || permission.options[0].id;
-    if (targetHarness === "copilot" && targetOpts.copilotMode) payload.copilotMode = targetOpts.copilotMode;
-    if (targetHarness === "muse" && targetOpts.museMode) payload.museMode = targetOpts.museMode;
-    const compatCwd = resolveCompatibleCwd(sourceCtx.cwd, targetHarness, getTargetCapabilities(targetHarness));
-    if (compatCwd) payload.cwd = compatCwd;
+    if (harnessType === "copilot" && targetOpts.copilotMode) payload.copilotMode = targetOpts.copilotMode;
+    if (harnessType === "muse" && targetOpts.museMode) payload.museMode = targetOpts.museMode;
+    if (!sourceCtx.harness.startsWith("remote:") && !targetHarness.startsWith("remote:")) {
+      const compatCwd = resolveCompatibleCwd(sourceCtx.cwd, harnessType, getTargetCapabilities(targetHarness));
+      if (compatCwd) payload.cwd = compatCwd;
+    }
     return payload;
   }
 
@@ -718,13 +741,13 @@ export function createCrossHarnessController({
   }
 
   function renderTargetOptionsHtml() {
-    const h = targetHarness;
-    const cap = getTargetCapabilities(h);
-    const models = getTargetModels(h);
+    const h = getHarnessType(targetHarness);
+    const cap = getTargetCapabilities(targetHarness);
+    const models = getTargetModels(targetHarness);
     const fields = [];
 
     if (h === "openclaw") {
-      const agents = getAgentsList();
+      const agents = getAgentsList(targetHarness);
       const interactive = agents.filter((a) => a.interactive !== false);
       const internal = agents.filter((a) => a.interactive === false);
       const fmtAg = (a) =>
@@ -887,12 +910,13 @@ export function createCrossHarnessController({
   }
 
   function renderEngineGridHtml() {
+    const harnesses = [...new Set([...HARNESS_ORDER, ...(getExtraHarnesses?.() || []).map(({ id }) => id)])];
     return (
       '<div class="ch-section">' +
-      '<div class="ch-section-label">选择目标引擎（7 端全互通）</div>' +
+      '<div class="ch-section-label">选择目标引擎</div>' +
       '<div class="ch-engine-grid" role="radiogroup" aria-label="目标引擎">' +
-      HARNESS_ORDER.map((id) => {
-        const meta = CROSS_HARNESS_META[id];
+      harnesses.map((id) => {
+        const meta = getEngineMeta(id);
         const isSelected = targetHarness === id;
         const isSame = sourceCtx.hasSource && sourceCtx.harness === id;
         const online = isHarnessOnline(id);
@@ -906,9 +930,9 @@ export function createCrossHarnessController({
           (isSelected ? " is-selected" : "") +
           (!online ? " is-offline" : "") +
           '" data-ch-target="' +
-          id +
+          escHtml(id) +
           '" data-harness="' +
-          id +
+          escHtml(getHarnessType(id)) +
           '" data-online="' +
           (online ? "true" : "false") +
           '" role="radio" aria-checked="' +
@@ -943,7 +967,7 @@ export function createCrossHarnessController({
       );
     }
 
-    const srcMeta = getHarnessMeta(sourceCtx.harness);
+    const srcMeta = getEngineMeta(sourceCtx.harness);
     const shortCwd = shortHomePath(sourceCtx.cwd);
     const charBadge = previewData ? "约 " + Number(previewData.charCount || previewPrompt.length) + " 字" : "";
     const turnBadge = previewData?.turnCount ? previewData.turnCount + " 轮" : "";
@@ -1053,7 +1077,7 @@ export function createCrossHarnessController({
 
   function renderRelayResultHtml() {
     if (relayInFlight) {
-      const tm = getHarnessMeta(targetHarness);
+      const tm = getEngineMeta(relayTargetSent || targetHarness);
       return (
         '<div class="ch-relay-status" role="status" aria-live="polite">' +
         '<div class="ch-relay-status-main">' +
@@ -1081,7 +1105,7 @@ export function createCrossHarnessController({
     const res = relayResult;
     const status = String(res.status || "completed").toLowerCase();
     const resHarness = res.harness || relayTargetSent || targetHarness;
-    const tm = getHarnessMeta(resHarness);
+    const tm = getEngineMeta(resHarness);
     const dur = formatDuration(res.durationMs);
     const replyText = String(res.reply || "").trim();
 
@@ -1129,8 +1153,8 @@ export function createCrossHarnessController({
       (status === "timeout"
         ? '<div class="ch-relay-note">目标引擎仍在处理中，你可以继续等待 60 秒或直接跳转到对方会话查看实时输出。</div>'
         : "") +
-      (res.error
-        ? '<div class="ch-inline-err">' + escHtml(res.error) + "</div>"
+      (relayError || res.error
+        ? '<div class="ch-inline-err">' + escHtml(relayError || res.error) + "</div>"
         : "") +
       (replyText
         ? '<div class="ch-relay-reply-body">' + renderReplyMarkdown(replyText) + "</div>"
@@ -1146,6 +1170,9 @@ export function createCrossHarnessController({
         : "") +
       ((status === "timeout" || status === "running") && res.runId
         ? '<button type="button" class="ch-btn" data-ch-continue-wait="1">继续等待 (+60s)</button>'
+        : "") +
+      (status === "waiting_input" && res.runId
+        ? '<button type="button" class="ch-btn" data-ch-refresh-relay="1">刷新回复</button>'
         : "") +
       (res.sessionId
         ? '<button type="button" class="ch-btn' +
@@ -1187,7 +1214,7 @@ export function createCrossHarnessController({
 
   function renderFooterHtml() {
     if (activeTab === "handoff") {
-      const tm = getHarnessMeta(targetHarness);
+      const tm = getEngineMeta(targetHarness);
       const disabled = !sourceCtx.hasSource || handoffSubmitting;
       return (
         '<button type="button" class="ch-btn" data-ch-close="1">取消</button>' +
@@ -1200,7 +1227,7 @@ export function createCrossHarnessController({
         "</button>"
       );
     }
-    const tm = getHarnessMeta(targetHarness);
+    const tm = getEngineMeta(targetHarness);
     return (
       '<button type="button" class="ch-btn" data-ch-close="1">关闭</button>' +
       '<button type="button" class="ch-btn ch-btn-primary" data-ch-submit-relay="1"' +
@@ -1295,7 +1322,7 @@ export function createCrossHarnessController({
       if (signal.aborted) return;
       const destHarness = res?.harness || targetHarness;
       const destId = res?.sessionId || "";
-      const destLabel = getHarnessMeta(destHarness).label;
+      const destLabel = getEngineMeta(destHarness).label;
       close();
       toast?.(destHarness === "copilot"
         ? "已交接至 Copilot CLI，正在 Hub 打开会话"
@@ -1332,6 +1359,7 @@ export function createCrossHarnessController({
     relayStartedAt = Date.now();
     relayError = "";
     relayResult = null;
+    pendingRelaysBySource.delete(relaySourceKey());
     relayPromptSent = cleanPrompt;
     relayTargetSent = targetHarness;
     render();
@@ -1374,7 +1402,7 @@ export function createCrossHarnessController({
     }
   }
 
-  async function continueWaitRelay() {
+  async function refreshRelay({ wait = false } = {}) {
     const runId = relayResult?.runId;
     if (!runId || relayInFlight || typeof api !== "function") return;
     if (relayAbort) {
@@ -1391,19 +1419,20 @@ export function createCrossHarnessController({
     startRelayTimer();
     try {
       const res = await api(
-        "/api/cross-harness/relay/" + encodeURIComponent(runId) + "?wait=1&timeoutMs=60000",
+        "/api/cross-harness/relay/" + encodeURIComponent(runId) + (wait ? "?wait=1&timeoutMs=60000" : ""),
         { signal }
       );
       if (!openState || signal.aborted) return;
       relayInFlight = false;
       stopRelayTimer();
       relayResult = res;
+      if (!canResumeRelay(res)) pendingRelaysBySource.delete(relaySourceKey());
       render();
     } catch (err) {
       if (err?.name === "AbortError" || signal.aborted) return;
       relayInFlight = false;
       stopRelayTimer();
-      relayError = "继续等待失败：" + (err?.message || err);
+      relayError = "读取跨端回复失败：" + (err?.message || err);
       render();
     }
   }
@@ -1426,7 +1455,8 @@ export function createCrossHarnessController({
         activeTab = nextTab;
         render();
         if (activeTab === "relay") {
-          mountEl.querySelector("#chRelayPrompt")?.focus?.();
+          if (canResumeRelay(relayResult)) refreshRelay();
+          else mountEl.querySelector("#chRelayPrompt")?.focus?.();
         }
       });
     });
@@ -1449,7 +1479,7 @@ export function createCrossHarnessController({
         const key = sel.dataset.chOpt;
         if (!key) return;
         targetOpts[key] = sel.value || "";
-        if (key === "model" && REASONING_EFFORT_HARNESSES.has(targetHarness)) {
+        if (key === "model" && REASONING_EFFORT_HARNESSES.has(getHarnessType(targetHarness))) {
           targetOpts.reasoningEffort = "";
           render();
         }
@@ -1553,13 +1583,14 @@ export function createCrossHarnessController({
       render();
     });
 
-    mountEl.querySelector("[data-ch-continue-wait]")?.addEventListener("click", continueWaitRelay);
+    mountEl.querySelector("[data-ch-continue-wait]")?.addEventListener("click", () => refreshRelay({ wait: true }));
+    mountEl.querySelector("[data-ch-refresh-relay]")?.addEventListener("click", () => refreshRelay());
 
     mountEl.querySelector("[data-ch-insert-reply]")?.addEventListener("click", () => {
       if (!relayResult?.reply) return;
       const resH = relayResult.harness || relayTargetSent || targetHarness;
       const formatted = buildRelayInsertText({
-        toHarnessLabel: getHarnessMeta(resH).label,
+        toHarnessLabel: getEngineMeta(resH).label,
         sessionTitle: relayResult.title || relayResult.link?.to?.title || "",
         prompt: relayPromptSent || relayPrompt,
         reply: relayResult.reply,
@@ -1647,7 +1678,8 @@ export function createCrossHarnessController({
 
     const requested = String(initialTab || "handoff").trim().toLowerCase();
     activeTab = requested === "relay" || requested === "ask" ? "relay" : "handoff";
-    targetHarness = getDefaultTargetHarness(sourceCtx.harness);
+    const pending = pendingRelaysBySource.get(relaySourceKey());
+    targetHarness = pending?.result.harness || getDefaultTargetHarness(sourceCtx.harness);
     resetTargetOptionsFor(targetHarness);
 
     handoffMode = "summary";
@@ -1665,25 +1697,29 @@ export function createCrossHarnessController({
     handoffError = "";
 
     relayIncludeContext = sourceCtx.hasSource;
-    relayPrompt = "";
+    relayPrompt = pending?.prompt || "";
     relayInFlight = false;
     relayStartedAt = 0;
     relayError = "";
-    relayResult = null;
-    relayPromptSent = "";
-    relayTargetSent = "";
+    relayResult = pending?.result || null;
+    relayPromptSent = pending?.prompt || "";
+    relayTargetSent = pending?.result.harness || "";
 
     openState = true;
     render();
     document.addEventListener("keydown", onKeydown);
 
     if (activeTab === "relay") {
-      setTimeout(() => mountEl.querySelector("#chRelayPrompt")?.focus?.(), 30);
+      if (pending) refreshRelay();
+      else setTimeout(() => mountEl.querySelector("#chRelayPrompt")?.focus?.(), 30);
     }
   }
 
   function close() {
     if (!openState) return;
+    if (canResumeRelay(relayResult)) {
+      pendingRelaysBySource.set(relaySourceKey(), { result: relayResult, prompt: relayPromptSent });
+    }
     openState = false;
     abortPendingRequests();
     if (typeof document !== "undefined") {
@@ -1697,6 +1733,10 @@ export function createCrossHarnessController({
     open,
     close,
     isOpen: () => openState,
+    reset: () => {
+      close();
+      pendingRelaysBySource.clear();
+    },
     destroy: close,
   };
 }

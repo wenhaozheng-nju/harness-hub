@@ -552,6 +552,19 @@ await test("Full Hub --demo HTTP + SSE E2E covers core routes, streaming, CRUD, 
     assert.equal(relay.ok, true);
     assert.ok(typeof relay.reply === "string" && relay.reply.length > 0, "Relay must return reply text");
 
+    for (const [options, code] of [
+      [{ relayDepth: 3 }, "RELAY_DEPTH_EXCEEDED"],
+      [{ relayChain: ["demo"] }, "RELAY_LOOP_DETECTED"],
+    ]) {
+      const blocked = await fetch(`${base}/api/cross-harness/relay`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toHarness: "demo", prompt: "Must be blocked before dispatch", ...options }),
+      });
+      assert.equal(blocked.status, 400);
+      assert.equal((await blocked.json()).code, code);
+    }
+
     // 7. Unified Memory & Skills HTTP endpoints
     const kb = await (await fetch(`${base}/api/kb`)).json();
     assert.ok(kb.memoryDir && typeof kb.currentMd === "string");
@@ -759,6 +772,21 @@ await test("Zero-PIN --mode node direct connection + optional HARNESS_HUB_NODE_T
     assert.equal(remoteDetailRes.status, 200);
     const remoteDetail = await remoteDetailRes.json();
     assert.ok(Array.isArray(remoteDetail.messages) && remoteDetail.messages.length >= 2, "Remote session transcript must be readable through Hub");
+
+    const remoteQuestion = "Ask the discovered remote harness";
+    const remoteRelayRes = await fetch(`${hub.url}/api/cross-harness/relay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toHarness: remoteHarnessId, prompt: remoteQuestion, wait: true }),
+    });
+    assert.equal(remoteRelayRes.status, 200);
+    const remoteRelay = await remoteRelayRes.json();
+    assert.equal(remoteRelay.harness, remoteHarnessId);
+    assert.equal(remoteRelay.status, "completed");
+    assert.ok(remoteRelay.reply);
+    const remoteRelayDetail = await (await fetch(`${hub.url}/api/sessions/${encodeURIComponent(remoteHarnessId)}/${encodeURIComponent(remoteRelay.sessionId)}`)).json();
+    assert.ok(remoteRelayDetail.messages.some((m) => m.role === "user" && m.text === remoteQuestion));
+    assert.ok(remoteRelayDetail.messages.some((m) => m.role === "assistant" && m.text === remoteRelay.reply));
 
     // Remove node cleanly
     const delNode = await fetch(`${hub.url}/api/discovery/nodes/${encodeURIComponent(openNodeId)}`, {
