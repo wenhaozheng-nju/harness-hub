@@ -1057,7 +1057,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       }
     }
     const userMsg = {
-      id: `msg_${crypto.randomBytes(4).toString("hex")}`,
+      id: crypto.randomUUID(),
       role: "user",
       text: cleanPrompt,
       status: "completed",
@@ -1088,7 +1088,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
 
     const announce = () => {
       emit({ type: "turn.started", runId: activeKey, harness: "claude", sessionId: sid, turnId,
-        model: resolvedModel, mode: safeMode, reasoningEffort: effort, timestampMs: now });
+        nativeInputId: userMsg.id, model: resolvedModel, mode: safeMode, reasoningEffort: effort, timestampMs: now });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...userMsg } });
       emit({ type: "message.created", runId: activeKey, harness: "claude", sessionId: sid, message: { ...assistantMsg } });
       emit({ type: "session.updated", runId: activeKey, harness: "claude", sessionId: sid, session: record.session });
@@ -1227,6 +1227,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
         : cleanPrompt;
       interactiveUserFrame = {
         type: "user",
+        uuid: userMsg.id,
         message: { role: "user", content },
         parent_tool_use_id: null,
         session_id: sessionId ? record.cliSessionId : "",
@@ -1238,7 +1239,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
         content.push({ type: "image", source: { type: "base64", media_type: mimeType, data } });
       }
       inputLine = JSON.stringify({
-        type: "user", message: { role: "user", content }, parent_tool_use_id: null, session_id: record.cliSessionId,
+        type: "user", uuid: userMsg.id, message: { role: "user", content }, parent_tool_use_id: null, session_id: record.cliSessionId,
       }) + "\n";
     } else {
       args.push("--", cleanPrompt);

@@ -1561,7 +1561,7 @@ export async function createHubServer(opts = {}) {
         harness: cleanHarness,
         sessionId: runRecord.sessionId,
         turnId: runRecord.turnId,
-        messageId: "user-" + runId,
+        messageId: runRecord.nativeInputId || "user-" + runId,
         text: rawPrompt,
         nativeText: !rawPrompt && (cleanHarness === "copilot" || cleanHarness === "codex") ? COPILOT_IMAGE_ONLY_PROMPT : undefined,
         createdAtMs: runRecord.startedAtMs,
@@ -1639,6 +1639,7 @@ export async function createHubServer(opts = {}) {
       });
 
       if (evtType === "turn.started" && runRecord.sessionId) {
+        if (typeof evt.nativeInputId === "string") runRecord.nativeInputId = evt.nativeInputId;
         recordInputImages();
         resolveStarted({
           runId,

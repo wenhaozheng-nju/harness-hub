@@ -135,6 +135,8 @@ test("Claude print mode passes image-only content as a user message on stdin", a
   const input = JSON.parse(await fs.readFile(f.imageInputFile, "utf8"));
   const detail = await f.adapter.getSessionDetail(started.sessionId);
   assert.equal(input.session_id, detail.session.nativeSessionId);
+  assert.equal(input.uuid, started.nativeInputId);
+  assert.equal(input.uuid, detail.messages.find(({ role }) => role === "user").id);
   assert.deepEqual(input.message, { role: "user", content: [{
     type: "image", source: { type: "base64", media_type: "image/png", data: "c3ludGhldGlj" },
   }] });
