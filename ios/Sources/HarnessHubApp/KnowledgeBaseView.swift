@@ -7,6 +7,7 @@ import UIKit
 
 private enum KBSubtab: String, CaseIterable, Identifiable {
     case problems
+    case hotspots
     case guardrails
     case native
     case docs
@@ -17,6 +18,7 @@ private enum KBSubtab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .problems: return "演化问题"
+        case .hotspots: return "热点文件"
         case .guardrails: return "跨端红线"
         case .native: return "五端记忆"
         case .docs: return "规范文档"
@@ -27,6 +29,7 @@ private enum KBSubtab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .problems: return "waveform.path.ecg.text.clipboard"
+        case .hotspots: return "flame.fill"
         case .guardrails: return "shield.checkered"
         case .native: return "brain.head.profile"
         case .docs: return "doc.richtext"
@@ -39,6 +42,7 @@ private enum KBProblemStateFilter: String, CaseIterable, Identifiable {
     case all = "all"
     case actionNeeded = "action_needed"
     case observing = "observing"
+    case proposed = "proposed"
     case unresolved = "unresolved"
     case resolved = "resolved"
 
@@ -49,6 +53,7 @@ private enum KBProblemStateFilter: String, CaseIterable, Identifiable {
         case .all: return "全部"
         case .actionNeeded: return "待处理"
         case .observing: return "观察中"
+        case .proposed: return "待测提案"
         case .unresolved: return "未解决"
         case .resolved: return "已解决"
         }
@@ -59,6 +64,7 @@ private enum KBProblemStateFilter: String, CaseIterable, Identifiable {
         case .all: return HubTheme.accent
         case .actionNeeded: return HubTheme.danger
         case .observing: return HubTheme.warn
+        case .proposed: return Color.purple
         case .unresolved: return HubTheme.warn
         case .resolved: return HubTheme.ok
         }
@@ -125,9 +131,11 @@ private struct KBAppendPrefill: Identifiable {
 
 public struct KnowledgeBaseView: View {
     @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedSubtab: KBSubtab = .problems
     @State private var searchQuery: String = ""
+    @State private var fileFilterQuery: String = ""
     @State private var stateFilter: KBProblemStateFilter = .all
     @State private var harnessFilter: String = ""
     @State private var expandedProblemIds: Set<String> = []
@@ -170,6 +178,8 @@ public struct KnowledgeBaseView: View {
                         switch selectedSubtab {
                         case .problems:
                             problemsSubtab(snap)
+                        case .hotspots:
+                            hotspotsSubtab(snap)
                         case .guardrails:
                             guardrailsSubtab(snap)
                         case .native:
@@ -185,7 +195,10 @@ public struct KnowledgeBaseView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
+                .frame(maxWidth: horizontalSizeClass == .regular ? 1140 : .infinity)
+                .frame(maxWidth: .infinity)
             }
+            .id(selectedSubtab)
             .background(HubTheme.canvas.ignoresSafeArea())
             .navigationTitle("统一记忆")
             .navigationBarTitleDisplayMode(.inline)
@@ -401,10 +414,10 @@ public struct KnowledgeBaseView: View {
                     icon: "exclamationmark.circle.fill"
                 )
                 kbKpiPill(
-                    title: "别名",
-                    value: "\(snap.aliasCount)",
-                    color: HubTheme.textSecondary,
-                    icon: "tag.fill"
+                    title: "热点文件",
+                    value: "\(snap.hotspotCount)/\(snap.fileIndexCount)",
+                    color: HubTheme.accent,
+                    icon: "flame.fill"
                 )
                 kbKpiPill(
                     title: "技能对齐",
@@ -418,6 +431,34 @@ public struct KnowledgeBaseView: View {
                     color: diskColor,
                     icon: "internaldrive.fill"
                 )
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    HubPillTag(
+                        snap.preEditHookConfigured ? "PreToolUse 钩子 ✓" : "PreToolUse 按需",
+                        color: snap.preEditHookConfigured ? HubTheme.ok : HubTheme.textSecondary,
+                        icon: "shield.lefthalf.filled"
+                    )
+                    Button {
+                        selectedSubtab = .hotspots
+                    } label: {
+                        HubPillTag("文件索引 \(snap.fileIndexCount) · \(snap.hotspotCount) 热点", color: HubTheme.accent, icon: "doc.text.magnifyingglass")
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        stateFilter = .proposed
+                        selectedSubtab = .problems
+                    } label: {
+                        HubPillTag("未测提案 \(snap.proposedCount)", color: Color.purple, icon: "flask.fill")
+                    }
+                    .buttonStyle(.plain)
+                    HubPillTag(
+                        (snap.macMcpOk || snap.winMcpOk) ? "跨端 MCP ✓" : "MCP 按需",
+                        color: (snap.macMcpOk || snap.winMcpOk) ? HubTheme.ok : HubTheme.textSecondary,
+                        icon: "cable.connector"
+                    )
+                }
             }
         }
         .padding(12)
@@ -533,6 +574,7 @@ public struct KnowledgeBaseView: View {
     private func filteredProblems(from snap: HubKBSnapshot) -> [HubKBEntry] {
         let all = problemEntries(from: snap)
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fq = fileFilterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return all.filter { entry in
             let resState = effectiveResolutionState(for: entry)
             switch stateFilter {
@@ -541,6 +583,8 @@ public struct KnowledgeBaseView: View {
                 if resState != "action_needed" { return false }
             case .observing:
                 if resState != "observing" { return false }
+            case .proposed:
+                if !entry.hasProposed { return false }
             case .unresolved:
                 if !entry.unresolved { return false }
             case .resolved:
@@ -551,12 +595,20 @@ public struct KnowledgeBaseView: View {
                 return false
             }
 
+            if !fq.isEmpty {
+                let allFiles = entry.canonicalFiles + entry.attempts.flatMap(\.files) + [entry.latestArtifactRef]
+                if !allFiles.contains(where: { $0.lowercased().contains(fq) }) {
+                    return false
+                }
+            }
+
             if !q.isEmpty {
                 let haystack = [
                     entry.id,
                     entry.problem,
                     entry.domain,
                     entry.scope,
+                    entry.parentId,
                     entry.latestSummary,
                     entry.latestRationale,
                     entry.latestArtifactRef,
@@ -577,8 +629,66 @@ public struct KnowledgeBaseView: View {
         case .all: return all.count
         case .actionNeeded: return all.filter { effectiveResolutionState(for: $0) == "action_needed" }.count
         case .observing: return all.filter { effectiveResolutionState(for: $0) == "observing" }.count
+        case .proposed: return all.filter(\.hasProposed).count
         case .unresolved: return all.filter(\.unresolved).count
         case .resolved: return all.filter { effectiveResolutionState(for: $0) == "resolved" }.count
+        }
+    }
+
+    @ViewBuilder
+    private func hotspotsSubtab(_ snap: HubKBSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("按每个文件关联的历史问题与常驻红线数排序；点按任一热点文件即可一键回看该文件的全部既有约束。")
+                .font(.system(size: 12))
+                .foregroundStyle(HubTheme.textSecondary)
+
+            if snap.hotspotFiles.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 24))
+                        .foregroundStyle(HubTheme.textTertiary)
+                    Text("暂无热点文件反向索引数据")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+                .background(cardBackground())
+            } else {
+                ForEach(snap.hotspotFiles) { item in
+                    Button {
+                        fileFilterQuery = item.file
+                        stateFilter = .all
+                        selectedSubtab = .problems
+                        coordinator.triggerHaptic(.light)
+                    } label: {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.file)
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(HubTheme.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                                HStack(spacing: 6) {
+                                    HubPillTag("\(item.count) 条关联", color: HubTheme.accent, icon: "link")
+                                    if item.guardrailCount > 0 {
+                                        HubPillTag("\(item.guardrailCount) 红线", color: HubTheme.ok, icon: "shield.fill")
+                                    }
+                                    if item.unresolvedCount > 0 {
+                                        HubPillTag("\(item.unresolvedCount) 待观测", color: HubTheme.warn)
+                                    }
+                                }
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(HubTheme.textTertiary)
+                        }
+                        .padding(12)
+                        .background(cardBackground())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 
@@ -616,6 +726,37 @@ public struct KnowledgeBaseView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .stroke(HubTheme.border, lineWidth: 0.8)
+                    )
+            )
+
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(HubTheme.accent)
+                TextField("按文件路径反查历史约束 (如 server/index.mjs)…", text: $fileFilterQuery)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !fileFilterQuery.isEmpty {
+                    Button {
+                        fileFilterQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(HubTheme.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(!fileFilterQuery.isEmpty ? HubTheme.accent : HubTheme.border, lineWidth: 0.8)
                     )
             )
 
@@ -737,6 +878,12 @@ public struct KnowledgeBaseView: View {
                             if !entry.domain.isEmpty {
                                 HubPillTag(entry.domain, color: HubTheme.accent, icon: "folder")
                             }
+                            if !entry.parentId.isEmpty {
+                                HubPillTag("↳ #\(entry.parentId)", color: HubTheme.accent)
+                            }
+                            if entry.hasProposed {
+                                HubPillTag("proposed", color: Color.purple, icon: "flask.fill")
+                            }
                             if !entry.scope.isEmpty {
                                 HubPillTag(entry.scope, color: HubTheme.textSecondary, icon: "scope")
                             }
@@ -746,6 +893,9 @@ public struct KnowledgeBaseView: View {
                             HubPillTag("\(max(entry.attemptCount, entry.attempts.count)) 次尝试", color: HubTheme.textSecondary, icon: "clock")
                             if !entry.latestDate.isEmpty {
                                 HubPillTag(entry.latestDate, color: HubTheme.textTertiary)
+                            }
+                            ForEach(Array(entry.canonicalFiles.prefix(2)), id: \.self) { fp in
+                                HubPillTag("📄 \(fp)", color: HubTheme.textSecondary)
                             }
                         }
                     }

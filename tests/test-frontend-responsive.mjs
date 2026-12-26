@@ -622,6 +622,188 @@ await test("populateEffortSelect and Assistant live dispatch isolation preserve 
   }
 });
 
+await test("kb-console.js renders Anti-Recurrence 5-Gate Strip, Hotspots subtab, file path filter, proposed badge, and parent jump chips with zero PII", async () => {
+  const kbSrc = fs.readFileSync(path.join(WEB_DIR, "kb-console.js"), "utf8");
+  const kbCss = fs.readFileSync(path.join(WEB_DIR, "kb-console.css"), "utf8");
+  for (const src of [kbSrc, kbCss]) {
+    assert.ok(!src.includes(":4141"), "KB console must not hardcode legacy :4141 port");
+    assert.ok(!/\/(?:Users|home)\/[A-Za-z0-9_-]+/.test(src), "KB console must not leak personal home paths");
+    assert.ok(!/(?:192\.168|10\.\d+)\.\d+\.\d+/.test(src), "KB console must not leak private LAN IPs");
+  }
+  assert.match(kbCss, /\.kb-gates-strip\b/);
+  assert.match(kbCss, /\.kb-hotspot-row\b/);
+  assert.match(kbCss, /\.kb-status-badge\.proposed\b/);
+
+  const { initMemoryConsole, ensureKbLoaded, handleMemorySseEvent } = await import("../web/kb-console.js");
+  assert.equal(typeof handleMemorySseEvent, "function");
+
+  const listeners = new Map();
+  const makeEl = (id = "") => {
+    const classes = new Set(id === "view-kb" ? ["is-active"] : []);
+    return {
+      id,
+      value: id === "kbDomainFilter" || id === "kbHarnessFilter" || id === "kbStateFilter" ? "all" : "",
+      innerHTML: "",
+      textContent: "",
+      scrollTop: 0,
+      dataset: {},
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: (evt, cb) => {
+        if (!listeners.has(id)) listeners.set(id, {});
+        listeners.get(id)[evt] = cb;
+      },
+    };
+  };
+
+  const trackedIds = [
+    "view-kb", "kbHeaderMeta", "kbGatesStrip", "kbKpiGrid", "kbSubtabs",
+    "kbCountProblems", "kbCountHotspots", "kbCountGuardrails", "kbCountDocs", "kbCountReflection",
+    "kbSearchInput", "kbFileFilterInput", "kbDomainFilter", "kbStateFilter", "kbHarnessFilter",
+    "kbActiveFileBanner", "kbStatePills", "kbResultSummary", "kbEntriesList",
+    "kbHotspotSearch", "kbHotspotsList", "kbGuardrailsList", "kbGuardrailCurrentMd",
+    "kbNativeGrid", "kbDocPills", "kbDocBody", "kbDocMoreWrap",
+    "kbReflBanner", "kbLiveScanContainer", "kbLatestReportBody",
+    "btnRefreshSim", "btnKbScanPreview",
+  ];
+  const domNodes = new Map(trackedIds.map((id) => [id, makeEl(id)]));
+  const apiUrls = [];
+
+  const priorDoc = globalThis.document;
+  globalThis.document = {
+    head: { appendChild: () => {} },
+    createElement: () => makeEl(),
+    getElementById: (id) => domNodes.get(id) || null,
+    querySelector: (sel) => (sel.includes("kb-console.css") ? {} : null),
+    querySelectorAll: () => [],
+  };
+
+  try {
+    initMemoryConsole({
+      isOpen: () => true,
+      esc: escapeHtml,
+      renderMarkdown,
+      toast: () => {},
+      api: async (url) => {
+        apiUrls.push(url);
+        return {
+          ok: true,
+          memoryDir: "~/.harness-hub/memory",
+          builtAt: "2026-12-26T10:00:00Z",
+          proposedCount: 1,
+          stats: {
+            problemCount: 2,
+            resolvedCount: 1,
+            actionNeededCount: 1,
+            observingCount: 0,
+            guardrailCount: 1,
+            proposedCount: 1,
+            proposedAttemptCount: 1,
+            fileIndexCount: 3,
+            hotspotCount: 1,
+            parentLinkedCount: 1,
+            leakedMissedTargets: 0,
+          },
+          antiRecurrenceGates: {
+            preEditHookConfigured: true,
+            fileIndexCount: 3,
+            hotspotCount: 1,
+            proposedEntryCount: 1,
+            proposedAttemptCount: 1,
+            parentLinkedCount: 1,
+            mcpConfigured: true,
+            leakedMissedTargets: 0,
+          },
+          hotspotFiles: [
+            {
+              file: "server/index.mjs",
+              count: 2,
+              problemCount: 1,
+              guardrailCount: 1,
+              unresolvedCount: 1,
+              domains: ["http"],
+              entryIds: ["prob-child", "guard-1"],
+            },
+          ],
+          guardrails: [
+            {
+              id: "guard-1",
+              entry_kind: "guardrail",
+              domain: "http",
+              problem: "Always forward file query param",
+              canonicalFiles: ["server/index.mjs"],
+              attempts: [],
+            },
+          ],
+          entries: [
+            {
+              id: "prob-child",
+              entry_kind: "problem",
+              domain: "http",
+              parentId: "prob-parent",
+              problem: "Hotspot regression check",
+              resolutionState: "action_needed",
+              latestStatus: "unmeasured",
+              latestInstallState: "proposed",
+              hasProposed: true,
+              unresolved: true,
+              canonicalFiles: ["server/index.mjs", "web/kb-console.js"],
+              attempts: [
+                {
+                  id: "att-1",
+                  action: "add",
+                  install_state: "proposed",
+                  artifact: { kind: "script", ref: "server/index.mjs" },
+                  files: ["server/index.mjs"],
+                  observed: { status: "unmeasured", summary: "Pending live check" },
+                  provenance: { harness: ["claude-code"], model: "sonnet", date: "2026-12-26" },
+                },
+              ],
+            },
+          ],
+        };
+      },
+    });
+
+    assert.match(domNodes.get("view-kb").innerHTML, /id="kbGatesStrip"/);
+    assert.match(domNodes.get("view-kb").innerHTML, /data-kb-tab="hotspots"/);
+    assert.match(domNodes.get("view-kb").innerHTML, /id="kbFileFilterInput"/);
+    assert.match(domNodes.get("view-kb").innerHTML, /id="kbHotspotSearch"/);
+
+    await ensureKbLoaded({ silent: true });
+    assert.match(domNodes.get("kbHeaderMeta").innerHTML, /~\/\.harness-hub\/memory/, "Home path in header meta must be collapsed to ~");
+    assert.match(domNodes.get("kbGatesStrip").innerHTML, /防复发五道机械门禁/);
+    assert.match(domNodes.get("kbGatesStrip").innerHTML, /data-gate-tab="hotspots"/);
+    assert.match(domNodes.get("kbGatesStrip").innerHTML, /data-gate-state="proposed"/);
+    assert.match(domNodes.get("kbHotspotsList").innerHTML, /data-filter-file="server\/index\.mjs"/);
+    assert.match(domNodes.get("kbStatePills").innerHTML, /data-state-filter="proposed"/);
+    assert.match(domNodes.get("kbEntriesList").innerHTML, /data-jump-entry="prob-parent"/);
+    assert.match(domNodes.get("kbEntriesList").innerHTML, /\[proposed\]/);
+    assert.match(domNodes.get("kbEntriesList").innerHTML, /data-filter-file="web\/kb-console\.js"/);
+
+    // Clicking a hotspot file triggers GET /api/kb?kind=problem&file=server%2Findex.mjs and renders active file banner
+    listeners.get("kbHotspotsList").click({
+      target: {
+        closest: (sel) => (sel === "[data-filter-file]" ? { dataset: { filterFile: "server/index.mjs" } } : null),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      apiUrls.some((u) => u.includes("file=server%2Findex.mjs")),
+      `Expected /api/kb?file=server%2Findex.mjs request, got: ${apiUrls.join(", ")}`
+    );
+    assert.match(domNodes.get("kbActiveFileBanner").innerHTML, /data-clear-file-filter="1"/);
+    assert.match(domNodes.get("kbActiveFileBanner").innerHTML, /#guard-1/);
+  } finally {
+    if (priorDoc === undefined) delete globalThis.document;
+    else globalThis.document = priorDoc;
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`Frontend & Responsive suite: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length > 0) process.exit(1);

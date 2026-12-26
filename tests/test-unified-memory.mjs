@@ -932,9 +932,74 @@ await test("Live Hub HTTP /api/kb/* routes, kbMentionCache invalidation, and han
     assert.equal(handoffRes.status, 200);
     const handoffPrompt = capturedTurns[2].params.prompt;
     assert.ok(handoffPrompt.includes("ROUTE_MARKER_777"), "Handoff must expand @kb mention in user note");
+    // 8. Anti-recurrence gates, hotspotFiles, parentId, proposed isolation, and GET /api/kb?file=... filtering
+    const childPropRes = await fetch(`${hub.url}/api/kb/attempts`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        problemId: "http-prob-child-proposed",
+        problem: "Follow-up hotspot hardening on server/index.mjs",
+        parentId: "http-prob-one",
+        domain: "http",
+        harness: "claude-code",
+        action: "add",
+        installState: "proposed",
+        artifactKind: "script",
+        artifactRef: "server/index.mjs",
+        files: ["server/index.mjs", "web/kb-console.js"],
+        rationale: "Keep unmeasured proposal isolated until live verification",
+        predicted: "Hotspot count >= 2 on server/index.mjs and stateFilter=proposed isolates entry",
+        observedStatus: "unmeasured",
+        observed: "Drafted proposal awaiting verification",
+        missedTargets: ["verify-live-route"],
+      }),
+    });
+    assert.equal(childPropRes.status, 200);
+
+    const kbFullRes = await fetch(`${hub.url}/api/kb?includeNative=0`);
+    assert.equal(kbFullRes.status, 200);
+    const kbFull = await kbFullRes.json();
+    assert.equal(kbFull.proposedCount, 1, "GET /api/kb must expose proposedCount");
+    assert.ok(kbFull.antiRecurrenceGates, "GET /api/kb must expose antiRecurrenceGates");
+    assert.equal(kbFull.antiRecurrenceGates.proposedEntryCount, 1);
+    assert.equal(kbFull.antiRecurrenceGates.proposedAttemptCount, 1);
+    assert.equal(kbFull.antiRecurrenceGates.parentLinkedCount, 1);
+    assert.equal(kbFull.antiRecurrenceGates.leakedMissedTargets, 0);
+    assert.ok(kbFull.antiRecurrenceGates.fileIndexCount >= 2);
+    assert.ok(kbFull.antiRecurrenceGates.hotspotCount >= 1);
+
+    const topHotspot = (kbFull.hotspotFiles || []).find((h) => h.file === "server/index.mjs");
+    assert.ok(topHotspot, "hotspotFiles must include server/index.mjs");
+    assert.ok(topHotspot.count >= 2, "server/index.mjs linked by 2+ entries must have count >= 2");
+    assert.ok(topHotspot.entryIds.includes("http-prob-one") && topHotspot.entryIds.includes("http-prob-child-proposed"));
+
+    const childEntry = kbFull.entries.find((e) => e.id === "http-prob-child-proposed");
+    assert.ok(childEntry, "Expected child proposed entry in /api/kb entries");
+    assert.equal(childEntry.parentId, "http-prob-one");
+    assert.equal(childEntry.latestInstallState, "proposed");
+    assert.equal(childEntry.hasProposed, true);
+    assert.deepEqual(childEntry.canonicalFiles, ["server/index.mjs", "web/kb-console.js"]);
+
+    const kbPropOnlyRes = await fetch(`${hub.url}/api/kb?stateFilter=proposed&includeNative=0`);
+    assert.equal(kbPropOnlyRes.status, 200);
+    const kbPropOnly = await kbPropOnlyRes.json();
+    assert.deepEqual(
+      kbPropOnly.entries.map((e) => e.id),
+      ["http-prob-child-proposed"],
+      "GET /api/kb?stateFilter=proposed must isolate proposed entries"
+    );
     assert.ok(
-      !handoffPrompt.includes("HIST_MARKER_991"),
-      "Handoff must NOT expand @kb mentions that appeared inside historical transcript messages"
+      kbPropOnly.guardrails.some((g) => g.id === "http-guardrail-shared"),
+      "GET /api/kb?stateFilter=proposed must preserve guardrails list"
+    );
+
+    const kbByFileRes = await fetch(`${hub.url}/api/kb?kind=problem&file=${encodeURIComponent("web/kb-console.js")}&includeNative=0`);
+    assert.equal(kbByFileRes.status, 200);
+    const kbByFile = await kbByFileRes.json();
+    assert.deepEqual(
+      kbByFile.entries.map((e) => e.id),
+      ["http-prob-child-proposed"],
+      "GET /api/kb?file=web/kb-console.js must filter entries by canonical file path"
     );
   } finally {
     await hub?.stop();

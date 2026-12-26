@@ -2267,6 +2267,7 @@ public actor HubAPIClient {
     public func fetchKB(
         endpoint: HubEndpoint,
         search: String = "",
+        file: String = "",
         domain: String = "",
         kind: String = "all",
         harness: String = "",
@@ -2280,6 +2281,7 @@ public actor HubAPIClient {
             URLQueryItem(name: "includeNative", value: includeNative ? "1" : "0"),
         ]
         if !search.isEmpty { items.append(URLQueryItem(name: "search", value: search)) }
+        if !file.isEmpty { items.append(URLQueryItem(name: "file", value: file)) }
         if !domain.isEmpty { items.append(URLQueryItem(name: "domain", value: domain)) }
         if !harness.isEmpty { items.append(URLQueryItem(name: "harness", value: harness)) }
         if unresolvedOnly { items.append(URLQueryItem(name: "unresolvedOnly", value: "1")) }

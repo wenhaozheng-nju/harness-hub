@@ -3221,6 +3221,9 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var partialHarnesses: [String]
     public var regressedHarnesses: [String]
     public var aliasesList: [String]
+    public var parentId: String
+    public var canonicalFiles: [String]
+    public var hasProposed: Bool
     public var unresolved: Bool
     public var resolutionState: String
     public var guardrailVariant: String
@@ -3246,6 +3249,9 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         partialHarnesses: [String] = [],
         regressedHarnesses: [String] = [],
         aliasesList: [String] = [],
+        parentId: String = "",
+        canonicalFiles: [String] = [],
+        hasProposed: Bool = false,
         unresolved: Bool = false,
         resolutionState: String = "observing",
         guardrailVariant: String = "",
@@ -3270,6 +3276,9 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.partialHarnesses = partialHarnesses
         self.regressedHarnesses = regressedHarnesses
         self.aliasesList = aliasesList
+        self.parentId = parentId
+        self.canonicalFiles = canonicalFiles
+        self.hasProposed = hasProposed
         self.unresolved = unresolved
         self.resolutionState = resolutionState
         self.guardrailVariant = guardrailVariant
@@ -3326,6 +3335,19 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             return HubJSON.trimmedStr(dict, "guardrailLabel")
         }()
         let attempts = HubJSON.dictArray(dict, "attempts").enumerated().map { HubKBAttempt.fromJSON($1, index: $0) }
+        var cFiles = HubJSON.strArray(dict, "canonicalFiles", "canonical_files")
+        if cFiles.isEmpty {
+            var seen = Set<String>()
+            for att in attempts where att.installState != "superseded" && att.installState != "reverted" {
+                for f in att.files where !f.isEmpty && seen.insert(f).inserted {
+                    cFiles.append(f)
+                }
+            }
+        }
+        let hasProposed =
+            HubJSON.bool(dict, "hasProposed") ||
+            HubJSON.trimmedStr(dict, "latestInstallState") == "proposed" ||
+            attempts.contains(where: { $0.installState == "proposed" })
         return HubKBEntry(
             id: id,
             entryKind: HubJSON.trimmedStr(dict, "entry_kind", "entryKind", default: "problem"),
@@ -3345,6 +3367,9 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             partialHarnesses: HubJSON.strArray(dict, "partialHarnesses"),
             regressedHarnesses: HubJSON.strArray(dict, "regressedHarnesses"),
             aliasesList: HubJSON.strArray(dict, "aliasesList", "aliases"),
+            parentId: HubJSON.trimmedStr(dict, "parentId", "parent_id"),
+            canonicalFiles: cFiles,
+            hasProposed: hasProposed,
             unresolved: HubJSON.bool(dict, "unresolved"),
             resolutionState: HubJSON.trimmedStr(dict, "resolutionState", default: "observing"),
             guardrailVariant: HubJSON.trimmedStr(gMeta, "variant", default: HubJSON.trimmedStr(dict, "guardrailVariant")),
@@ -3466,6 +3491,49 @@ public struct HubKBNativeSection: Identifiable, Codable, Equatable, Hashable, Se
     }
 }
 
+public struct HubKBHotspotFile: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String { file }
+    public var file: String
+    public var count: Int
+    public var problemCount: Int
+    public var guardrailCount: Int
+    public var unresolvedCount: Int
+    public var domains: [String]
+    public var entryIds: [String]
+
+    public init(
+        file: String,
+        count: Int = 0,
+        problemCount: Int = 0,
+        guardrailCount: Int = 0,
+        unresolvedCount: Int = 0,
+        domains: [String] = [],
+        entryIds: [String] = []
+    ) {
+        self.file = file
+        self.count = count
+        self.problemCount = problemCount
+        self.guardrailCount = guardrailCount
+        self.unresolvedCount = unresolvedCount
+        self.domains = domains
+        self.entryIds = entryIds
+    }
+
+    public static func fromJSON(_ dict: [String: Any]) -> HubKBHotspotFile? {
+        let f = HubJSON.trimmedStr(dict, "file")
+        guard !f.isEmpty else { return nil }
+        return HubKBHotspotFile(
+            file: f,
+            count: HubJSON.int(dict, "count"),
+            problemCount: HubJSON.int(dict, "problemCount"),
+            guardrailCount: HubJSON.int(dict, "guardrailCount"),
+            unresolvedCount: HubJSON.int(dict, "unresolvedCount"),
+            domains: HubJSON.strArray(dict, "domains"),
+            entryIds: HubJSON.strArray(dict, "entryIds", "entry_ids")
+        )
+    }
+}
+
 public struct HubKBSnapshot: Codable, Equatable, Sendable {
     public var builtAt: String
     public var checkedAt: String
@@ -3477,11 +3545,18 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
     public var observingCount: Int
     public var actionNeededCount: Int
     public var unresolvedCount: Int
+    public var proposedCount: Int
+    public var fileIndexCount: Int
+    public var hotspotCount: Int
+    public var preEditHookConfigured: Bool
+    public var macMcpOk: Bool
+    public var winMcpOk: Bool
     public var aliasCount: Int
     public var currentMd: String
     public var docs: [String: String]
     public var entries: [HubKBEntry]
     public var guardrails: [HubKBEntry]
+    public var hotspotFiles: [HubKBHotspotFile]
     public var nativeSections: [HubKBNativeSection]
     public var latestReflectionMd: String
     public var skillsSame: Int
@@ -3498,11 +3573,18 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
         observingCount: Int = 0,
         actionNeededCount: Int = 0,
         unresolvedCount: Int = 0,
+        proposedCount: Int = 0,
+        fileIndexCount: Int = 0,
+        hotspotCount: Int = 0,
+        preEditHookConfigured: Bool = false,
+        macMcpOk: Bool = false,
+        winMcpOk: Bool = false,
         aliasCount: Int = 0,
         currentMd: String = "",
         docs: [String: String] = [:],
         entries: [HubKBEntry] = [],
         guardrails: [HubKBEntry] = [],
+        hotspotFiles: [HubKBHotspotFile] = [],
         nativeSections: [HubKBNativeSection] = [],
         latestReflectionMd: String = "",
         skillsSame: Int = 0,
@@ -3518,11 +3600,18 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
         self.observingCount = observingCount
         self.actionNeededCount = actionNeededCount
         self.unresolvedCount = unresolvedCount
+        self.proposedCount = proposedCount
+        self.fileIndexCount = fileIndexCount
+        self.hotspotCount = hotspotCount
+        self.preEditHookConfigured = preEditHookConfigured
+        self.macMcpOk = macMcpOk
+        self.winMcpOk = winMcpOk
         self.aliasCount = aliasCount
         self.currentMd = currentMd
         self.docs = docs
         self.entries = entries
         self.guardrails = guardrails
+        self.hotspotFiles = hotspotFiles
         self.nativeSections = nativeSections
         self.latestReflectionMd = latestReflectionMd
         self.skillsSame = skillsSame
@@ -3532,16 +3621,18 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
     public static func fromJSON(_ dict: [String: Any]) -> HubKBSnapshot {
         let stats = HubJSON.dict(dict, "stats") ?? dict
         let freshness = HubJSON.dict(dict, "freshness") ?? [:]
-        let skillStats = HubJSON.dict(stats, "skillStats") ?? [:]
+        let skillStats = HubJSON.dict(stats, "skillStats", "skills") ?? [:]
+        let gates = HubJSON.dict(dict, "antiRecurrenceGates") ?? [:]
         var docs: [String: String] = [:]
         if let rawDocs = HubJSON.dict(dict, "docs") {
             for (k, v) in rawDocs {
                 if let s = v as? String { docs[k] = s }
             }
         }
-        let currentMd = HubJSON.str(dict, "currentMd", default: docs["currentMd"] ?? "")
+        let currentMd = HubJSON.str(dict, "currentMd", default: docs["currentMd"] ?? docs["CURRENT.md"] ?? "")
         let entries = HubJSON.dictArray(dict, "entries").compactMap(HubKBEntry.fromJSON)
         let guardrails = HubJSON.dictArray(dict, "guardrails").compactMap(HubKBEntry.fromJSON)
+        let hotspotFiles = HubJSON.dictArray(dict, "hotspotFiles").compactMap(HubKBHotspotFile.fromJSON)
         let nativeMem = HubJSON.dict(dict, "nativeMemoriesMap", "nativeMemories")
         let nativeSections = HubKBNativeSection.listFromNativeMemories(nativeMem)
         let reflDict = nativeMem.flatMap { HubJSON.dict($0, "daily_reflection") }
@@ -3557,6 +3648,23 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
             aliasesCount = 0
         }
 
+        let proposedCount = HubJSON.int(
+            gates,
+            "proposedEntryCount",
+            default: HubJSON.int(dict, "proposedCount", default: HubJSON.int(stats, "proposedCount"))
+        )
+        let fileIndexCount = HubJSON.int(
+            gates,
+            "fileIndexCount",
+            default: HubJSON.int(stats, "fileIndexCount", default: hotspotFiles.count)
+        )
+        let hotspotCount = HubJSON.int(
+            gates,
+            "hotspotCount",
+            default: HubJSON.int(stats, "hotspotCount", default: hotspotFiles.filter { $0.count >= 2 }.count)
+        )
+        let mcpConfigured = HubJSON.bool(gates, "mcpConfigured")
+
         return HubKBSnapshot(
             builtAt: HubJSON.trimmedStr(dict, "builtAt"),
             checkedAt: HubJSON.trimmedStr(freshness, "checked_at", "checkedAt", default: HubJSON.trimmedStr(dict, "checkedAt")),
@@ -3568,11 +3676,18 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
             observingCount: HubJSON.int(stats, "observingCount"),
             actionNeededCount: HubJSON.int(stats, "actionNeededCount"),
             unresolvedCount: HubJSON.int(stats, "unresolvedCount"),
+            proposedCount: proposedCount,
+            fileIndexCount: fileIndexCount,
+            hotspotCount: hotspotCount,
+            preEditHookConfigured: HubJSON.bool(gates, "preEditHookConfigured"),
+            macMcpOk: HubJSON.bool(gates, "macMcpOk") || mcpConfigured,
+            winMcpOk: HubJSON.bool(gates, "winMcpOk"),
             aliasCount: aliasesCount,
             currentMd: currentMd,
             docs: docs,
             entries: entries,
             guardrails: guardrails,
+            hotspotFiles: hotspotFiles,
             nativeSections: nativeSections,
             latestReflectionMd: latestReflectionMd,
             skillsSame: HubJSON.int(skillStats, "same"),

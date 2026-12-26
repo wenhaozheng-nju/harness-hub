@@ -1,5 +1,6 @@
 import { HARNESS_SCOPES, normalizeDomainName, normalizeHarnessName } from "./config.mjs";
 import {
+  buildHotspotFiles,
   buildReverseAliases,
   computeMemoryStats,
   deriveCanonicalFiles,
@@ -210,12 +211,15 @@ export function queryMemory(memory = {}, opts = {}, skillCatalog = []) {
   const revAliases = buildReverseAliases(aliases);
   const rawEntries = Array.isArray(memory.entries) ? memory.entries : [];
   const enrichedAll = rawEntries.map((e) => enrichEntry(e, revAliases.get(e.id) || []));
-  const stats = computeMemoryStats(enrichedAll, aliases, skillCatalog, memory.built_at || "");
+  const rawFileIndex = memory.file_index && typeof memory.file_index === "object" ? memory.file_index : null;
+  const stats = computeMemoryStats(enrichedAll, aliases, skillCatalog, memory.built_at || "", rawFileIndex);
+  const { hotspotFiles } = buildHotspotFiles(enrichedAll, rawFileIndex, aliases);
+  const allGuardrails = enrichedAll.filter((e) => e.entry_kind === "guardrail");
 
   const cleanQuery = String(opts.q ?? opts.problem ?? opts.search ?? "").trim();
   const cleanFile = normalizeCanonicalFile(opts.file || "");
   const cleanKind = opts.kind === "problem" || opts.kind === "guardrail" ? opts.kind : "all";
-  const validStates = new Set(["action_needed", "observing", "unresolved", "resolved"]);
+  const validStates = new Set(["action_needed", "observing", "proposed", "unresolved", "resolved"]);
   const cleanState = validStates.has(String(opts.stateFilter || "")) ? String(opts.stateFilter) : "all";
   const wantUnresolved = Boolean(
     (opts.unresolvedOnly && opts.unresolvedOnly !== "0" && opts.unresolvedOnly !== "false") ||
@@ -230,8 +234,8 @@ export function queryMemory(memory = {}, opts = {}, skillCatalog = []) {
   const aliasTarget = lookupAliasTarget(cleanQuery, aliases);
 
   const fileIndexMatchedIds = new Set();
-  if (cleanFile && memory.file_index && typeof memory.file_index === "object") {
-    for (const [indexedFile, ids] of Object.entries(memory.file_index)) {
+  if (cleanFile && rawFileIndex) {
+    for (const [indexedFile, ids] of Object.entries(rawFileIndex)) {
       if (filePathMatches(indexedFile, cleanFile) && Array.isArray(ids)) {
         for (const id of ids) fileIndexMatchedIds.add(resolveAlias(id, aliases));
       }
@@ -244,8 +248,13 @@ export function queryMemory(memory = {}, opts = {}, skillCatalog = []) {
     if (wantUnresolved && !entry.unresolved) return;
     if (cleanState !== "all") {
       if (entry.entry_kind !== "problem") return;
-      if (cleanState === "unresolved" && !entry.unresolved) return;
-      if (cleanState !== "unresolved" && entry.resolutionState !== cleanState) return;
+      if (cleanState === "proposed") {
+        if (!entry.hasProposed && entry.latestInstallState !== "proposed") return;
+      } else if (cleanState === "unresolved") {
+        if (!entry.unresolved) return;
+      } else if (entry.resolutionState !== cleanState) {
+        return;
+      }
     }
 
     const entryScope = normalizeHarnessName(entry.scope || "shared");
@@ -327,6 +336,9 @@ export function queryMemory(memory = {}, opts = {}, skillCatalog = []) {
 
   return {
     results,
+    hotspotFiles,
+    proposedCount: stats.proposedCount,
+    allGuardrails,
     migrationReview,
     stats,
     ...(skills !== undefined ? { skills } : {}),

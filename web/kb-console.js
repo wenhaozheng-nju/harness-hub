@@ -33,6 +33,7 @@ const kbState = {
   docReqSeq: 0,
   docLoadingKey: "",
   stateFilter: "all",
+  hotspotFilterText: "",
   expandedIds: new Set(),
   expandedGuardrailIds: new Set(),
   liveScanReport: null,
@@ -91,12 +92,18 @@ function mountScaffold() {
           </div>
         </div>
 
+        <div class="kb-gates-strip" id="kbGatesStrip"></div>
+
         <div class="kb-kpi-grid" id="kbKpiGrid"></div>
 
         <div class="kb-subtabs" id="kbSubtabs" role="tablist" aria-label="统一记忆视图切换">
           <button class="kb-subtab is-active" data-kb-tab="problems" type="button">
             <span>演化问题库</span>
             <span class="kb-subtab-count" id="kbCountProblems">0</span>
+          </button>
+          <button class="kb-subtab" data-kb-tab="hotspots" type="button">
+            <span>热点文件防复发</span>
+            <span class="kb-subtab-count" id="kbCountHotspots">0</span>
           </button>
           <button class="kb-subtab" data-kb-tab="guardrails" type="button">
             <span>常驻跨端红线</span>
@@ -118,7 +125,8 @@ function mountScaffold() {
 
         <div class="kb-subview is-active" id="kb-subview-problems">
           <div class="kb-filter-toolbar">
-            <input type="search" id="kbSearchInput" class="filter-input kb-filter-search" placeholder="检索演化问题、别名、关键词、领域或脚本路径…" />
+            <input type="search" id="kbSearchInput" class="filter-input kb-filter-search" placeholder="检索演化问题、中英混排词、别名、领域或关键词…" />
+            <input type="search" id="kbFileFilterInput" class="filter-input kb-filter-file" placeholder="📂 按文件路径反查历史约束 / Filter by file path (如 server/index.mjs)…" />
             <select id="kbDomainFilter" class="select-pill" aria-label="按领域筛选">
               <option value="all">全部领域</option>
             </select>
@@ -126,21 +134,38 @@ function mountScaffold() {
               <option value="all">全部状态</option>
               <option value="action_needed">待修复 (需补代码/实测)</option>
               <option value="observing">代码就绪 · 待观测</option>
+              <option value="proposed">待实测提案 (proposed)</option>
               <option value="unresolved">全部未闭环 (待修复+待观测)</option>
               <option value="resolved">已闭环 ✓</option>
             </select>
             <select id="kbHarnessFilter" class="select-pill" aria-label="按适用端筛选">
-              <option value="all">全部五端</option>
+              <option value="all">全部多端</option>
               <option value="codex">Codex</option>
               <option value="openclaw">OpenClaw</option>
               <option value="copilot">GitHub Copilot</option>
               <option value="claude-code">Claude Code</option>
               <option value="antigravity">反重力 Antigravity</option>
+              <option value="gemini">Gemini</option>
+              <option value="muse">Muse</option>
             </select>
           </div>
+          <div id="kbActiveFileBanner"></div>
           <div class="kb-state-pills" id="kbStatePills"></div>
           <div class="kb-result-summary" id="kbResultSummary"></div>
           <div class="kb-cards-stack" id="kbEntriesList"></div>
+        </div>
+
+        <div class="kb-subview" id="kb-subview-hotspots">
+          <div class="kb-guardrail-banner">
+            <div>
+              <strong>高频复发热点文件反向索引（file_index · 编辑前自动告警依据）</strong>
+              <div class="kb-entry-foot">
+                <span>统计每个代码/规则文件关联的历史问题与常驻红线数；点击任一文件即可一键回看该文件的全部既有约束，防止改东坏西或推翻前序修复。</span>
+              </div>
+            </div>
+            <input type="search" id="kbHotspotSearch" class="filter-input kb-filter-file" style="max-width: 280px;" placeholder="筛选热点文件路径…" />
+          </div>
+          <div class="kb-hotspots-list" id="kbHotspotsList"></div>
         </div>
 
         <div class="kb-subview" id="kb-subview-guardrails">
@@ -189,9 +214,21 @@ function setSubtab(tabKey) {
   for (const view of document.querySelectorAll("#view-kb .kb-subview")) {
     view.classList.toggle("is-active", view.id === "kb-subview-" + tabKey);
   }
+  const kbPane = document.getElementById("view-kb");
+  if (kbPane) kbPane.scrollTop = 0;
   if (tabKey === "docs") {
     renderDocsView();
   }
+}
+
+function applyFileFilterAndSwitch(filePath) {
+  const fileEl = document.getElementById("kbFileFilterInput");
+  if (fileEl) fileEl.value = String(filePath || "").trim();
+  kbState.stateFilter = "all";
+  const stateEl = document.getElementById("kbStateFilter");
+  if (stateEl) stateEl.value = "all";
+  setSubtab("problems");
+  void ensureKbLoaded({ silent: true });
 }
 
 function bindKbEvents() {
@@ -202,12 +239,52 @@ function bindKbEvents() {
     setSubtab(btn.dataset.kbTab);
   });
 
+  document.getElementById("kbGatesStrip")?.addEventListener("click", (e) => {
+    const tabBtn = e.target.closest("[data-gate-tab]");
+    if (tabBtn) {
+      setSubtab(tabBtn.dataset.gateTab);
+      return;
+    }
+    const stateBtn = e.target.closest("[data-gate-state]");
+    if (stateBtn) {
+      kbState.stateFilter = stateBtn.dataset.gateState || "all";
+      const sel = document.getElementById("kbStateFilter");
+      if (sel) sel.value = kbState.stateFilter;
+      setSubtab("problems");
+      renderProblemsView();
+    }
+  });
+
   const searchEl = document.getElementById("kbSearchInput");
   searchEl?.addEventListener("input", () => {
     clearTimeout(kbState.searchTimer);
     kbState.searchTimer = setTimeout(() => {
       ensureKbLoaded({ silent: true });
     }, 170);
+  });
+
+  const fileEl = document.getElementById("kbFileFilterInput");
+  fileEl?.addEventListener("input", () => {
+    clearTimeout(kbState.searchTimer);
+    kbState.searchTimer = setTimeout(() => {
+      ensureKbLoaded({ silent: true });
+    }, 180);
+  });
+
+  document.getElementById("kbActiveFileBanner")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-clear-file-filter]")) {
+      applyFileFilterAndSwitch("");
+    }
+  });
+
+  document.getElementById("kbHotspotSearch")?.addEventListener("input", (e) => {
+    kbState.hotspotFilterText = e.currentTarget?.value || "";
+    renderHotspotsView();
+  });
+
+  document.getElementById("kbHotspotsList")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-filter-file]");
+    if (btn) applyFileFilterAndSwitch(btn.dataset.filterFile || "");
   });
 
   for (const id of ["kbDomainFilter", "kbHarnessFilter"]) {
@@ -232,6 +309,27 @@ function bindKbEvents() {
   });
 
   document.getElementById("kbEntriesList")?.addEventListener("click", (e) => {
+    const fileBtn = e.target.closest("[data-filter-file]");
+    if (fileBtn) {
+      e.stopPropagation();
+      applyFileFilterAndSwitch(fileBtn.dataset.filterFile || "");
+      return;
+    }
+    const jumpBtn = e.target.closest("[data-jump-entry]");
+    if (jumpBtn) {
+      e.stopPropagation();
+      const targetId = jumpBtn.dataset.jumpEntry || "";
+      const sInput = document.getElementById("kbSearchInput");
+      if (sInput) sInput.value = targetId;
+      const fInput = document.getElementById("kbFileFilterInput");
+      if (fInput) fInput.value = "";
+      kbState.stateFilter = "all";
+      const stSel = document.getElementById("kbStateFilter");
+      if (stSel) stSel.value = "all";
+      if (targetId) kbState.expandedIds.add(targetId);
+      void ensureKbLoaded({ silent: true });
+      return;
+    }
     if (e.target.closest("a, button, input")) return;
     const summary = e.target.closest("[data-entry-toggle]");
     if (!summary) return;
@@ -245,6 +343,12 @@ function bindKbEvents() {
   });
 
   document.getElementById("kbGuardrailsList")?.addEventListener("click", (e) => {
+    const fileBtn = e.target.closest("[data-filter-file]");
+    if (fileBtn) {
+      e.stopPropagation();
+      applyFileFilterAndSwitch(fileBtn.dataset.filterFile || "");
+      return;
+    }
     if (e.target.closest("a, button, input")) return;
     const summary = e.target.closest("[data-guardrail-toggle]");
     if (!summary) return;
@@ -394,6 +498,43 @@ function renderHeaderAndKpis() {
 
   const codexMem = nm.codex || {};
   const refl = nm.daily_reflection || {};
+  const gates = data.antiRecurrenceGates || {};
+  const fileIndexCnt = Number(gates.fileIndexCount ?? stats.fileIndexCount ?? (data.hotspotFiles || []).length ?? 0);
+  const hotspotCnt = Number(
+    gates.hotspotCount ??
+      stats.hotspotCount ??
+      (data.hotspotFiles || []).filter((f) => Number(f.count || 0) >= 2).length ??
+      0
+  );
+  const proposedCnt = Number(gates.proposedEntryCount ?? data.proposedCount ?? stats.proposedCount ?? 0);
+  const proposedAttCnt = Number(gates.proposedAttemptCount ?? stats.proposedAttemptCount ?? proposedCnt);
+  const parentLinkedCnt = Number(gates.parentLinkedCount ?? stats.parentLinkedCount ?? 0);
+  const leakedCnt = Number(gates.leakedMissedTargets ?? stats.leakedMissedTargets ?? 0);
+  const mcpOk = Boolean(gates.mcpConfigured ?? gates.macMcpOk ?? gates.winMcpOk);
+
+  const gatesEl = document.getElementById("kbGatesStrip");
+  if (gatesEl) {
+    const preEditCls = gates.preEditHookConfigured ? "ok" : "warn";
+    const mcpCls = mcpOk ? "ok" : "";
+    gatesEl.innerHTML = `
+      <span class="kb-gates-title">🛡️ 防复发五道机械门禁</span>
+      <span class="kb-gate-chip ${preEditCls}" title="Claude Code PreToolUse 编辑热点文件前自动注入历史约束">
+        1. 编辑前红线钩子 ${gates.preEditHookConfigured ? "已挂载 ✓" : "按需检查"}
+      </span>
+      <button type="button" class="kb-gate-chip ok" data-gate-tab="hotspots" title="点击打开高频热点文件反向索引排行榜">
+        2. 文件反向索引 ${fileIndexCnt} 文件 · 🔥 ${hotspotCnt} 高频热点
+      </button>
+      <button type="button" class="kb-gate-chip ${proposedAttCnt > 0 ? "" : "ok"}" data-gate-state="proposed" title="未实测提案独立归入 proposed，严禁混入 active 污染现行规则">
+        3. 未测提案隔离 ${proposedCnt} 条 (${proposedAttCnt} 次尝试)
+      </button>
+      <button type="button" class="kb-gate-chip ${mcpCls}" data-gate-tab="native" title="点击查看跨端原生记忆与 MCP 挂载状态">
+        4. 跨端 MCP ${mcpOk ? "已挂载 ✓" : "按需挂载"} · 原生探针就绪
+      </button>
+      <span class="kb-gate-chip ${leakedCnt === 0 ? "ok" : "warn"}" title="按时间序自动扣减后续已修复的 missed_targets，并串联父子演化链">
+        5. 已修目标扣减 ${leakedCnt} 残留 · 演化链 ${parentLinkedCnt} 条 ✓
+      </span>
+    `;
+  }
 
   const kpiEl = document.getElementById("kbKpiGrid");
   if (kpiEl) {
@@ -413,6 +554,11 @@ function renderHeaderAndKpis() {
         <div class="kb-kpi-sub">${probSub}</div>
       </div>
       <div class="kb-kpi-card">
+        <div class="kb-kpi-label">热点文件反向索引</div>
+        <div class="kb-kpi-value">${hotspotCnt} 热点 / ${fileIndexCnt} 文件</div>
+        <div class="kb-kpi-sub">未测提案隔离 ${proposedCnt} 条 · 父子链 ${parentLinkedCnt} 条</div>
+      </div>
+      <div class="kb-kpi-card">
         <div class="kb-kpi-label">常驻跨端红线</div>
         <div class="kb-kpi-value">${guardCnt} 条生效中</div>
         <div class="kb-kpi-sub">永久防呆铁律 · 归并 ${Number(stats.aliasCount ?? 0)} 组同源项</div>
@@ -422,19 +568,14 @@ function renderHeaderAndKpis() {
         <div class="kb-harness-mini-row">${harnessPills}</div>
       </div>
       <div class="kb-kpi-card">
-        <div class="kb-kpi-label">跨端技能树对齐</div>
+        <div class="kb-kpi-label">跨端技能与记忆卫生</div>
         <div class="kb-kpi-value">${Number(skillStats.total || 0)} 技能</div>
-        <div class="kb-kpi-sub">${Number(skillStats.unlinkedDuplicates || 0)} 重复副本 · ${Number(skillStats.diverged || 0)} 按端分叉</div>
-      </div>
-      <div class="kb-kpi-card">
-        <div class="kb-kpi-label">Codex 双轨记忆同源</div>
-        <div class="kb-kpi-value">${Number(codexMem.notes_count || 0)} 偏好笔记</div>
-        <div class="kb-kpi-sub">v1(${Number(codexMem.v1_rollout_count || 0)}) + v2(${Number(codexMem.v2_rollout_count || 0)}) 归档 · 软链 ${codexMem.notes_symlinked ? "✓" : "—"}</div>
+        <div class="kb-kpi-sub">${Number(skillStats.diverged || 0)} 按端分叉 · Codex软链 ${codexMem.notes_symlinked ? "✓" : "—"}</div>
       </div>
       <div class="kb-kpi-card">
         <div class="kb-kpi-label">每日 23:30 五端复盘</div>
         <div class="kb-kpi-value">${esc(refl.latest_report_name ? refl.latest_report_name.replace(".md", "") : "待运行")}</div>
-        <div class="kb-kpi-sub">水位 ${esc(fmtShortIso(refl.last_run_at))}</div>
+        <div class="kb-kpi-sub">轮次绑定门禁 ✓ · 水位 ${esc(fmtShortIso(refl.last_run_at))}</div>
       </div>
     `;
   }
@@ -443,6 +584,10 @@ function renderHeaderAndKpis() {
   if (countEl) {
     const probEntries = (data.entries || []).filter((e) => (e.entry_kind || "problem") === "problem");
     countEl.textContent = String(probEntries.length);
+  }
+  const hotspotCountEl = document.getElementById("kbCountHotspots");
+  if (hotspotCountEl) {
+    hotspotCountEl.textContent = String(hotspotCnt || (data.hotspotFiles || []).length);
   }
   const guardCountEl = document.getElementById("kbCountGuardrails");
   if (guardCountEl) {
@@ -457,6 +602,7 @@ function renderAttemptItem(att) {
   const esc = kbState.deps?.esc || defaultEsc;
   const state = att.install_state || "active";
   const isSup = state === "superseded" || state === "reverted";
+  const isProp = state === "proposed";
   const obs = att.observed || {};
   const prov = att.provenance || {};
   const fixed = Array.isArray(obs.fixed_targets) ? obs.fixed_targets : [];
@@ -473,14 +619,22 @@ function renderAttemptItem(att) {
       : "";
 
   const filesHtml = files.length
-    ? `<div class="kb-target-chips">${files.slice(0, 6).map((f) => `<span class="kb-target-chip file">${esc(f)}</span>`).join("")}</div>`
+    ? `<div class="kb-target-chips">${files
+        .slice(0, 8)
+        .map(
+          (f) =>
+            `<button type="button" class="kb-file-chip-btn" data-filter-file="${esc(f)}" title="点击查看关联该文件的全部历史约束">📄 ${esc(f)}</button>`
+        )
+        .join("")}</div>`
     : "";
 
+  const stateLabel = isProp ? "proposed · 待实测提案" : state;
+
   return `
-    <div class="kb-attempt-item ${isSup ? "is-superseded" : ""}">
+    <div class="kb-attempt-item ${isSup ? "is-superseded" : ""} ${isProp ? "is-proposed" : ""}">
       <div class="kb-attempt-top">
         <span><strong>${esc(att.id)}</strong> · ${esc(att.action || "add")} · ${esc((att.artifact?.kind || "") + ":" + (att.artifact?.ref || ""))}</span>
-        <span>[${esc(state)}${att.superseded_by ? " → " + esc(att.superseded_by) : ""}] · 实测=${esc(obs.status || "unmeasured")}</span>
+        <span>[${esc(stateLabel)}${att.superseded_by ? " → " + esc(att.superseded_by) : ""}] · 实测=${esc(obs.status || "unmeasured")}</span>
       </div>
       ${att.rationale ? `<div class="kb-attempt-row"><strong>改动理由：</strong>${esc(att.rationale)}</div>` : ""}
       ${att.predicted ? `<div class="kb-attempt-row"><strong>预期效果：</strong>${esc(att.predicted)}</div>` : ""}
@@ -503,15 +657,48 @@ function renderProblemsView() {
     (e) => (e.entry_kind || "problem") === "problem"
   );
   const totalProblems = Number(kbState.data?.stats?.problemCount ?? kbState.data?.problemCount ?? allProblems.length);
+  const activeFileFilter = (document.getElementById("kbFileFilterInput")?.value || "").trim();
+
+  const fileBannerEl = document.getElementById("kbActiveFileBanner");
+  if (fileBannerEl) {
+    if (activeFileFilter) {
+      const flLower = activeFileFilter.toLowerCase();
+      const matchedGuards = (kbState.data?.guardrails || []).filter((g) => {
+        const cfiles = Array.isArray(g.canonicalFiles)
+          ? g.canonicalFiles
+          : (Array.isArray(g.canonical_files) ? g.canonical_files : []);
+        return (
+          cfiles.some((f) => String(f).toLowerCase().includes(flLower)) ||
+          String(g.latestArtifactRef || "").toLowerCase().includes(flLower)
+        );
+      });
+      const guardText = matchedGuards.length
+        ? ` · 关联常驻红线：${matchedGuards.map((g) => "#" + esc(g.id)).join("、")}`
+        : "";
+      fileBannerEl.innerHTML = `
+        <div class="kb-active-file-banner">
+          <div>
+            <strong>📂 正在按文件路径反查历史约束：</strong><code>${esc(activeFileFilter)}</code>
+            <span>（命中 ${allProblems.length} 条演化问题${guardText}）</span>
+          </div>
+          <button type="button" class="btn-subtle" data-clear-file-filter="1">× 清除文件过滤</button>
+        </div>
+      `;
+    } else {
+      fileBannerEl.innerHTML = "";
+    }
+  }
 
   let cntResolved = 0;
   let cntObserving = 0;
   let cntAction = 0;
+  let cntProposed = 0;
   for (const p of allProblems) {
     const st = p.resolutionState || (p.unresolved ? (p.latestStatus === "unmeasured" || p.latestStatus === "regressed" ? "action_needed" : "observing") : "resolved");
     if (st === "resolved") cntResolved++;
     else if (st === "action_needed") cntAction++;
     else cntObserving++;
+    if (p.hasProposed || p.latestInstallState === "proposed") cntProposed++;
   }
 
   const pillsEl = document.getElementById("kbStatePills");
@@ -520,8 +707,9 @@ function renderProblemsView() {
     const pills = [
       { key: "all", label: `全部问题 (${allProblems.length})`, cls: "" },
       { key: "resolved", label: `已闭环 ✓ (${cntResolved})`, cls: "resolved" },
-      { key: "observing", label: `代码就绪 · 待观测 (${cntObserving})`, cls: "observing", tip: "代码、单测与同步已落地，仅待开盘跑批、用户重启窗口或多日长跑观测" },
+      { key: "observing", label: `代码就绪 · 待观测 (${cntObserving})`, cls: "observing", tip: "代码、单测与同步已落地，仅待定时跑批、重启窗口或多日长跑观测" },
       { key: "action_needed", label: `待修复 (${cntAction})`, cls: "action-needed", tip: "尚有未实现门禁、未测项或回归需补齐" },
+      { key: "proposed", label: `待实测提案 · proposed (${cntProposed})`, cls: "proposed", tip: "每日复盘或排障提出的未实测方案，隔离在 proposed 状态不污染现行规则" },
     ];
     pillsEl.innerHTML = pills
       .map(
@@ -534,6 +722,7 @@ function renderProblemsView() {
   const entries = allProblems.filter((e) => {
     const st = e.resolutionState || (e.unresolved ? "observing" : "resolved");
     if (sf === "all") return true;
+    if (sf === "proposed") return Boolean(e.hasProposed || e.latestInstallState === "proposed");
     if (sf === "unresolved") return Boolean(e.unresolved);
     return st === sf;
   });
@@ -541,7 +730,7 @@ function renderProblemsView() {
   const summaryEl = document.getElementById("kbResultSummary");
   if (summaryEl) {
     summaryEl.innerHTML = `
-      <span>当前显示 <strong>${entries.length}</strong> / ${totalProblems} 条演化问题（常驻红线已独立至「常驻跨端红线」页签；点击任意卡片可展开完整 SIM v2 演化链）</span>
+      <span>当前显示 <strong>${entries.length}</strong> / ${totalProblems} 条演化问题（点击卡片上的 <code>📄 文件路径</code> 或 <code>↳ #父问题</code> 可一键反查关联演化链）</span>
     `;
   }
 
@@ -549,7 +738,7 @@ function renderProblemsView() {
   if (!listEl) return;
 
   if (!entries.length) {
-    listEl.innerHTML = `<div class="kb-empty-state">当前筛选下没有演化问题（可切换上方状态胶囊查看其他状态条目）。</div>`;
+    listEl.innerHTML = `<div class="kb-empty-state">当前筛选下没有演化问题（可切换上方状态胶囊或清除文件过滤查看其他条目）。</div>`;
     return;
   }
 
@@ -562,7 +751,26 @@ function renderProblemsView() {
         ? `<span class="kb-status-badge resolved">已闭环 ✓</span>`
         : resState === "action_needed"
         ? `<span class="kb-status-badge action-needed">待修复 (${esc(e.latestStatus)})</span>`
-        : `<span class="kb-status-badge observing" title="代码与回归校验已落地，等待实盘跑批窗口或长跑观测确认">代码就绪 · 待观测</span>`;
+        : `<span class="kb-status-badge observing" title="代码与回归校验已落地，等待运行窗口或长跑观测确认">代码就绪 · 待观测</span>`;
+      const proposedBadge = e.latestInstallState === "proposed" || e.hasProposed
+        ? `<span class="kb-status-badge proposed" title="包含处于 proposed 未实测提案态的尝试，尚未晋升为 active">[proposed] 未测提案</span>`
+        : "";
+      const parentId = e.parentId || e.parent_id || "";
+      const parentChip = parentId
+        ? `<button type="button" class="kb-parent-chip-btn" data-jump-entry="${esc(parentId)}" title="点击跳转查看上游父问题 #${esc(parentId)}">↳ 继承 #${esc(parentId)}</button>`
+        : "";
+      const cFiles = Array.isArray(e.canonicalFiles)
+        ? e.canonicalFiles
+        : (Array.isArray(e.canonical_files) ? e.canonical_files : []);
+      const cardFileChips = cFiles.length
+        ? cFiles
+            .slice(0, 3)
+            .map(
+              (f) =>
+                `<button type="button" class="kb-file-chip-btn" data-filter-file="${esc(f)}" title="点击查看关联 ${esc(f)} 的全部历史问题与红线">📄 ${esc(f)}</button>`
+            )
+            .join("") + (cFiles.length > 3 ? `<span class="kb-pill">+${cFiles.length - 3} 文件</span>` : "")
+        : "";
 
       const hChips = [
         ...(e.verifiedHarnesses || []).map(
@@ -604,9 +812,11 @@ function renderProblemsView() {
                 <span class="kb-pill domain">${esc(e.domain || "shared")}</span>
                 <span class="kb-pill tm-${esc(tm)}">transfer:${esc(tm)}</span>
                 ${e.scope && e.scope !== "shared" ? `<span class="kb-pill">scope:${esc(e.scope)}</span>` : ""}
+                ${parentChip}
                 ${hChips}
               </div>
               <div class="kb-entry-tags">
+                ${proposedBadge}
                 ${statusBadge}
                 <span class="kb-chevron">▾</span>
               </div>
@@ -617,11 +827,64 @@ function renderProblemsView() {
               <span>${Number(e.attemptCount || 0)} 次演化记录</span>
               ${e.latestDate ? `<span>最近更新：${esc(e.latestDate)}</span>` : ""}
               ${aliasHint}
+              ${cardFileChips}
             </div>
           </div>
           <div class="kb-entry-detail">
             ${timelineHtml}
           </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderHotspotsView() {
+  const listEl = document.getElementById("kbHotspotsList");
+  if (!listEl) return;
+  const esc = kbState.deps?.esc || defaultEsc;
+  const rawList = Array.isArray(kbState.data?.hotspotFiles) ? kbState.data.hotspotFiles : [];
+  const q = String(kbState.hotspotFilterText || "").trim().toLowerCase();
+  const filtered = q
+    ? rawList.filter(
+        (item) =>
+          String(item.file || "").toLowerCase().includes(q) ||
+          (item.domains || []).some((d) => String(d).toLowerCase().includes(q))
+      )
+    : rawList;
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="kb-empty-state">暂无匹配的热点文件索引记录。</div>`;
+    return;
+  }
+
+  const maxCnt = Math.max(1, ...filtered.map((item) => Number(item.count || 1)));
+  listEl.innerHTML = filtered
+    .map((item) => {
+      const cnt = Number(item.count || 0);
+      const pct = Math.max(8, Math.round((cnt / maxCnt) * 100));
+      const pCnt = Number(item.problemCount || 0);
+      const gCnt = Number(item.guardrailCount || 0);
+      const uCnt = Number(item.unresolvedCount || 0);
+      const domChips = (item.domains || [])
+        .map((d) => `<span class="kb-pill domain">${esc(d)}</span>`)
+        .join("");
+      return `
+        <div class="kb-hotspot-row">
+          <div class="kb-hotspot-main">
+            <div class="kb-entry-tags">
+              <span class="kb-hotspot-path">📄 ${esc(item.file)}</span>
+              ${domChips}
+              ${gCnt > 0 ? `<span class="kb-status-badge guardrail-ok">${gCnt} 条红线</span>` : ""}
+              ${uCnt > 0 ? `<span class="kb-status-badge observing">${uCnt} 待观测/未结</span>` : ""}
+            </div>
+            <div class="kb-hotspot-bar-track"><div class="kb-hotspot-bar-fill" style="width:${pct}%"></div></div>
+            <div class="kb-entry-foot">
+              <span>共关联 <strong>${cnt}</strong> 条记录（${pCnt} 问题 + ${gCnt} 红线）</span>
+              <span>代表条目：${(item.entryIds || []).slice(0, 4).map((id) => "#" + esc(id)).join(" · ")}</span>
+            </div>
+          </div>
+          <button type="button" class="kb-btn-primary" data-filter-file="${esc(item.file)}">查看关联约束 (${cnt}) →</button>
         </div>
       `;
     })
@@ -676,6 +939,13 @@ function renderGuardrailsView() {
               <div class="kb-entry-foot">
                 ${g.latestArtifactRef ? `<span>规则载体：${esc(g.latestArtifactRef)}</span>` : ""}
                 ${g.latestDate ? `<span>确认日期：${esc(g.latestDate)}</span>` : ""}
+                ${(Array.isArray(g.canonicalFiles) ? g.canonicalFiles : [])
+                  .slice(0, 3)
+                  .map(
+                    (f) =>
+                      `<button type="button" class="kb-file-chip-btn" data-filter-file="${esc(f)}" title="点击查看关联 ${esc(f)} 的全部历史问题与红线">📄 ${esc(f)}</button>`
+                  )
+                  .join("")}
               </div>
             </div>
             <div class="kb-entry-detail">${detailBody}</div>
@@ -1033,13 +1303,16 @@ function isKbConsoleOpen() {
   if (typeof kbState.deps?.isOpen === "function") {
     return Boolean(kbState.deps.isOpen());
   }
+  if (typeof kbState.deps?.isKbViewActive === "function") {
+    return Boolean(kbState.deps.isKbViewActive());
+  }
   if (typeof document === "undefined") return false;
   const pane = document.getElementById("view-kb");
-  return Boolean(pane && pane.classList.contains("is-active"));
+  return Boolean(pane && (pane.classList.contains("is-active") || !pane.classList.contains("hidden")));
 }
 
 export function handleMemorySseEvent(evt) {
-  if (!evt || evt.type !== "memory.updated") return false;
+  if (!evt || (evt.type !== "memory.updated" && evt.type !== "kb.updated")) return false;
   kbState.docCache = {};
   if (!isKbConsoleOpen()) return false;
   clearTimeout(kbState.sseRefreshTimer);
@@ -1050,6 +1323,17 @@ export function handleMemorySseEvent(evt) {
     }
   }, 150);
   return true;
+}
+
+export const handleKbSseEvent = handleMemorySseEvent;
+
+export function clearKbState() {
+  kbState.data = null;
+  kbState.docCache = {};
+  kbState.docReqSeq += 1;
+  kbState.docLoadingKey = "";
+  clearTimeout(kbState.sseRefreshTimer);
+  kbState.sseRefreshTimer = null;
 }
 
 export function initMemoryConsole(deps) {
@@ -1063,12 +1347,14 @@ export async function ensureKbLoaded({ silent = false } = {}) {
   const { api, toast } = kbState.deps;
 
   const search = (document.getElementById("kbSearchInput")?.value || "").trim();
+  const file = (document.getElementById("kbFileFilterInput")?.value || "").trim();
   const domain = document.getElementById("kbDomainFilter")?.value || "all";
   const harness = document.getElementById("kbHarnessFilter")?.value || "all";
 
   const qs = new URLSearchParams();
   qs.set("kind", "problem");
   if (search) qs.set("search", search);
+  if (file) qs.set("file", file);
   if (domain && domain !== "all") qs.set("domain", domain);
   if (harness && harness !== "all") qs.set("harness", harness);
 
@@ -1092,6 +1378,7 @@ export async function ensureKbLoaded({ silent = false } = {}) {
     populateDomainOptions(data.stats?.problemDomains || data.stats?.domains || []);
     renderHeaderAndKpis();
     renderProblemsView();
+    renderHotspotsView();
     renderGuardrailsView();
     renderNativeMemoriesView();
     renderDocsView();

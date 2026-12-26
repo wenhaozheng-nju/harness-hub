@@ -255,7 +255,7 @@ export function createMemoryService(opts = {}) {
 
     const revAliases = buildReverseAliases(memory.aliases);
     const enriched = memory.entries.map((e) => enrichEntry(e, revAliases.get(e.id) || []));
-    const stats = computeMemoryStats(enriched, memory.aliases, catalog, memory.built_at);
+    const stats = computeMemoryStats(enriched, memory.aliases, catalog, memory.built_at, memory.file_index || null);
     return { memory, catalog, freshness, config, stats };
   }
 
@@ -455,7 +455,56 @@ export function createMemoryService(opts = {}) {
       latestReportMd: String(rawReflection?.latestReportMd || ""),
     };
     const currentMd = boundUtf8Text(currentMdRaw, MAX_OVERVIEW_CURRENT_MD_BYTES);
-    const guardrails = queried.results.filter((e) => e.entry_kind === "guardrail");
+    const guardrails =
+      overviewOpts.kind === "guardrail"
+        ? queried.results
+        : (Array.isArray(queried.allGuardrails)
+            ? queried.allGuardrails
+            : queried.results.filter((e) => e.entry_kind === "guardrail"));
+
+    let preEditHookConfigured = false;
+    let mcpConfigured = false;
+    if (!demo) {
+      try {
+        const claudeSettings = await readJsonIfExists(path.join(homeDir, ".claude", "settings.json"), {});
+        const hooksStr = JSON.stringify(claudeSettings?.hooks?.PreToolUse || "");
+        preEditHookConfigured =
+          hooksStr.includes("pre_edit_kb_hint") ||
+          hooksStr.includes("harness-memory") ||
+          hooksStr.includes("claude-desktop-kb");
+      } catch {}
+      try {
+        const claudeCliCfg = await readJsonIfExists(path.join(homeDir, ".claude.json"), {});
+        const cliServers = claudeCliCfg?.mcpServers || {};
+        mcpConfigured = Boolean(cliServers["harness-kb"] || cliServers["harness-memory"]);
+        if (!mcpConfigured) {
+          const desktopCfgPath =
+            platform === "darwin"
+              ? path.join(homeDir, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+              : platform === "win32" && env?.APPDATA
+                ? path.join(String(env.APPDATA), "Claude", "claude_desktop_config.json")
+                : path.join(homeDir, ".config", "Claude", "claude_desktop_config.json");
+          const desktopCfg = await readJsonIfExists(desktopCfgPath, {});
+          const desktopServers = desktopCfg?.mcpServers || {};
+          mcpConfigured = Boolean(desktopServers["harness-kb"] || desktopServers["harness-memory"]);
+        }
+      } catch {}
+    }
+
+    const codexNd = nativeDetailed?.codex || {};
+    const antiRecurrenceGates = {
+      preEditHookConfigured,
+      fileIndexCount: Number(queried.stats?.fileIndexCount ?? 0),
+      hotspotCount: Number(queried.stats?.hotspotCount ?? 0),
+      proposedEntryCount: Number(queried.stats?.proposedCount ?? 0),
+      proposedAttemptCount: Number(queried.stats?.proposedAttemptCount ?? 0),
+      parentLinkedCount: Number(queried.stats?.parentLinkedCount ?? 0),
+      mcpConfigured,
+      macMcpOk: Boolean(platform !== "win32" && mcpConfigured),
+      winMcpOk: Boolean(platform === "win32" && mcpConfigured),
+      codexNotesSymlinked: Boolean(codexNd.notes_symlinked ?? codexNd.notesSymlinked),
+      leakedMissedTargets: Number(queried.stats?.leakedMissedTargets ?? 0),
+    };
 
     return {
       memoryDir,
@@ -473,6 +522,9 @@ export function createMemoryService(opts = {}) {
       stats: queried.stats,
       entries: queried.results,
       guardrails,
+      hotspotFiles: Array.isArray(queried.hotspotFiles) ? queried.hotspotFiles : [],
+      proposedCount: Number(queried.stats?.proposedCount ?? 0),
+      antiRecurrenceGates,
       aliases: mem?.aliases || {},
       freshness: {
         ...(freshness || {}),

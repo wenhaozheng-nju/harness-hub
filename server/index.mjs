@@ -3503,7 +3503,8 @@ export async function createHubServer(opts = {}) {
         const kindParam = url.searchParams.get("kind") || "";
         const [overview, extraGuardrailsRes] = await Promise.all([
           memory.getOverview({
-            search: url.searchParams.get("search") || "",
+            search: url.searchParams.get("search") ?? url.searchParams.get("q") ?? "",
+            file: url.searchParams.get("file") || "",
             domain: url.searchParams.get("domain") || "",
             kind: kindParam,
             harness: url.searchParams.get("harness") || "",

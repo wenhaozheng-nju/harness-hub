@@ -677,6 +677,9 @@ export function entrySummaryStats(entry) {
     : (attempts[attempts.length - 1] || null);
 
   const latestStatus = latest?.observed?.status || "unmeasured";
+  const latestInstallState = String(latest?.install_state || "active");
+  const hasProposed = attempts.some((a) => a?.install_state === "proposed");
+  const parentId = String(entry?.parent_id || entry?.parentId || "").trim();
   const latestDate = latest?.provenance?.date || "";
   const latestSummary = String(latest?.observed?.summary || "").trim();
   const latestRationale = String(latest?.rationale || "").trim();
@@ -737,7 +740,7 @@ export function entrySummaryStats(entry) {
   const partialHarnesses = Array.from(partialSet).sort();
   const regressedHarnesses = Array.from(regressedSet).sort();
   const provenanceList = Array.from(provenanceHarnesses).sort();
-  const canonicalFiles = Array.isArray(entry?.canonical_files)
+  const canonicalFiles = Array.isArray(entry?.canonical_files) && entry.canonical_files.length > 0
     ? entry.canonical_files
     : deriveCanonicalFiles(entry);
 
@@ -766,8 +769,11 @@ export function entrySummaryStats(entry) {
 
   return {
     entryKind,
+    parentId,
     latestStatus,
     latest_status: latestStatus,
+    latestInstallState,
+    hasProposed,
     latestDate,
     latest_date: latestDate,
     latestSummary,
@@ -819,12 +825,15 @@ export function enrichEntry(entry, revAliases = []) {
     entry_kind: stats.entryKind,
     title: entry.problem || entry.id,
     summary: stats.latestSummary,
+    parentId: stats.parentId,
     canonical_files: stats.canonicalFiles,
     canonicalFiles: stats.canonicalFiles,
     attempts: enrichedAttempts,
     verifiedOn: stats.verifiedHarnesses,
     testedOn: testedHarnesses,
     latestStatus: stats.latestStatus,
+    latestInstallState: stats.latestInstallState,
+    hasProposed: stats.hasProposed,
     latestDate: stats.latestDate,
     latestSummary: stats.latestSummary,
     latestRationale: stats.latestRationale,
@@ -844,6 +853,75 @@ export function enrichEntry(entry, revAliases = []) {
   };
 }
 
+export function buildHotspotFiles(enrichedEntries = [], rawFileIndex = null, aliases = {}) {
+  const entryById = new Map(enrichedEntries.map((e) => [e.id, e]));
+  const fileMap = new Map();
+
+  if (rawFileIndex && typeof rawFileIndex === "object" && Object.keys(rawFileIndex).length > 0) {
+    for (const [fPath, ids] of Object.entries(rawFileIndex)) {
+      const cleanPath = normalizeCanonicalFile(fPath);
+      if (!cleanPath || !Array.isArray(ids) || ids.length === 0) continue;
+      const resolvedIds = ids
+        .map((id) => resolveAlias(id, aliases))
+        .filter((id) => entryById.has(id));
+      if (resolvedIds.length > 0) {
+        const prev = fileMap.get(cleanPath) || [];
+        fileMap.set(cleanPath, Array.from(new Set([...prev, ...resolvedIds])));
+      }
+    }
+  }
+  for (const e of enrichedEntries) {
+    const cFiles = Array.isArray(e.canonicalFiles)
+      ? e.canonicalFiles
+      : (Array.isArray(e.canonical_files) ? e.canonical_files : []);
+    for (const rawFile of cFiles) {
+      const fPath = normalizeCanonicalFile(rawFile);
+      if (!fPath) continue;
+      if (!fileMap.has(fPath)) fileMap.set(fPath, []);
+      const list = fileMap.get(fPath);
+      if (!list.includes(e.id)) list.push(e.id);
+    }
+  }
+
+  const fileIndexCount = fileMap.size;
+  let hotspotCount = 0;
+  const allHotspots = [];
+  for (const [fPath, ids] of fileMap.entries()) {
+    const uniqIds = Array.from(new Set(ids));
+    if (uniqIds.length >= 2) hotspotCount += 1;
+    let problemCount = 0;
+    let guardrailCount = 0;
+    let unresolvedCount = 0;
+    const domSet = new Set();
+    for (const id of uniqIds) {
+      const ent = entryById.get(id);
+      if (!ent) continue;
+      if (ent.entry_kind === "guardrail") guardrailCount += 1;
+      else problemCount += 1;
+      if (ent.unresolved) unresolvedCount += 1;
+      if (ent.domain) domSet.add(ent.domain);
+    }
+    allHotspots.push({
+      file: fPath,
+      count: uniqIds.length,
+      problemCount,
+      guardrailCount,
+      unresolvedCount,
+      domains: Array.from(domSet).slice(0, 4),
+      entryIds: uniqIds.slice(0, 12),
+    });
+  }
+
+  allHotspots.sort(
+    (a, b) => b.count - a.count || b.unresolvedCount - a.unresolvedCount || a.file.localeCompare(b.file)
+  );
+  return {
+    fileIndexCount,
+    hotspotCount,
+    hotspotFiles: allHotspots.slice(0, 40),
+  };
+}
+
 export function buildReverseAliases(aliases = {}) {
   const rev = new Map();
   for (const [alias, target] of Object.entries(aliases || {})) {
@@ -854,7 +932,7 @@ export function buildReverseAliases(aliases = {}) {
   return rev;
 }
 
-export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog = [], builtAt = "") {
+export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog = [], builtAt = "", rawFileIndex = null) {
   const domains = {};
   const problemDomains = {};
   const harnessCoverage = {};
@@ -865,6 +943,10 @@ export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog =
   let observingCount = 0;
   let actionNeededCount = 0;
   let unresolvedCount = 0;
+  let proposedCount = 0;
+  let proposedAttemptCount = 0;
+  let parentLinkedCount = 0;
+  let leakedMissedTargets = 0;
 
   const ensureHarness = (h) => {
     if (!harnessCoverage[h]) {
@@ -876,6 +958,15 @@ export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog =
   for (const e of enrichedEntries) {
     const dom = e.domain || "general";
     domains[dom] = (domains[dom] || 0) + 1;
+    if (e.parentId) parentLinkedCount += 1;
+
+    const fixedSet = new Set(Array.isArray(e.fixedTargets) ? e.fixedTargets : []);
+    for (const ut of Array.isArray(e.unresolvedTargets) ? e.unresolvedTargets : []) {
+      if (fixedSet.has(ut)) leakedMissedTargets += 1;
+    }
+    for (const att of Array.isArray(e.attempts) ? e.attempts : []) {
+      if (att?.install_state === "proposed") proposedAttemptCount += 1;
+    }
 
     if (e.entry_kind === "guardrail") {
       guardrailCount += 1;
@@ -886,6 +977,7 @@ export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog =
       else if (e.resolutionState === "action_needed") actionNeededCount += 1;
       else if (e.resolutionState === "observing") observingCount += 1;
       if (e.unresolved) unresolvedCount += 1;
+      if (e.hasProposed || e.latestInstallState === "proposed") proposedCount += 1;
     }
 
     const touched = new Set();
@@ -913,6 +1005,7 @@ export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog =
     diverged: catalog.filter((s) => s.status === "diverged").length,
     unlinkedDuplicates: catalog.filter((s) => Boolean(s.physical_duplicate || s.physicalDuplicate)).length,
   };
+  const { fileIndexCount, hotspotCount } = buildHotspotFiles(enrichedEntries, rawFileIndex, aliases);
 
   return {
     builtAt,
@@ -923,11 +1016,18 @@ export function computeMemoryStats(enrichedEntries, aliases = {}, skillCatalog =
     observingCount,
     actionNeededCount,
     unresolvedCount,
+    proposedCount,
+    proposedAttemptCount,
+    parentLinkedCount,
+    fileIndexCount,
+    hotspotCount,
+    leakedMissedTargets,
     aliasCount: Object.keys(aliases || {}).length,
     domains,
     problemDomains,
     harnessCoverage,
     skills,
+    skillStats: skills,
     skillsTotal: skills.total,
     skillsDiverged: skills.diverged,
   };

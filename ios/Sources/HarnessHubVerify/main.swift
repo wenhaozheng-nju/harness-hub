@@ -396,6 +396,85 @@ struct HarnessHubVerifyMain {
         t.check(editedMissed.missedTargets == ["target-b", "target-c"] && editedMissed.clearMissed == false,
                 "Edited missedTargets sends updated target list without clearMissed")
 
+        let kbSnap = HubKBSnapshot.fromJSON([
+            "builtAt": "2026-12-26T12:00:00Z",
+            "proposedCount": 1,
+            "stats": [
+                "totalEntries": 3,
+                "problemCount": 2,
+                "guardrailCount": 1,
+                "resolvedCount": 1,
+                "observingCount": 0,
+                "actionNeededCount": 1,
+                "unresolvedCount": 1,
+                "proposedCount": 1,
+                "fileIndexCount": 4,
+                "hotspotCount": 2,
+                "skills": ["same": 7, "diverged": 1],
+            ],
+            "antiRecurrenceGates": [
+                "preEditHookConfigured": true,
+                "fileIndexCount": 4,
+                "hotspotCount": 2,
+                "proposedEntryCount": 1,
+                "proposedAttemptCount": 1,
+                "parentLinkedCount": 1,
+                "mcpConfigured": true,
+                "leakedMissedTargets": 0,
+            ],
+            "hotspotFiles": [
+                [
+                    "file": "server/index.mjs",
+                    "count": 3,
+                    "problemCount": 2,
+                    "guardrailCount": 1,
+                    "unresolvedCount": 1,
+                    "domains": ["harness", "api"],
+                    "entryIds": ["prob-child", "guard-1"],
+                ],
+            ],
+            "entries": [
+                [
+                    "id": "prob-child",
+                    "entry_kind": "problem",
+                    "domain": "harness",
+                    "parent_id": "prob-root",
+                    "latestInstallState": "proposed",
+                    "attempts": [
+                        [
+                            "id": "att-prop-1",
+                            "install_state": "proposed",
+                            "files": ["server/index.mjs", "web/kb-console.js"],
+                            "observed": ["status": "unmeasured", "summary": "Draft proposal"],
+                        ],
+                    ],
+                ],
+            ],
+        ])
+        t.check(
+            kbSnap.hotspotFiles.count == 1 &&
+            kbSnap.hotspotFiles[0].file == "server/index.mjs" &&
+            kbSnap.hotspotFiles[0].count == 3 &&
+            kbSnap.hotspotFiles[0].entryIds == ["prob-child", "guard-1"],
+            "HubKBSnapshot parses hotspotFiles reverse index entries"
+        )
+        t.check(
+            kbSnap.proposedCount == 1 &&
+            kbSnap.fileIndexCount == 4 &&
+            kbSnap.hotspotCount == 2 &&
+            kbSnap.preEditHookConfigured &&
+            kbSnap.macMcpOk &&
+            kbSnap.skillsSame == 7 &&
+            kbSnap.skillsDiverged == 1,
+            "HubKBSnapshot parses anti-recurrence gate metrics and skills fallback"
+        )
+        t.check(
+            kbSnap.entries.first?.parentId == "prob-root" &&
+            kbSnap.entries.first?.hasProposed == true &&
+            kbSnap.entries.first?.canonicalFiles == ["server/index.mjs", "web/kb-console.js"],
+            "HubKBEntry parses parentId, hasProposed, and unioned canonicalFiles"
+        )
+
         print("=== 6. Configured Info.plist / Live Endpoint Probe ===")
         let verifyDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

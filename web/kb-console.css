@@ -831,3 +831,197 @@ html[data-theme="light"] .kb-status-badge.observing {
   .kb-doc-card { padding: 14px 13px; }
   .kb-state-pill { font-size: 11.5px; padding: 5px 9px; }
 }
+
+/* Anti-Recurrence 5-Gate Strip & Hotspot File Console */
+.kb-gates-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 9%, var(--bg-card)), var(--bg-card));
+}
+
+.kb-gates-title {
+  font-size: 12px;
+  font-weight: 680;
+  color: var(--text);
+  margin-right: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.kb-gate-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 560;
+  line-height: 1.3;
+}
+
+button.kb-gate-chip {
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+button.kb-gate-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.kb-gate-chip.ok {
+  border-color: color-mix(in srgb, var(--ok) 38%, var(--border));
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 11%, transparent);
+}
+
+.kb-gate-chip.warn {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--border));
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+.kb-filter-file {
+  flex: 1 1 240px;
+  min-width: 200px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.kb-active-file-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-card));
+  font-size: 12.5px;
+}
+
+.kb-active-file-banner code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.kb-file-chip-btn,
+.kb-parent-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.kb-file-chip-btn:hover,
+.kb-parent-chip-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.kb-parent-chip-btn {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  color: var(--accent);
+}
+
+.kb-status-badge.proposed,
+.kb-state-pill.proposed {
+  border-color: color-mix(in srgb, #a78bfa 45%, var(--border));
+  color: #a78bfa;
+  background: color-mix(in srgb, #a78bfa 14%, transparent);
+}
+
+[data-theme="light"] .kb-status-badge.proposed,
+[data-theme="light"] .kb-state-pill.proposed {
+  color: #7c3aed;
+}
+
+.kb-state-pill.proposed.is-active {
+  border-color: #a78bfa;
+  background: color-mix(in srgb, #a78bfa 24%, var(--bg-card));
+  color: var(--text);
+}
+
+.kb-attempt-item.is-proposed {
+  border-color: color-mix(in srgb, #a78bfa 42%, var(--border));
+  background: color-mix(in srgb, #a78bfa 5%, var(--bg-card));
+}
+
+.kb-hotspots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kb-hotspot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  transition: border-color 0.14s ease;
+}
+
+.kb-hotspot-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+}
+
+.kb-hotspot-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.kb-hotspot-path {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.kb-hotspot-bar-track {
+  height: 5px;
+  width: 100%;
+  max-width: 360px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.kb-hotspot-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
