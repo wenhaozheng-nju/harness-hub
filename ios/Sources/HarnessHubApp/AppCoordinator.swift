@@ -242,6 +242,7 @@ public final class AppCoordinator: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private var detailRefreshTask: Task<Void, Never>?
     private var openSessionRevision = 0
+    private var recentTranscripts: [HubSessionDetailPayload] = []
     private var sessionDraftKey: String?
     private var sessionDrafts: [String: OfflineDraftItem?] = [:]
     private var bootstrapRefreshTask: Task<Void, Never>?
@@ -616,6 +617,7 @@ public final class AppCoordinator: ObservableObject {
         sessionDraftKey = nil
         sessionDrafts.removeAll()
         activeDetail = nil
+        recentTranscripts.removeAll()
         sessionNavigationPath = []
         pendingInteractions = []
         interactionRevision &+= 1
@@ -738,6 +740,44 @@ public final class AppCoordinator: ObservableObject {
         if transcript != steeringTranscripts[key] { steeringTranscripts[key] = transcript }
     }
 
+    private func rememberTranscript(_ detail: HubSessionDetailPayload) {
+        recentTranscripts.removeAll { $0.session.id == detail.session.id }
+        recentTranscripts.insert(detail, at: 0)
+        if recentTranscripts.count > 6 { recentTranscripts.removeLast() }
+    }
+
+    private static func retainObservedTranscriptTail(_ detail: inout HubSessionDetailPayload, previous: HubSessionDetailPayload?) {
+        guard let previous, detail.session.id == previous.session.id,
+              detail.activeTurnId == nil || previous.activeTurnId == nil || detail.activeTurnId == previous.activeTurnId,
+              let last = detail.messages.last,
+              let index = previous.messages.lastIndex(where: { $0.id == last.id && $0.role == last.role }) else { return }
+
+        let known = previous.messages[index]
+        let older = detail.session.updatedAtMs < previous.session.updatedAtMs
+        let busy = (detail.liveRunActive || detail.session.isWaitingInput)
+            && (previous.liveRunActive || previous.session.isWaitingInput)
+        let extendsKnown = !last.text.isEmpty && known.text.count > last.text.count && known.text.hasPrefix(last.text)
+        let retainTail = index < previous.messages.count - 1 && (older || (busy && last.createdAtMs > 0))
+        guard (older || busy) && (extendsKnown || retainTail) else { return }
+        if extendsKnown {
+            detail.messages[detail.messages.count - 1] = known
+        }
+        if retainTail {
+            let incomingIDs = Set(detail.messages.map(\.id))
+            detail.messages.append(contentsOf: previous.messages[(index + 1)...].filter { !incomingIDs.contains($0.id) })
+        }
+        if older {
+            detail.session.updatedAtMs = previous.session.updatedAtMs
+            detail.session.status = previous.session.status
+            detail.liveRunActive = previous.liveRunActive
+            detail.activeTurnId = previous.activeTurnId
+            detail.activeRunId = previous.activeRunId
+            detail.canReply = previous.canReply
+            detail.canSteer = previous.canSteer
+            detail.canInterrupt = previous.canInterrupt
+        }
+    }
+
     public func openSession(_ summary: HubSessionSummary, pushIfNeeded: Bool = true, fresh: Bool = false) async {
         openSessionRevision += 1
         let revision = openSessionRevision
@@ -756,7 +796,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         if isDifferentSession {
-            activeDetail = nil
+            activeDetail = recentTranscripts.first { $0.session.id == summary.id }
             quickCommands = []
             sessionComposerText = ""
             sessionQuotes = []
@@ -794,8 +834,10 @@ public final class AppCoordinator: ObservableObject {
             )
             guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             reconcileDetailInteractions(&detail, requestedAt: pendingRevision)
+            Self.retainObservedTranscriptTail(&detail, previous: activeDetail)
             reconcileSteeringTranscript(for: detail.session.id, with: detail.messages)
             activeDetail = detail
+            rememberTranscript(detail)
             if !detail.liveRunActive { liveStreamState.reset() }
             await snapshotStore.saveTranscript(detail)
             let snapshots = await snapshotStore.snapshot()
@@ -1201,6 +1243,7 @@ public final class AppCoordinator: ObservableObject {
                 sessionId: session.sessionId
             )
             sessions.removeAll { $0.id == session.id }
+            recentTranscripts.removeAll { $0.session.id == session.id }
             steeringTranscripts.removeValue(forKey: session.id)
             unreadSessionKeys.remove(session.id)
             persistUnreadKeys()
@@ -2099,22 +2142,32 @@ public final class AppCoordinator: ObservableObject {
         case "session.transcript":
             if let obj = frame.decodedJSONObject(),
                let h = frame.harness, let sid = frame.sessionId,
-               activeDetail?.session.harness == h && activeDetail?.session.sessionId == sid,
+               let previous = activeDetail, previous.session.harness == h && previous.session.sessionId == sid,
                let rawMsgs = obj["messages"] as? [[String: Any]] {
                 let parsed = rawMsgs.enumerated().compactMap { HubMessageItem.fromJSON($1, fallbackIndex: $0) }
-                if parsed.isEmpty, let current = activeDetail, !current.messages.isEmpty {
+                if parsed.isEmpty, !previous.messages.isEmpty {
                     scheduleActiveDetailRefresh()
                     return
                 }
-                reconcileSteeringTranscript(for: "\(h):\(sid)", with: parsed)
-                activeDetail?.messages = parsed
-                if let canReply = obj["canReply"] as? Bool { activeDetail?.canReply = canReply }
-                if let canSteer = obj["canSteer"] as? Bool { activeDetail?.canSteer = canSteer }
-                if obj["activeTurnId"] != nil { activeDetail?.activeTurnId = obj["activeTurnId"] as? String }
+                var updated = previous
+                if let first = parsed.first, obj["hasMoreMessages"] as? Bool == true,
+                   let index = previous.messages.firstIndex(where: { $0.id == first.id && $0.role == first.role }) {
+                    updated.messages = Array(previous.messages[..<index]) + parsed
+                } else {
+                    updated.messages = parsed
+                }
+                if let canReply = obj["canReply"] as? Bool { updated.canReply = canReply }
+                if let canSteer = obj["canSteer"] as? Bool { updated.canSteer = canSteer }
+                if obj["activeTurnId"] != nil { updated.activeTurnId = obj["activeTurnId"] as? String }
                 if let sDict = obj["session"] as? [String: Any], let s = HubSessionSummary.fromJSON(sDict) {
-                    activeDetail?.session = s
+                    updated.session = s
+                    updated.liveRunActive = s.isRunning || s.isWaitingInput
                     upsertSessionSummary(s)
                 }
+                Self.retainObservedTranscriptTail(&updated, previous: previous)
+                reconcileSteeringTranscript(for: "\(h):\(sid)", with: updated.messages)
+                activeDetail = updated
+                rememberTranscript(updated)
             }
 
         case "session.transcript_unavailable", "session.updated":
@@ -2127,6 +2180,7 @@ public final class AppCoordinator: ObservableObject {
             if let h = frame.harness, let sid = frame.sessionId {
                 let key = "\(h):\(sid)"
                 sessions.removeAll { $0.id == key }
+                recentTranscripts.removeAll { $0.session.id == key }
                 steeringTranscripts.removeValue(forKey: key)
                 unreadSessionKeys.remove(key)
                 if activeDetail?.session.id == key {
@@ -2324,12 +2378,14 @@ public final class AppCoordinator: ObservableObject {
                 limit: 0
             ), !Task.isCancelled, self.openSessionRevision == requestedRevision, self.activeDetail?.session.id == current.id {
                 self.reconcileDetailInteractions(&freshDetail, requestedAt: pendingRevision)
+                Self.retainObservedTranscriptTail(&freshDetail, previous: self.activeDetail)
                 if freshDetail.messages.isEmpty, let existing = self.activeDetail, !existing.messages.isEmpty,
                    existing.liveRunActive || freshDetail.liveRunActive {
                     freshDetail.messages = existing.messages
                 }
                 self.reconcileSteeringTranscript(for: current.id, with: freshDetail.messages)
                 self.activeDetail = freshDetail
+                self.rememberTranscript(freshDetail)
                 if !freshDetail.liveRunActive {
                     self.liveStreamState.reset()
                 }
@@ -2443,6 +2499,7 @@ public final class AppCoordinator: ObservableObject {
     // MARK: Offline Cache Maintenance
 
     public func clearOfflineCache() async {
+        recentTranscripts.removeAll()
         await snapshotStore.clearAllCaches(keepDrafts: true)
         offlineDatabase = await snapshotStore.snapshot()
         showToast("已清空离线快照缓存")

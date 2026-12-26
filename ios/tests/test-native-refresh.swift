@@ -36,8 +36,9 @@ private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    func respond(_ json: String, status: Int = 200) {
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+    func respond(_ json: String, status: Int = 200, contentType: String = "application/json") {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": contentType])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -70,9 +71,67 @@ private struct NativeRefreshQA {
         check(!HubAPIClient.isCancellation(URLError(.timedOut)), "A real timeout remains a failure")
         await verifySessions(coordinator, store: store)
         await verifyTranscript(coordinator)
+        await verifyRunningClaudeTranscript(coordinator)
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
         print("Native refresh regression passed")
+    }
+
+    @MainActor
+    private static func verifyRunningClaudeTranscript(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "claude", sessionId: "running", title: "Claude running", status: "running")
+        let route = "/api/sessions/claude/running"
+        let first = ["id": "first", "role": "user", "text": "Question"]
+        let partial = ["id": "answer", "role": "assistant", "text": "Working"]
+        let complete = ["id": "answer", "role": "assistant", "text": "Working result"]
+        let latest = ["id": "latest", "role": "assistant", "text": "Fresh Claude output"]
+        func encode(_ messages: [[String: String]], timestamp: Int, turn: String, canReply: Bool = true) -> String {
+            let summary: [String: Any] = ["harness": session.harness, "id": session.sessionId, "title": session.title,
+                                          "status": "running", "updatedAtMs": timestamp]
+            let payload: [String: Any] = ["type": "session.transcript", "harness": session.harness,
+                                          "sessionId": session.sessionId, "session": summary, "messages": messages,
+                                          "activeTurnId": turn, "canReply": canReply, "hasMoreMessages": messages.first?["id"] != "first"]
+            return String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        }
+
+        let opening = Task { await coordinator.openSession(session) }
+        await RefreshURLProtocol.nextRequest(route).respond(encode([first, partial], timestamp: 100, turn: "turn-1"))
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await opening.value
+        check(coordinator.activeDetail?.messages.last?.text == "Working", "Initial Claude request publishes its native partial reply")
+
+        let update = Task {
+            for await detail in coordinator.$activeDetail.values where detail?.messages.last?.id == "latest" {
+                return detail
+            }
+            return nil
+        }
+        coordinator.startForegroundSSE()
+        let live = encode([complete, latest], timestamp: 110, turn: "turn-1", canReply: false)
+        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(live)\n\n", contentType: "text/event-stream")
+        let observed = await update.value
+        coordinator.stopForegroundSSE()
+        check(observed?.messages.map(\.id) == ["first", "answer", "latest"], "A windowed Claude SSE update preserves earlier transcript history")
+
+        coordinator.closeActiveSession()
+        let reopening = Task { await coordinator.openSession(session) }
+        let request = await RefreshURLProtocol.nextRequest(route)
+        check(coordinator.activeDetail?.messages.last?.id == "latest", "Reopened Claude shows the observed live message before HTTP returns")
+        request.respond(encode([first, partial], timestamp: 100, turn: "turn-1"))
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await reopening.value
+        check(coordinator.activeDetail?.messages.map(\.text) == ["Question", "Working result", "Fresh Claude output"],
+              "Older HTTP data cannot shorten an observed reply or drop its Claude tail")
+        check(coordinator.activeDetail?.session.updatedAtMs == 110, "An older HTTP response preserves the observed transcript timestamp")
+        check(coordinator.activeDetail?.canReply == false, "An older HTTP response cannot reset current Claude reply permissions")
+
+        let nextTurn = Task { await coordinator.openSession(session, fresh: true) }
+        let new = ["id": "new", "role": "assistant", "text": "A different turn has started"]
+        await RefreshURLProtocol.nextRequest(route).respond(encode([first, new], timestamp: 120, turn: "turn-2"))
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await nextTurn.value
+        check(coordinator.activeDetail?.messages.map(\.id) == ["first", "new"] && coordinator.activeDetail?.activeTurnId == "turn-2",
+              "A different Claude turn replaces the old snapshot without carrying over its tail")
     }
 
     @MainActor
