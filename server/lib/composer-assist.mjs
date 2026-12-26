@@ -1439,7 +1439,7 @@ function buildMentionResults({
   sessions = [],
   skills = [],
   agents = [],
-  memoryDocs = ["CURRENT.md", "INDEX.md", "SIM.md", "ROBUST.md", "TRANSFER.md"],
+  memoryDocs = ["CURRENT.md", "INDEX.md", "ROBUST.md", "TRANSFER.md", "STALE.md", "SKILLS.md", "CLOUD.md"],
   kbEntries = [],
   workspaces = [],
   limit = 28,
@@ -1573,45 +1573,98 @@ function buildMentionResults({
 
   // 4. Unified Memory docs & KB entries
   if (want("memory")) {
-    for (const doc of Array.isArray(memoryDocs) ? memoryDocs : []) {
-      const name = String(doc || "").trim();
-      if (!name) continue;
-      const score = scoreMatch(query, name, "memory kb " + name);
-      if (score > 0) {
-        candidates.push({
-          type: "memory",
-          kind: "memory",
-          category: "memory",
-          id: "memory:" + name,
-          label: name,
-          detail: "Unified Memory",
-          sublabel: "Unified Memory",
-          badge: "Memory",
-          badgeI18n: { en: "Memory", zh: "统一记忆" },
-          insertText: "@memory:" + name + " ",
-          score,
-        });
-      }
+    const rawH = String(harness || "all").trim().toLowerCase();
+    const baseH = rawH.startsWith("remote:") ? rawH.split(":").pop() || rawH : rawH;
+    const isCloudHarness = baseH === "gemini" || baseH === "muse";
+    const isKbPrefix = ql.startsWith("kb:");
+    const isMemPrefix = ql.startsWith("memory:");
+    const kbSubQuery = isKbPrefix ? query.slice(3).trim() : query;
+    const memSubQuery = isMemPrefix ? query.slice(7).trim() : query;
+
+    const cloudPolicyScore = isMemPrefix
+      ? 0
+      : isKbPrefix
+        ? (kbSubQuery ? scoreMatch(kbSubQuery, "cloud-policy", "CLOUD.md cloud policy") : 940)
+        : scoreMatch(query, "cloud-policy", "CLOUD.md cloud policy memory kb");
+    if (cloudPolicyScore > 0) {
+      candidates.push({
+        type: "memory",
+        kind: "memory",
+        category: "memory",
+        id: "kb:cloud-policy",
+        label: "cloud-policy · CLOUD.md",
+        detail: "Cloud-Shareable Policy",
+        sublabel: "Cloud-Shareable Policy",
+        badge: "Cloud KB",
+        badgeI18n: { en: "Cloud KB", zh: "云端策略" },
+        insertText: "@kb:cloud-policy ",
+        score: cloudPolicyScore + (isCloudHarness ? 40 : 10) + (isKbPrefix ? 260 : 0),
+      });
     }
-    for (const entry of (Array.isArray(kbEntries) ? kbEntries : []).slice(0, 80)) {
-      const id = String(entry?.id || entry?.problem_id || "").trim();
-      const title = String(entry?.title || entry?.problem || entry?.summary || "").trim();
-      if (!id && !title) continue;
-      const score = scoreMatch(query, id || title, title + " " + (entry?.domain || ""));
-      if (score > 0) {
-        candidates.push({
-          type: "memory",
-          kind: "memory",
-          category: "memory",
-          id: "kb:" + (id || title.slice(0, 24)),
-          label: id ? id + " · " + title.slice(0, 36) : title.slice(0, 48),
-          detail: [entry?.domain || "SIM", entry?.status || "kb"].join(" · "),
-          sublabel: [entry?.domain || "SIM", entry?.status || "kb"].join(" · "),
-          badge: "KB",
-          badgeI18n: { en: "KB", zh: "记忆条目" },
-          insertText: id ? "@kb:" + id + " " : "@memory:SIM.md ",
-          score,
-        });
+
+    if (!isCloudHarness) {
+      if (!isKbPrefix) {
+        for (const doc of Array.isArray(memoryDocs) ? memoryDocs : []) {
+          const name = String(doc || "").trim();
+          if (!name || name.toUpperCase() === "SIM.MD") continue;
+          const score = isMemPrefix
+            ? (memSubQuery ? scoreMatch(memSubQuery, name, "memory " + name) : 920)
+            : scoreMatch(query, name, "memory kb " + name);
+          if (score > 0) {
+            candidates.push({
+              type: "memory",
+              kind: "memory",
+              category: "memory",
+              id: "memory:" + name,
+              label: name,
+              detail: "Unified Memory",
+              sublabel: "Unified Memory",
+              badge: "Memory",
+              badgeI18n: { en: "Memory", zh: "统一记忆" },
+              insertText: "@memory:" + name + " ",
+              score: score + (isMemPrefix ? 260 : 0),
+            });
+          }
+        }
+      }
+      if (!isMemPrefix) {
+        const seenKbIds = new Set();
+        for (const entry of (Array.isArray(kbEntries) ? kbEntries : []).slice(0, 120)) {
+          const id = String(entry?.id || entry?.problem_id || "").trim();
+          const title = String(entry?.title || entry?.problem || entry?.summary || "").trim();
+          if (!id && !title) continue;
+          const dedupeKey = (id || title).toLowerCase();
+          if (seenKbIds.has(dedupeKey)) continue;
+          seenKbIds.add(dedupeKey);
+          const latestStatus = String(entry?.latestStatus || entry?.status || "unmeasured").trim();
+          const entryKind = String(entry?.entry_kind || entry?.kind || "problem");
+          const score = isKbPrefix
+            ? (kbSubQuery
+                ? scoreMatch(kbSubQuery, id || title, title + " " + (entry?.domain || "") + " " + latestStatus)
+                : 900)
+            : scoreMatch(query, id || title, title + " " + (entry?.domain || "") + " " + latestStatus);
+          if (score > 0) {
+            const metaLabel = [entry?.domain || "SIM", latestStatus].filter(Boolean).join(" · ");
+            candidates.push({
+              type: "memory",
+              kind: "memory",
+              category: "memory",
+              id: "kb:" + (id || title.slice(0, 24)),
+              entryKind,
+              latestStatus,
+              label: id ? id + " · " + title.slice(0, 36) : title.slice(0, 48),
+              detail: metaLabel,
+              sublabel: metaLabel,
+              badge: entryKind === "guardrail" ? "Guardrail" : "KB",
+              badgeI18n:
+                entryKind === "guardrail"
+                  ? { en: "Guardrail", zh: "常驻红线" }
+                  : { en: "KB", zh: "记忆条目" },
+              insertText: id ? "@kb:" + id + " " : "@memory:CURRENT.md ",
+              score: score + (isKbPrefix ? 260 : 0),
+            });
+          }
+        }
       }
     }
   }

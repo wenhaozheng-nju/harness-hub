@@ -14,6 +14,7 @@ export const DOC_FILES = Object.freeze({
   transfer: "TRANSFER.md",
   stale: "STALE.md",
   skills: "SKILLS.md",
+  cloud: "CLOUD.md",
 });
 
 export const ALLOWED_ACTIONS = new Set(["add", "retain", "revise", "replace", "remove"]);
@@ -27,7 +28,8 @@ export const ALLOWED_OBSERVED_STATUSES = new Set([
 ]);
 export const ALLOWED_ENTRY_KINDS = new Set(["problem", "guardrail"]);
 export const ALLOWED_TRANSFER_MODES = new Set(["direct", "recalibrate", "extend", "setting-specific"]);
-export const ALLOWED_INSTALL_STATES = new Set(["active", "superseded", "reverted", "reference"]);
+export const ALLOWED_INSTALL_STATES = new Set(["proposed", "active", "superseded", "reverted", "reference"]);
+export const INSTALL_STATES = ALLOWED_INSTALL_STATES;
 export const SAFE_SLUG_RE = /^[A-Za-z0-9._:@/-]{1,160}$/;
 
 export const KNOWN_HARNESSES = [
@@ -46,12 +48,18 @@ export const HARNESS_ALIASES = Object.freeze({
   claude: "claude-code",
   claude_code: "claude-code",
   "claude-cli": "claude-code",
+  "claude-mac": "claude-code",
+  "claude-windows": "claude-code",
+  "mac-claude-code": "claude-code",
   agy: "antigravity",
   "github-copilot": "copilot",
   copilot_cli: "copilot",
   "copilot-cli": "copilot",
+  claw: "openclaw",
   gemini_cli: "gemini",
   "gemini-cli": "gemini",
+  "gemini-app": "gemini",
+  "gemini-desktop": "gemini",
 });
 
 export const HARNESS_DISPLAY = Object.freeze({

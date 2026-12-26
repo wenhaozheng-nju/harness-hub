@@ -32,17 +32,21 @@ import {
   renderIndexMd,
   renderSimMd,
   renderSkillsMd,
+  renderStarterCloudMd,
   renderStarterRobustMd,
   renderStarterStaleMd,
   renderStarterTransferMd,
 } from "./render.mjs";
 import {
+  HARNESS_SCOPES,
+  INSTALL_STATES,
   buildAliasEvent,
   buildAttemptEvent,
   buildReverseAliases,
   buildVerifyEvent,
   computeMemoryStats,
   enrichEntry,
+  entrySummaryStats,
   makeHttpError,
   parseAttemptsJsonl,
   replayEvents,
@@ -56,7 +60,10 @@ import {
 
 export {
   DOC_FILES,
+  HARNESS_SCOPES,
+  INSTALL_STATES,
   SIM_SCHEMA,
+  entrySummaryStats,
   normalizeDomainName,
   normalizeHarnessName,
   resolveMemoryDir,
@@ -64,6 +71,22 @@ export {
 };
 
 const MAX_OVERVIEW_CURRENT_MD_BYTES = 40 * 1024;
+const MAX_CLOUD_POLICY_BYTES = 4096;
+const MAX_EXPANDED_DOC_BYTES = 12 * 1024;
+const MAX_EXPANDED_ENTRY_BYTES = 2400;
+const MAX_MENTIONS_PER_PROMPT = 8;
+const CLOUD_HARNESSES = new Set(["gemini", "muse"]);
+const EXPANDABLE_MEMORY_DOCS = new Set([
+  "current",
+  "robust",
+  "transfer",
+  "stale",
+  "skills",
+  "cloud",
+  "index",
+]);
+const KB_MENTION_TOKEN_RE =
+  /(?:^|(?<=[\s,，。、：；！？()（）【】「」\[\]"'<>\p{Script=Han}]))@(kb|memory):([A-Za-z0-9._:@/-]+)(?=$|[\s,，。、：；！？()（）【】「」\[\]"'<>\p{Script=Han}])/giu;
 
 function boundUtf8Text(raw, maxBytes = MAX_OVERVIEW_CURRENT_MD_BYTES) {
   const str = String(raw || "");
@@ -144,6 +167,24 @@ function normalizeDocKey(rawName) {
   }
   const key = clean.toLowerCase().replace(/\.md$/i, "");
   return Object.hasOwn(DOC_FILES, key) ? key : "";
+}
+
+function parseKbMentionTokens(rawPrompt) {
+  const text = String(rawPrompt || "");
+  if (!text.includes("@")) return [];
+  const out = [];
+  const seen = new Set();
+  for (const m of text.matchAll(KB_MENTION_TOKEN_RE)) {
+    const kind = String(m[1] || "").toLowerCase();
+    const target = String(m[2] || "").replace(/[.,;:!?]+$/, "").trim();
+    if (!target || target.includes("..")) continue;
+    const dedupeKey = kind + ":" + target.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({ token: "@" + kind + ":" + target, kind, target });
+    if (out.length >= MAX_MENTIONS_PER_PROMPT) break;
+  }
+  return out;
 }
 
 export function createMemoryService(opts = {}) {
@@ -241,6 +282,7 @@ export function createMemoryService(opts = {}) {
         [DOC_FILES.robust, renderStarterRobustMd],
         [DOC_FILES.transfer, renderStarterTransferMd],
         [DOC_FILES.stale, renderStarterStaleMd],
+        [DOC_FILES.cloud, renderStarterCloudMd],
       ];
       for (const [filename, renderer] of staticStarters) {
         const full = path.join(memoryDir, filename);
@@ -344,9 +386,41 @@ export function createMemoryService(opts = {}) {
     };
   }
 
+  async function readConfinedDocText(file, { maxFileBytes = 0 } = {}) {
+    const fullPath = path.join(memoryDir, file);
+    let st;
+    try {
+      st = await fsp.lstat(fullPath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return null;
+    }
+    if (maxFileBytes > 0 && st.size > maxFileBytes) {
+      return null;
+    }
+    try {
+      const [realMemDir, realFull] = await Promise.all([
+        fsp.realpath(memoryDir),
+        fsp.realpath(fullPath),
+      ]);
+      if (realFull !== path.join(realMemDir, file)) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    const text = await fsp.readFile(fullPath, "utf8");
+    if (maxFileBytes > 0 && Buffer.byteLength(text, "utf8") > maxFileBytes) {
+      return null;
+    }
+    return text;
+  }
+
   async function getOverview(overviewOpts = {}) {
     await ensureInitialized();
-    const [config, mem, catalog, freshness, currentMdRaw, indexMd, simMd, robustMd, transferMd, staleMd, skillsMd] =
+    const [config, mem, catalog, freshness, currentMdRaw, indexMd, simMd, robustMd, transferMd, staleMd, skillsMd, cloudMd] =
       await Promise.all([
         loadMemoryConfig(memoryDir),
         readJsonIfExists(memoryJsonPath, { entries: [], aliases: {} }),
@@ -359,6 +433,7 @@ export function createMemoryService(opts = {}) {
         readTextIfExists(path.join(memoryDir, DOC_FILES.transfer)),
         readTextIfExists(path.join(memoryDir, DOC_FILES.stale)),
         readTextIfExists(path.join(memoryDir, DOC_FILES.skills)),
+        readTextIfExists(path.join(memoryDir, DOC_FILES.cloud)),
       ]);
 
     const queried = queryMemory(mem || { entries: [], aliases: {} }, overviewOpts, catalog || []);
@@ -393,6 +468,7 @@ export function createMemoryService(opts = {}) {
         "TRANSFER.md": transferMd,
         "STALE.md": staleMd,
         "SKILLS.md": skillsMd,
+        "CLOUD.md": cloudMd,
       },
       stats: queried.stats,
       entries: queried.results,
@@ -422,11 +498,10 @@ export function createMemoryService(opts = {}) {
       );
     }
     const file = DOC_FILES[key];
-    const fullPath = path.join(memoryDir, file);
-    if (!fs.existsSync(fullPath)) {
-      throw makeHttpError("Memory document not found: " + file, 404);
+    const raw = await readConfinedDocText(file);
+    if (raw === null) {
+      throw makeHttpError("Memory document not found or unsafe: " + file, 404);
     }
-    const raw = await fsp.readFile(fullPath, "utf8");
     const lines = raw.split(/\r?\n/);
     const totalLines = lines.length;
     const startIdx = Math.max(0, Number.isFinite(Number(offset)) ? Math.floor(Number(offset)) : 0);
@@ -443,10 +518,176 @@ export function createMemoryService(opts = {}) {
       key,
       file,
       totalLines,
-      startLine: startIdx + 1,
+      startLine: slice.length > 0 ? startIdx + 1 : Math.min(startIdx + 1, totalLines + 1),
       returnedLines: slice.length,
       truncated,
       content: slice.join("\n"),
+    };
+  }
+
+  async function expandMentions(rawPrompt, { harness = "" } = {}) {
+    const promptStr = String(rawPrompt || "");
+    const tokens = parseKbMentionTokens(promptStr);
+    if (tokens.length === 0) {
+      return { prompt: promptStr, expanded: [], appendedBlock: "" };
+    }
+
+    const rawH = String(harness || "").trim().toLowerCase();
+    const baseH = rawH.startsWith("remote:") ? (rawH.split(":").pop() || rawH) : rawH;
+    const normH = normalizeHarnessName(baseH);
+    const isCloud = CLOUD_HARNESSES.has(normH);
+
+    // Fast skip for cloud harnesses when @kb:cloud-policy is not referenced
+    if (isCloud && !tokens.some((t) => t.kind === "kb" && t.target.toLowerCase() === "cloud-policy")) {
+      return { prompt: promptStr, expanded: [], appendedBlock: "" };
+    }
+
+    await ensureInitialized();
+    const config = await loadMemoryConfig(memoryDir);
+    const extraSecretPatterns = Array.isArray(config.customSecretPatterns) ? config.customSecretPatterns : [];
+    const useZh = config.language === "zh";
+
+    let memLoaded = null;
+    let revAliases = null;
+    const ensureMem = async () => {
+      if (!memLoaded) {
+        memLoaded = (await readJsonIfExists(memoryJsonPath, { entries: [], aliases: {} })) || {
+          entries: [],
+          aliases: {},
+        };
+        revAliases = buildReverseAliases(memLoaded.aliases || {});
+      }
+      return { mem: memLoaded, rev: revAliases };
+    };
+
+    const blocks = [];
+    const expanded = [];
+
+    for (const item of tokens) {
+      if (item.kind === "kb" && item.target.toLowerCase() === "cloud-policy") {
+        const rawCloud = await readConfinedDocText(DOC_FILES.cloud, {
+          maxFileBytes: MAX_CLOUD_POLICY_BYTES,
+        });
+        if (rawCloud === null) continue;
+        const scrubbedCloud = boundUtf8Text(
+          scrubSecrets(rawCloud, extraSecretPatterns).trim(),
+          MAX_CLOUD_POLICY_BYTES
+        );
+        if (!scrubbedCloud) continue;
+        const header = useZh
+          ? "【统一记忆 · @kb:cloud-policy (CLOUD.md)】"
+          : "【Unified Memory · @kb:cloud-policy (CLOUD.md)】";
+        blocks.push(header + "\n" + scrubbedCloud);
+        expanded.push({ token: item.token, kind: "cloud-policy", file: DOC_FILES.cloud });
+        continue;
+      }
+
+      if (isCloud) {
+        continue;
+      }
+
+      if (item.kind === "memory") {
+        const docKey = normalizeDocKey(item.target);
+        if (!docKey || !EXPANDABLE_MEMORY_DOCS.has(docKey)) continue;
+        const file = DOC_FILES[docKey];
+        const rawDoc = await readConfinedDocText(
+          file,
+          docKey === "cloud" ? { maxFileBytes: MAX_CLOUD_POLICY_BYTES } : {}
+        );
+        if (rawDoc === null) continue;
+        const maxBytes = docKey === "cloud" ? MAX_CLOUD_POLICY_BYTES : MAX_EXPANDED_DOC_BYTES;
+        const scrubbedDoc = boundUtf8Text(scrubSecrets(rawDoc, extraSecretPatterns).trim(), maxBytes);
+        if (!scrubbedDoc) continue;
+        const header = useZh
+          ? "【统一记忆 · @memory:" + file + "】"
+          : "【Unified Memory · @memory:" + file + "】";
+        blocks.push(header + "\n" + scrubbedDoc);
+        expanded.push({ token: item.token, kind: "memory", file });
+        continue;
+      }
+
+      if (item.kind === "kb") {
+        const { mem, rev } = await ensureMem();
+        const aliases = mem.aliases && typeof mem.aliases === "object" ? mem.aliases : {};
+        let resolvedId = resolveAlias(item.target, aliases);
+        if (resolvedId === item.target) {
+          const targetLower = item.target.toLowerCase().replace(/_/g, "-");
+          for (const [aliasKey, aliasVal] of Object.entries(aliases)) {
+            if (aliasKey.toLowerCase().replace(/_/g, "-") === targetLower) {
+              resolvedId = resolveAlias(aliasVal, aliases);
+              break;
+            }
+          }
+        }
+        const entries = Array.isArray(mem.entries) ? mem.entries : [];
+        const rawEntry =
+          entries.find((e) => e?.id === resolvedId) ||
+          entries.find(
+            (e) => String(e?.id || "").toLowerCase().replace(/_/g, "-") === resolvedId.toLowerCase().replace(/_/g, "-")
+          );
+        if (!rawEntry) continue;
+
+        const enriched = enrichEntry(rawEntry, rev.get(rawEntry.id) || []);
+        const header = useZh
+          ? "【统一记忆 · @kb:" + enriched.id + "】"
+          : "【Unified Memory · @kb:" + enriched.id + "】";
+        const detailLines = [header];
+        if (item.target !== enriched.id) {
+          detailLines.push(
+            (useZh ? "- 归并别名: @kb:" : "- Alias: @kb:") + item.target + " -> " + enriched.id
+          );
+        }
+        detailLines.push(
+          useZh
+            ? `- 类型: ${enriched.entry_kind} | 领域: ${enriched.domain} | 范围: ${enriched.scope} | 迁移: ${enriched.transfer_mode} | 状态: ${enriched.latestStatus} (${enriched.resolutionState})`
+            : `- Kind: ${enriched.entry_kind} | Domain: ${enriched.domain} | Scope: ${enriched.scope} | Transfer: ${enriched.transfer_mode} | Status: ${enriched.latestStatus} (${enriched.resolutionState})`
+        );
+        detailLines.push(
+          (useZh ? "- 描述: " : "- Problem: ") + scrubSecrets(enriched.problem || enriched.id, extraSecretPatterns)
+        );
+        if (enriched.latestRationale) {
+          detailLines.push(
+            (useZh ? "- 根因与原理: " : "- Rationale: ") +
+              scrubSecrets(enriched.latestRationale, extraSecretPatterns)
+          );
+        }
+        if (enriched.latestSummary && enriched.latestSummary !== enriched.problem) {
+          detailLines.push(
+            (useZh ? "- 最新实测: " : "- Observed: ") +
+              scrubSecrets(enriched.latestSummary, extraSecretPatterns)
+          );
+        }
+        if (Array.isArray(enriched.canonical_files) && enriched.canonical_files.length > 0) {
+          detailLines.push(
+            (useZh ? "- 关联文件: " : "- Files: ") +
+              scrubSecrets(enriched.canonical_files.slice(0, 8).join(", "), extraSecretPatterns)
+          );
+        }
+        if (Array.isArray(enriched.unresolvedTargets) && enriched.unresolvedTargets.length > 0) {
+          detailLines.push(
+            (useZh ? "- 待闭环项: " : "- Open targets: ") +
+              scrubSecrets(enriched.unresolvedTargets.join(", "), extraSecretPatterns)
+          );
+        }
+        const entryBlock = boundUtf8Text(detailLines.join("\n"), MAX_EXPANDED_ENTRY_BYTES);
+        blocks.push(entryBlock);
+        expanded.push({
+          token: item.token,
+          kind: "kb",
+          id: item.target,
+          canonicalId: enriched.id,
+        });
+      }
+    }
+
+    if (blocks.length === 0) {
+      return { prompt: promptStr, expanded: [], appendedBlock: "" };
+    }
+    const appendedBlock = blocks.join("\n\n");
+    return {
+      prompt: promptStr + "\n\n" + appendedBlock,
+      expanded,
+      appendedBlock,
     };
   }
 
@@ -532,11 +773,20 @@ export function createMemoryService(opts = {}) {
       nativeCache = { at: 0, items: null, detailed: null, inFlight: null };
 
       const canonicalEntryId = resolveAlias(entryId, nextMemory.aliases);
+      const revAliases = buildReverseAliases(nextMemory.aliases);
+      const rawEntry = nextMemory.entries.find((e) => e.id === canonicalEntryId) || null;
+      const enrichedEntry = rawEntry ? enrichEntry(rawEntry, revAliases.get(rawEntry.id) || []) : null;
+      const matchedAttempt =
+        enrichedEntry?.attempts?.find((a) => a.id === attemptId) ||
+        rawEntry?.attempts?.find((a) => a.id === attemptId) ||
+        null;
       return {
         ok: true,
         entryId: canonicalEntryId,
         attemptId,
         builtAt: nextMemory.built_at,
+        entry: enrichedEntry,
+        attempt: matchedAttempt,
       };
     });
   }
@@ -563,10 +813,18 @@ export function createMemoryService(opts = {}) {
       await materializeUnlocked(nextMemory, catalog, freshness, config);
       nativeCache = { at: 0, items: null, detailed: null, inFlight: null };
 
+      const revAliases = buildReverseAliases(nextMemory.aliases);
       let entryId = "";
+      let enrichedEntry = null;
+      let matchedAttempt = null;
       for (const e of nextMemory.entries) {
         if ((e.attempts || []).some((a) => a.id === attemptId)) {
           entryId = e.id;
+          enrichedEntry = enrichEntry(e, revAliases.get(e.id) || []);
+          matchedAttempt =
+            enrichedEntry?.attempts?.find((a) => a.id === attemptId) ||
+            e.attempts.find((a) => a.id === attemptId) ||
+            null;
           break;
         }
       }
@@ -575,6 +833,8 @@ export function createMemoryService(opts = {}) {
         attemptId,
         entryId,
         builtAt: nextMemory.built_at,
+        entry: enrichedEntry,
+        attempt: matchedAttempt,
       };
     });
   }
@@ -667,6 +927,7 @@ export function createMemoryService(opts = {}) {
     ensureInitialized,
     getOverview,
     getDoc,
+    expandMentions,
     query: queryEntries,
     queryEntries,
     appendAttempt,

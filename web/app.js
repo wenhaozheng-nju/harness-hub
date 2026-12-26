@@ -1,4 +1,8 @@
-import { initMemoryConsole, ensureKbLoaded as ensureUnifiedKbLoaded } from "./kb-console.js";
+import {
+  initMemoryConsole,
+  ensureKbLoaded as ensureUnifiedKbLoaded,
+  handleMemorySseEvent,
+} from "./kb-console.js";
 import {
   initUnifiedAssistant,
   ensureAssistantLoaded,
@@ -6617,6 +6621,9 @@ function connectSSE() {
         if (state.activeView === "assistant") {
           void ensureAssistantLoaded({ force: true, probe: false });
         }
+        if (state.activeView === "kb") {
+          void ensureKbLoaded().catch(() => {});
+        }
       }
       if ((isReconnect || evt.replayReset) && state.activeSession?.harness && state.activeSession?.id) {
         // The replay ring omits focus-scoped deltas and transcript snapshots.
@@ -6688,6 +6695,11 @@ function connectSSE() {
         if (evt.link) upsertActiveSessionLink(evt.link);
         refreshActiveSessionLinks(state.activeSession.harness, state.activeSession.id);
       }
+      return;
+    }
+    if (evt.type === "memory.updated") {
+      composerAssist?.invalidateCaches?.();
+      handleMemorySseEvent(evt);
       return;
     }
     if (String(evt.type || "").startsWith("assistant.")) {
@@ -9591,7 +9603,14 @@ function bindEvents() {
     }
   });
 
-  initMemoryConsole({ api, renderMarkdown, hydrateMermaidBlocks, toast, esc });
+  initMemoryConsole({
+    api,
+    renderMarkdown,
+    hydrateMermaidBlocks,
+    toast,
+    esc,
+    isOpen: () => state.activeView === "kb",
+  });
   initUnifiedAssistant({
     api,
     renderMarkdown,

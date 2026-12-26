@@ -165,6 +165,14 @@
   border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
   color: var(--text);
 }
+.kb-h-badge.regressed {
+  border-color: color-mix(in srgb, var(--err) 42%, var(--border));
+  background: color-mix(in srgb, var(--err) 12%, var(--bg-elevated));
+  color: var(--err);
+}
+.kb-h-badge.regressed i {
+  background: var(--err);
+}
 
 /* Segmented Sub-Navigation */
 .kb-subtabs {
@@ -765,6 +773,11 @@ html[data-theme="light"] .kb-status-badge.observing {
   font-size: 13.5px;
   line-height: 1.66;
   overflow-x: auto;
+}
+
+.kb-doc-more-wrap {
+  display: flex;
+  justify-content: center;
 }
 
 /* Reflection Preview */

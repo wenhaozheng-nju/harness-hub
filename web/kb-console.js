@@ -12,24 +12,33 @@ const HARNESS_LABELS = {
 };
 
 const DOC_TABS = [
-  { key: "currentMd", label: "CURRENT.md · 现场快照与红线" },
-  { key: "robustMd", label: "ROBUST.md · 防复发闭环规范" },
-  { key: "transferMd", label: "TRANSFER.md · 五端迁移协议" },
-  { key: "staleMd", label: "STALE.md · 已封禁过期口径" },
-  { key: "skillsMd", label: "SKILLS.md · 全量技能哈希目录" },
+  { key: "currentMd", docName: "current", label: "CURRENT.md · 现场快照与红线", remote: false },
+  { key: "indexMd", docName: "index", label: "INDEX.md · 经验问题速查目录", remote: true },
+  { key: "simMd", docName: "sim", label: "SIM.md · 演化问题与尝试全库", remote: true },
+  { key: "robustMd", docName: "robust", label: "ROBUST.md · 防复发闭环规范", remote: false },
+  { key: "transferMd", docName: "transfer", label: "TRANSFER.md · 跨端迁移协议", remote: false },
+  { key: "staleMd", docName: "stale", label: "STALE.md · 已封禁过期口径", remote: false },
+  { key: "skillsMd", docName: "skills", label: "SKILLS.md · 全量技能哈希目录", remote: false },
+  { key: "cloudMd", docName: "cloud", label: "CLOUD.md · 云端安全共享策略", remote: true },
 ];
+
+const DOC_PAGE_LIMIT = 400;
 
 const kbState = {
   mounted: false,
   data: null,
   activeSubtab: "problems",
   activeDocKey: "currentMd",
+  docCache: {},
+  docReqSeq: 0,
+  docLoadingKey: "",
   stateFilter: "all",
   expandedIds: new Set(),
   expandedGuardrailIds: new Set(),
   liveScanReport: null,
   scanHours: 26,
   searchTimer: null,
+  sseRefreshTimer: null,
   loadSeq: 0,
   loadAbortController: null,
   deps: null,
@@ -99,7 +108,7 @@ function mountScaffold() {
           </button>
           <button class="kb-subtab" data-kb-tab="docs" type="button">
             <span>跨端规范文档</span>
-            <span class="kb-subtab-count">5</span>
+            <span class="kb-subtab-count" id="kbCountDocs">${DOC_TABS.length}</span>
           </button>
           <button class="kb-subtab" data-kb-tab="reflection" type="button">
             <span>每日错题复盘</span>
@@ -156,6 +165,7 @@ function mountScaffold() {
         <div class="kb-subview" id="kb-subview-docs">
           <div class="kb-doc-pills" id="kbDocPills"></div>
           <div class="kb-doc-card markdown-body" id="kbDocBody">加载中…</div>
+          <div class="kb-doc-more-wrap" id="kbDocMoreWrap"></div>
         </div>
 
         <div class="kb-subview" id="kb-subview-reflection">
@@ -178,6 +188,9 @@ function setSubtab(tabKey) {
   }
   for (const view of document.querySelectorAll("#view-kb .kb-subview")) {
     view.classList.toggle("is-active", view.id === "kb-subview-" + tabKey);
+  }
+  if (tabKey === "docs") {
+    renderDocsView();
   }
 }
 
@@ -249,6 +262,15 @@ function bindKbEvents() {
     if (!pill) return;
     kbState.activeDocKey = pill.dataset.docKey;
     renderDocsView();
+  });
+
+  document.getElementById("kbDocMoreWrap")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-doc-load-more]");
+    if (!btn) return;
+    const tab = DOC_TABS.find((d) => d.key === btn.dataset.docLoadMore);
+    if (tab) {
+      void fetchDocPage(tab, { append: true });
+    }
   });
 
   document.getElementById("btnRefreshSim")?.addEventListener("click", async (e) => {
@@ -337,7 +359,7 @@ function renderHeaderAndKpis() {
   const stats = data.stats || {};
   const fresh = data.freshness || {};
   const nm = resolveNativeMemories(data);
-  const skillStats = stats.skillStats || {};
+  const skillStats = stats.skillStats || stats.skills || {};
   const cov = stats.harnessCoverage || {};
 
   const metaEl = document.getElementById("kbHeaderMeta");
@@ -363,9 +385,10 @@ function renderHeaderAndKpis() {
 
   const harnessPills = ["codex", "openclaw", "copilot", "claude-code", "antigravity"]
     .map((h) => {
-      const item = cov[h] || { confirmed: 0, partial: 0 };
-      const total = Number(item.confirmed || 0) + Number(item.partial || 0);
-      return `<span class="kb-h-badge ${item.confirmed > 0 ? "confirmed" : ""}" data-h="${h}" title="${esc(HARNESS_LABELS[h] || h)}: confirmed=${item.confirmed}, partial=${item.partial}"><i></i>${esc(HARNESS_LABELS[h] || h)} ${item.confirmed}${item.partial ? "+" + item.partial : ""}</span>`;
+      const item = cov[h] || { confirmed: 0, partial: 0, regressed: 0 };
+      const cls = item.regressed > 0 ? "regressed" : item.confirmed > 0 ? "confirmed" : "";
+      const regSuffix = item.regressed ? " ✕" + item.regressed : "";
+      return `<span class="kb-h-badge ${cls}" data-h="${h}" title="${esc(HARNESS_LABELS[h] || h)}: confirmed=${item.confirmed || 0}, partial=${item.partial || 0}, regressed=${item.regressed || 0}"><i></i>${esc(HARNESS_LABELS[h] || h)} ${item.confirmed || 0}${item.partial ? "+" + item.partial : ""}${regSuffix}</span>`;
     })
     .join("");
 
@@ -548,6 +571,9 @@ function renderProblemsView() {
         ...(e.partialHarnesses || []).map(
           (h) => `<span class="kb-h-badge" data-h="${esc(h)}"><i></i>${esc(HARNESS_LABELS[h] || h)} ◐</span>`
         ),
+        ...(e.regressedHarnesses || []).map(
+          (h) => `<span class="kb-h-badge regressed" data-h="${esc(h)}"><i></i>${esc(HARNESS_LABELS[h] || h)} ✕</span>`
+        ),
       ].join("");
 
       const targets = Array.isArray(e.unresolvedTargets) ? e.unresolvedTargets : [];
@@ -623,6 +649,10 @@ function renderGuardrailsView() {
           variant: g.scope && g.scope !== "shared" ? "scoped" : "shared",
           label: g.scope && g.scope !== "shared" ? `${g.scope} 专属边界 · 生效中` : "五端通用铁律 · 生效中",
         };
+        const metaLabel =
+          typeof meta.label === "object" && meta.label
+            ? meta.label.zh || meta.label.en || "常驻红线"
+            : meta.label || "常驻红线";
         const attempts = Array.isArray(g.attempts) ? [...g.attempts].reverse() : [];
         const detailBody = attempts.length
           ? `<div class="kb-timeline">${attempts.map(renderAttemptItem).join("")}</div>`
@@ -637,7 +667,7 @@ function renderGuardrailsView() {
                   <span class="kb-pill tm-${esc(tm)}">transfer:${esc(tm)}</span>
                 </div>
                 <div class="kb-entry-tags">
-                  <span class="kb-status-badge guardrail-${esc(meta.variant)}">${esc(meta.label)}</span>
+                  <span class="kb-status-badge guardrail-${esc(meta.variant)}">${esc(metaLabel)}</span>
                   <span class="kb-chevron">▾</span>
                 </div>
               </div>
@@ -784,9 +814,59 @@ function renderNativeMemoriesView() {
   `;
 }
 
-function renderDocsView() {
+async function fetchDocPage(tab, { append = false } = {}) {
+  if (!tab || !kbState.deps?.api) return;
+  const existing = kbState.docCache[tab.key];
+  const offset = append && existing ? existing.loadedLines : 0;
+  const reqId = ++kbState.docReqSeq;
+  kbState.docLoadingKey = tab.key;
+  renderDocsView({ skipAutoFetch: true });
+
+  try {
+    const qs = new URLSearchParams({
+      offset: String(offset),
+      limit: String(DOC_PAGE_LIMIT),
+    });
+    const page = await kbState.deps.api("/api/kb/doc/" + encodeURIComponent(tab.docName) + "?" + qs.toString());
+    if (reqId !== kbState.docReqSeq) return;
+    const returned = Number(page?.returnedLines ?? (page?.content ? String(page.content).split(/\r?\n/).length : 0));
+    const total = Number(page?.totalLines ?? returned);
+    if (append && existing) {
+      kbState.docCache[tab.key] = {
+        file: page?.file || existing.file || tab.docName,
+        content: existing.content
+          ? existing.content + (page?.content ? "\n" + page.content : "")
+          : String(page?.content || ""),
+        loadedLines: existing.loadedLines + returned,
+        totalLines: Math.max(existing.totalLines, total),
+        truncated: Boolean(page?.truncated),
+      };
+    } else {
+      kbState.docCache[tab.key] = {
+        file: page?.file || tab.docName,
+        content: String(page?.content || ""),
+        loadedLines: returned,
+        totalLines: total,
+        truncated: Boolean(page?.truncated),
+      };
+    }
+  } catch (err) {
+    if (reqId !== kbState.docReqSeq) return;
+    if (err?.message !== "AUTH_REQUIRED") {
+      kbState.deps.toast?.("加载规范文档失败：" + (err?.message || String(err)));
+    }
+  } finally {
+    if (reqId === kbState.docReqSeq) {
+      kbState.docLoadingKey = "";
+      renderDocsView({ skipAutoFetch: true });
+    }
+  }
+}
+
+function renderDocsView({ skipAutoFetch = false } = {}) {
   const pillsEl = document.getElementById("kbDocPills");
   const bodyEl = document.getElementById("kbDocBody");
+  const moreEl = document.getElementById("kbDocMoreWrap");
   if (!pillsEl || !bodyEl) return;
   const esc = kbState.deps?.esc || defaultEsc;
   const renderMarkdown = kbState.deps?.renderMarkdown || ((s) => esc(s));
@@ -797,9 +877,40 @@ function renderDocsView() {
       `<button type="button" class="kb-doc-pill ${kbState.activeDocKey === d.key ? "is-active" : ""}" data-doc-key="${d.key}">${esc(d.label)}</button>`
   ).join("");
 
-  const md = docs[kbState.activeDocKey] || "暂无文档内容";
+  const activeTab = DOC_TABS.find((d) => d.key === kbState.activeDocKey) || DOC_TABS[0];
+  const cachedPage = kbState.docCache[activeTab.key];
+
+  if (
+    !skipAutoFetch &&
+    activeTab.remote &&
+    !cachedPage &&
+    kbState.docLoadingKey !== activeTab.key &&
+    kbState.activeSubtab === "docs"
+  ) {
+    void fetchDocPage(activeTab, { append: false });
+  }
+
+  let md = "";
+  if (cachedPage) {
+    md = cachedPage.content || "暂无文档内容";
+  } else if (kbState.docLoadingKey === activeTab.key && !docs[activeTab.key]) {
+    md = "正在按页加载文档…";
+  } else {
+    md = docs[activeTab.key] || "暂无文档内容";
+  }
+
   bodyEl.innerHTML = renderMarkdown(md);
   kbState.deps?.hydrateMermaidBlocks?.(bodyEl)?.catch?.(() => {});
+
+  if (moreEl) {
+    if (cachedPage?.truncated) {
+      const busy = kbState.docLoadingKey === activeTab.key;
+      const rem = Math.max(0, cachedPage.totalLines - cachedPage.loadedLines);
+      moreEl.innerHTML = `<button type="button" class="btn-subtle kb-doc-load-more" data-doc-load-more="${esc(activeTab.key)}" ${busy ? "disabled" : ""}>${busy ? "正在加载…" : `加载更多行（已显示 ${cachedPage.loadedLines}/${cachedPage.totalLines} 行，剩余 ${rem} 行）`}</button>`;
+    } else {
+      moreEl.innerHTML = "";
+    }
+  }
 }
 
 function renderReflectionView() {
@@ -918,6 +1029,29 @@ function renderReflectionView() {
   kbState.deps?.hydrateMermaidBlocks?.(reportEl)?.catch?.(() => {});
 }
 
+function isKbConsoleOpen() {
+  if (typeof kbState.deps?.isOpen === "function") {
+    return Boolean(kbState.deps.isOpen());
+  }
+  if (typeof document === "undefined") return false;
+  const pane = document.getElementById("view-kb");
+  return Boolean(pane && pane.classList.contains("is-active"));
+}
+
+export function handleMemorySseEvent(evt) {
+  if (!evt || evt.type !== "memory.updated") return false;
+  kbState.docCache = {};
+  if (!isKbConsoleOpen()) return false;
+  clearTimeout(kbState.sseRefreshTimer);
+  kbState.sseRefreshTimer = setTimeout(() => {
+    kbState.sseRefreshTimer = null;
+    if (isKbConsoleOpen()) {
+      void ensureKbLoaded({ silent: true });
+    }
+  }, 150);
+  return true;
+}
+
 export function initMemoryConsole(deps) {
   kbState.deps = deps;
   mountScaffold();
@@ -954,6 +1088,7 @@ export async function ensureKbLoaded({ silent = false } = {}) {
     );
     if (reqId !== kbState.loadSeq) return kbState.data;
     kbState.data = data;
+    kbState.docCache = {};
     populateDomainOptions(data.stats?.problemDomains || data.stats?.domains || []);
     renderHeaderAndKpis();
     renderProblemsView();

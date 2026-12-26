@@ -76,9 +76,10 @@ private let kbDocSpecs: [KBDocSpec] = [
     KBDocSpec(id: "index", title: "INDEX", subtitle: "速查目录"),
     KBDocSpec(id: "sim", title: "SIM", subtitle: "演化问题库"),
     KBDocSpec(id: "robust", title: "ROBUST", subtitle: "防复发闭环规范"),
-    KBDocSpec(id: "transfer", title: "TRANSFER", subtitle: "五端迁移协议"),
+    KBDocSpec(id: "transfer", title: "TRANSFER", subtitle: "跨端迁移协议"),
     KBDocSpec(id: "stale", title: "STALE", subtitle: "过期封禁口径"),
     KBDocSpec(id: "skills", title: "SKILLS", subtitle: "全量技能目录"),
+    KBDocSpec(id: "cloud", title: "CLOUD", subtitle: "云端安全共享策略"),
 ]
 
 private let kbHarnessFilterOptions: [(id: String, label: String)] = [
@@ -88,6 +89,7 @@ private let kbHarnessFilterOptions: [(id: String, label: String)] = [
     ("copilot", "Copilot"),
     ("antigravity", "反重力"),
     ("claude-code", "Claude"),
+    ("gemini", "Gemini"),
     ("muse", "Muse"),
 ]
 
@@ -525,22 +527,7 @@ public struct KnowledgeBaseView: View {
     }
 
     private func matchesHarnessFilter(_ entry: HubKBEntry, filter: String) -> Bool {
-        guard !filter.isEmpty else { return true }
-        let target = normalizeHarnessKey(filter)
-        let pool = entry.verifiedHarnesses + entry.partialHarnesses + entry.regressedHarnesses
-            + entry.attempts.flatMap(\.harnesses)
-            + [entry.scope]
-        return pool.contains { normalizeHarnessKey($0) == target }
-    }
-
-    private func normalizeHarnessKey(_ raw: String) -> String {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code", "claude_code": return "claude-code"
-        case "agy", "antigravity": return "antigravity"
-        case "claw", "openclaw": return "openclaw"
-        case "github-copilot", "copilot": return "copilot"
-        default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
+        entry.matchesHarnessFilter(filter)
     }
 
     private func filteredProblems(from snap: HubKBSnapshot) -> [HubKBEntry] {
@@ -1748,9 +1735,9 @@ private struct AppendKBAttemptSheet: View {
     private let actions = ["add", "retain", "revise", "replace", "remove"]
     private let artifactKinds = ["rule", "skill", "memory", "script", "paper", "catalog"]
     private let statuses = ["unmeasured", "confirmed", "partial", "regressed", "paper-only"]
-    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
+    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "gemini", "muse"]
     private let transferModes = ["", "direct", "recalibrate", "extend", "setting-specific"]
-    private let installStates = ["", "active", "superseded", "reverted", "reference"]
+    private let installStates = ["", "proposed", "active", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {
@@ -1986,6 +1973,7 @@ private struct VerifyKBAttemptSheet: View {
     @State private var harness: String = "codex"
     @State private var fixedTargetsText: String = ""
     @State private var missedTargetsText: String = ""
+    @State private var initialMissedTargetsText: String = ""
     @State private var clearMissed: Bool = false
     @State private var evidence: String = ""
     @State private var installState: String = ""
@@ -1996,8 +1984,8 @@ private struct VerifyKBAttemptSheet: View {
     @State private var validationError: String? = nil
 
     private let statuses = ["confirmed", "partial", "regressed", "unmeasured", "paper-only"]
-    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
-    private let installStates = ["", "active", "superseded", "reverted", "reference"]
+    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "gemini", "muse"]
+    private let installStates = ["", "proposed", "active", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {
@@ -2099,7 +2087,9 @@ private struct VerifyKBAttemptSheet: View {
                     harness = firstH
                 }
                 fixedTargetsText = target.attempt.fixedTargets.joined(separator: ", ")
-                missedTargetsText = target.attempt.missedTargets.joined(separator: ", ")
+                let prefilledMissed = target.attempt.missedTargets.joined(separator: ", ")
+                missedTargetsText = prefilledMissed
+                initialMissedTargetsText = prefilledMissed
                 evidence = target.attempt.evidence
                 model = target.attempt.model
             }
@@ -2124,17 +2114,19 @@ private struct VerifyKBAttemptSheet: View {
         isSubmitting = true
         defer { isSubmitting = false }
 
-        let missedList: [String]? = clearMissed
-            ? nil
-            : (missedTargetsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : parseCSV(missedTargetsText))
+        let resolvedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
+            currentText: missedTargetsText,
+            initialText: initialMissedTargetsText,
+            explicitClear: clearMissed
+        )
 
         let payload = HubKBAttemptVerifyInput(
             observedStatus: observedStatus,
             observed: cleanObserved,
             harness: harness,
             fixedTargets: parseCSV(fixedTargetsText),
-            missedTargets: missedList,
-            clearMissed: clearMissed,
+            missedTargets: resolvedMissed.missedTargets,
+            clearMissed: resolvedMissed.clearMissed,
             evidence: evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : evidence.trimmingCharacters(in: .whitespacesAndNewlines),
             installState: installState.isEmpty ? nil : installState,
             model: model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : model.trimmingCharacters(in: .whitespacesAndNewlines),

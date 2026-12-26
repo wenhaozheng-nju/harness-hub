@@ -1073,6 +1073,31 @@ public struct HubKBAttemptVerifyInput: Codable, Equatable, Sendable {
         self.source = source
     }
 
+    public static func resolveMissedTargets(
+        currentText: String,
+        initialText: String,
+        explicitClear: Bool
+    ) -> (missedTargets: [String]?, clearMissed: Bool) {
+        if explicitClear {
+            return (nil, true)
+        }
+        let parseCSV: (String) -> [String] = { raw in
+            raw.replacingOccurrences(of: "，", with: ",")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        let currentList = parseCSV(currentText)
+        let initialList = parseCSV(initialText)
+        if currentList == initialList {
+            return (nil, false)
+        }
+        if currentList.isEmpty && !initialList.isEmpty {
+            return (nil, true)
+        }
+        return (currentList.isEmpty ? nil : currentList, false)
+    }
+
     public func toJSON() -> [String: Any] {
         var body: [String: Any] = [
             "observedStatus": observedStatus,

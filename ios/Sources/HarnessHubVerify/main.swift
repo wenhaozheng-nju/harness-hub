@@ -361,6 +361,41 @@ struct HarnessHubVerifyMain {
         t.check(cachedDraft?.quotes.count == 1 && cachedDraft?.text == "下一步继续", "Offline quote+draft persisted across reload")
         t.check(cachedAstDraft?.text == "助手草稿", "Offline assistant draft persisted separately")
 
+        print("=== 5b. Unified Memory (SIM v2) Harness Filter & Verify Sheet Resolution ===")
+        let sharedKBEntry = HubKBEntry(id: "shared-rule", scope: "shared", verifiedHarnesses: ["codex"])
+        let crossHarnessKBEntry = HubKBEntry(id: "cross-rule", scope: "cross-harness")
+        let claudeOnlyKBEntry = HubKBEntry(id: "claude-rule", scope: "claude-mac")
+        t.check(sharedKBEntry.matchesHarnessFilter("copilot") && sharedKBEntry.matchesHarnessFilter("claude-code"),
+                "Shared-scope KB entry matches any harness filter")
+        t.check(crossHarnessKBEntry.matchesHarnessFilter("antigravity"),
+                "cross-harness KB entry matches any harness filter")
+        t.check(claudeOnlyKBEntry.matchesHarnessFilter("claude-code") && !claudeOnlyKBEntry.matchesHarnessFilter("codex"),
+                "Scoped KB entry matches normalized harness alias and excludes unrelated harnesses")
+
+        let unchangedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
+            currentText: "target-a, target-b",
+            initialText: "target-a, target-b",
+            explicitClear: false
+        )
+        t.check(unchangedMissed.missedTargets == nil && unchangedMissed.clearMissed == false,
+                "Unchanged prefilled missedTargets sends nil so backend auto-subtracts fixedTargets")
+
+        let clearedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
+            currentText: "   ",
+            initialText: "target-a, target-b",
+            explicitClear: false
+        )
+        t.check(clearedMissed.missedTargets == nil && clearedMissed.clearMissed == true,
+                "Clearing prefilled missedTargets triggers clearMissed = true")
+
+        let editedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
+            currentText: "target-b，target-c",
+            initialText: "target-a, target-b",
+            explicitClear: false
+        )
+        t.check(editedMissed.missedTargets == ["target-b", "target-c"] && editedMissed.clearMissed == false,
+                "Edited missedTargets sends updated target list without clearMissed")
+
         print("=== 6. Configured Info.plist / Live Endpoint Probe ===")
         let verifyDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

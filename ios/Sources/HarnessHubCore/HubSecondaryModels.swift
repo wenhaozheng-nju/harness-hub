@@ -3277,10 +3277,54 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.attempts = attempts
     }
 
+    public static func normalizeHarnessKey(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude", "claude-code", "claude_code", "claude-mac", "claude-windows", "mac-claude-code":
+            return "claude-code"
+        case "agy", "antigravity":
+            return "antigravity"
+        case "claw", "openclaw":
+            return "openclaw"
+        case "github-copilot", "copilot":
+            return "copilot"
+        case "gemini", "gemini-app", "gemini-desktop":
+            return "gemini"
+        case "shared", "cross-harness", "all", "global":
+            return "shared"
+        default:
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+    }
+
+    public func matchesHarnessFilter(_ filter: String) -> Bool {
+        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "all" else { return true }
+        let normalizedScope = Self.normalizeHarnessKey(scope)
+        if normalizedScope == "shared" {
+            return true
+        }
+        let target = Self.normalizeHarnessKey(trimmed)
+        if normalizedScope == target {
+            return true
+        }
+        let pool = verifiedHarnesses + partialHarnesses + regressedHarnesses + attempts.flatMap(\.harnesses)
+        return pool.contains { Self.normalizeHarnessKey($0) == target }
+    }
+
     public static func fromJSON(_ dict: [String: Any]) -> HubKBEntry? {
         let id = HubJSON.trimmedStr(dict, "id")
         guard !id.isEmpty else { return nil }
         let gMeta = HubJSON.dict(dict, "guardrailMeta") ?? [:]
+        let gLabelDict = HubJSON.dict(gMeta, "label") ?? HubJSON.dict(gMeta, "labelI18n")
+        let resolvedGuardrailLabel: String = {
+            let direct = HubJSON.trimmedStr(gMeta, "label")
+            if !direct.isEmpty { return direct }
+            if let gLabelDict {
+                let i18n = HubJSON.trimmedStr(gLabelDict, "zh", "en")
+                if !i18n.isEmpty { return i18n }
+            }
+            return HubJSON.trimmedStr(dict, "guardrailLabel")
+        }()
         let attempts = HubJSON.dictArray(dict, "attempts").enumerated().map { HubKBAttempt.fromJSON($1, index: $0) }
         return HubKBEntry(
             id: id,
@@ -3304,7 +3348,7 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             unresolved: HubJSON.bool(dict, "unresolved"),
             resolutionState: HubJSON.trimmedStr(dict, "resolutionState", default: "observing"),
             guardrailVariant: HubJSON.trimmedStr(gMeta, "variant", default: HubJSON.trimmedStr(dict, "guardrailVariant")),
-            guardrailLabel: HubJSON.trimmedStr(gMeta, "label", default: HubJSON.trimmedStr(dict, "guardrailLabel")),
+            guardrailLabel: resolvedGuardrailLabel,
             attempts: attempts
         )
     }

@@ -555,10 +555,48 @@ export async function createHubServer(opts = {}) {
   let bootstrapAuxPromise = null;
   let bootstrapFastCache = null;
   let bootstrapFastPromise = null;
+  let kbMentionCache = null;
 
   function invalidateBootstrapAux() {
     bootstrapAuxCache = null;
     bootstrapFastCache = null;
+    kbMentionCache = null;
+  }
+
+  async function getKbMentionEntries(searchQuery = "") {
+    const cleanQ = String(searchQuery || "")
+      .trim()
+      .replace(/^@?(?:kb|memory):/i, "")
+      .trim();
+    const now = Date.now();
+    if (!cleanQ && kbMentionCache && now - kbMentionCache.at < BOOTSTRAP_AUX_TTL_MS) {
+      return kbMentionCache.entries;
+    }
+    const queried = await (memory.queryEntries?.({ q: cleanQ, limit: 100, includeNative: false }) ||
+      Promise.resolve(null)).catch(() => null);
+    const rawList = Array.isArray(queried?.results)
+      ? queried.results
+      : Array.isArray(queried?.entries)
+        ? queried.entries
+        : [];
+    const deduped = [];
+    const seenIds = new Set();
+    for (const item of rawList) {
+      const id = String(item?.id || item?.problem_id || "").trim();
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const latestStatus = String(item?.latestStatus || item?.status || "unmeasured");
+      deduped.push({
+        ...item,
+        id,
+        latestStatus,
+        status: latestStatus,
+      });
+    }
+    if (!cleanQ) {
+      kbMentionCache = { at: Date.now(), entries: deduped };
+    }
+    return deduped;
   }
 
   function invalidateBootstrapFast() {
@@ -1391,7 +1429,11 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  async function runAdapterTurn(harness, body, { localOnly = false, fromAssistant = false, decodedImages = [] } = {}) {
+  async function runAdapterTurn(
+    harness,
+    body,
+    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [] } = {}
+  ) {
     const cleanHarness = safeHarnessId(harness);
     const baseHarness = parseRemoteHarnessId(cleanHarness)?.remoteHarness || cleanHarness;
     const remoteTarget = isRemoteHarness(cleanHarness);
@@ -1457,6 +1499,12 @@ export async function createHubServer(opts = {}) {
       } else if (!effectiveCwd && !cleanSessionId && baseHarness !== "muse" && config.workspaces.length > 0) {
         effectiveCwd = config.workspaces[0];
       }
+    }
+
+    // Expand @kb:<id>, @memory:<DOC>, and @kb:cloud-policy inline references before session snippets
+    if (!localOnly && !skipMemoryMentions && typeof memory.expandMentions === "function") {
+      const memExpanded = await memory.expandMentions(effectivePrompt, { harness: baseHarness });
+      effectivePrompt = memExpanded.prompt;
     }
 
     // Expand @session:<harness>:<id> inline references if present
@@ -3059,10 +3107,10 @@ export async function createHubServer(opts = {}) {
         const harness = url.searchParams.get("harness") || "all";
         const limit = Number(url.searchParams.get("limit")) || 28;
         const need = (name) => category === "all" || category === name;
-        const [sessions, skillsData, kb, agents] = await Promise.all([
+        const [sessions, skillsData, kbEntries, agents] = await Promise.all([
           need("session") ? adapters.listSessions({ limit: 50 }).catch(() => []) : [],
           need("skill") ? memory.getSkillsMatrix().catch(() => null) : null,
-          need("kb") || need("memory") ? memory.queryEntries?.({ q, limit: 80, includeNative: false }).catch(() => null) : null,
+          need("kb") || need("memory") ? getKbMentionEntries(q) : [],
           need("agent") && !config.demo ? adapters.getAdapter?.("openclaw")?.listAgents?.().catch(() => []) : [],
         ]);
         const result = await searchMentionsAsync({
@@ -3070,7 +3118,7 @@ export async function createHubServer(opts = {}) {
           allowedRoots: config.allowedRoots,
           sessions: decorateSessionList(sessions),
           skills: summarizeSkills(skillsData),
-          kbEntries: kb?.results || [],
+          kbEntries,
           workspaces: config.workspaces,
         });
         sendJson(res, 200, result);
@@ -3153,6 +3201,12 @@ export async function createHubServer(opts = {}) {
             allowedRoots: config.allowedRoots,
           });
         }
+        const rawPreviewNote = String(body.note || "");
+        const previewTargetBase = parseRemoteHarnessId(targetHarness)?.remoteHarness || targetHarness;
+        const previewNoteMentions =
+          rawPreviewNote && typeof memory.expandMentions === "function"
+            ? await memory.expandMentions(rawPreviewNote, { harness: previewTargetBase })
+            : { prompt: rawPreviewNote, expanded: [], appendedBlock: "" };
         const preview = buildHandoffPrompt({
           sourceHarness,
           sourceSessionId,
@@ -3162,9 +3216,12 @@ export async function createHubServer(opts = {}) {
           maxTurns: body.maxTurns || body.recentTurns || 6,
           includeDiff: Boolean(body.includeDiff),
           diffResult,
-          note: body.note || "",
+          note: rawPreviewNote,
           customTitle: body.title || "",
         });
+        if (previewNoteMentions.appendedBlock) {
+          preview.prompt = preview.prompt + "\n\n" + previewNoteMentions.appendedBlock;
+        }
         sendJson(res, 200, { ok: true, ...preview });
         return;
       }
@@ -3202,6 +3259,12 @@ export async function createHubServer(opts = {}) {
             allowedRoots: config.allowedRoots,
           });
         }
+        const rawHandoffNote = String(body.note || "");
+        const targetBaseHarness = targetParsed?.remoteHarness || targetHarness;
+        const handoffNoteMentions =
+          rawHandoffNote && typeof memory.expandMentions === "function"
+            ? await memory.expandMentions(rawHandoffNote, { harness: targetBaseHarness })
+            : { prompt: rawHandoffNote, expanded: [], appendedBlock: "" };
         const built = buildHandoffPrompt({
           sourceHarness,
           sourceSessionId,
@@ -3211,9 +3274,12 @@ export async function createHubServer(opts = {}) {
           maxTurns: body.maxTurns || body.recentTurns || 6,
           includeDiff: Boolean(body.includeDiff),
           diffResult,
-          note: body.note || "",
+          note: rawHandoffNote,
           customTitle: body.title || "",
         });
+        if (handoffNoteMentions.appendedBlock) {
+          built.prompt = built.prompt + "\n\n" + handoffNoteMentions.appendedBlock;
+        }
         const handoffExecMode =
           body.targetMode ||
           (body.mode && body.mode !== "summary" && body.mode !== "recent" ? body.mode : undefined);
@@ -3221,20 +3287,24 @@ export async function createHubServer(opts = {}) {
           typeof body.promptOverride === "string" && body.promptOverride.trim()
             ? body.promptOverride.trim()
             : built.prompt;
-        const { started } = await runAdapterTurn(targetHarness, {
-          prompt: effectiveHandoffPrompt,
-          cwd: targetCwd,
-          model: body.model || body.targetModel || undefined,
-          mode: handoffExecMode,
-          reasoningEffort: body.reasoningEffort || undefined,
-          thinking: body.thinking || undefined,
-          agentId: body.agentId || undefined,
-          sandbox: body.sandbox,
-          claudeMode: body.claudeMode,
-          agyPermission: body.agyPermission,
-          copilotMode: body.copilotMode,
-          museMode: body.museMode,
-        });
+        const { started } = await runAdapterTurn(
+          targetHarness,
+          {
+            prompt: effectiveHandoffPrompt,
+            cwd: targetCwd,
+            model: body.model || body.targetModel || undefined,
+            mode: handoffExecMode,
+            reasoningEffort: body.reasoningEffort || undefined,
+            thinking: body.thinking || undefined,
+            agentId: body.agentId || undefined,
+            sandbox: body.sandbox,
+            claudeMode: body.claudeMode,
+            agyPermission: body.agyPermission,
+            copilotMode: body.copilotMode,
+            museMode: body.museMode,
+          },
+          { skipMemoryMentions: true }
+        );
         if (built.suggestedTitle && started.sessionId) {
           sessionMeta.setSessionOrg(targetHarness, started.sessionId, {
             title: built.suggestedTitle,
@@ -3285,6 +3355,11 @@ export async function createHubServer(opts = {}) {
         const targetHarness = safeHarnessId(String(body.toHarness));
         let relayPrompt = String(body.prompt || "").trim();
         if (!relayPrompt) throw makeHttpError("Relay prompt is required");
+        if (typeof memory.expandMentions === "function") {
+          const relayTargetBase = parseRemoteHarnessId(targetHarness)?.remoteHarness || targetHarness;
+          const expandedRelay = await memory.expandMentions(relayPrompt, { harness: relayTargetBase });
+          relayPrompt = expandedRelay.prompt;
+        }
         if (body.includeSourceContext && body.fromHarness && body.fromSessionId) {
           const source = safeHarnessId(String(body.fromHarness));
           const sid = safeSessionId(String(body.fromSessionId));
@@ -3294,23 +3369,27 @@ export async function createHubServer(opts = {}) {
           });
           relayPrompt += "\n\n<referenced_sessions>\n" + snippet + "\n</referenced_sessions>";
         }
-        const { started, turnPromise, runRecord } = await runAdapterTurn(targetHarness, {
-          sessionId: body.toSessionId,
-          cwd: body.cwd,
-          prompt: relayPrompt,
-          model: body.model || body.targetModel || undefined,
-          mode: body.targetMode || (["summary", "recent"].includes(body.mode) ? undefined : body.mode),
-          reasoningEffort: body.reasoningEffort || undefined,
-          thinking: body.thinking || undefined,
-          agentId: body.agentId || undefined,
-          sandbox: body.sandbox,
-          claudeMode: body.claudeMode,
-          agyPermission: body.agyPermission,
-          copilotMode: body.copilotMode,
-          museMode: body.museMode,
-          relayDepth: check.nextDepth,
-          relayChain: check.nextChain,
-        });
+        const { started, turnPromise, runRecord } = await runAdapterTurn(
+          targetHarness,
+          {
+            sessionId: body.toSessionId,
+            cwd: body.cwd,
+            prompt: relayPrompt,
+            model: body.model || body.targetModel || undefined,
+            mode: body.targetMode || (["summary", "recent"].includes(body.mode) ? undefined : body.mode),
+            reasoningEffort: body.reasoningEffort || undefined,
+            thinking: body.thinking || undefined,
+            agentId: body.agentId || undefined,
+            sandbox: body.sandbox,
+            claudeMode: body.claudeMode,
+            agyPermission: body.agyPermission,
+            copilotMode: body.copilotMode,
+            museMode: body.museMode,
+            relayDepth: check.nextDepth,
+            relayChain: check.nextChain,
+          },
+          { skipMemoryMentions: true }
+        );
 
         const relay = relays.register({
           runId: started.runId,
@@ -3438,7 +3517,9 @@ export async function createHubServer(opts = {}) {
             ? memory.queryEntries({ kind: "guardrail", includeNative: false, limit: 200 }).catch(() => null)
             : Promise.resolve(null),
         ]);
-        const extraGuardrails = Array.isArray(extraGuardrailsRes?.entries) ? extraGuardrailsRes.entries : null;
+        const extraGuardrails = Array.isArray(extraGuardrailsRes?.results)
+          ? extraGuardrailsRes.results
+          : (Array.isArray(extraGuardrailsRes?.entries) ? extraGuardrailsRes.entries : null);
         sendJson(res, 200, consoleKbOverview(overview, extraGuardrails));
         return;
       }
@@ -3456,7 +3537,12 @@ export async function createHubServer(opts = {}) {
           sendJson(res, 400, { ok: false, error: "Invalid document name" });
           return;
         }
-        const doc = await memory.getDoc(docName);
+        const offsetParam = url.searchParams.get("offset");
+        const limitParam = url.searchParams.get("limit");
+        const doc = await memory.getDoc(docName, {
+          ...(offsetParam !== null && offsetParam !== "" ? { offset: Number(offsetParam) } : {}),
+          ...(limitParam !== null && limitParam !== "" ? { limit: Number(limitParam) } : {}),
+        });
         sendJson(res, 200, doc);
         return;
       }
@@ -3467,7 +3553,8 @@ export async function createHubServer(opts = {}) {
         const limitParam = url.searchParams.get("limit");
         const queryFn = typeof memory.queryEntries === "function" ? memory.queryEntries : memory.query;
         const result = await queryFn({
-          q: url.searchParams.get("q") || "",
+          q: url.searchParams.get("q") ?? url.searchParams.get("problem") ?? url.searchParams.get("search") ?? "",
+          file: url.searchParams.get("file") || "",
           domain: url.searchParams.get("domain") || "",
           kind: url.searchParams.get("kind") || "",
           harness: url.searchParams.get("harness") || "",
@@ -3484,9 +3571,11 @@ export async function createHubServer(opts = {}) {
           ...(limitParam !== null && limitParam !== "" ? { limit: Number(limitParam) } : {}),
           unresolvedOnly:
             url.searchParams.get("unresolvedOnly") === "1" ||
-            url.searchParams.get("unresolvedOnly") === "true",
-          forHarness: url.searchParams.get("forHarness") || "",
-          forModel: url.searchParams.get("forModel") || "",
+            url.searchParams.get("unresolvedOnly") === "true" ||
+            url.searchParams.get("unresolved") === "1" ||
+            url.searchParams.get("unresolved") === "true",
+          forHarness: url.searchParams.get("forHarness") ?? url.searchParams.get("for_harness") ?? "",
+          forModel: url.searchParams.get("forModel") ?? url.searchParams.get("for_model") ?? "",
         });
         sendJson(res, 200, result);
         return;
@@ -3514,9 +3603,16 @@ export async function createHubServer(opts = {}) {
 
       if (method === "POST" && pathname === "/api/kb/aliases") {
         const body = await readJsonBody(req);
-        const result = await memory.addAlias(body.fromId, body.toId);
+        const fromId = body.fromId ?? body.from_id ?? body.alias ?? body.addAlias ?? body.add_alias;
+        const toId = body.toId ?? body.to_id ?? body.alias_target ?? body.aliasTarget ?? body.target;
+        const supersede = body.supersede ?? body.supersedes;
+        const supersededBy = body.supersededBy ?? body.superseded_by;
+        const result = await memory.addAlias(fromId, toId, {
+          ...(supersede !== undefined ? { supersede } : {}),
+          ...(supersededBy !== undefined ? { supersededBy } : {}),
+        });
         invalidateBootstrapAux();
-        broadcastEvent({ type: "memory.updated", action: "alias" });
+        broadcastEvent({ type: "memory.updated", action: "alias", fromId: result.fromId, toId: result.toId });
         sendJson(res, 200, result);
         return;
       }

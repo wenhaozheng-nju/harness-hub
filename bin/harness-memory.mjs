@@ -36,7 +36,7 @@ const MESSAGES = {
       "      Idempotently initialize a clean memory directory (zero personal data).",
       "  build [--dir <path>] [--json]",
       "      Rebuild materialized JSON views and layered Markdown docs.",
-      "  query [--q|--problem <text>] [--domain <d>] [--kind all|problem|guardrail]",
+      "  query [--q|--problem <text>] [--file <path>] [--domain <d>] [--kind all|problem|guardrail]",
       "        [--harness <h>] [--for-harness <h>] [--for-model <m>] [--unresolved]",
       "        [--skill <name>] [--catalog] [--stats] [--brief] [--json]",
       "      Search entries (Latin + CJK bigrams), resolve aliases, or run CRSI migration checks.",
@@ -61,7 +61,7 @@ const MESSAGES = {
       "      Inspect local read-only native harness memory and instruction files.",
       "  scan | reflect [--hours <n>] [--dry-run] [--json]",
       "      Run the local bilingual incremental reflection scanner.",
-      "  doc <current|index|sim|robust|transfer|stale|skills> [--json]",
+      "  doc <current|index|sim|robust|transfer|stale|skills|cloud> [--offset <n>] [--limit <n>] [--json]",
       "      Print a generated or starter Markdown memory document.",
       "",
       "Common Options:",
@@ -139,7 +139,7 @@ const MESSAGES = {
       "      幂等初始化干净的统一记忆目录（零个人隐私数据，可选生成通用工程示例）。",
       "  build [--dir <路径>] [--json]",
       "      重建 JSON 物化视图与分层 Markdown 文档。",
-      "  query [--q|--problem <关键词>] [--domain <领域>] [--kind all|problem|guardrail]",
+      "  query [--q|--problem <关键词>] [--file <文件路径>] [--domain <领域>] [--kind all|problem|guardrail]",
       "        [--harness <端>] [--for-harness <目标端>] [--for-model <目标模型>] [--unresolved]",
       "        [--skill <技能名>] [--catalog] [--stats] [--brief] [--json]",
       "      检索条目（支持英文与中文双字切分）、解析别名，或执行 CRSI 迁移审查。",
@@ -164,7 +164,7 @@ const MESSAGES = {
       "      只读扫描本机各 Harness 原生指令与记忆文件。",
       "  scan | reflect [--hours <小时数>] [--dry-run] [--json]",
       "      运行本机中英文增量复盘扫描器。",
-      "  doc <current|index|sim|robust|transfer|stale|skills> [--json]",
+      "  doc <current|index|sim|robust|transfer|stale|skills|cloud> [--offset <n>] [--limit <n>] [--json]",
       "      输出指定分层 Markdown 记忆文档。",
       "",
       "通用选项：",
@@ -472,6 +472,7 @@ async function main(parsed) {
   if (cmd === "query") {
     const res = await service.query({
       q: flags.q || flags.problem || flags.search || "",
+      file: flags.file || "",
       domain: flags.domain || "",
       kind: flags.kind || "all",
       harness: flags.harness || "",
@@ -741,7 +742,10 @@ async function main(parsed) {
 
   if (cmd === "doc") {
     const docName = positional[1] || "current";
-    const res = await service.getDoc(docName);
+    const res = await service.getDoc(docName, {
+      ...(flags.offset !== undefined ? { offset: Number(flags.offset) } : {}),
+      ...(flags.limit !== undefined ? { limit: Number(flags.limit) } : {}),
+    });
     if (asJson) {
       process.stdout.write(JSON.stringify(res, null, 2) + "\n");
     } else {

@@ -406,3 +406,23 @@ export function renderStarterStaleMd() {
     "",
   ].join("\n");
 }
+
+export function renderStarterCloudMd() {
+  return [
+    "# Cloud-Shareable Policy (CLOUD)",
+    "",
+    "Sanitized policy safe to attach via " + BT + "@kb:cloud-policy" + BT + " on cloud-hosted harnesses (" + BT + "gemini" + BT + ", " + BT + "muse" + BT + ") without exposing local paths, private network addresses, hostnames, or credentials.",
+    "",
+    "## Evidence & Source Discipline",
+    "",
+    "- State source dates and applicable scope explicitly; separate direct observations from inferences.",
+    "- Before combining records across periods or entities, align identifiers, timestamps, and definitions.",
+    "",
+    "## Delivery & Verification",
+    "",
+    "- Verify deliverables from the end-user entry point rather than relying solely on intermediate status codes.",
+    "- When runtime execution or live data is unavailable in a cloud session, mark items as pending verification and specify the exact check required.",
+    "- Never include secrets, tokens, private URLs, or personal identifiers in prompts or outputs.",
+    "",
+  ].join("\n");
+}

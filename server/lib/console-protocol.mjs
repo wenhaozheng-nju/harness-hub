@@ -128,6 +128,7 @@ export function consoleKbOverview(overview, extraGuardrails = null) {
     transferMd: rawDocs.transferMd ?? rawDocs["TRANSFER.md"] ?? "",
     staleMd: rawDocs.staleMd ?? rawDocs["STALE.md"] ?? "",
     skillsMd: rawDocs.skillsMd ?? rawDocs["SKILLS.md"] ?? "",
+    cloudMd: rawDocs.cloudMd ?? rawDocs["CLOUD.md"] ?? "",
   };
   const nd = overview.nativeDetailed || {};
   const refl = overview.reflectionState || nd.reflection || {};

@@ -8,12 +8,15 @@ import {
   ALLOWED_TRANSFER_MODES,
   HARNESS_DISPLAY,
   HARNESS_SCOPES,
+  INSTALL_STATES,
   SAFE_SLUG_RE,
   SIM_SCHEMA,
   normalizeDomainName,
   normalizeHarnessName,
 } from "./config.mjs";
 import { scrubSecrets } from "./lock-io.mjs";
+
+export { HARNESS_SCOPES, INSTALL_STATES };
 
 export function makeHttpError(message, statusCode = 400) {
   const err = new Error(message);
@@ -154,7 +157,11 @@ export function normalizeAttempt(att, extraSecretPatterns = []) {
   const defaultInstallState =
     status === "paper-only"
       ? "reference"
-      : (status === "regressed" ? "reverted" : "active");
+      : status === "regressed"
+        ? "reverted"
+        : status === "unmeasured"
+          ? "proposed"
+          : "active";
   const rawInstallState = String(att?.install_state || "").toLowerCase();
   const installState = ALLOWED_INSTALL_STATES.has(rawInstallState)
     ? rawInstallState
@@ -251,6 +258,41 @@ export function deriveTestedOn(entry) {
   return out;
 }
 
+export function normalizeCanonicalFile(raw) {
+  let s = String(raw || "").trim().replace(/^['"`]+|['"`]+$/g, "").trim();
+  if (!s || /^https?:\/\//i.test(s)) return "";
+  s = s.replace(/\\/g, "/");
+  s = s.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?::\d+)?$/, "");
+  s = s.replace(/^\.\//, "").replace(/\/+/g, "/").replace(/\/$/, "");
+  return s;
+}
+
+export function deriveCanonicalFiles(entry) {
+  const attempts = Array.isArray(entry?.attempts) ? entry.attempts : [];
+  const activeAttempts = attempts.filter(
+    (a) => a?.install_state !== "superseded" && a?.install_state !== "reverted"
+  );
+  const sourceAttempts = activeAttempts.length > 0 ? activeAttempts : attempts;
+  const entryId = String(entry?.id || "").trim();
+  const seen = new Set();
+  for (const att of sourceAttempts) {
+    const artKind = String(att?.artifact?.kind || "memory").toLowerCase();
+    const candidates = [
+      ...(Array.isArray(att?.files) ? att.files : []),
+      ...(att?.artifact?.ref ? [att.artifact.ref] : []),
+    ];
+    for (const rawFile of candidates) {
+      const cf = normalizeCanonicalFile(rawFile);
+      if (!cf) continue;
+      if (artKind === "memory" && cf === entryId && !cf.includes("/") && !cf.includes(".")) {
+        continue;
+      }
+      seen.add(cf);
+    }
+  }
+  return Array.from(seen).sort();
+}
+
 export function normalizeEntry(entry, extraSecretPatterns = []) {
   const rawScope = String(entry?.scope || "shared").trim();
   const normScopeCand = normalizeHarnessName(rawScope);
@@ -285,6 +327,7 @@ export function normalizeEntry(entry, extraSecretPatterns = []) {
   }
   norm.verified_on = deriveVerifiedOn(norm);
   norm.tested_on = deriveTestedOn(norm);
+  norm.canonical_files = deriveCanonicalFiles(norm);
   return norm;
 }
 
@@ -432,6 +475,13 @@ export function replayEvents(seed, extraEvents = [], { extraSecretPatterns = [],
         att.install_state = String(row.install_state).toLowerCase();
       } else if (att.observed.status === "regressed") {
         att.install_state = "reverted";
+      } else if (att.observed.status === "paper-only") {
+        att.install_state = "reference";
+      } else if (
+        att.install_state === "proposed" &&
+        (att.observed.status === "confirmed" || att.observed.status === "partial")
+      ) {
+        att.install_state = "active";
       }
 
       for (const oldId of Array.isArray(row.supersedes) ? row.supersedes : []) {
@@ -442,7 +492,12 @@ export function replayEvents(seed, extraEvents = [], { extraSecretPatterns = [],
         }
       }
 
-      if (rowHarnesses.length > 0 && (att.observed.status === "confirmed" || att.observed.status === "regressed")) {
+      if (
+        rowHarnesses.length > 0 &&
+        (att.observed.status === "confirmed" ||
+          att.observed.status === "partial" ||
+          att.observed.status === "regressed")
+      ) {
         const parentEntry = entries.get(pid);
         if (parentEntry) {
           parentEntry.verified_on = Array.isArray(parentEntry.verified_on) ? parentEntry.verified_on : [];
@@ -553,10 +608,21 @@ export function replayEvents(seed, extraEvents = [], { extraSecretPatterns = [],
   }
 
   const finalEntries = [];
+  const fileIndexMap = new Map();
   for (const ent of entries.values()) {
     ent.verified_on = deriveVerifiedOn(ent);
     ent.tested_on = deriveTestedOn(ent);
+    ent.canonical_files = deriveCanonicalFiles(ent);
+    for (const cf of ent.canonical_files) {
+      if (!fileIndexMap.has(cf)) fileIndexMap.set(cf, []);
+      const ids = fileIndexMap.get(cf);
+      if (!ids.includes(ent.id)) ids.push(ent.id);
+    }
     finalEntries.push(ent);
+  }
+  const file_index = {};
+  for (const key of Array.from(fileIndexMap.keys()).sort()) {
+    file_index[key] = fileIndexMap.get(key).sort();
   }
 
   return {
@@ -568,6 +634,7 @@ export function replayEvents(seed, extraEvents = [], { extraSecretPatterns = [],
       adaptation: "Layered Task Policy (CURRENT.md) and Optimizer/Transfer memory (INDEX.md, SIM.md).",
     },
     aliases,
+    file_index,
     entries: finalEntries,
     built_at: nowIso,
   };
@@ -579,7 +646,8 @@ export function deriveGuardrailMeta(entry, latestStatus) {
     return {
       variant: "paper",
       scope: "paper",
-      label: { en: "Paper Reference · Permanent", zh: "论文迁移准则 · 永久参考" },
+      label: "论文迁移准则 · 永久参考",
+      labelI18n: { en: "Paper Reference · Permanent", zh: "论文迁移准则 · 永久参考" },
     };
   }
   if (normScope && normScope !== "shared") {
@@ -587,18 +655,20 @@ export function deriveGuardrailMeta(entry, latestStatus) {
     return {
       variant: "scoped",
       scope: normScope,
-      label: { en: disp + " Boundary · Active", zh: disp + " 专属边界 · 生效中" },
+      label: disp + " 专属边界 · 生效中",
+      labelI18n: { en: disp + " Boundary · Active", zh: disp + " 专属边界 · 生效中" },
     };
   }
   return {
     variant: "shared",
     scope: "shared",
-    label: { en: "Cross-Harness Guardrail · Active", zh: "跨端通用护栏 · 生效中" },
+    label: "跨端通用护栏 · 生效中",
+    labelI18n: { en: "Cross-Harness Guardrail · Active", zh: "跨端通用护栏 · 生效中" },
   };
 }
 
-export function enrichEntry(entry, revAliases = []) {
-  const attempts = Array.isArray(entry.attempts) ? entry.attempts : [];
+export function entrySummaryStats(entry) {
+  const attempts = Array.isArray(entry?.attempts) ? entry.attempts : [];
   const activeAttempts = attempts.filter(
     (a) => a?.install_state !== "superseded" && a?.install_state !== "reverted"
   );
@@ -618,11 +688,18 @@ export function enrichEntry(entry, revAliases = []) {
   const fixedSet = new Set();
   const provenanceHarnesses = new Set();
   for (const att of activeAttempts) {
-    for (const m of Array.isArray(att?.observed?.missed_targets) ? att.observed.missed_targets : []) {
-      if (m) missedSet.add(String(m));
-    }
+    const attFixedLocal = new Set();
     for (const fx of Array.isArray(att?.observed?.fixed_targets) ? att.observed.fixed_targets : []) {
-      if (fx) fixedSet.add(String(fx));
+      const cleanFx = String(fx || "").trim();
+      if (!cleanFx) continue;
+      fixedSet.add(cleanFx);
+      attFixedLocal.add(cleanFx);
+      missedSet.delete(cleanFx);
+    }
+    for (const m of Array.isArray(att?.observed?.missed_targets) ? att.observed.missed_targets : []) {
+      const cleanM = String(m || "").trim();
+      if (!cleanM || attFixedLocal.has(cleanM)) continue;
+      missedSet.add(cleanM);
     }
     for (const h of Array.isArray(att?.provenance?.harness) ? att.provenance.harness : []) {
       const nh = normalizeHarnessName(h);
@@ -631,7 +708,7 @@ export function enrichEntry(entry, revAliases = []) {
   }
 
   const verifiedSet = new Set(
-    (Array.isArray(entry.verified_on) ? entry.verified_on : [])
+    (Array.isArray(entry?.verified_on) ? entry.verified_on : [])
       .filter((v) => v?.status === "confirmed" && v?.harness)
       .map((v) => normalizeHarnessName(v.harness))
       .filter((h) => h && h !== "paper")
@@ -639,7 +716,7 @@ export function enrichEntry(entry, revAliases = []) {
 
   const partialSet = new Set();
   const regressedSet = new Set();
-  for (const t of Array.isArray(entry.tested_on) ? entry.tested_on : []) {
+  for (const t of Array.isArray(entry?.tested_on) ? entry.tested_on : []) {
     const nh = normalizeHarnessName(t?.harness);
     if (!nh || nh === "paper") continue;
     if (t?.status === "partial" && !verifiedSet.has(nh)) partialSet.add(nh);
@@ -659,7 +736,12 @@ export function enrichEntry(entry, revAliases = []) {
   const verifiedHarnesses = Array.from(verifiedSet).sort();
   const partialHarnesses = Array.from(partialSet).sort();
   const regressedHarnesses = Array.from(regressedSet).sort();
-  const entryKind = entry.entry_kind || "problem";
+  const provenanceList = Array.from(provenanceHarnesses).sort();
+  const canonicalFiles = Array.isArray(entry?.canonical_files)
+    ? entry.canonical_files
+    : deriveCanonicalFiles(entry);
+
+  const entryKind = entry?.entry_kind || "problem";
   const isProblem = entryKind === "problem";
   const unresolved = isProblem && (
     latestStatus === "unmeasured" ||
@@ -679,8 +761,42 @@ export function enrichEntry(entry, revAliases = []) {
       resolutionState = "observing";
     }
   } else {
-    guardrailMeta = deriveGuardrailMeta(entry, latestStatus);
+    guardrailMeta = deriveGuardrailMeta(entry || {}, latestStatus);
   }
+
+  return {
+    entryKind,
+    latestStatus,
+    latest_status: latestStatus,
+    latestDate,
+    latest_date: latestDate,
+    latestSummary,
+    latestRationale,
+    latestArtifactRef,
+    attemptCount: attempts.length,
+    activeAttemptCount: activeAttempts.length,
+    unresolvedTargets,
+    unresolved_targets: unresolvedTargets,
+    fixedTargets,
+    fixed_targets: fixedTargets,
+    verifiedHarnesses,
+    verified_harnesses: verifiedHarnesses,
+    partialHarnesses,
+    partial_harnesses: partialHarnesses,
+    regressedHarnesses,
+    regressed_harnesses: regressedHarnesses,
+    provenanceHarnesses: provenanceList,
+    canonicalFiles,
+    canonical_files: canonicalFiles,
+    unresolved,
+    resolutionState,
+    guardrailMeta,
+  };
+}
+
+export function enrichEntry(entry, revAliases = []) {
+  const attempts = Array.isArray(entry.attempts) ? entry.attempts : [];
+  const stats = entrySummaryStats(entry);
 
   const enrichedAttempts = attempts.map((att) => ({
     ...att,
@@ -692,35 +808,39 @@ export function enrichEntry(entry, revAliases = []) {
     summary: att?.observed?.summary || "",
     observedSummary: att?.observed?.summary || "",
   }));
-  const testedHarnesses = Array.from(new Set([...verifiedHarnesses, ...partialHarnesses, ...regressedHarnesses])).sort();
+  const testedHarnesses = Array.from(
+    new Set([...stats.verifiedHarnesses, ...stats.partialHarnesses, ...stats.regressedHarnesses])
+  ).sort();
 
   return {
     ...entry,
     entryId: entry.id,
-    kind: entryKind,
-    entry_kind: entryKind,
+    kind: stats.entryKind,
+    entry_kind: stats.entryKind,
     title: entry.problem || entry.id,
-    summary: latestSummary,
+    summary: stats.latestSummary,
+    canonical_files: stats.canonicalFiles,
+    canonicalFiles: stats.canonicalFiles,
     attempts: enrichedAttempts,
-    verifiedOn: verifiedHarnesses,
+    verifiedOn: stats.verifiedHarnesses,
     testedOn: testedHarnesses,
-    latestStatus,
-    latestDate,
-    latestSummary,
-    latestRationale,
-    latestArtifactRef,
-    attemptCount: attempts.length,
-    activeAttemptCount: activeAttempts.length,
-    unresolvedTargets,
-    fixedTargets,
-    verifiedHarnesses,
-    partialHarnesses,
-    regressedHarnesses,
-    provenanceHarnesses: Array.from(provenanceHarnesses).sort(),
+    latestStatus: stats.latestStatus,
+    latestDate: stats.latestDate,
+    latestSummary: stats.latestSummary,
+    latestRationale: stats.latestRationale,
+    latestArtifactRef: stats.latestArtifactRef,
+    attemptCount: stats.attemptCount,
+    activeAttemptCount: stats.activeAttemptCount,
+    unresolvedTargets: stats.unresolvedTargets,
+    fixedTargets: stats.fixedTargets,
+    verifiedHarnesses: stats.verifiedHarnesses,
+    partialHarnesses: stats.partialHarnesses,
+    regressedHarnesses: stats.regressedHarnesses,
+    provenanceHarnesses: stats.provenanceHarnesses,
     aliasesList: Array.isArray(revAliases) ? [...revAliases].sort() : [],
-    unresolved,
-    resolutionState,
-    guardrailMeta,
+    unresolved: stats.unresolved,
+    resolutionState: stats.resolutionState,
+    guardrailMeta: stats.guardrailMeta,
   };
 }
 
@@ -901,7 +1021,7 @@ export function buildAttemptEvent(payload = {}, extraSecretPatterns = []) {
 
   const installStateRaw = String(pickField(payload, "installState", "install_state") || "").trim().toLowerCase();
   if (installStateRaw && !ALLOWED_INSTALL_STATES.has(installStateRaw)) {
-    throw makeHttpError("installState must be one of: active, superseded, reverted, reference", 400);
+    throw makeHttpError("installState must be one of: proposed, active, superseded, reverted, reference", 400);
   }
 
   const harnesses = parseHarnessList(pickField(payload, "harness", "harnesses") || ["codex"]);
@@ -992,7 +1112,7 @@ export function buildVerifyEvent(rawAttemptId, payload = {}, extraSecretPatterns
 
   const installStateRaw = String(pickField(payload, "installState", "install_state") || "").trim().toLowerCase();
   if (installStateRaw && !ALLOWED_INSTALL_STATES.has(installStateRaw)) {
-    throw makeHttpError("installState must be one of: active, superseded, reverted, reference", 400);
+    throw makeHttpError("installState must be one of: proposed, active, superseded, reverted, reference", 400);
   }
 
   const today = new Date().toISOString().slice(0, 10);
