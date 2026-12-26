@@ -669,9 +669,12 @@ export function deriveGuardrailMeta(entry, latestStatus) {
 
 export function entrySummaryStats(entry) {
   const attempts = Array.isArray(entry?.attempts) ? entry.attempts : [];
-  const activeAttempts = attempts.filter(
+  const nonSuperseded = attempts.filter(
     (a) => a?.install_state !== "superseded" && a?.install_state !== "reverted"
   );
+  const nonProposedActive = nonSuperseded.filter((a) => a?.install_state !== "proposed");
+  // Isolate unmeasured `proposed` proposals from polluting an existing active/confirmed entry.
+  const activeAttempts = nonProposedActive.length > 0 ? nonProposedActive : nonSuperseded;
   const latest = activeAttempts.length > 0
     ? activeAttempts[activeAttempts.length - 1]
     : (attempts[attempts.length - 1] || null);

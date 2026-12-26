@@ -1629,7 +1629,7 @@ function buildMentionResults({
       }
       if (!isMemPrefix) {
         const seenKbIds = new Set();
-        for (const entry of (Array.isArray(kbEntries) ? kbEntries : []).slice(0, 120)) {
+        for (const entry of Array.isArray(kbEntries) ? kbEntries : []) {
           const id = String(entry?.id || entry?.problem_id || "").trim();
           const title = String(entry?.title || entry?.problem || entry?.summary || "").trim();
           if (!id && !title) continue;
@@ -1638,11 +1638,17 @@ function buildMentionResults({
           seenKbIds.add(dedupeKey);
           const latestStatus = String(entry?.latestStatus || entry?.status || "unmeasured").trim();
           const entryKind = String(entry?.entry_kind || entry?.kind || "problem");
+          const aliasesText = Array.isArray(entry?.aliases)
+            ? entry.aliases.join(" ")
+            : Array.isArray(entry?.aliasesList)
+              ? entry.aliasesList.join(" ")
+              : "";
+          const secondaryText = [title, entry?.domain || "", latestStatus, aliasesText].filter(Boolean).join(" ");
           const score = isKbPrefix
             ? (kbSubQuery
-                ? scoreMatch(kbSubQuery, id || title, title + " " + (entry?.domain || "") + " " + latestStatus)
+                ? scoreMatch(kbSubQuery, id || title, secondaryText)
                 : 900)
-            : scoreMatch(query, id || title, title + " " + (entry?.domain || "") + " " + latestStatus);
+            : scoreMatch(query, id || title, secondaryText);
           if (score > 0) {
             const metaLabel = [entry?.domain || "SIM", latestStatus].filter(Boolean).join(" · ");
             candidates.push({

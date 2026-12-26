@@ -1157,6 +1157,45 @@ await test("scripts/claude-desktop-kb.mjs stdio MCP JSON-RPC round-trip covers a
   }
 });
 
+await test("Proposed isolation & full >120 KB entry + alias autocomplete in composer-assist", async () => {
+  const { entrySummaryStats } = await import("../server/memory/schema.mjs");
+  const { searchMentions } = await import("../server/lib/composer-assist.mjs");
+
+  const stats = entrySummaryStats({
+    id: "active-plus-prop",
+    entry_kind: "problem",
+    verified_on: [{ harness: "codex", status: "confirmed" }],
+    attempts: [
+      { id: "a1", install_state: "active", observed: { status: "confirmed", fixed_targets: ["t1"] } },
+      { id: "a2", install_state: "proposed", observed: { status: "unmeasured", missed_targets: ["future-t2"] } },
+    ],
+  });
+  assert.equal(stats.latestStatus, "confirmed");
+  assert.equal(stats.resolutionState, "resolved");
+  assert.equal(stats.hasProposed, true);
+  assert.deepEqual(stats.unresolvedTargets, []);
+
+  const kbEntries = Array.from({ length: 160 }, (_, idx) => ({
+    id: `fill-${idx}`,
+    title: `Filler ${idx}`,
+    domain: "general",
+    latestStatus: "confirmed",
+    entry_kind: "problem",
+  }));
+  kbEntries.push({
+    id: "tail-kb-161",
+    title: "Tail KB entry beyond 120 slice",
+    domain: "harness",
+    latestStatus: "confirmed",
+    entry_kind: "problem",
+    aliases: ["legacy-tail-161"],
+  });
+  const byId = searchMentions({ q: "kb:tail-kb-161", category: "kb", kbEntries });
+  assert.ok(byId.items.some((i) => i.id === "kb:tail-kb-161"));
+  const byAlias = searchMentions({ q: "kb:legacy-tail-161", category: "kb", kbEntries });
+  assert.ok(byAlias.items.some((i) => i.id === "kb:tail-kb-161"));
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`Unified Memory suite: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length > 0) process.exit(1);
