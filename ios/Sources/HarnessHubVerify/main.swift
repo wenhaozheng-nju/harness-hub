@@ -215,6 +215,16 @@ struct HarnessHubVerifyMain {
         ```
         """
         let mdBlocks = MarkdownBlockParser.parse(sampleMd, messageId: "msg42")
+        let inlineCode = Array(repeating: "`<system-reminder>literal</system-reminder>`", count: 1_000).joined(separator: " ")
+        let fence = "```text\n<system-reminder>literal fence</system-reminder>\n```"
+        let malformed = String(repeating: "![", count: 25_000)
+        let longTranscript = [inlineCode, fence, malformed, "[artifact](sidecar://result/file)",
+                              "<system-reminder>invisible</system-reminder>"].joined(separator: "\n\n")
+        let strippingStarted = ContinuousClock.now
+        let strippedTranscript = MarkdownBlockParser.stripProtocolNoise(longTranscript)
+        t.check(strippedTranscript == [inlineCode, fence, malformed, "`artifact`"].joined(separator: "\n\n"),
+                "Long streaming Markdown preserves inline code, fences and incomplete labels while cleaning sidecar links")
+        t.check(strippingStarted.duration(to: .now) < .seconds(1), "Long streaming Markdown cleans without repeated full-text scans")
         t.check(mdBlocks.contains(where: { if case .heading(1, _) = $0.kind { return true }; return false }), "Markdown H1 heading parsed")
         t.check(mdBlocks.contains(where: { if case .table(let h, let rows) = $0.kind { return h.count == 2 && rows.count == 1 }; return false }), "Markdown GFM table parsed")
         t.check(mdBlocks.contains(where: { if case .codeBlock("swift", let c) = $0.kind { return c.contains("HubEndpoint.defaultEndpoints") }; return false }), "Markdown fenced Swift block parsed")

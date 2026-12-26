@@ -18,6 +18,7 @@ import {
   loadRailPrefs,
   saveRailPrefs,
   buildSessionGroups,
+  patchSessionRail,
   openSessionGroupDialog,
   openGroupManagerDialog,
 } from "./session-groups.js";
@@ -4106,7 +4107,7 @@ function scheduleDeferredRailFlush() {
 function renderSessionRail({ deferIfBusy = false, selectionOnly = false } = {}) {
   const list = $("sessionList");
   if (!list) return;
-  if (selectionOnly && lastRenderedRailHtml) {
+  if (selectionOnly && list.firstElementChild) {
     syncRailSelection(list);
     return;
   }
@@ -4361,57 +4362,55 @@ function renderSessionRail({ deferIfBusy = false, selectionOnly = false } = {}) 
     },
   });
   const searching = Boolean(q);
-  const nextRailHtml = sections
-    .map((sec) => {
-      if (sec.kind === "flat") {
-        return sec.items.map((s) => renderSessionCard(s)).join("");
-      }
-      const isCollapsed = !searching && Boolean(state.collapsedGroups?.[sec.key]);
-      for (const item of sec.items) railGroupBySession.set(item.harness + ":" + item.id, sec.key);
-      const bodyHtml = isCollapsed
-        ? ""
-        : sec.items.length
-        ? sec.items.map((s) => renderSessionCard(s, { hideGroupChip: sec.isCustomGroup })).join("")
-        : '<div class="rail-group-empty">暂无会话，点击任意会话上的 📁 即可归入</div>';
-      return (
-        '<div class="rail-group' +
-        (isCollapsed ? " is-collapsed" : "") +
-        (sec.kind === "running" ? " is-running-group" : "") +
-        '" data-group-section="' +
-        esc(sec.key) +
-        '">' +
-        '<button type="button" class="rail-group-head" data-toggle-group="' +
-        esc(sec.key) +
-        '" aria-expanded="' +
-        (isCollapsed ? "false" : "true") +
-        '">' +
-        '<span class="rg-caret">' +
-        (isCollapsed ? "▸" : "▾") +
-        "</span>" +
-        '<span class="rg-dot" style="color:' +
-        esc(sec.colorHex || "var(--text-3)") +
-        '">' +
-        esc(sec.icon || "•") +
-        "</span>" +
-        '<span class="rg-label">' +
-        esc(sec.label) +
-        "</span>" +
-        (sec.runningCount > 0 ? '<span class="rg-live-pulse" title="组内有运行中会话"></span>' : "") +
-        '<span class="rg-count">' +
-        sec.items.length +
-        "</span>" +
-        "</button>" +
-        (isCollapsed ? "" : '<div class="rail-group-body">' + bodyHtml + "</div>") +
-        "</div>"
-      );
-    })
-    .join("");
-  if (nextRailHtml !== lastRenderedRailHtml) {
-    const prevRailTop = list.scrollTop;
-    lastRenderedRailHtml = nextRailHtml;
-    list.innerHTML = nextRailHtml;
-    list.scrollTop = prevRailTop;
-  }
+  const cardRow = (session, hideGroupChip = false) => ({
+    key: "session:" + session.harness + ":" + session.id,
+    html: renderSessionCard(session, { hideGroupChip }),
+  });
+  const railRows = sections.flatMap((sec) => {
+    if (sec.kind === "flat") return sec.items.map((session) => cardRow(session));
+    const isCollapsed = !searching && Boolean(state.collapsedGroups?.[sec.key]);
+    for (const session of sec.items) railGroupBySession.set(session.harness + ":" + session.id, sec.key);
+    const groupHtml =
+      '<div class="rail-group' +
+      (isCollapsed ? " is-collapsed" : "") +
+      (sec.kind === "running" ? " is-running-group" : "") +
+      '" data-group-section="' + esc(sec.key) + '"></div>';
+    const headerHtml =
+      '<button type="button" class="rail-group-head" data-toggle-group="' +
+      esc(sec.key) +
+      '" aria-expanded="' +
+      (isCollapsed ? "false" : "true") +
+      '">' +
+      '<span class="rg-caret">' +
+      (isCollapsed ? "▸" : "▾") +
+      "</span>" +
+      '<span class="rg-dot" style="color:' +
+      esc(sec.colorHex || "var(--text-3)") +
+      '">' +
+      esc(sec.icon || "•") +
+      "</span>" +
+      '<span class="rg-label">' +
+      esc(sec.label) +
+      "</span>" +
+      (sec.runningCount > 0 ? '<span class="rg-live-pulse" title="组内有运行中会话"></span>' : "") +
+      '<span class="rg-count">' +
+      sec.items.length +
+      "</span>" +
+      "</button>";
+    const children = [{ key: "header", html: headerHtml }];
+    if (!isCollapsed) {
+      children.push({
+        key: "body",
+        html: '<div class="rail-group-body"></div>',
+        children: sec.items.length
+          ? sec.items.map((session) => cardRow(session, sec.isCustomGroup))
+          : [{ key: "empty", html: '<div class="rail-group-empty">暂无会话，点击任意会话上的 📁 即可归入</div>' }],
+      });
+    }
+    return [{ key: "group:" + sec.key, html: groupHtml, children }];
+  });
+  lastRenderedRailHtml = "";
+  patchSessionRail(list, railRows);
   syncRailSelection(list);
 }
 

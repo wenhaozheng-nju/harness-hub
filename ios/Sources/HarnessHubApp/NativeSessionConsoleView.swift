@@ -1635,6 +1635,7 @@ public struct SessionChatDetailView: View {
     @State private var showPendingInteractions = false
 
     // UI expansion state
+    @State private var extractedPlan: HubPlanSummary?
     @State private var isPlanExpanded = false
     @State private var isQueueExpanded = true
     @State private var expandedUserMessageIds: Set<String> = []
@@ -1706,14 +1707,17 @@ public struct SessionChatDetailView: View {
         }
     }
 
-    private var extractedPlan: HubPlanSummary? {
-        var texts = (activeDetail?.messages ?? [])
+    private var planTexts: [String] {
+        let recentMessages = (activeDetail?.messages ?? [])
+            .reversed()
+            .lazy
             .filter { $0.role != "user" }
-            .map(\.text)
+            .prefix(PlanChecklistExtractor.maxScanMessages)
+        var texts = Array(recentMessages.reversed().map(\.text))
         if matchesLiveStream && !coordinator.liveStreamState.liveText.isEmpty {
             texts.append(coordinator.liveStreamState.liveText)
         }
-        return PlanChecklistExtractor.extract(fromTexts: texts)
+        return texts
     }
 
     private var userMessages: [HubMessageItem] {
@@ -1769,6 +1773,7 @@ public struct SessionChatDetailView: View {
     }
 
     public var body: some View {
+        let currentPlanTexts = planTexts
         ZStack {
             HubTheme.canvas.ignoresSafeArea()
 
@@ -1944,6 +1949,18 @@ public struct SessionChatDetailView: View {
                 rebuildTranscriptUnits(visibleTranscriptMessages)
             }
             syncOverridesFromSession(session)
+        }
+        .task(id: currentPlanTexts) {
+            let extraction = Task.detached {
+                PlanChecklistExtractor.extract(fromTexts: currentPlanTexts)
+            }
+            let plan = await withTaskCancellationHandler {
+                await extraction.value
+            } onCancel: {
+                extraction.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            extractedPlan = plan
         }
         .onDisappear {
             selectedTranscriptMessageId = nil

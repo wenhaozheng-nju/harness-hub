@@ -308,6 +308,35 @@ export function buildSessionGroups(
   return sections;
 }
 
+const renderedRailChildren = new WeakMap();
+
+export function patchSessionRail(container, rows) {
+  const previous = renderedRailChildren.get(container) || new Map();
+  const next = new Map();
+  let template;
+  for (const row of rows) {
+    let entry = previous.get(row.key);
+    if (!entry || entry.html !== row.html || entry.node.parentNode !== container) {
+      template ||= container.ownerDocument.createElement("template");
+      template.innerHTML = row.html;
+      entry = { html: row.html, node: template.content.firstElementChild };
+    }
+    if (row.children) patchSessionRail(entry.node, row.children);
+    next.set(row.key, entry);
+  }
+  // Remove obsolete nodes before ordering so an unrelated insertion/deletion does not move its neighbours.
+  const retained = new Set(Array.from(next.values(), (entry) => entry.node));
+  for (const child of Array.from(container.children)) {
+    if (!retained.has(child)) child.remove();
+  }
+  let cursor = container.firstElementChild;
+  for (const { node } of next.values()) {
+    if (node === cursor) cursor = cursor.nextElementSibling;
+    else container.insertBefore(node, cursor);
+  }
+  renderedRailChildren.set(container, next);
+}
+
 let activeSharedSheetCleanup = null;
 
 if (typeof window !== "undefined") {

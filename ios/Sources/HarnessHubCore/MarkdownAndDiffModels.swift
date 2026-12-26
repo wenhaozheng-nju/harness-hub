@@ -125,6 +125,8 @@ public struct ParsedUserQuote: Identifiable, Sendable, Equatable {
 }
 
 public enum MarkdownBlockParser {
+    private static let protectedCodeSlot = try! NSRegularExpression(pattern: #"\x00HH_(INLINE|FENCE)_([0-9]+)\x00"#)
+
     private static let pairedNoiseTags: [String] = [
         "oai-mem-citation",
         "citation_entries",
@@ -245,20 +247,7 @@ public enum MarkdownBlockParser {
         )
         working = regexReplace(working, pattern: #"\n{3,}"#, template: "\n\n")
 
-        // Restore inline code spans first, then fenced blocks.
-        for _ in 0..<2 {
-            if working.contains("\u{0000}HH_INLINE_") {
-                for (idx, code) in inlineSlots.enumerated() {
-                    working = working.replacingOccurrences(of: "\u{0000}HH_INLINE_\(idx)\u{0000}", with: code)
-                }
-            }
-            if working.contains("\u{0000}HH_FENCE_") {
-                for (idx, block) in fencedSlots.enumerated() {
-                    working = working.replacingOccurrences(of: "\u{0000}HH_FENCE_\(idx)\u{0000}", with: block)
-                }
-            }
-        }
-
+        working = restoreProtectedCode(working, inlineSlots: inlineSlots, fencedSlots: fencedSlots)
         return working.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -778,7 +767,7 @@ public enum MarkdownBlockParser {
     private static func replaceSidecarLinks(_ input: String) -> String {
         guard input.localizedCaseInsensitiveContains("sidecar://") else { return input }
         guard let regex = try? NSRegularExpression(
-            pattern: #"\[([^\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)"#,
+            pattern: #"\[([^\[\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)"#,
             options: [.caseInsensitive]
         ) else {
             return input
@@ -802,6 +791,24 @@ public enum MarkdownBlockParser {
         if cursor < ns.length {
             result += ns.substring(with: NSRange(location: cursor, length: ns.length - cursor))
         }
+        return result
+    }
+
+    private static func restoreProtectedCode(_ input: String, inlineSlots: [String], fencedSlots: [String]) -> String {
+        guard !inlineSlots.isEmpty || !fencedSlots.isEmpty else { return input }
+        let text = input as NSString
+        let matches = protectedCodeSlot.matches(in: input, range: NSRange(location: 0, length: text.length))
+        var result = ""
+        var cursor = 0
+        for match in matches {
+            guard let index = Int(text.substring(with: match.range(at: 2))) else { continue }
+            let slots = text.substring(with: match.range(at: 1)) == "INLINE" ? inlineSlots : fencedSlots
+            guard slots.indices.contains(index) else { continue }
+            result += text.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            result += slots[index]
+            cursor = NSMaxRange(match.range)
+        }
+        result += text.substring(from: cursor)
         return result
     }
 
@@ -1221,6 +1228,7 @@ public enum PlanChecklistExtractor {
         let startIdx = max(0, texts.count - maxScanMessages)
 
         for idx in stride(from: texts.count - 1, through: startIdx, by: -1) {
+            guard !Task.isCancelled else { return nil }
             let raw = texts[idx]
             let rawItems = extractItemsFromText(raw)
             guard !rawItems.isEmpty else { continue }
