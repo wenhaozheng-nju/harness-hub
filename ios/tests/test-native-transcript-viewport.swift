@@ -19,10 +19,17 @@ final class TranscriptTestApp: UIResponder, UIApplicationDelegate {
 private final class TranscriptFixture: ObservableObject {
     @Published var id = "cold"
     @Published var count = 0
+    @Published var tallLastLines = 0
     @Published var width: CGFloat = 390
     @Published var jump: Int?
+    @Published var isBusy = false
+    @Published var isLoading = false
+    @Published var navPath: [String] = []
+    @Published var followBottomIntent = true
     var nearBottom: Bool?
     let activity = NativeTranscriptScrollActivity()
+    var pushedNearBottom: Bool?
+    let pushedActivity = NativeTranscriptScrollActivity()
 }
 
 private final class GestureScrollView: UIScrollView {
@@ -48,22 +55,72 @@ private struct FixtureRow: UIViewRepresentable {
     }
 }
 
+private struct DynamicMarkdownFixtureRow: View {
+    let id: String
+    let lineCount: Int
+
+    var body: some View {
+        let text = (1...max(1, lineCount))
+            .map { "[\(id) line \($0)] Native transcript verification row with realistic wrapped multiline content." }
+            .joined(separator: "\n")
+        VStack(alignment: .leading, spacing: 6) {
+            Text(id).font(.system(size: 11, weight: .bold))
+            Text(text)
+                .font(.system(size: 15))
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(FixtureRow(label: id).opacity(0.02))
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 private struct TranscriptFixtureView: View {
     @ObservedObject var fixture: TranscriptFixture
 
+    private var hasTranscriptRows: Bool {
+        fixture.count > 0 || (!fixture.isLoading && fixture.isBusy)
+    }
+
     var body: some View {
+        NavigationStack(path: $fixture.navPath) {
+            transcriptContent
+                .navigationDestination(for: String.self) { pushedId in
+                    pushedTranscriptContent(sessionId: pushedId)
+                }
+        }
+        .frame(width: fixture.width, height: 510)
+    }
+
+    private var transcriptContent: some View {
         ScrollViewReader { proxy in
             NativeTranscriptViewport(
                 transcriptID: fixture.id,
-                hasRows: fixture.count > 0,
+                hasRows: hasTranscriptRows,
                 bottomID: "end",
                 spacing: 12,
                 bottomPadding: 18,
                 scrollActivity: fixture.activity,
-                onProximityChange: { fixture.nearBottom = $0 }
+                measuresInitialRows: true,
+                onProximityChange: { isNear in
+                    fixture.nearBottom = isNear
+                    if !isNear && !fixture.activity.isUserScrolling && fixture.followBottomIntent {
+                        fixture.activity.requestFollow {
+                            proxy.scrollTo("end", anchor: .bottom)
+                        }
+                    }
+                }
             ) {
                 if fixture.count == 0 {
                     FixtureRow(label: "loading").frame(height: 60)
+                } else if fixture.tallLastLines > 0 {
+                    ForEach(1...fixture.count, id: \.self) { row in
+                        let lines = (row == fixture.count) ? fixture.tallLastLines : (row.isMultiple(of: 4) ? 18 : 3)
+                        DynamicMarkdownFixtureRow(id: "\(fixture.id)-\(row)", lineCount: lines)
+                            .id(row)
+                    }
                 } else {
                     ForEach(1...fixture.count, id: \.self) { row in
                         FixtureRow(label: "\(fixture.id)-\(row)")
@@ -72,12 +129,49 @@ private struct TranscriptFixtureView: View {
                     }
                 }
             }
+            .refreshable { }
             .onChange(of: fixture.jump) { _, row in
                 guard let row else { return }
+                fixture.followBottomIntent = false
                 proxy.scrollTo(row, anchor: .top)
             }
         }
-        .frame(width: fixture.width, height: 510)
+    }
+
+    private func pushedTranscriptContent(sessionId: String) -> some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                NativeTranscriptViewport(
+                    transcriptID: sessionId,
+                    hasRows: hasTranscriptRows,
+                    bottomID: "end",
+                    spacing: 12,
+                    bottomPadding: 18,
+                    scrollActivity: fixture.pushedActivity,
+                    measuresInitialRows: true,
+                    onProximityChange: { isNear in
+                        fixture.pushedNearBottom = isNear
+                        if !isNear && !fixture.pushedActivity.isUserScrolling && fixture.followBottomIntent {
+                            fixture.pushedActivity.requestFollow {
+                                proxy.scrollTo("end", anchor: .bottom)
+                            }
+                        }
+                    }
+                ) {
+                    if fixture.count == 0 {
+                        FixtureRow(label: "loading").frame(height: 60)
+                    } else {
+                        ForEach(1...fixture.count, id: \.self) { row in
+                            let lines = (row == fixture.count) ? max(3, fixture.tallLastLines) : (row.isMultiple(of: 4) ? 20 : 3)
+                            DynamicMarkdownFixtureRow(id: "\(sessionId)-\(row)", lineCount: lines)
+                                .id(row)
+                        }
+                    }
+                }
+                .refreshable { }
+            }
+            Text("Composer Dock").padding(12)
+        }
     }
 }
 
@@ -143,6 +237,79 @@ final class TranscriptTestScene: UIResponder, UIWindowSceneDelegate {
         try await until("switch from long to one-message session: its only message is visible", root: root) {
             self.visibleHeight(of: "short-1", root: root) >= 40 && fixture.nearBottom == true
         }
+
+        // Regression: NavigationStack push into 80 dynamic-height multiline messages with a 90-line tall last message.
+        // Previously LazyVStack + defaultScrollAnchor(.bottom) exploded contentSize to >110,000pt and rendered 0 visible rows.
+        fixture.width = 390
+        fixture.followBottomIntent = true
+        fixture.isLoading = false
+        fixture.isBusy = false
+        fixture.tallLastLines = 90
+        fixture.count = 80
+        fixture.pushedNearBottom = nil
+        fixture.navPath = ["pushed-tall"]
+        try await until("NavigationStack push with 80 dynamic messages + 90-line tall last reply renders non-blank viewport", root: root) {
+            self.visibleHeight(of: "pushed-tall-80", root: root) >= 240 && fixture.pushedNearBottom == true
+        }
+
+        // Regression: Cold-opening a RUNNING session (isBusy == true during ProgressView loading -> 80 dynamic rows).
+        fixture.navPath = []
+        try await pauseForLayout(root)
+        fixture.count = 0
+        fixture.isLoading = true
+        fixture.isBusy = true
+        fixture.tallLastLines = 60
+        fixture.pushedNearBottom = nil
+        fixture.navPath = ["pushed-running"]
+        try await until("cold running session renders loading state before rows arrive", root: root) {
+            self.visibleHeight(of: "loading", root: root) >= 40
+        }
+        fixture.count = 80
+        fixture.isLoading = false
+        try await until("cold running session positions at latest tall message once rows arrive", root: root) {
+            self.visibleHeight(of: "pushed-running-80", root: root) >= 240 && fixture.pushedNearBottom == true
+        }
+
+        // Regression: Width change (iPad 830pt -> iPhone/SplitView 390pt) while following bottom keeps latest tall message visible.
+        fixture.width = 830
+        try await pauseForLayout(root)
+        fixture.width = 390
+        try await until("width shrink 830pt -> 390pt while following bottom keeps latest tall message visible", root: root) {
+            self.visibleHeight(of: "pushed-running-80", root: root) >= 240 && fixture.pushedNearBottom == true
+        }
+
+        // Regression: Same last message grows from 3 lines -> 90 lines while idle (cached preview -> fresh detail).
+        fixture.navPath = []
+        try await pauseForLayout(root)
+        fixture.id = "grow-tail"
+        fixture.isBusy = false
+        fixture.isLoading = false
+        fixture.followBottomIntent = true
+        fixture.tallLastLines = 3
+        fixture.count = 40
+        try await until("initial preview tail row is visible", root: root) {
+            self.visibleHeight(of: "grow-tail-40", root: root) >= 40 && fixture.nearBottom == true
+        }
+        fixture.tallLastLines = 90
+        try await until("growing tail message keeps viewport locked to bottom without manual scroll", root: root) {
+            self.visibleHeight(of: "grow-tail-40", root: root) >= 240 && fixture.nearBottom == true
+        }
+
+        // Regression: iPad 830pt switching from 80 tall dynamic messages -> 1 short message -> 80 tall messages.
+        fixture.width = 830
+        fixture.id = "ipad-tall"
+        fixture.tallLastLines = 80
+        fixture.count = 60
+        try await until("iPad 830pt tall 60-message session renders non-blank viewport", root: root) {
+            self.visibleHeight(of: "ipad-tall-60", root: root) >= 240 && fixture.nearBottom == true
+        }
+        fixture.id = "ipad-one"
+        fixture.tallLastLines = 2
+        fixture.count = 1
+        try await until("iPad 830pt switch to 1-message session renders its row cleanly", root: root) {
+            self.visibleHeight(of: "ipad-one-1", root: root) >= 30 && fixture.nearBottom == true
+        }
+
         try await verifyAutomaticFollow()
     }
 
@@ -201,8 +368,17 @@ final class TranscriptTestScene: UIResponder, UIWindowSceneDelegate {
     }
 
     private func visibleHeight(of name: String, root: UIView) -> CGFloat {
-        guard let row = find(UILabel.self, in: root, matching: { $0.accessibilityIdentifier == name }),
-              let scroll = find(UIScrollView.self, in: root), row.isDescendant(of: scroll) else { return 0 }
+        guard let row = find(UILabel.self, in: root, matching: { $0.accessibilityIdentifier == name }) else { return 0 }
+        var ancestor = row.superview
+        var scroll: UIScrollView?
+        while let view = ancestor {
+            if let sv = view as? UIScrollView {
+                scroll = sv
+                break
+            }
+            ancestor = view.superview
+        }
+        guard let scroll else { return 0 }
         let visible = row.convert(row.bounds, to: scroll).intersection(scroll.bounds)
         return visible.isNull ? 0 : visible.height
     }

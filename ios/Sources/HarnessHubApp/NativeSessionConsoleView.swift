@@ -15,6 +15,7 @@ struct NativeTranscriptViewport<Rows: View>: View {
     let bottomPadding: CGFloat
     var maxContentWidth: CGFloat = .infinity
     var scrollActivity: NativeTranscriptScrollActivity? = nil
+    var measuresInitialRows = false
     let onProximityChange: (Bool) -> Void
     @ViewBuilder var rows: () -> Rows
 
@@ -23,16 +24,20 @@ struct NativeTranscriptViewport<Rows: View>: View {
         let hasRows: Bool
     }
 
+    private struct ProximitySnapshot: Equatable {
+        let isNearBottom: Bool
+        let contentHeight: Int
+        let viewportHeight: Int
+    }
+
     var body: some View {
         ScrollView {
-            // With one lazy layout, the measured messages and the bottom scroll target
-            // use the same content extent, even before the preceding rows are realized.
-            LazyVStack(alignment: .leading, spacing: spacing) {
-                rows()
-                Color.clear.frame(height: 1)
-                    .padding(.bottom, bottomPadding)
-                    .id(bottomID)
-                    .accessibilityHidden(true)
+            Group {
+                if measuresInitialRows {
+                    VStack(alignment: .leading, spacing: spacing, content: content)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: spacing, content: content)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
@@ -43,19 +48,33 @@ struct NativeTranscriptViewport<Rows: View>: View {
                     TranscriptScrollProbe(activity: scrollActivity)
                 }
             }
-            .onGeometryChange(for: Bool?.self) { geometry in
+            .onGeometryChange(for: ProximitySnapshot?.self) { [measuresInitialRows] geometry in
                 let space = NamedCoordinateSpace.scrollView(axis: .vertical)
                 guard let viewport = geometry.bounds(of: space),
                       viewport.height > 0, geometry.size.height > 0 else { return nil }
-                return geometry.size.height - viewport.maxY <= 70
-            } action: { isNear in
-                if let isNear { onProximityChange(isNear) }
+                let isNear = geometry.size.height - viewport.maxY <= 70
+                return ProximitySnapshot(
+                    isNearBottom: isNear,
+                    contentHeight: isNear || !measuresInitialRows ? 0 : Int((geometry.size.height / 4.0).rounded()),
+                    viewportHeight: isNear || !measuresInitialRows ? 0 : Int((viewport.height / 4.0).rounded())
+                )
+            } action: { snapshot in
+                if let snapshot { onProximityChange(snapshot.isNearBottom) }
             }
         }
         .modifier(InitialTranscriptAnchor(hasRows: hasRows))
         // Loading/welcome UI can lay out before the first message. Give the populated
         // transcript its own initial layout so the platform applies the bottom anchor then.
         .id(Identity(transcriptID: transcriptID, hasRows: hasRows))
+    }
+
+    @ViewBuilder
+    private func content() -> some View {
+        rows()
+        Color.clear.frame(height: 1)
+            .padding(.bottom, bottomPadding)
+            .id(bottomID)
+            .accessibilityHidden(true)
     }
 }
 
@@ -1601,6 +1620,9 @@ private enum TranscriptDisplayUnit: Identifiable {
 }
 
 public struct SessionChatDetailView: View {
+    private static let initialVisibleUnitWindow = 16
+    private static let expandUnitWindowStep = 24
+
     @ObservedObject var coordinator: AppCoordinator
     public let initialSummary: HubSessionSummary
 
@@ -1617,6 +1639,8 @@ public struct SessionChatDetailView: View {
     // Scroll & bottom tracking (never hijack when scrolled up)
     @State private var isNearBottom: Bool = true
     @State private var hasNewProgressBelow: Bool = false
+    @State private var followBottomIntent = true
+    @State private var visibleUnitLimit = Self.initialVisibleUnitWindow
     @State private var transcriptScrollActivity = NativeTranscriptScrollActivity()
     @State private var pendingScrollTargetId: String? = nil
     @State private var pendingSteeringRevealId: String?
@@ -1937,6 +1961,8 @@ public struct SessionChatDetailView: View {
             }
         }
         .task(id: initialSummary.id) {
+            visibleUnitLimit = Self.initialVisibleUnitWindow
+            followBottomIntent = true
             selectedModel = initialSummary.model
             selectedEffort = initialSummary.reasoningEffort
             selectedPermission = initialSummary.permission
@@ -2192,23 +2218,33 @@ public struct SessionChatDetailView: View {
     // MARK: Smart Native Transcript
 
     private var transcriptSection: some View {
-        let units = transcriptUnits
+        let units = transcriptUnits.suffix(visibleUnitLimit)
+        let hiddenCount = transcriptUnits.count - units.count
         let loadingHistory = coordinator.isLoadingSessionDetail && activeDetail == nil
         let lastUnitId = loadingHistory ? nil : units.last?.id ?? (matchesLiveStream ? "live-stream-card" : nil)
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 NativeTranscriptViewport(
                     transcriptID: initialSummary.id,
-                    hasRows: lastUnitId != nil || isSessionBusy,
+                    hasRows: lastUnitId != nil,
                     bottomID: "transcript-bottom",
                     spacing: 12,
                     bottomPadding: 18,
                     scrollActivity: transcriptScrollActivity,
+                    measuresInitialRows: true,
                     onProximityChange: { isNear in
-                        if isNearBottom != isNear { isNearBottom = isNear }
-                        if isNear && hasNewProgressBelow { hasNewProgressBelow = false }
-                        if !isNear && transcriptScrollActivity.isUserScrolling {
+                        if isNear {
+                            isNearBottom = true
+                            followBottomIntent = true
+                            if hasNewProgressBelow { hasNewProgressBelow = false }
+                        } else if transcriptScrollActivity.isUserScrolling {
+                            isNearBottom = false
+                            followBottomIntent = false
                             transcriptScrollActivity.cancelFollow()
+                        } else if followBottomIntent && selectedTranscriptMessageId == nil {
+                            requestAutomaticFollow(proxy)
+                        } else {
+                            isNearBottom = false
                         }
                     }
                 ) {
@@ -2229,6 +2265,18 @@ public struct SessionChatDetailView: View {
                         )
                         .padding(.top, 40)
                     } else {
+                        if hiddenCount > 0 {
+                            Button {
+                                coordinator.triggerHaptic(.light)
+                                visibleUnitLimit += Self.expandUnitWindowStep
+                            } label: {
+                                Label("加载更早消息（剩余 \(hiddenCount) 组）", systemImage: "arrow.up.doc")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(HubTheme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .frame(maxWidth: .infinity)
+                        }
                         ForEach(units) { unit in
                             transcriptUnitView(unit)
                                 .id(unit.id)
@@ -2256,8 +2304,8 @@ public struct SessionChatDetailView: View {
                     guard let id else { return }
                     pendingSteeringRevealId = "msg-\(id)"
                 }
-                .onChange(of: lastUnitId) { previous, lastId in
-                    guard previous != nil, lastId != nil else { return }
+                .onChange(of: lastUnitId) { _, lastId in
+                    guard lastId != nil else { return }
                     requestAutomaticFollow(proxy)
                 }
                 .task(id: pendingSteeringRevealId) {
@@ -2282,8 +2330,16 @@ public struct SessionChatDetailView: View {
                     guard let target else { return }
                     transcriptScrollActivity.cancelFollow()
                     pendingScrollTargetId = nil
-                    withAnimation(.easeInOut(duration: 0.28)) {
-                        proxy.scrollTo(target, anchor: .top)
+                    followBottomIntent = false
+                    if !units.contains(where: { $0.id == target }),
+                       let index = transcriptUnits.firstIndex(where: { $0.id == target }) {
+                        visibleUnitLimit = max(visibleUnitLimit, transcriptUnits.count - index)
+                    }
+                    DispatchQueue.main.async {
+                        guard coordinator.activeDetail?.session.id == initialSummary.id else { return }
+                        withAnimation(.easeInOut(duration: 0.28)) {
+                            proxy.scrollTo(target, anchor: .top)
+                        }
                     }
                 }
 
@@ -2291,6 +2347,7 @@ public struct SessionChatDetailView: View {
                     Button {
                         transcriptScrollActivity.cancelFollow()
                         coordinator.triggerHaptic(.light)
+                        followBottomIntent = true
                         hasNewProgressBelow = false
                         withAnimation(.easeOut(duration: 0.25)) {
                             proxy.scrollTo("transcript-bottom", anchor: .bottom)
@@ -2328,7 +2385,7 @@ public struct SessionChatDetailView: View {
 
     private func requestAutomaticFollow(_ proxy: ScrollViewProxy) {
         guard pendingScrollTargetId == nil, pendingSteeringRevealId == nil else { return }
-        guard isNearBottom, selectedTranscriptMessageId == nil,
+        guard (isNearBottom || followBottomIntent), selectedTranscriptMessageId == nil,
               !transcriptScrollActivity.isUserScrolling else {
             if !hasNewProgressBelow { hasNewProgressBelow = true }
             return
