@@ -77,6 +77,8 @@ const MAX_REPLAY_BYTES = 256 * 1024;
 const MAX_REPLAY_EVENT_BYTES = 32 * 1024;
 const MAX_EVENT_BUFFER_BYTES = 1024 * 1024;
 const MAX_SSE_CLIENT_BYTES = 2 * 1024 * 1024;
+const SSE_TRANSCRIPT_MAX_BYTES = 256 * 1024;
+const SSE_TRANSCRIPT_LIMIT = 80;
 const MAX_RUN_RECEIPTS = 200;
 const MAX_RUN_JOURNAL_BYTES = 256 * 1024;
 const RECOVERY_CHECK_MS = 30_000;
@@ -1022,13 +1024,13 @@ export async function createHubServer(opts = {}) {
     try {
       do {
         focus.dirty = false;
-        const detail = await readSession(harness, sessionId, 2000);
+        const detail = await readSession(harness, sessionId, SSE_TRANSCRIPT_LIMIT);
         if (sseClients.get(clientId)?.focus !== focus) return;
         const payload = { ...detail, type: "session.transcript", harness, sessionId };
         const frame = "event: message\ndata: " + JSON.stringify(payload) + "\n\n";
-        if (Buffer.byteLength(frame) <= MAX_SSE_CLIENT_BYTES) writeSseFrame(clientId, frame);
+        if (Buffer.byteLength(frame) <= SSE_TRANSCRIPT_MAX_BYTES) writeSseFrame(clientId, frame);
         else writeSseFrame(clientId, "event: message\ndata: " +
-          JSON.stringify({ type: "session.snapshot", harness, sessionId, session: detail.session }) + "\n\n");
+          JSON.stringify({ type: "session.transcript_unavailable", harness, sessionId }) + "\n\n");
       } while (focus.dirty);
     } catch {
       // A session may disappear while it is being watched.

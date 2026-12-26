@@ -680,6 +680,20 @@ writeFileAtomicSync(${JSON.stringify(launchedFile)}, JSON.stringify(args));
     assert.equal(detail.activeTurnId, started.turnId);
     assert.equal(detail.session.nativeSessionId, "gateway-thread");
     assert.equal(detail.messages.at(-1).text, "User replied in the native client");
+    for (let index = 3; index <= 180; index++) {
+      put.run("gateway-thread", index, JSON.stringify({ message: { role: "assistant", content: [
+        { type: "thinking", thinking: `Native reasoning ${index}` },
+      ] } }), "assistant", now + index);
+    }
+    const bounded = await adapter.getSessionDetail(started.sessionId, { limit: 80 });
+    assert.deepEqual(bounded.messages.filter(({ role }) => role === "user").map(({ text }) => text),
+      ["Original request", "User replied in the native client"]);
+    assert.equal(bounded.messages.length, 80);
+    assert.equal(bounded.totalMessageCount, 180);
+    assert.equal(bounded.hasMoreMessages, true);
+    const full = await adapter.getSessionDetail(started.sessionId, { limit: "all" });
+    assert.equal(full.messages.length, 180);
+    assert.equal(full.hasMoreMessages, false);
     assert.equal((await adapter.getSessionDetail("main__gateway-thread")).session.id, started.sessionId);
     await assert.rejects(adapter.startTurn({ sessionId: "main__gateway-thread", prompt: "Another Hub turn" }),
       (error) => error.statusCode === 409);

@@ -85,6 +85,21 @@ test("the actual send path distinguishes a transport failure from a confirmed se
   assert.deepEqual(events, ["accepted", "refreshed", "failed"]);
 });
 
+test("a bounded transcript update preserves already loaded user rows and merges each ID once", () => {
+  const app = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const start = app.indexOf("function mergeWindowedTranscriptMessages(");
+  const end = app.indexOf("\nasync function refreshActiveSessionInPlace(", start);
+  assert.ok(start >= 0 && end > start);
+  const merge = runInNewContext(app.slice(start, end) + "\nmergeWindowedTranscriptMessages;");
+  const first = { id: "user-1", role: "user", text: "Continue" };
+  const latest = { id: "user-2", role: "user", text: "Continue" };
+  const progress = { id: "tool-1", role: "tool" };
+  const reply = { id: "reply", role: "assistant" };
+  const incoming = [progress, latest, reply];
+  assert.deepEqual(Array.from(merge([first, progress, latest], incoming, { hasMoreMessages: true })), [first, ...incoming]);
+  assert.equal(merge([first, progress, latest], incoming, { hasMoreMessages: false }), incoming);
+});
+
 test("latest transcript aligns after layout and respects a user scroll or session switch", (t) => {
   const frames = [];
   globalThis.requestAnimationFrame = (callback) => frames.push(callback);

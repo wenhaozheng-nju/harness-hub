@@ -8,6 +8,27 @@ export function transcriptMessageLimit(value, fallback = Infinity) {
   return Number.isFinite(n) && n > 0 ? Math.max(1, Math.floor(n)) : fallback;
 }
 
+export function sliceMessagesPreservingTurns(messages, limit = Infinity) {
+  const maxMessages = transcriptMessageLimit(limit);
+  if (messages.length <= maxMessages) return messages;
+  if (maxMessages === 1) return messages.slice(-1);
+
+  const primaryIndices = [];
+  const auxiliaryIndices = [];
+  let lastUserIndex = -1;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (message.role === "user") lastUserIndex = index;
+    const isDialogue = message.role === "user" || (message.role === "assistant" && message.phase !== "commentary");
+    (isDialogue ? primaryIndices : auxiliaryIndices).push(index);
+  }
+  const selected = primaryIndices.slice(-maxMessages);
+  if (lastUserIndex >= 0 && lastUserIndex < selected[0]) selected[0] = lastUserIndex;
+  const auxiliaryBudget = maxMessages - selected.length;
+  const indices = auxiliaryBudget > 0 ? selected.concat(auxiliaryIndices.slice(-auxiliaryBudget)) : selected;
+  return indices.sort((a, b) => a - b).map((index) => messages[index]);
+}
+
 export function mergeAssistantText(previous, incoming) {
   const a = String(previous || "");
   const b = String(incoming || "");

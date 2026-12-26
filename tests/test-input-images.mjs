@@ -68,6 +68,8 @@ test("stages private bytes and reloads the accepted message without duplicating 
     [{ ...nativeCopilot, text: "", images: copilot.display }]
   );
   assert.equal(reloaded.merge("fixture", "session-a", [], 20)[0].id, "user-1");
+  const trace = [1, 2, 3].map((i) => ({ id: "tool-" + i, role: "tool", text: "output", createdAtMs: 3000 + i }));
+  assert.deepEqual(reloaded.merge("fixture", "session-a", trace, 2).map((item) => item.id), ["user-1", "tool-3"]);
   assert.deepEqual(reloaded.merge("fixture", "session-b", [], 20), []);
   assert.equal(JSON.stringify(reloaded.merge("fixture", "session-a", [], 20)).includes(png.data), false);
   reloaded.removeSession("fixture", "session-a");

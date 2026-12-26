@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { sliceMessagesPreservingTurns } from "../adapters/transcript.mjs";
 
 const MAX_COUNT = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -347,16 +348,14 @@ export function createInputImageStore(root) {
         .filter(([id, row]) => !removing.has(id) && row?.harness === harness && row.sessionId === sessionId)
         .map(([, { harness: _h, sessionId: _s, ...row }]) => row);
       if (!uploads.length) return messages;
-      const oldest = messages[0]?.createdAtMs || 0;
       const { merged, pending } = matchHistoryUploads(root, uploads, messages);
       for (const message of pending.sort((a, b) => a.createdAtMs - b.createdAtMs)) {
-        if (limit && messages.length >= limit && oldest && message.createdAtMs < oldest) continue;
         const next = merged.findIndex((item) => Number(item.createdAtMs) > message.createdAtMs);
         const row = { ...message, role: "user", status: "completed" };
         if (next < 0) merged.push(row);
         else merged.splice(next, 0, row);
       }
-      return limit ? merged.slice(-limit) : merged;
+      return sliceMessagesPreservingTurns(merged, limit);
     },
   };
 }

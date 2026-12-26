@@ -29,6 +29,7 @@ import {
   observeClaudeDesktopReply, readClaudeDesktopPeer, readClaudeDesktopPeerInput,
   stopClaudeDesktopReceiptListeners, submitClaudeDesktopText,
 } from "./claude-desktop-peer.mjs";
+import { sliceMessagesPreservingTurns } from "./transcript.mjs";
 
 const SAFE_MODES = Object.freeze(["plan", "default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -367,6 +368,7 @@ function parseClaudeJsonl(rawText, fileInfo) {
       }
       continue;
     }
+    if (obj.message?.role === "user" && (obj.isMeta || obj.isCompactSummary || obj.origin?.kind === "task-notification")) continue;
     if (obj.type === "user" && !obj.isMeta && SAFE_MODES.includes(obj.permissionMode)) permissionMode = obj.permissionMode;
     const msg = obj.message;
     const isAssistantOrMessage =
@@ -721,35 +723,32 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
 
     const lookupId = aliasToCanonical.get(targetId) || targetId;
     const preferredNativeId = map.get(lookupId)?.data?.cliSessionId || targetId;
-    const foundFiles = [];
-    try {
-      const projectDirs = await fs.readdir(claudeProjectsDir, { withFileTypes: true });
+    const projectDirs = (await fs.readdir(claudeProjectsDir, { withFileTypes: true }).catch(() => []))
+      .filter((entry) => entry.isDirectory()).map((entry) => path.join(claudeProjectsDir, entry.name));
+    const nativeFileInfo = async (filePath) => {
+      const stat = await fs.lstat(filePath).catch(() => null);
+      return stat?.isFile() ? { path: filePath, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs } : null;
+    };
+    const preferred = (f) => path.basename(f.path).replace(/\.jsonl$/i, "") === preferredNativeId;
+    const canFindExact = targetId && /^[A-Za-z0-9._@-]{1,160}$/.test(preferredNativeId);
+    let foundFiles = canFindExact ? (await Promise.all(projectDirs.map((dir) =>
+      nativeFileInfo(path.join(dir, preferredNativeId + ".jsonl"))))).filter(Boolean) : [];
+    if (!foundFiles.length) {
       for (const dir of projectDirs) {
-        if (!dir.isDirectory()) continue;
-        const projPath = path.join(claudeProjectsDir, dir.name);
-        try {
-          const entries = await fs.readdir(projPath, { withFileTypes: true });
-          for (const entry of entries) {
-            if (entry.isFile() && /\.jsonl$/i.test(entry.name)) {
-              const full = path.join(projPath, entry.name);
-              const stat = await fs.stat(full);
-              foundFiles.push({ path: full, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.mtimeMs });
-            }
-          }
-        } catch {
-          // ignore unreadable project dir
+        const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+        for (const entry of entries) {
+          if (!entry.isFile() || !/\.jsonl$/i.test(entry.name)) continue;
+          const info = await nativeFileInfo(path.join(dir, entry.name));
+          if (info) foundFiles.push(info);
         }
       }
-    } catch {
-      // ~/.claude/projects may not exist
     }
-
-    const preferred = (f) => path.basename(f.path).replace(/\.jsonl$/i, "") === preferredNativeId;
-    foundFiles.sort((a, b) => Number(preferred(b)) - Number(preferred(a)) || b.mtimeMs - a.mtimeMs);
-    for (const fileInfo of foundFiles.slice(0, MAX_SCANNED_FILES)) {
+    foundFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const preferredFiles = targetId ? foundFiles.filter(preferred) : [];
+    for (const fileInfo of preferredFiles.length ? preferredFiles : foundFiles.slice(0, MAX_SCANNED_FILES)) {
       try {
         const confined = assertPathUnderRoots(fileInfo.path, allowedRoots);
-        const text = await readBoundedText(confined, MAX_JSONL_BYTES);
+        const text = preferredFiles.length ? await fs.readFile(confined, "utf8") : await readBoundedText(confined, MAX_JSONL_BYTES);
         const parsed = parseClaudeJsonl(text, fileInfo);
         const nativeId = parsed.session.id;
         if (seenNativeIds.has(nativeId)) continue;
@@ -797,7 +796,6 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
 
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
-    const maxLimit = Math.max(1, Number(limit) || 200);
     const found = await findLocalSession(cleanId);
     if (!found) {
       const err = new Error(`Claude session not found: ${cleanId}`);
@@ -812,13 +810,17 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     const nativeTurn = claudeDesktopTurnId(owner);
     const nativeMessages = (owner || active?.nativeMode) && found.nativeData?.messages?.length
       ? found.nativeData.messages : null;
+    const history = nativeMessages || found.data.messages || [];
+    const messages = sliceMessagesPreservingTurns(history, limit);
     return {
       session: { ...found.data.session, ...nativeFields({ ...found.data, cliSessionId: nativeId }),
         ...(owner ? { status: waiting ? "waiting_input" : active || nativeTurn ? "running" : "idle",
           nativeDesktopConnected: true, nativeResumeMode: "shared",
           nativeDesktopDelivery: active?.desktopHeld ? "held" : "" } : {}),
       },
-      messages: (nativeMessages || found.data.messages || []).slice(-maxLimit),
+      messages,
+      totalMessageCount: history.length,
+      hasMoreMessages: messages.length < history.length,
       artifacts: [],
       canReply: owner ? !waiting : !active && !found.data.backgroundId && owners.length === 0,
       activeTurnId: nativeTurn || active?.turnId || null,

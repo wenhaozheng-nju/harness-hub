@@ -19,6 +19,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
+import { sliceMessagesPreservingTurns } from "./transcript.mjs";
 
 const SAFE_MODES = Object.freeze(["standard"]);
 const MAX_STDOUT_BYTES = 512 * 1024;
@@ -1072,8 +1073,6 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       ? [parsedId.agentId]
       : agents.filter((a) => a.hasDatabase).map((a) => a.id);
 
-    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
-
     for (const aid of candidateAgents) {
       const dbPath = getAgentDbPath(aid);
       if (!dbPath) continue;
@@ -1147,11 +1146,11 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             if (evCols.has("created_at")) sel.push("created_at");
             const rows = db
               .prepare(
-                `SELECT ${sel.join(", ")} FROM transcript_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?`
+                `SELECT ${sel.join(", ")} FROM transcript_events WHERE session_id = ? ORDER BY seq ASC`
               )
-              .all(node.current_session_id, safeLimit * 2);
+              .all(node.current_session_id);
 
-            for (const row of rows.reverse()) {
+            for (const row of rows) {
               const parsed = decodeEventRow(row);
               const msg = parsed?.message;
               if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
@@ -1202,6 +1201,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
         const createdAtMs = normalizeTimestampMs(node.created_at ?? node.updated_at, updatedAtMs);
         const returnedId = canonicalSessionId(aid, node.current_session_id, node.session_key) || cleanId;
 
+        const window = sliceMessagesPreservingTurns(messages, limit);
         return {
           session: {
             id: returnedId,
@@ -1222,7 +1222,9 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             ...(node.pinned_at ? { pinned: true } : {}),
             ...(node.archived_at ? { archived: true } : {}),
           },
-          messages: messages.slice(-safeLimit),
+          messages: window,
+          totalMessageCount: messages.length,
+          hasMoreMessages: window.length < messages.length,
           artifacts: [],
           canReply: !node.archived_at,
           activeTurnId: null,
@@ -1303,10 +1305,9 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
 
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
-    const safeLimit = Math.max(1, Number(limit) || 200);
     const cached = findActive([cleanId])?.record || await loadSession(cleanId).catch(() => null);
     const nativeDetail = await readNativeSqliteSessionDetail(cleanId, {
-      limit: safeLimit, sessionKey: cached?.session?.sessionKey,
+      limit, sessionKey: cached?.session?.sessionKey,
     });
     if (nativeDetail) {
       const active = findActive([cleanId, nativeDetail.session.id], nativeDetail.session.sessionKey);
@@ -1321,13 +1322,19 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
         activeTurnId: active?.turnId || null,
       };
     }
-    if (cached) return {
-      session: sanitizeSessionSummary(cached.session),
-      messages: sanitizeStoredMessages((cached.messages || []).slice(-safeLimit)),
-      artifacts: [],
-      canReply: !cached.session?.archived,
-      activeTurnId: findActive([cleanId], cached.session.sessionKey)?.turnId || null,
-    };
+    if (cached) {
+      const history = cached.messages || [];
+      const messages = sanitizeStoredMessages(sliceMessagesPreservingTurns(history, limit));
+      return {
+        session: sanitizeSessionSummary(cached.session),
+        messages,
+        totalMessageCount: history.length,
+        hasMoreMessages: messages.length < history.length,
+        artifacts: [],
+        canReply: !cached.session?.archived,
+        activeTurnId: findActive([cleanId], cached.session.sessionKey)?.turnId || null,
+      };
+    }
 
     const err = new Error(`OpenClaw session not found: ${cleanId}`);
     err.statusCode = 404;

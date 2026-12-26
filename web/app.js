@@ -3658,6 +3658,9 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
   }
   if (steerBtn) steerBtn.disabled = true;
   let accepted = false;
+  const priorUserIds = new Set(state.activeSession?.harness === harness && state.activeSession?.id === id
+    ? (state.chatDetail?.messages || []).filter((message) => message.role === "user").map((message) => message.id)
+    : []);
   try {
     const turnSettings = expectedTurnId ? { expectedTurnId } : {
       sessionKey,
@@ -3773,7 +3776,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     });
     if (state.activeSession?.harness === harness && state.activeSession?.id === id && state.chatDetail?.messages) {
       const optId = "u-" + nowMs;
-      pendingOptimisticUser = { sessionKey: key, text: prompt, images: res.images || [], id: optId };
+      pendingOptimisticUser = { sessionKey: key, text: prompt, images: res.images || [], id: optId, priorUserIds };
       state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [] });
       if (!expectedTurnId && displayedTurnId) state.chatDetail.activeTurnId = displayedTurnId;
       if (!expectedTurnId) applyCopilotSteeringStart(state.chatDetail, { ...res, harness, turnId: displayedTurnId });
@@ -4549,7 +4552,49 @@ function applyActiveSessionSummary(session, turnState = {}) {
   scheduleActiveChatRender();
 }
 
-async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconcile = false } = {}) {
+function mergeWindowedTranscriptMessages(prevMsgs, nextMsgs, { hasMoreMessages } = {}) {
+  if (hasMoreMessages === false || !Array.isArray(prevMsgs) || !Array.isArray(nextMsgs) || nextMsgs.length === 0) {
+    return nextMsgs;
+  }
+  const firstNextId = nextMsgs[0]?.id;
+  if (!firstNextId) return nextMsgs;
+  const overlapIdx = prevMsgs.findIndex((m) => m && m.id === firstNextId);
+  if (overlapIdx > 0) {
+    const nextIds = new Set(nextMsgs.map((m) => m?.id).filter(Boolean));
+    const prefix = prevMsgs.slice(0, overlapIdx).filter((m) => !nextIds.has(m?.id));
+    return prefix.length ? prefix.concat(nextMsgs) : nextMsgs;
+  }
+  if (overlapIdx === 0 && prevMsgs.length > nextMsgs.length) {
+    const prevIdxById = new Map();
+    for (let i = 0; i < prevMsgs.length; i++) {
+      const id = prevMsgs[i]?.id;
+      if (id && !prevIdxById.has(id)) prevIdxById.set(id, i);
+    }
+    const nextIds = new Set(nextMsgs.map((m) => m?.id).filter(Boolean));
+    const merged = [];
+    let lastPrevIdx = -1;
+    let preservedAny = false;
+    for (let i = 0; i < nextMsgs.length; i++) {
+      const item = nextMsgs[i];
+      const pIdx = item?.id && prevIdxById.has(item.id) ? prevIdxById.get(item.id) : -1;
+      if (pIdx > lastPrevIdx && lastPrevIdx >= 0) {
+        for (let k = lastPrevIdx + 1; k < pIdx; k++) {
+          const mid = prevMsgs[k];
+          if (mid && (mid.role === "tool" || mid.role === "reasoning") && !(mid.id && nextIds.has(mid.id))) {
+            merged.push(mid);
+            preservedAny = true;
+          }
+        }
+      }
+      merged.push(item);
+      if (pIdx >= 0) lastPrevIdx = Math.max(lastPrevIdx, pIdx);
+    }
+    return preservedAny ? merged : nextMsgs;
+  }
+  return nextMsgs;
+}
+
+async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconcile = false, limit = "all" } = {}) {
   const key = harness + ":" + id;
   if (activeSessionRefreshInFlight.key === key && activeSessionRefreshInFlight.promise) {
     return activeSessionRefreshInFlight.promise;
@@ -4559,17 +4604,18 @@ async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconci
   const interactionRevision = state.interactionRevision;
   const task = (async () => {
     try {
-      const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all");
+      const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=" + limit);
       if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
           state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
       const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
+      detail.messages = mergeWindowedTranscriptMessages(state.chatDetail?.messages, detail.messages, detail);
       state.chatDetail = detail;
       cacheSessionDetail(key, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, detail);
       renderSessionRail();
       renderGlobalInteractionBanner();
-      renderActiveChat({ scrollToBottom: false });
+      scheduleActiveChatRender();
       renderChatControlsBar();
       if (!skipNativeQueueReconcile) void reconcileNativeQueue(harness, id, detail);
     } catch {}
@@ -5859,283 +5905,26 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   }
 
   const msgs = state.chatDetail.messages || [];
-  let lastUserIdxInMsgs = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === "user" && !msgs[i]?.systemContext) {
-      lastUserIdxInMsgs = i;
-      break;
-    }
-  }
-  const promotedAssistantIndices = new Set();
-  {
-    let turnHasPrimaryAssistant = false;
-    let lastCommentaryIdxInTurn = -1;
-    let turnStartIdx = 0;
-    const finalizeTurnCheck = (endExclusive) => {
-      const isActiveLatestTurn = isRunning && endExclusive === msgs.length && turnStartIdx >= lastUserIdxInMsgs;
-      if (!turnHasPrimaryAssistant && lastCommentaryIdxInTurn >= 0 && !isActiveLatestTurn) {
-        promotedAssistantIndices.add(lastCommentaryIdxInTurn);
-      }
-      turnHasPrimaryAssistant = false;
-      lastCommentaryIdxInTurn = -1;
+  const historyKey = JSON.stringify([
+    currentSessionKey, renderCtx.cwd, meta.label, isRunning, live?.status === "running",
+    [...openStepIds].sort(),
+    [...expandedUserClampIds].filter((key) => key.startsWith(currentSessionKey + ":")).sort(),
+  ]);
+  const history = renderedChatState.history;
+  const reuseHistory = history?.messages === msgs && history.length === msgs.length &&
+    history.key === historyKey && history.pending === pendingOptimisticUser;
+  if (!reuseHistory) {
+    renderedChatState.history = {
+      key: historyKey, messages: msgs, length: msgs.length,
+      rows: buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderCtx, meta, isRunning, live }),
+      pending: pendingOptimisticUser,
     };
-    for (let i = 0; i < msgs.length; i++) {
-      const item = msgs[i];
-      if (!item) continue;
-      if (item.role === "user" && !item.systemContext) {
-        if (i > 0) finalizeTurnCheck(i);
-        turnStartIdx = i;
-      } else if (item.role === "assistant") {
-        if (item.phase === "commentary" && !(Array.isArray(item.images) && item.images.length > 0)) {
-          lastCommentaryIdxInTurn = i;
-        } else if (stripRawProtocolNoise(item.text).trim() || (Array.isArray(item.images) && item.images.length > 0)) {
-          turnHasPrimaryAssistant = true;
-        }
-      }
-    }
-    if (msgs.length > 0) finalizeTurnCheck(msgs.length);
+  } else {
+    lazyFoldFactories.delete("__live_commentaries__");
+    lazyFoldFactories.delete("__live_reasoning__");
+    lazyFoldFactories.delete("__live_tools__");
   }
-
-  lazyFoldFactories.clear();
-  const rawRows = msgs.map((m, idx) => {
-    let rowKey = String(m.id || (m.role + "-" + idx));
-    if (m.role === "user") {
-      const uTxt = String(m.text || "");
-      rowKey = "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24);
-      if (
-        pendingOptimisticUser &&
-        pendingOptimisticUser.sessionKey === currentSessionKey &&
-        (pendingOptimisticUser.text ? pendingOptimisticUser.text === uTxt : m.id === pendingOptimisticUser.id)
-      ) {
-        pendingOptimisticUser = null;
-      }
-    }
-    const imgSig = Array.isArray(m.images) && m.images.length ? m.images.map((im) => im?.url || "").join(",") : "";
-    if (m.role === "user") {
-      if (m.systemContext) {
-        const foldId = m.id || ("sysctx-" + idx);
-        const isOpen = openStepIds.has(foldId);
-        const preview = fastFoldPreview(m.text, 78);
-        const renderSysBody = () =>
-          '<div class="fold-body fold-body-md markdown-body">' +
-          renderMarkdown(m.text, renderCtx) +
-          "</div>";
-        if (!isOpen) lazyFoldFactories.set(foldId, renderSysBody);
-        const html =
-          '<div class="msg-row msg-row-step"><details class="msg-fold is-system-ctx" data-fold-id="' +
-          esc(foldId) +
-          '"' +
-          (isOpen ? " open" : "") +
-          '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">系统上下文</span>' +
-          (preview ? '<span class="fold-title">' + esc(preview) + "</span>" : "") +
-          "</summary>" +
-          (isOpen ? renderSysBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
-          "</details></div>";
-        return { key: rowKey, sig: html, html, isStep: false };
-      }
-      const clampId = currentSessionKey + ":" + rowKey;
-      const isClampedExpanded = expandedUserClampIds.has(clampId);
-      const rawUserBody = renderUserMessageContent(m.text, m.images || [], renderCtx);
-      const userBody = buildClampedUserHtml(rawUserBody, m.text, clampId, isClampedExpanded);
-      const html = '<div class="msg-row user" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble">' + userBody + "</div></div>";
-      return { key: rowKey, sig: html, html, isStep: false };
-    }
-    if (m.role === "system" && m.status === "error") {
-      const html =
-        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble" style="border-color:rgba(239,68,68,.45);color:#f87171">' +
-        renderMarkdown(m.text, renderCtx) +
-        renderMessageImagesHtml(m.images || [], renderCtx) +
-        "</div></div>";
-      return { key: rowKey, sig: html, html, isStep: false };
-    }
-    if (m.role === "tool" && m.collapsible === false) {
-      const label = m.title ? esc(toPlainSummary(m.title, 96)) : "交互问答";
-      const html =
-        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble msg-qa-history"><div class="msg-qa-title">💬 ' +
-        label +
-        "</div>" +
-        renderMarkdown(stripRawProtocolNoise(m.text), renderCtx) +
-        renderMessageImagesHtml(m.images || [], renderCtx) +
-        "</div></div>";
-      return { key: rowKey, sig: html, html, isStep: false };
-    }
-    const isCommentaryStep =
-      m.role === "assistant" &&
-      m.phase === "commentary" &&
-      !promotedAssistantIndices.has(idx) &&
-      !(Array.isArray(m.images) && m.images.length > 0);
-    if (m.role === "reasoning" || m.role === "tool" || isCommentaryStep) {
-      const stepRole = isCommentaryStep ? "commentary" : m.role;
-      const foldKindCls =
-        stepRole === "reasoning"
-          ? "is-reasoning"
-          : stepRole === "commentary"
-          ? "is-commentary"
-          : "is-tool";
-      const icon =
-        stepRole === "reasoning"
-          ? '<span class="fold-dot is-reasoning" aria-hidden="true"></span><span class="fold-kind">思考摘要</span>'
-          : stepRole === "commentary"
-          ? '<span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">进展说明</span>'
-          : '<span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">工具执行</span>';
-      const foldId = m.id || (stepRole + "-" + String(m.title || "").slice(0, 24) + "-" + String(m.text || "").length);
-      const isOpen = openStepIds.has(foldId);
-      const hasToolImgs = Array.isArray(m.images) && m.images.length > 0;
-      const imgBadge = hasToolImgs ? '<span class="fold-badge">' + m.images.length + " 张图</span>" : "";
-      const summaryText = m.title
-        ? toPlainSummary(m.title, 76)
-        : stepRole === "commentary" || stepRole === "reasoning"
-        ? fastFoldPreview(m.text, 76)
-        : "";
-      const renderStepBody = () => {
-        const cleanedFoldText = stripRawProtocolNoise(m.text);
-        return stepRole === "reasoning" || stepRole === "commentary"
-          ? '<div class="fold-body fold-body-md markdown-body">' +
-            renderMarkdown(cleanedFoldText, renderCtx) +
-            renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) +
-            "</div>"
-          : formatToolBodyHtml(cleanedFoldText, renderCtx);
-      };
-      if (!isOpen) lazyFoldFactories.set(foldId, renderStepBody);
-      const toolStripHtml =
-        stepRole === "tool" && hasToolImgs
-          ? '<div class="tool-media-strip">' + renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) + "</div>"
-          : "";
-      const html =
-        '<div class="msg-row msg-row-step"><details class="msg-fold ' +
-        foldKindCls +
-        '" data-fold-id="' +
-        esc(foldId) +
-        '"' +
-        (isOpen ? " open" : "") +
-        "><summary>" +
-        icon +
-        (summaryText ? '<span class="fold-title">' + esc(summaryText) + "</span>" : "") +
-        imgBadge +
-        "</summary>" +
-        (isOpen ? renderStepBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
-        "</details>" +
-        toolStripHtml +
-        "</div>";
-      return {
-        key: rowKey,
-        foldId,
-        sig: html,
-        html,
-        isStep: !hasToolImgs,
-        stepRole,
-        stepPreview: summaryText || fastFoldPreview(m.text, 64),
-      };
-    }
-    const rawTxt = String(m.text || "");
-    const txtLen = rawTxt.length;
-    const activeRunStartedAt = Number(live?.startedAtMs || 0);
-    const messageCreatedAt = Number(m.createdAtMs || 0);
-    // A merge can append cached replies after the current user entry.
-    const historicalReply = idx < lastUserIdxInMsgs ||
-      (isRunning && activeRunStartedAt > 0 && messageCreatedAt > 0 && messageCreatedAt < activeRunStartedAt);
-    const deferBody = m.role === "assistant" && historicalReply && txtLen >= 16_000;
-    const replyOpen = deferBody && openStepIds.has(rowKey);
-    if (deferBody && !replyOpen) lazyFoldFactories.set(rowKey, () => renderMarkdown(rawTxt, renderCtx));
-    const cacheKey = [deferBody, replyOpen, currentSessionKey, rowKey, m.role, m.status || "", renderCtx.harness, renderCtx.cwd, imgSig].join("|");
-    const cached = msgRenderCache.get(cacheKey);
-    let html = cached?.text === rawTxt ? cached.html : null;
-    if (html) {
-      msgRenderCache.delete(cacheKey);
-      msgRenderCache.set(cacheKey, { text: rawTxt, html });
-    } else {
-      html = buildAssistantBubbleHtml(m.text, meta.label, fmtTime(m.createdAtMs), { images: m.images || [], rowKey, deferBody, replyOpen, ...renderCtx });
-      if (msgRenderCache.size >= 600) {
-        const oldestKey = msgRenderCache.keys().next().value;
-        if (oldestKey !== undefined) msgRenderCache.delete(oldestKey);
-      }
-      msgRenderCache.set(cacheKey, { text: rawTxt, html });
-    }
-    // The disclosure already toggles in the DOM. An unrelated SSE update must
-    // keep that node, including an expanded reply and keyboard focus.
-    const sig = [rowKey, m.role, m.status || "", m.createdAtMs || 0, renderCtx.cwd, imgSig, deferBody, rawTxt].join("\x1f");
-    return { key: rowKey, sig, html, isStep: false };
-  });
-
-  // Group >= 2 consecutive collapsible commentary/reasoning/tool steps into a native execution timeline
-  const nextRows = [];
-  for (let i = 0; i < rawRows.length; i++) {
-    if (!rawRows[i].isStep) {
-      nextRows.push(rawRows[i]);
-      continue;
-    }
-    let j = i;
-    while (j < rawRows.length && rawRows[j].isStep) j++;
-    const count = j - i;
-    if (count < 2) {
-      for (let k = i; k < j; k++) nextRows.push(rawRows[k]);
-    } else {
-      const slice = rawRows.slice(i, j);
-      const cCount = slice.filter((r) => r.stepRole === "commentary").length;
-      const rCount = slice.filter((r) => r.stepRole === "reasoning").length;
-      const tCount = slice.length - cCount - rCount;
-      const breakdownParts = [];
-      if (cCount > 0) breakdownParts.push(cCount + " 进展");
-      if (tCount > 0) breakdownParts.push(tCount + " 工具");
-      if (rCount > 0) breakdownParts.push(rCount + " 思考");
-      let lastPreview = "";
-      for (let p = slice.length - 1; p >= 0; p--) {
-        if (slice[p].stepPreview) {
-          lastPreview = slice[p].stepPreview;
-          break;
-        }
-      }
-      const titleDesc =
-        breakdownParts.join(" / ") + (lastPreview ? " · " + lastPreview : "");
-      let anchorKey = "head";
-      for (let b = i - 1; b >= 0; b--) {
-        if (!rawRows[b].isStep) {
-          anchorKey = rawRows[b].key;
-          break;
-        }
-      }
-      const firstStepKey = slice[0]?.foldId || slice[0]?.key || anchorKey;
-      const grpId = "grp-" + firstStepKey;
-      const isTrailingGroup = j >= rawRows.length || (j === rawRows.length - 1 && !rawRows[j].isStep);
-      const anyInnerOpen = slice.some((r) => r.foldId && openStepIds.has(r.foldId));
-      const promotedFromLive =
-        isTrailingGroup &&
-        (!live || live.status !== "running") &&
-        (openStepIds.has("__live_tools__") || openStepIds.has("__live_commentaries__"));
-      const isGrpOpen =
-        openStepIds.has(grpId) ||
-        openStepIds.has("grp-" + anchorKey) ||
-        anyInnerOpen ||
-        promotedFromLive;
-      if (isGrpOpen && typeof rememberOpenFold === "function") {
-        rememberOpenFold(currentSessionKey, grpId);
-        if (promotedFromLive) {
-          forgetOpenFold(currentSessionKey, "__live_tools__");
-          forgetOpenFold(currentSessionKey, "__live_commentaries__");
-        }
-      }
-      const grpOpen = isGrpOpen ? " open" : "";
-      const renderGroupBody = () => slice.map((r) => r.html).join("");
-      if (!isGrpOpen) lazyFoldFactories.set(grpId, renderGroupBody);
-      const summaryInnerHtml =
-        '<span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
-        count + ' 步</span><span class="fold-title">' + esc(titleDesc) + "</span>";
-      const html =
-        '<div class="msg-row msg-row-step"><details class="msg-fold msg-step-group" data-fold-id="' +
-        esc(grpId) +
-        '"' +
-        grpOpen +
-        "><summary>" + summaryInnerHtml + "</summary>" +
-        (isGrpOpen
-          ? '<div class="fold-body msg-step-group-body">' + renderGroupBody() + "</div>"
-          : '<div class="fold-body msg-step-group-body" data-lazy-fold="' + esc(grpId) + '"></div>') +
-        "</details></div>";
-      nextRows.push({
-        key: grpId, sig: html, html, isStepGroup: true, isGrpOpen, summaryInnerHtml, stepRows: slice,
-      });
-    }
-    i = j - 1;
-  }
+  const nextRows = renderedChatState.history.rows.slice();
 
   if (live && live.status === "running") {
     if (Array.isArray(live.commentaries) && live.commentaries.length > 0) {
@@ -6516,6 +6305,294 @@ function scheduleRailRender() {
   }, 100);
 }
 
+function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderCtx, meta, isRunning, live }) {
+  let lastUserIdxInMsgs = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user" && !msgs[i]?.systemContext) {
+      lastUserIdxInMsgs = i;
+      break;
+    }
+  }
+  const promotedAssistantIndices = new Set();
+  {
+    let turnHasPrimaryAssistant = false;
+    let lastCommentaryIdxInTurn = -1;
+    let turnStartIdx = 0;
+    const finalizeTurnCheck = (endExclusive) => {
+      const isActiveLatestTurn = isRunning && endExclusive === msgs.length && turnStartIdx >= lastUserIdxInMsgs;
+      if (!turnHasPrimaryAssistant && lastCommentaryIdxInTurn >= 0 && !isActiveLatestTurn) {
+        promotedAssistantIndices.add(lastCommentaryIdxInTurn);
+      }
+      turnHasPrimaryAssistant = false;
+      lastCommentaryIdxInTurn = -1;
+    };
+    for (let i = 0; i < msgs.length; i++) {
+      const item = msgs[i];
+      if (!item) continue;
+      if (item.role === "user" && !item.systemContext) {
+        if (i > 0) finalizeTurnCheck(i);
+        turnStartIdx = i;
+      } else if (item.role === "assistant") {
+        if (item.phase === "commentary" && !(Array.isArray(item.images) && item.images.length > 0)) {
+          lastCommentaryIdxInTurn = i;
+        } else if (stripRawProtocolNoise(item.text).trim() || (Array.isArray(item.images) && item.images.length > 0)) {
+          turnHasPrimaryAssistant = true;
+        }
+      }
+    }
+    if (msgs.length > 0) finalizeTurnCheck(msgs.length);
+  }
+
+  lazyFoldFactories.clear();
+  const rawRows = msgs.map((m, idx) => {
+    let rowKey = String(m.id || (m.role + "-" + idx));
+    if (m.role === "user") {
+      const uTxt = String(m.text || "");
+      rowKey = "user:" + idx + ":" + uTxt.length + ":" + uTxt.slice(0, 24);
+      if (
+        pendingOptimisticUser &&
+        pendingOptimisticUser.sessionKey === currentSessionKey &&
+        m.id !== pendingOptimisticUser.id &&
+        !pendingOptimisticUser.priorUserIds.has(m.id) &&
+        (pendingOptimisticUser.text
+          ? pendingOptimisticUser.text.trim() === uTxt.trim()
+          : pendingOptimisticUser.images.length > 0 &&
+            pendingOptimisticUser.images.length === m.images?.length &&
+            pendingOptimisticUser.images.every((image, index) => image.url && image.url === m.images[index]?.url))
+      ) {
+        pendingOptimisticUser = null;
+      }
+    }
+    const imgSig = Array.isArray(m.images) && m.images.length ? m.images.map((im) => im?.url || "").join(",") : "";
+    if (m.role === "user") {
+      if (m.systemContext) {
+        const foldId = m.id || ("sysctx-" + idx);
+        const isOpen = openStepIds.has(foldId);
+        const preview = fastFoldPreview(m.text, 78);
+        const renderSysBody = () =>
+          '<div class="fold-body fold-body-md markdown-body">' +
+          renderMarkdown(m.text, renderCtx) +
+          "</div>";
+        if (!isOpen) lazyFoldFactories.set(foldId, renderSysBody);
+        const html =
+          '<div class="msg-row msg-row-step"><details class="msg-fold is-system-ctx" data-fold-id="' +
+          esc(foldId) +
+          '"' +
+          (isOpen ? " open" : "") +
+          '><summary><span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">系统上下文</span>' +
+          (preview ? '<span class="fold-title">' + esc(preview) + "</span>" : "") +
+          "</summary>" +
+          (isOpen ? renderSysBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
+          "</details></div>";
+        return { key: rowKey, sig: html, html, isStep: false };
+      }
+      const clampId = currentSessionKey + ":" + rowKey;
+      const isClampedExpanded = expandedUserClampIds.has(clampId);
+      const rawUserBody = renderUserMessageContent(m.text, m.images || [], renderCtx);
+      const userBody = buildClampedUserHtml(rawUserBody, m.text, clampId, isClampedExpanded);
+      const html = '<div class="msg-row user" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble">' + userBody + "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    if (m.role === "system" && m.status === "error") {
+      const html =
+        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble" style="border-color:rgba(239,68,68,.45);color:#f87171">' +
+        renderMarkdown(m.text, renderCtx) +
+        renderMessageImagesHtml(m.images || [], renderCtx) +
+        "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    if (m.role === "tool" && m.collapsible === false) {
+      const label = m.title ? esc(toPlainSummary(m.title, 96)) : "交互问答";
+      const html =
+        '<div class="msg-row" data-msg-id="' + esc(rowKey) + '"><div class="msg-bubble msg-qa-history"><div class="msg-qa-title">💬 ' +
+        label +
+        "</div>" +
+        renderMarkdown(stripRawProtocolNoise(m.text), renderCtx) +
+        renderMessageImagesHtml(m.images || [], renderCtx) +
+        "</div></div>";
+      return { key: rowKey, sig: html, html, isStep: false };
+    }
+    const isCommentaryStep =
+      m.role === "assistant" &&
+      m.phase === "commentary" &&
+      !promotedAssistantIndices.has(idx) &&
+      !(Array.isArray(m.images) && m.images.length > 0);
+    if (m.role === "reasoning" || m.role === "tool" || isCommentaryStep) {
+      const stepRole = isCommentaryStep ? "commentary" : m.role;
+      const foldKindCls =
+        stepRole === "reasoning"
+          ? "is-reasoning"
+          : stepRole === "commentary"
+          ? "is-commentary"
+          : "is-tool";
+      const icon =
+        stepRole === "reasoning"
+          ? '<span class="fold-dot is-reasoning" aria-hidden="true"></span><span class="fold-kind">思考摘要</span>'
+          : stepRole === "commentary"
+          ? '<span class="fold-dot is-commentary" aria-hidden="true"></span><span class="fold-kind">进展说明</span>'
+          : '<span class="fold-dot is-tool" aria-hidden="true"></span><span class="fold-kind">工具执行</span>';
+      const foldId = m.id || (stepRole + "-" + String(m.title || "").slice(0, 24) + "-" + String(m.text || "").length);
+      const isOpen = openStepIds.has(foldId);
+      const hasToolImgs = Array.isArray(m.images) && m.images.length > 0;
+      const imgBadge = hasToolImgs ? '<span class="fold-badge">' + m.images.length + " 张图</span>" : "";
+      const summaryText = m.title
+        ? toPlainSummary(m.title, 76)
+        : stepRole === "commentary" || stepRole === "reasoning"
+        ? fastFoldPreview(m.text, 76)
+        : "";
+      const renderStepBody = () => {
+        const cleanedFoldText = stripRawProtocolNoise(m.text);
+        return stepRole === "reasoning" || stepRole === "commentary"
+          ? '<div class="fold-body fold-body-md markdown-body">' +
+            renderMarkdown(cleanedFoldText, renderCtx) +
+            renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) +
+            "</div>"
+          : formatToolBodyHtml(cleanedFoldText, renderCtx);
+      };
+      if (!isOpen) lazyFoldFactories.set(foldId, renderStepBody);
+      const toolStripHtml =
+        stepRole === "tool" && hasToolImgs
+          ? '<div class="tool-media-strip">' + renderMessageImagesHtml(m.images || [], { ...renderCtx, compact: true }) + "</div>"
+          : "";
+      const html =
+        '<div class="msg-row msg-row-step"><details class="msg-fold ' +
+        foldKindCls +
+        '" data-fold-id="' +
+        esc(foldId) +
+        '"' +
+        (isOpen ? " open" : "") +
+        "><summary>" +
+        icon +
+        (summaryText ? '<span class="fold-title">' + esc(summaryText) + "</span>" : "") +
+        imgBadge +
+        "</summary>" +
+        (isOpen ? renderStepBody() : '<div class="fold-lazy-slot" data-lazy-fold="' + esc(foldId) + '"></div>') +
+        "</details>" +
+        toolStripHtml +
+        "</div>";
+      return {
+        key: rowKey,
+        foldId,
+        sig: html,
+        html,
+        isStep: !hasToolImgs,
+        stepRole,
+        stepPreview: summaryText || fastFoldPreview(m.text, 64),
+      };
+    }
+    const rawTxt = String(m.text || "");
+    const txtLen = rawTxt.length;
+    const activeRunStartedAt = Number(live?.startedAtMs || 0);
+    const messageCreatedAt = Number(m.createdAtMs || 0);
+    // A merge can append cached replies after the current user entry.
+    const historicalReply = idx < lastUserIdxInMsgs ||
+      (isRunning && activeRunStartedAt > 0 && messageCreatedAt > 0 && messageCreatedAt < activeRunStartedAt);
+    const deferBody = m.role === "assistant" && historicalReply && txtLen >= 16_000;
+    const replyOpen = deferBody && openStepIds.has(rowKey);
+    if (deferBody && !replyOpen) lazyFoldFactories.set(rowKey, () => renderMarkdown(rawTxt, renderCtx));
+    const cacheKey = [deferBody, replyOpen, currentSessionKey, rowKey, m.role, m.status || "", renderCtx.harness, renderCtx.cwd, imgSig].join("|");
+    const cached = msgRenderCache.get(cacheKey);
+    let html = cached?.text === rawTxt ? cached.html : null;
+    if (html) {
+      msgRenderCache.delete(cacheKey);
+      msgRenderCache.set(cacheKey, { text: rawTxt, html });
+    } else {
+      html = buildAssistantBubbleHtml(m.text, meta.label, fmtTime(m.createdAtMs), { images: m.images || [], rowKey, deferBody, replyOpen, ...renderCtx });
+      if (msgRenderCache.size >= 600) {
+        const oldestKey = msgRenderCache.keys().next().value;
+        if (oldestKey !== undefined) msgRenderCache.delete(oldestKey);
+      }
+      msgRenderCache.set(cacheKey, { text: rawTxt, html });
+    }
+    // The disclosure already toggles in the DOM. An unrelated SSE update must
+    // keep that node, including an expanded reply and keyboard focus.
+    const sig = [rowKey, m.role, m.status || "", m.createdAtMs || 0, renderCtx.cwd, imgSig, deferBody, rawTxt].join("\x1f");
+    return { key: rowKey, sig, html, isStep: false };
+  });
+
+  // Group >= 2 consecutive collapsible commentary/reasoning/tool steps into a native execution timeline
+  const nextRows = [];
+  for (let i = 0; i < rawRows.length; i++) {
+    if (!rawRows[i].isStep) {
+      nextRows.push(rawRows[i]);
+      continue;
+    }
+    let j = i;
+    while (j < rawRows.length && rawRows[j].isStep) j++;
+    const count = j - i;
+    if (count < 2) {
+      for (let k = i; k < j; k++) nextRows.push(rawRows[k]);
+    } else {
+      const slice = rawRows.slice(i, j);
+      const cCount = slice.filter((r) => r.stepRole === "commentary").length;
+      const rCount = slice.filter((r) => r.stepRole === "reasoning").length;
+      const tCount = slice.length - cCount - rCount;
+      const breakdownParts = [];
+      if (cCount > 0) breakdownParts.push(cCount + " 进展");
+      if (tCount > 0) breakdownParts.push(tCount + " 工具");
+      if (rCount > 0) breakdownParts.push(rCount + " 思考");
+      let lastPreview = "";
+      for (let p = slice.length - 1; p >= 0; p--) {
+        if (slice[p].stepPreview) {
+          lastPreview = slice[p].stepPreview;
+          break;
+        }
+      }
+      const titleDesc =
+        breakdownParts.join(" / ") + (lastPreview ? " · " + lastPreview : "");
+      let anchorKey = "head";
+      for (let b = i - 1; b >= 0; b--) {
+        if (!rawRows[b].isStep) {
+          anchorKey = rawRows[b].key;
+          break;
+        }
+      }
+      const firstStepKey = slice[0]?.foldId || slice[0]?.key || anchorKey;
+      const grpId = "grp-" + firstStepKey;
+      const isTrailingGroup = j >= rawRows.length || (j === rawRows.length - 1 && !rawRows[j].isStep);
+      const anyInnerOpen = slice.some((r) => r.foldId && openStepIds.has(r.foldId));
+      const promotedFromLive =
+        isTrailingGroup &&
+        (!live || live.status !== "running") &&
+        (openStepIds.has("__live_tools__") || openStepIds.has("__live_commentaries__"));
+      const isGrpOpen =
+        openStepIds.has(grpId) ||
+        openStepIds.has("grp-" + anchorKey) ||
+        anyInnerOpen ||
+        promotedFromLive;
+      if (isGrpOpen && typeof rememberOpenFold === "function") {
+        rememberOpenFold(currentSessionKey, grpId);
+        if (promotedFromLive) {
+          forgetOpenFold(currentSessionKey, "__live_tools__");
+          forgetOpenFold(currentSessionKey, "__live_commentaries__");
+        }
+      }
+      const grpOpen = isGrpOpen ? " open" : "";
+      const renderGroupBody = () => slice.map((r) => r.html).join("");
+      if (!isGrpOpen) lazyFoldFactories.set(grpId, renderGroupBody);
+      const summaryInnerHtml =
+        '<span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
+        count + ' 步</span><span class="fold-title">' + esc(titleDesc) + "</span>";
+      const html =
+        '<div class="msg-row msg-row-step"><details class="msg-fold msg-step-group" data-fold-id="' +
+        esc(grpId) +
+        '"' +
+        grpOpen +
+        "><summary>" + summaryInnerHtml + "</summary>" +
+        (isGrpOpen
+          ? '<div class="fold-body msg-step-group-body">' + renderGroupBody() + "</div>"
+          : '<div class="fold-body msg-step-group-body" data-lazy-fold="' + esc(grpId) + '"></div>') +
+        "</details></div>";
+      nextRows.push({
+        key: grpId, sig: html, html, isStepGroup: true, isGrpOpen, summaryInnerHtml, stepRows: slice,
+      });
+    }
+    i = j - 1;
+  }
+
+  return nextRows;
+}
+
 function sendSseFocus() {
   if (!state.sseClientId) return;
   const csrf = getCsrfToken();
@@ -6834,6 +6911,13 @@ function connectSSE() {
       return;
     }
 
+    if (evt.type === "session.transcript_unavailable") {
+      if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+        void refreshActiveSessionInPlace(evt.harness, evt.sessionId, { limit: 180 });
+      }
+      return;
+    }
+
     if (evt.type === "session.transcript") {
       if (!evt.session || !Array.isArray(evt.messages)) return;
       const live = state.liveStream.get(key);
@@ -6853,10 +6937,37 @@ function connectSSE() {
       renderGlobalInteractionBanner();
       if (isFocused) {
         activeTranscriptSeq += 1;
+        let nextMessages = mergeWindowedTranscriptMessages(state.chatDetail?.messages, observed.messages, observed);
+        if (pendingOptimisticUser && pendingOptimisticUser.sessionKey === key) {
+          const optText = String(pendingOptimisticUser.text || "").trim();
+          const optImages = Array.isArray(pendingOptimisticUser.images) ? pendingOptimisticUser.images : [];
+          const alreadyPresent = nextMessages.some((m) => {
+            if (m?.role !== "user") return false;
+            if (m.id === pendingOptimisticUser.id) return true;
+            if (pendingOptimisticUser.priorUserIds?.has(m.id)) return false;
+            if (optText && String(m.text || "").trim() === optText) return true;
+            if (!optText && optImages.length && Array.isArray(m.images) && m.images.length === optImages.length) {
+              return m.images.every((im, i) => im?.url && im.url === optImages[i]?.url);
+            }
+            return false;
+          });
+          if (!alreadyPresent && (optText || optImages.length)) {
+            nextMessages = [
+              ...nextMessages,
+              {
+                id: pendingOptimisticUser.id,
+                role: "user",
+                text: optText,
+                ...(optImages.length ? { images: optImages } : {}),
+                createdAtMs: Date.now(),
+              },
+            ];
+          }
+        }
         state.chatDetail = {
           ...(state.chatDetail || {}),
           session: { ...(state.chatDetail?.session || {}), ...(evt.session || {}) },
-          messages: observed.messages,
+          messages: nextMessages,
           activeTurnId: evt.activeTurnId || null,
           terminalTurnId: evt.terminalTurnId,
           terminalTurnStatus: evt.terminalTurnStatus,

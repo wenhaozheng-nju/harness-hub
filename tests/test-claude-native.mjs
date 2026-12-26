@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createClaudeAdapter } from "../server/adapters/claude.mjs";
+import { createAdapterRegistry } from "../server/adapters/registry.mjs";
+import { createHubServer } from "../server/index.mjs";
 import { writeFileAtomic } from "../server/lib/platform.mjs";
 
 const attachId = "e38e6c45";
@@ -79,6 +81,49 @@ function waitForStart(adapter, params) {
     done.then(() => { throw new Error("Claude run ended before emitting turn.started"); }),
   ]), done, events };
 }
+
+test("Claude workbench history keeps native user messages through a long trace", async (t) => {
+  const f = await fixture(t);
+  const realUser = (uuid, content, extra = {}) => ({ type: "user", uuid, message: { role: "user", content }, ...extra });
+  const rows = [
+    realUser("first-user", "Start the conversation"),
+    { type: "assistant", uuid: "first-answer", message: { role: "assistant", content: "Initial response" } },
+    realUser("compact", "Internal recap", { isCompactSummary: true }),
+    realUser("meta", "Internal metadata", { isMeta: true }),
+    realUser("task-status", "Background task result", { origin: { kind: "task-notification" } }),
+    realUser("latest-user", "Run the next step"),
+    ...Array.from({ length: 181 }, (_, i) => ({
+      type: "assistant", uuid: `trace-${i}`, message: { role: "assistant", content: [
+        { type: "thinking", thinking: `Thought ${i} ${"x".repeat(8600)}` },
+      ] },
+    })),
+  ];
+  await fs.writeFile(f.transcript, rows.map((row) => JSON.stringify({
+    ...row, sessionId: nativeId, cwd: f.workDir,
+  })).join("\n") + "\n");
+  assert.ok((await fs.stat(f.transcript)).size > 1_500_000);
+  const dataDir = path.join(f.workDir, "hub");
+  const snapshot = { localHarnesses: [], apps: [], lanPeers: [] };
+  const discovery = {
+    getSnapshot: () => snapshot, discoverAll: async () => snapshot,
+    getConnectedNodes: () => [], onChange: () => () => {},
+    start: async () => {}, stop: async () => {},
+  };
+  const adapters = createAdapterRegistry({ config: { stateDir: dataDir, claudeHome: f.claudeHome }, discovery });
+  const hub = await createHubServer({
+    host: "127.0.0.1", port: 0, mdns: false, noMdns: true, dataDir, discovery, adapters,
+  });
+  t.after(() => hub.close());
+  for (const limit of [80, 160, 180, "all"]) {
+    const response = await fetch(`${hub.url}/api/sessions/claude/${nativeId}?limit=${limit}`);
+    assert.equal(response.status, 200);
+    const { messages, hasMoreMessages, totalMessageCount } = await response.json();
+    assert.deepEqual(messages.filter(({ role }) => role === "user").map(({ id }) => id), ["first-user", "latest-user"]);
+    assert.equal(messages.length, limit === "all" ? 184 : limit);
+    assert.equal(totalMessageCount, 184);
+    assert.equal(hasMoreMessages, limit !== "all");
+  }
+});
 
 test("Claude print mode passes image-only content as a user message on stdin", async (t) => {
   const f = await fixture(t);

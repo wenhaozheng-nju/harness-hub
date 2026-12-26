@@ -256,6 +256,8 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return {
       session: detail.session,
       messages: Array.isArray(detail.messages) ? detail.messages : [],
+      ...(Number.isFinite(detail.totalMessageCount) ? { totalMessageCount: detail.totalMessageCount } : {}),
+      ...(typeof detail.hasMoreMessages === "boolean" ? { hasMoreMessages: detail.hasMoreMessages } : {}),
       artifacts: Array.isArray(detail.artifacts) ? detail.artifacts : [],
       canReply: Boolean(detail.canReply ?? true),
       activeTurnId: detail.activeTurnId || null,
