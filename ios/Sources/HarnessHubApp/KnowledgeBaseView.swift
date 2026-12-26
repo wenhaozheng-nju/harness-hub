@@ -240,11 +240,7 @@ public struct KnowledgeBaseView: View {
                     .accessibilityLabel("新增记录")
                 }
             }
-            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
-                if coordinator.authenticated && coordinator.kbSnapshot == nil {
-                    await coordinator.refreshKB()
-                }
-            }
+
             .onChange(of: coordinator.activeEndpoint.id) { _, _ in
                 docLoadRequestId &+= 1
                 docStates = [:]

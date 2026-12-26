@@ -33,6 +33,12 @@ public struct SkillsAndModelsView: View {
         self.coordinator = coordinator
     }
 
+    private var modelOverviewEndpoint: HubEndpoint? {
+        guard selectedSegment == .models, coordinator.selectedTab == .skills,
+              coordinator.authenticated, !coordinator.isOfflineFallback else { return nil }
+        return coordinator.activeEndpoint
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -106,13 +112,9 @@ public struct SkillsAndModelsView: View {
                     .accessibilityLabel("刷新当前列表")
                 }
             }
-            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
-                guard coordinator.authenticated else { return }
-                if coordinator.skillsSnapshot == nil {
-                    await coordinator.refreshSkills()
-                }
-                if coordinator.overviewSnapshot == nil {
-                    await coordinator.refreshRuntimeAndSubscriptions(fresh: false)
+            .task(id: modelOverviewEndpoint) {
+                if modelOverviewEndpoint != nil {
+                    await coordinator.loadModelOverviewIfNeeded()
                 }
             }
             .sheet(item: $selectedSkill) { skill in

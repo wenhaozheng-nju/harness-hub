@@ -39,6 +39,23 @@ public enum HubMainTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 }
 
+@MainActor
+private final class HubTabSelection: Observable {
+    private let observation = ObservationRegistrar()
+    private var selection: HubMainTab = .sessions
+
+    var value: HubMainTab {
+        get {
+            observation.access(self, keyPath: \.value)
+            return selection
+        }
+        set {
+            guard selection != newValue else { return }
+            observation.withMutation(of: self, keyPath: \.value) { selection = newValue }
+        }
+    }
+}
+
 public enum SessionGroupMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case project = "project"
     case custom = "custom"
@@ -117,7 +134,11 @@ public final class HubComposerState: Observable {
 @MainActor
 public final class AppCoordinator: ObservableObject {
     // MARK: Navigation & Global UI
-    @Published public var selectedTab: HubMainTab = .sessions
+    private let tabSelection = HubTabSelection()
+    public var selectedTab: HubMainTab {
+        get { tabSelection.value }
+        set { tabSelection.value = newValue }
+    }
     @Published public var appearanceMode: HubAppearanceMode = .dark
     @Published public var sessionNavigationPath: [HubSessionSummary] = []
 
@@ -250,6 +271,7 @@ public final class AppCoordinator: ObservableObject {
     private var deletedAssistantThreadIDs: Set<String> = []
     private var pendingAssistantThreadDeletes: Set<String> = []
     private var assistantSelectionRevision = 0
+    private var assistantRefreshCount = 0
     private var pendingAssistantClientRequestId: String? = nil
     private var pendingAssistantDraftDigest: String? = nil
     private var drainingQueueSessionKeys: Set<String> = []
@@ -257,8 +279,10 @@ public final class AppCoordinator: ObservableObject {
     private var sessionsRefreshSequence: UInt64 = 0
     private var sessionsRevision: UInt64 = 0
     private var runtimeRefreshSequence: UInt64 = 0
+    private var skillsRefreshSequence: UInt64 = 0
     private var kbRefreshSequence: UInt64 = 0
-    private var lastSessionsTabRefreshAt: Date?
+    private let tabRefreshClock = ContinuousClock()
+    private var lastTabRefresh: [HubMainTab: (endpoint: HubEndpoint, completedAt: ContinuousClock.Instant)] = [:]
 
     private let defaults = UserDefaults.standard
     private let biometricPrefKey = "harness_hub_ios_require_biometric_v1"
@@ -611,6 +635,7 @@ public final class AppCoordinator: ObservableObject {
             authStore.clearCredentials()
         }
         authenticated = false
+        lastTabRefresh.removeAll()
         sessions = []
         openSessionRevision += 1
         detailRefreshTask?.cancel()
@@ -697,37 +722,71 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func refreshSessions(fresh: Bool = true, quiet: Bool = false) async {
-        guard authenticated else { return }
+    @discardableResult
+    public func refreshSessions(fresh: Bool = true, quiet: Bool = false) async -> Bool {
+        guard authenticated else { return false }
         let endpoint = activeEndpoint
         sessionsRefreshSequence &+= 1
         let requestSequence = sessionsRefreshSequence
         do {
             let list = try await apiClient.fetchSessions(endpoint: endpoint, fresh: fresh)
             guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
-                  requestSequence == sessionsRefreshSequence else { return }
+                  requestSequence == sessionsRefreshSequence else { return false }
             sessionsRevision &+= 1
             updateUnreadFromTransition(newSessions: list)
             if sessions != list { sessions = list }
             await snapshotStore.saveSessions(list)
+            return true
         } catch {
-            guard !Task.isCancelled, endpoint == activeEndpoint, requestSequence == sessionsRefreshSequence else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, requestSequence == sessionsRefreshSequence else { return false }
             if case HubAPIError.unauthorized = error {
                 authenticated = false
                 authErrorMessage = "登录已过期，请重新登录"
             } else if !quiet {
                 showRefreshError(error)
             }
+            return false
         }
     }
 
-    public func refreshSessionsTabIfStale() async {
-        guard authenticated, !isOfflineFallback else { return }
-        let now = Date()
-        if let lastSessionsTabRefreshAt, now.timeIntervalSince(lastSessionsTabRefreshAt) < 3 { return }
-        lastSessionsTabRefreshAt = now
-        if activeDetail != nil { scheduleActiveDetailRefresh() }
-        await refreshSessions(fresh: false, quiet: true)
+    public func refreshTabIfStale(_ tab: HubMainTab) async {
+        guard authenticated, !isOfflineFallback, selectedTab == tab else { return }
+        let endpoint = activeEndpoint
+        // Rapidly passing through a tab should leave its cached contents available
+        // without starting work that competes with the destination tab.
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled, authenticated, !isOfflineFallback, selectedTab == tab,
+              endpoint == activeEndpoint else { return }
+
+        let interval: Duration = switch tab {
+        case .sessions, .assistant: .seconds(12)
+        case .runtime: .seconds(20)
+        case .skills, .kb: .seconds(45)
+        }
+        if let last = lastTabRefresh[tab], last.endpoint == endpoint,
+           last.completedAt.duration(to: tabRefreshClock.now) < interval { return }
+
+        let refreshed: Bool
+        switch tab {
+        case .sessions:
+            if activeDetail != nil { scheduleActiveDetailRefresh() }
+            refreshed = await refreshSessions(fresh: false, quiet: true)
+        case .assistant:
+            guard assistantRefreshCount == 0 else { return }
+            refreshed = await refreshAssistantState(probe: false, quiet: !assistantState.threads.isEmpty)
+        case .runtime:
+            guard !isLoadingRuntime else { return }
+            refreshed = await refreshRuntimeAndSubscriptions(fresh: false)
+        case .skills:
+            guard !isLoadingSkills else { return }
+            refreshed = await refreshSkills()
+        case .kb:
+            guard !isLoadingKB else { return }
+            refreshed = await refreshKB()
+        }
+        if refreshed, !Task.isCancelled, endpoint == activeEndpoint {
+            lastTabRefresh[tab] = (endpoint, tabRefreshClock.now)
+        }
     }
 
     public func transcriptMessages(_ detail: HubSessionDetailPayload) -> [HubMessageItem] {
@@ -1322,15 +1381,19 @@ public final class AppCoordinator: ObservableObject {
     private func updateUnreadFromTransition(newSessions: [HubSessionSummary]) {
         let focusedKey = (selectedTab == .sessions) ? activeDetail?.session.id : nil
         var nextRunning = Set<String>()
+        var nextUnread = unreadSessionKeys
         for s in newSessions {
             if s.isRunning || s.isWaitingInput {
                 nextRunning.insert(s.id)
             } else if previousRunningKeys.contains(s.id), s.id != focusedKey {
-                unreadSessionKeys.insert(s.id)
+                nextUnread.insert(s.id)
             }
         }
         previousRunningKeys = nextRunning
-        persistUnreadKeys()
+        if nextUnread != unreadSessionKeys {
+            unreadSessionKeys = nextUnread
+            persistUnreadKeys()
+        }
     }
 
     // MARK: Interactions
@@ -1410,6 +1473,8 @@ public final class AppCoordinator: ObservableObject {
     @discardableResult
     public func refreshAssistantState(threadId: String? = nil, probe: Bool = false, fresh: Bool = false, quiet: Bool = true) async -> Bool {
         guard authenticated else { return false }
+        assistantRefreshCount += 1
+        defer { assistantRefreshCount -= 1 }
         if !quiet { isLoadingAssistant = true }
         defer { if !quiet { isLoadingAssistant = false } }
         let targetId = threadId ?? assistantState.activeThread?.id ?? ""
@@ -1427,7 +1492,9 @@ public final class AppCoordinator: ObservableObject {
             if selection != assistantSelectionRevision || deletedAssistantThreadIDs.contains(targetId) {
                 state.activeThread = assistantState.activeThread
             }
-            assistantState = state
+            if assistantState != state {
+                assistantState = state
+            }
             await snapshotStore.saveAssistantThreads(state.threads)
             return true
         } catch {
@@ -1797,16 +1864,17 @@ public final class AppCoordinator: ObservableObject {
         case diagnostics(HubBridgeDiagnostics)
     }
 
-    public func refreshRuntimeAndSubscriptions(fresh: Bool = false) async {
-        guard authenticated else { return }
+    @discardableResult
+    public func refreshRuntimeAndSubscriptions(fresh: Bool = false) async -> Bool {
+        guard authenticated else { return false }
         runtimeRefreshSequence &+= 1
         let requestSequence = runtimeRefreshSequence
         let endpoint = activeEndpoint
         let client = apiClient
-        isLoadingRuntime = true
+        if !isLoadingRuntime { isLoadingRuntime = true }
         defer { if requestSequence == runtimeRefreshSequence { isLoadingRuntime = false } }
 
-        await withTaskGroup(of: RuntimeSection?.self) { group in
+        return await withTaskGroup(of: RuntimeSection?.self) { group in
             group.addTask {
                 (try? await client.fetchOverview(endpoint: endpoint, fresh: fresh)).map(RuntimeSection.overview)
             }
@@ -1816,12 +1884,14 @@ public final class AppCoordinator: ObservableObject {
             group.addTask {
                 (try? await client.fetchBridgeDiagnostics(endpoint: endpoint)).map(RuntimeSection.diagnostics)
             }
+            var successfulSections = 0
             for await section in group {
                 guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
                       requestSequence == runtimeRefreshSequence else {
                     group.cancelAll()
-                    return
+                    return false
                 }
+                if section != nil { successfulSections += 1 }
                 switch section {
                 case .overview(let overview):
                     if overviewSnapshot != overview { overviewSnapshot = overview }
@@ -1836,21 +1906,38 @@ public final class AppCoordinator: ObservableObject {
                     break
                 }
             }
+            return successfulSections == 3
         }
+    }
+
+    public func loadModelOverviewIfNeeded() async {
+        guard authenticated, !isOfflineFallback, overviewSnapshot == nil else { return }
+        let endpoint = activeEndpoint
+        guard let overview = try? await apiClient.fetchOverview(endpoint: endpoint, fresh: false),
+              !Task.isCancelled, authenticated, endpoint == activeEndpoint,
+              overviewSnapshot == nil else { return }
+        overviewSnapshot = overview
     }
 
     // MARK: Skills Matrix
 
-    public func refreshSkills() async {
-        guard authenticated else { return }
-        isLoadingSkills = true
-        defer { isLoadingSkills = false }
+    @discardableResult
+    public func refreshSkills() async -> Bool {
+        guard authenticated else { return false }
+        let endpoint = activeEndpoint
+        skillsRefreshSequence &+= 1
+        let requestSequence = skillsRefreshSequence
+        if !isLoadingSkills { isLoadingSkills = true }
+        defer { if requestSequence == skillsRefreshSequence { isLoadingSkills = false } }
         do {
-            let snapshot = try await apiClient.fetchSkills(endpoint: activeEndpoint)
-            guard !Task.isCancelled else { return }
-            skillsSnapshot = snapshot
+            let snapshot = try await apiClient.fetchSkills(endpoint: endpoint)
+            guard !Task.isCancelled, authenticated, endpoint == activeEndpoint, requestSequence == skillsRefreshSequence else { return false }
+            if skillsSnapshot != snapshot { skillsSnapshot = snapshot }
+            return true
         } catch {
+            guard !Task.isCancelled, endpoint == activeEndpoint, requestSequence == skillsRefreshSequence else { return false }
             showRefreshError(error)
+            return false
         }
     }
 
@@ -1873,18 +1960,19 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: Knowledge Base / SIM v2
 
+    @discardableResult
     public func refreshKB(
         search: String = "",
         domain: String = "",
         kind: String = "all",
         harness: String = "",
         includeNative: Bool = true
-    ) async {
-        guard authenticated else { return }
+    ) async -> Bool {
+        guard authenticated else { return false }
         kbRefreshSequence &+= 1
         let requestSequence = kbRefreshSequence
         let endpoint = activeEndpoint
-        isLoadingKB = true
+        if !isLoadingKB { isLoadingKB = true }
         defer { if requestSequence == kbRefreshSequence { isLoadingKB = false } }
         do {
             let snapshot = try await apiClient.fetchKB(
@@ -1896,11 +1984,13 @@ public final class AppCoordinator: ObservableObject {
                 includeNative: includeNative
             )
             guard !Task.isCancelled, authenticated, endpoint == activeEndpoint,
-                  requestSequence == kbRefreshSequence else { return }
-            kbSnapshot = snapshot
+                  requestSequence == kbRefreshSequence else { return false }
+            if kbSnapshot != snapshot { kbSnapshot = snapshot }
+            return true
         } catch {
-            guard endpoint == activeEndpoint, requestSequence == kbRefreshSequence else { return }
+            guard !Task.isCancelled, endpoint == activeEndpoint, requestSequence == kbRefreshSequence else { return false }
             showRefreshError(error)
+            return false
         }
     }
 
@@ -2483,16 +2573,13 @@ public final class AppCoordinator: ObservableObject {
             showLaunchpadSheet = true
         case .assistant(let threadId):
             selectedTab = .assistant
-            await refreshAssistantState(threadId: threadId, probe: false, quiet: false)
+            if let threadId, !threadId.isEmpty { await selectAssistantThread(threadId) }
         case .runtime:
             selectedTab = .runtime
-            await refreshRuntimeAndSubscriptions(fresh: false)
         case .skills:
             selectedTab = .skills
-            await refreshSkills()
         case .kb:
             selectedTab = .kb
-            await refreshKB()
         }
     }
 

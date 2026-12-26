@@ -94,7 +94,7 @@ public final class HarnessHubAppDelegate: NSObject, UIApplicationDelegate, @unch
 @main
 public struct HarnessHubIOSApp: App {
     @UIApplicationDelegateAdaptor(HarnessHubAppDelegate.self) private var appDelegate
-    @StateObject private var coordinator = AppCoordinator()
+    @State private var coordinator = AppCoordinator()
     @Environment(\.scenePhase) private var scenePhase
 
     public init() {}
@@ -102,7 +102,6 @@ public struct HarnessHubIOSApp: App {
     public var body: some Scene {
         WindowGroup {
             RootShellView(coordinator: coordinator)
-                .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
                 .task {
                     appDelegate.coordinator = coordinator
                     await coordinator.bootstrapOnLaunch()
@@ -180,6 +179,12 @@ public struct HarnessHubIOSApp: App {
     }
 }
 
+private struct HubTabRefreshIdentity: Equatable {
+    let tab: HubMainTab
+    let endpoint: HubEndpoint
+    let eligible: Bool
+}
+
 public struct RootShellView: View {
     @ObservedObject var coordinator: AppCoordinator
 
@@ -188,6 +193,11 @@ public struct RootShellView: View {
     }
 
     public var body: some View {
+        let refreshIdentity = HubTabRefreshIdentity(
+            tab: coordinator.selectedTab,
+            endpoint: coordinator.activeEndpoint,
+            eligible: coordinator.authenticated && !coordinator.isOfflineFallback
+        )
         ZStack(alignment: .bottom) {
             HubTheme.canvas.ignoresSafeArea()
 
@@ -259,29 +269,12 @@ public struct RootShellView: View {
                             .tag(HubMainTab.kb)
                     }
                     .tint(HubTheme.accent)
-                    .onChange(of: coordinator.selectedTab) { _, tab in
+                    .onChange(of: refreshIdentity.tab) { _, _ in
                         coordinator.triggerHaptic(.light)
-                        Task {
-                            switch tab {
-                            case .assistant:
-                                if coordinator.assistantState.threads.isEmpty {
-                                    await coordinator.refreshAssistantState(probe: false, quiet: false)
-                                }
-                            case .runtime:
-                                if coordinator.subscriptionsSnapshot == nil || coordinator.overviewSnapshot == nil {
-                                    await coordinator.refreshRuntimeAndSubscriptions(fresh: false)
-                                }
-                            case .skills:
-                                if coordinator.skillsSnapshot == nil {
-                                    await coordinator.refreshSkills()
-                                }
-                            case .kb:
-                                if coordinator.kbSnapshot == nil {
-                                    await coordinator.refreshKB()
-                                }
-                            case .sessions:
-                                await coordinator.refreshSessionsTabIfStale()
-                            }
+                    }
+                    .task(id: refreshIdentity) {
+                        if refreshIdentity.eligible {
+                            await coordinator.refreshTabIfStale(refreshIdentity.tab)
                         }
                     }
                 }
@@ -294,6 +287,7 @@ public struct RootShellView: View {
                     .zIndex(99)
             }
         }
+        .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: coordinator.toastMessage)
         .sheet(isPresented: $coordinator.showLaunchpadSheet) {
             LaunchpadSheetView(coordinator: coordinator)

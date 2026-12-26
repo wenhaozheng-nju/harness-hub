@@ -1317,9 +1317,12 @@ public struct SessionsTabRootView: View {
                     )
                 }
             }
+            let projectRecency = projectBuckets.mapValues { sessions in
+                sessions.lazy.map(\.updatedAtMs).max() ?? 0
+            }
             let sortedProjects = projectBuckets.sorted { lhs, rhs in
-                let maxA = lhs.value.map(\.updatedAtMs).max() ?? 0
-                let maxB = rhs.value.map(\.updatedAtMs).max() ?? 0
+                let maxA = projectRecency[lhs.key] ?? 0
+                let maxB = projectRecency[rhs.key] ?? 0
                 if maxA != maxB { return maxA > maxB }
                 return lhs.key.localizedCompare(rhs.key) == .orderedAscending
             }

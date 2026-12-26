@@ -457,20 +457,7 @@ public struct NativeUnifiedAssistantView: View {
             .sheet(isPresented: $showPreferencesSheet) {
                 AssistantPreferencesSheet(coordinator: coordinator)
             }
-            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
-                if coordinator.authenticated
-                    && coordinator.assistantState.threads.isEmpty
-                    && coordinator.assistantState.activeThread == nil {
-                    await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
-                }
-            }
-            .onChange(of: coordinator.authenticated) { _, isAuth in
-                if isAuth && coordinator.assistantState.threads.isEmpty {
-                    Task {
-                        await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: true)
-                    }
-                }
-            }
+
             .sheet(isPresented: $showPhotoPicker) {
                 let remaining = max(1, AssistantImageEncoder.maxImages - coordinator.assistantImages.count)
                 HubNativePhotoPickerSheet(maxSelectionCount: remaining) { rawDatas in

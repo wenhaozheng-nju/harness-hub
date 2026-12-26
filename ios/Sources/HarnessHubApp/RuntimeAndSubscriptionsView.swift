@@ -79,14 +79,7 @@ public struct RuntimeAndSubscriptionsView: View {
             .refreshable {
                 await coordinator.refreshRuntimeAndSubscriptions(fresh: true)
             }
-            .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)") {
-                if coordinator.authenticated,
-                   coordinator.subscriptionsSnapshot == nil
-                    || coordinator.overviewSnapshot == nil
-                    || coordinator.bridgeDiagnostics == nil {
-                    await coordinator.refreshRuntimeAndSubscriptions(fresh: false)
-                }
-            }
+
         }
     }
 

@@ -145,18 +145,18 @@ private struct NativeRefreshQA {
         check(coordinator.sessions == [cachedSession], "Pull-to-refresh leaves the cached list visible during the request")
         check(pending.request.url?.query?.contains("fresh=1") == true, "Pull-to-refresh requests only the fresh session section")
         pending.fail(URLError(.cancelled))
-        await cancelled.value
+        _ = await cancelled.value
         check(coordinator.toastMessage == nil && coordinator.sessions == [cachedSession], "Network cancellation neither raises a warning nor clears the session list")
 
         let failed = Task { await coordinator.refreshSessions() }
         await RefreshURLProtocol.nextRequest("/api/sessions").fail(URLError(.timedOut))
-        await failed.value
+        _ = await failed.value
         check(coordinator.toastIsError && coordinator.toastMessage != nil && coordinator.sessions == [cachedSession], "A time-out warns without losing the cached list")
         coordinator.toastMessage = nil
 
         let bootstrap = Task { await coordinator.refreshBootstrap() }
         let slowBootstrap = await RefreshURLProtocol.nextRequest("/api/bootstrap")
-        let revisit = Task { await coordinator.refreshSessionsTabIfStale() }
+        let revisit = Task { await coordinator.refreshTabIfStale(.sessions) }
         let section = await RefreshURLProtocol.nextRequest("/api/sessions")
         check(section.request.url?.query?.contains("fresh=1") == false, "Returning to sessions revalidates the cached section")
         section.respond(#"{"sessions":[{"harness":"codex","id":"newer","title":"Updated"}]}"#)
@@ -200,12 +200,12 @@ private struct NativeRefreshQA {
 
         let skills = Task { await coordinator.refreshSkills() }
         await RefreshURLProtocol.nextRequest("/api/skills").fail(URLError(.cancelled))
-        await skills.value
+        _ = await skills.value
         check(coordinator.toastMessage == nil && !coordinator.isLoadingSkills, "Cancelled skills refresh stays silent")
 
         let kb = Task { await coordinator.refreshKB() }
         await RefreshURLProtocol.nextRequest("/api/kb").fail(URLError(.cancelled))
-        await kb.value
+        _ = await kb.value
         check(coordinator.toastMessage == nil && !coordinator.isLoadingKB, "Cancelled knowledge-base refresh stays silent")
 
         let scores = Task { await coordinator.loadAssistantModelScores() }
@@ -231,7 +231,7 @@ private struct NativeRefreshQA {
         overview.fail(URLError(.timedOut))
         health.respond("{}")
         maintenance.respond("{}")
-        await runtime.value
+        _ = await runtime.value
         check(coordinator.overviewSnapshot == cachedOverview && coordinator.bridgeDiagnostics != nil && !coordinator.isLoadingRuntime, "A failed runtime section retains its cache while diagnostics finish independently")
     }
 
