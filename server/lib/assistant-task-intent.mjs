@@ -1,13 +1,21 @@
+const EDIT_VERB = "(?:修改|更改|改动|改|动)";
+const EDIT_OBJECT = "(?:(?:任何|现有|这个|那个|这些|那些|该|此|相关)?(?:代码|源码|源代码|文件)|任何内容)";
+// Bare negation needs a file object or an instruction boundary. Phrases like 屡教不改 describe behavior.
+const NO_EDITS_CHINESE = new RegExp(
+  "(?:" +
+    `(?:不要|不用|先不|无需|禁止|别)${EDIT_VERB}${EDIT_OBJECT}?|` +
+    `不${EDIT_VERB}${EDIT_OBJECT}|` +
+    String.raw`(?:^|[\n。！？，；、,.!?;：:])\s*(?:请\s*)?(?:(?:这次|本次|本轮|这轮)\s*)?(?:暂时?\s*)?不${EDIT_VERB}` +
+  String.raw`)(?=\s*(?:[\n，。；、！？,.!?;：:]|只(?:读|排查|查|分析|检查)|仅|$))`
+);
+
 export function inspectTaskIntent(prompt) {
   const text = String(prompt || "");
   const noEditsEnglish =
     /\b(?:do not|don['’]t|never)\s+(?:edit|change|modify)(?:\s+(?:(?:any|the|this|that|these|those)\s+)?(?:files?|code|source|anything)\b|(?=\s*(?:[.,;!?]|$)))|\bno (?:code )?changes\b/i.test(
       text
     );
-  const noEditsChinese =
-    /(?:(?:不要|不用|先不|无需|禁止|别|不)(?:修改|更改|改动|改)(?:(?:任何|现有|这个|那个|这些|那些|该|此|相关)?(?:代码|源码|源代码|文件)|任何内容)?|(?:不要|不用|先不|无需|禁止|别)动(?:(?:任何|现有|这个|那个|这些|那些|该|此|相关)?(?:代码|源码|源代码|文件)|任何内容)?|(?<![卡点拉滚拖滑移纹丝一停冻僵])不动(?:(?:任何|现有|这个|那个|这些|那些|该|此|相关)?(?:代码|源码|源代码|文件)|任何内容))(?=\s*(?:[，。；、！？,.!?;]|只(?:读|查|排查|分析|检查)|仅|$))/.test(
-      text
-    );
+  const noEditsChinese = NO_EDITS_CHINESE.test(text);
   const readOnlyEnglish =
     /\b(?:only inspect|(?:run in|use|stay in|keep (?:it|this)|switch to)\s+(?:a\s+)?read[- ]?only)\b|(?:^|[\n.!?])\s*read[- ]?only\s+(?:audit|check|review|inspection)\b/i.test(
       text

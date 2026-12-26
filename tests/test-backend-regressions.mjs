@@ -75,6 +75,12 @@ test("inspectTaskIntent handles refusesFull, planOnly, and Chinese/English bound
   assert.equal(inspectTaskIntent("不要修改这个文件").readOnly, true);
   assert.equal(inspectTaskIntent("不改代码只排查这个报错").readOnly, true);
   assert.equal(inspectTaskIntent("只排查一下日志原因").readOnly, true);
+  for (const prompt of ["请审查方案，问题屡教不改。", "页面卡住不动，修复滚动。", "这次改不改？"]) {
+    assert.equal(inspectTaskIntent(prompt).readOnly, false, prompt);
+  }
+  for (const prompt of ["检查日志，不改。", "请暂时不动，只做分析。", "检查日志但不修改文件。"]) {
+    assert.equal(inspectTaskIntent(prompt).readOnly, true, prompt);
+  }
   assert.equal(inspectTaskIntent("Check the read-only field in CSS").readOnly, false);
   assert.equal(inspectTaskIntent("Fix the offline cache expiration bug").offline, false);
   for (const prompt of [
