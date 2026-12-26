@@ -231,6 +231,28 @@ test("unknown acknowledgement is reported without duplicate submission", { timeo
   assert.equal(state.calls[1].body.model, "example-high");
 });
 
+test("two intentional identical prompts remain separate at the same native timestamp", { timeout: 5000 }, async (t) => {
+  const state = await fixture(t);
+  let session;
+  const rows = [];
+  for (let index = 0; index < 2; index++) {
+    const { promise: started, resolve } = Promise.withResolvers();
+    const running = state.adapter.startTurn({ ...(session ? { sessionId: session } : {}), prompt: userPrompt,
+      onEvent(event) { if (event.type === "turn.started") resolve(event); },
+    });
+    session = (await Promise.race([started, running])).sessionId;
+    rows.push(step(index * 2, "USER_INPUT", userPrompt), step(index * 2 + 1, "PLANNER_RESPONSE", rootReply));
+    await state.save(rows);
+    state.runState = "RUN_STATE_IDLE";
+    await state.poll();
+    assert.equal((await running).reply, rootReply);
+    const { messages } = await state.adapter.getSessionDetail(session);
+    assert.deepEqual(messages.filter((item) => item.role === "user").map((item) => item.id),
+      index === 0 ? ["antigravity-0"] : ["antigravity-0", "antigravity-2"]);
+    assert.equal(state.calls.filter(({ rpcName }) => rpcName === "SendUserCascadeMessage").length, index + 1);
+  }
+});
+
 test("native models and workspace permission settings are inherited on continuation", { timeout: 5000 }, async (t) => {
   const state = await fixture(t);
   state.rejectSends = true;
