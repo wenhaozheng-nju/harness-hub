@@ -2512,7 +2512,6 @@ public struct SessionChatDetailView: View {
     private func assistantMessageBubble(_ msg: HubMessageItem) -> some View {
         let harnessColor = HubTheme.harnessColor(session.harness)
         let harnessLabel = HubTheme.harnessShortTitle(session.harness)
-        let cleanedForCopy = MarkdownBlockParser.stripProtocolNoise(msg.text)
         let isCopied = copiedMessageId == msg.id
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -2536,7 +2535,7 @@ public struct SessionChatDetailView: View {
                 Spacer()
 
                 Button {
-                    UIPasteboard.general.string = cleanedForCopy
+                    UIPasteboard.general.string = MarkdownBlockParser.stripProtocolNoise(msg.text)
                     coordinator.triggerHaptic(.light)
                     copiedMessageId = msg.id
                     coordinator.showToast("已复制全文")
@@ -2562,7 +2561,7 @@ public struct SessionChatDetailView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    coordinator.appendSessionQuote(roleLabel: "\(harnessLabel) 回复", text: cleanedForCopy)
+                    coordinator.appendSessionQuote(roleLabel: "\(harnessLabel) 回复", text: MarkdownBlockParser.stripProtocolNoise(msg.text))
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "quote.bubble")
@@ -3602,6 +3601,7 @@ private struct LiveStreamingTurnCardView: View {
                     sourceLabel: "\(HubTheme.harnessShortTitle(harness)) 实时输出",
                     messageId: messageId,
                     allowPartialQuote: true,
+                    isStreaming: stream.isStreaming,
                     loadImage: loadImage,
                     onQuoteReply: onQuoteReply,
                     onSelectionDraftChange: { onSelectionChange(messageId, $0) }

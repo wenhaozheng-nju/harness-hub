@@ -47,6 +47,44 @@ public enum NativeEditMenuBridge {
 // MARK: - Adaptive Inline Markdown Renderer
 
 public enum HubInlineMarkdown {
+    private final class BoxedAttributedString: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    nonisolated(unsafe) private static let swiftUIAttrCache: NSCache<NSString, BoxedAttributedString> = {
+        let cache = NSCache<NSString, BoxedAttributedString>()
+        cache.countLimit = 512
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
+    private final class UIKitCacheKey: NSObject {
+        let signature: String
+        let textColor: UIColor
+        let linkColor: UIColor
+
+        init(_ signature: String, textColor: UIColor, linkColor: UIColor) {
+            self.signature = signature
+            self.textColor = textColor
+            self.linkColor = linkColor
+        }
+
+        override var hash: Int { signature.hashValue }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? UIKitCacheKey else { return false }
+            return signature == other.signature && textColor == other.textColor && linkColor == other.linkColor
+        }
+    }
+
+    @MainActor private static let uiKitAttrCache: NSCache<UIKitCacheKey, NSAttributedString> = {
+        let cache = NSCache<UIKitCacheKey, NSAttributedString>()
+        cache.countLimit = 384
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+
     public static let inlineCodeTextColor = UIColor { traits in
         traits.userInterfaceStyle == .dark
             ? UIColor(red: 0.62, green: 0.85, blue: 1.0, alpha: 1.0)
@@ -78,7 +116,8 @@ public enum HubInlineMarkdown {
         linkColor: UIColor = defaultLinkColor,
         lineSpacing: CGFloat = 4,
         preserveLineWrapping: Bool = true,
-        appearance: UIUserInterfaceStyle = .unspecified
+        appearance: UIUserInterfaceStyle = .unspecified,
+        cacheable: Bool = true
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
@@ -94,6 +133,16 @@ public enum HubInlineMarkdown {
                     .paragraphStyle: paragraph,
                 ]
             )
+        }
+
+        let length = raw.utf16.count
+        let canCache = cacheable && length <= 65_536
+        let cacheKey = canCache ? UIKitCacheKey(
+            "\(fontSize)|\(weight.rawValue)|\(lineSpacing)|\(preserveLineWrapping)|\(appearance.rawValue)|\(raw)",
+            textColor: textColor, linkColor: linkColor
+        ) : nil
+        if let cacheKey, let hit = uiKitAttrCache.object(forKey: cacheKey) {
+            return hit
         }
 
         let formulas = MarkdownFormula.inlineMatches(in: raw)
@@ -179,16 +228,24 @@ public enum HubInlineMarkdown {
             result.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: attributes))
         }
 
-        return result
+        let attributed = NSAttributedString(attributedString: result)
+        if let cacheKey, attributed.length > 0, formulas.isEmpty {
+            uiKitAttrCache.setObject(attributed, forKey: cacheKey, cost: length * 8)
+        }
+        return attributed
     }
 
     /// Builds a lightweight SwiftUI AttributedString for non-UITextView surfaces (headings, tables, previews, KB docs).
     public static func attributedString(
         _ raw: String,
         fontSize: CGFloat = 15,
-        weight: Font.Weight = .regular
+        weight: Font.Weight = .regular,
+        cacheable: Bool = true
     ) -> AttributedString {
         guard !raw.isEmpty else { return AttributedString("") }
+        let length = raw.utf16.count
+        let cacheKey: NSString? = cacheable && length <= 65_536 ? "\(fontSize)|\(weight)|\(raw)" as NSString : nil
+        if let cacheKey, let hit = swiftUIAttrCache.object(forKey: cacheKey) { return hit.value }
         guard var parsed = try? AttributedString(markdown: raw, options: parsingOptions) else {
             return AttributedString(raw)
         }
@@ -229,6 +286,10 @@ public enum HubInlineMarkdown {
             }
         }
 
+        if let cacheKey {
+            swiftUIAttrCache.setObject(BoxedAttributedString(parsed), forKey: cacheKey,
+                                       cost: length * 4 + parsed.runs.count * 64)
+        }
         return parsed
     }
 
@@ -741,6 +802,27 @@ public typealias RichMessageBodyView = RichMarkdownView
 /// quote selection, non-wrapping horizontal code blocks, nested/task bullet lists, ordered lists,
 /// blockquotes, horizontally scrollable GFM tables, thematic breaks, and authenticated remote images.
 public struct RichMarkdownView: View {
+    private struct BlockRequest: Equatable, Sendable {
+        let text: String
+        let messageId: String
+        let groupParagraphs: Bool
+        let isStreaming: Bool
+
+        var needsBackgroundParsing: Bool { text.utf16.count > 4_096 }
+        var styleKey: String { groupParagraphs ? "q" : "p" }
+        var cacheKey: NSString { "\(styleKey)\0\(messageId)\0\(text)" as NSString }
+
+        func extends(_ previous: BlockRequest) -> Bool {
+            isStreaming && previous.isStreaming && previous.messageId == messageId &&
+                previous.groupParagraphs == groupParagraphs && text.hasPrefix(previous.text)
+        }
+    }
+
+    private struct PreparedMessage: Sendable {
+        let request: BlockRequest
+        let blocks: [MarkdownBlock]
+    }
+
     private final class BoxedBlocks: NSObject {
         let blocks: [MarkdownBlock]
         init(_ blocks: [MarkdownBlock]) {
@@ -751,37 +833,37 @@ public struct RichMarkdownView: View {
     nonisolated(unsafe) private static let parsedBlocksCache: NSCache<NSString, BoxedBlocks> = {
         let cache = NSCache<NSString, BoxedBlocks>()
         cache.countLimit = 384
+        cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
 
-    private static func cachedBlocks(for text: String, messageId: String, groupParagraphs: Bool) -> [MarkdownBlock] {
-        guard !text.isEmpty else { return [] }
-        func parse() -> [MarkdownBlock] {
-            let blocks = MarkdownBlockParser.parse(text, messageId: messageId)
-            return groupParagraphs ? MarkdownBlock.groupingAdjacentParagraphs(blocks) : blocks
+    private nonisolated static func parseBlocks(for request: BlockRequest) -> [MarkdownBlock] {
+        guard !Task.isCancelled, !request.text.isEmpty else { return [] }
+        if !request.isStreaming, let hit = parsedBlocksCache.object(forKey: request.cacheKey) {
+            return hit.blocks
         }
-        if text.utf16.count <= 32_768 {
-            let key = "\(groupParagraphs ? "quote" : "plain")\0\(messageId)\0\(text)" as NSString
-            if let hit = parsedBlocksCache.object(forKey: key) {
-                return hit.blocks
-            }
-            let parsed = parse()
-            parsedBlocksCache.setObject(BoxedBlocks(parsed), forKey: key)
-            return parsed
+        let blocks = MarkdownBlockParser.parse(request.text, messageId: request.messageId)
+        let result = request.groupParagraphs ? MarkdownBlock.groupingAdjacentParagraphs(blocks) : blocks
+        let length = request.text.utf16.count
+        if !request.isStreaming, length <= 65_536, !Task.isCancelled {
+            parsedBlocksCache.setObject(BoxedBlocks(result), forKey: request.cacheKey,
+                                        cost: length * 6 + result.count * 64)
         }
-        return parse()
+        return result
     }
 
     public let text: String
     public let sourceLabel: String
     public let messageId: String
     public let allowPartialQuote: Bool
+    public let isStreaming: Bool
     public let textColor: UIColor
     public let loadImage: (@Sendable (String) async -> Data?)?
     public let onQuoteReply: ((QuoteReplyItem) -> Void)?
     public let onSelectionDraftChange: ((QuoteReplyItem?) -> Void)?
 
     @State private var copiedBlockId: String?
+    @State private var preparedMessage: PreparedMessage?
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -789,6 +871,7 @@ public struct RichMarkdownView: View {
         sourceLabel: String = "消息片段",
         messageId: String = "m",
         allowPartialQuote: Bool = true,
+        isStreaming: Bool = false,
         textColor: UIColor = .label,
         loadImage: (@Sendable (String) async -> Data?)? = nil,
         onQuoteReply: ((QuoteReplyItem) -> Void)? = nil,
@@ -798,6 +881,7 @@ public struct RichMarkdownView: View {
         self.sourceLabel = sourceLabel
         self.messageId = messageId
         self.allowPartialQuote = allowPartialQuote
+        self.isStreaming = isStreaming
         self.textColor = textColor
         self.loadImage = loadImage
         self.onQuoteReply = onQuoteReply
@@ -827,17 +911,47 @@ public struct RichMarkdownView: View {
     }
 
     public var body: some View {
-        let blocks = Self.cachedBlocks(for: text, messageId: messageId, groupParagraphs: allowPartialQuote)
-        if blocks.isEmpty {
-            EmptyView()
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-                    blockView(block, isFirst: index == 0)
+        let request = BlockRequest(text: text, messageId: messageId,
+                                   groupParagraphs: allowPartialQuote, isStreaming: isStreaming)
+        let blocks = renderedBlocks(for: request)
+        Group {
+            if blocks.isEmpty, request.needsBackgroundParsing, preparedMessage?.request != request {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityLabel("正在排版消息")
+                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+            } else if !blocks.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                        blockView(block, isFirst: index == 0)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .task(id: request) {
+            guard request.needsBackgroundParsing, preparedMessage?.request != request else { return }
+            let worker = Task.detached(priority: .userInitiated) { Self.parseBlocks(for: request) }
+            let blocks = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            preparedMessage = PreparedMessage(request: request, blocks: blocks)
+        }
+    }
+
+    private func renderedBlocks(for request: BlockRequest) -> [MarkdownBlock] {
+        if let preparedMessage, preparedMessage.request == request { return preparedMessage.blocks }
+        if request.needsBackgroundParsing {
+            if !request.isStreaming, let hit = Self.parsedBlocksCache.object(forKey: request.cacheKey) {
+                return hit.blocks
+            }
+            if let preparedMessage, request.extends(preparedMessage.request) { return preparedMessage.blocks }
+            return []
+        }
+        return Self.parseBlocks(for: request)
     }
 
     @ViewBuilder

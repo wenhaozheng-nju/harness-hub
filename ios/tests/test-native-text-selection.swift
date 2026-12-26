@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 
+// The command-line SDK ships SwiftUI.State but omits the optional SwiftUIMacros plugin.
+typealias SwiftUICatalystState<Value> = SwiftUI.State<Value>
+
+// The test exercises text and formulas with no remote media.
+struct HubRemoteImageView: View {
+    init(url: String, alt: String, maxHeight: CGFloat, cornerRadius: CGFloat,
+         contentMode: ContentMode, enableLightbox: Bool, loadImage: (@Sendable (String) async -> Data?)?) {}
+
+    var body: some View { EmptyView() }
+}
+
 @main
 final class SelectionTestApp: UIResponder, UIApplicationDelegate {
     func application(
@@ -42,8 +53,8 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
 
     private typealias TextView = SelectableQuoteTextView.IntrinsicTextView
 
-    private func makeBody(_ text: String, messageId: String) -> SelectableQuoteTextView {
-        SelectableQuoteTextView(text: text, sourceLabel: "Test", messageId: messageId, renderInlineMarkdown: false)
+    private func makeBody(_ text: String, messageId: String) -> AnyView {
+        AnyView(SelectableQuoteTextView(text: text, sourceLabel: "Test", messageId: messageId, renderInlineMarkdown: false))
     }
 
     private func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -77,7 +88,7 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    private func verify(in controller: UIHostingController<SelectableQuoteTextView>) async throws {
+    private func verify(in controller: UIHostingController<AnyView>) async throws {
         let original = "alpha beta gamma"
         let view = try await loadedTextView(in: controller, text: original, messageId: "first")
         try expect(view.isSelectable && !view.isEditable, "production text view is selectable and read-only")
@@ -122,7 +133,7 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
                    "the selected hardware range captures a complete Unicode grapheme")
 
         let source = #"前文 **\( \frac{1}{2} \)** 后文，$x_1$次，$8 and $9。"#
-        controller.rootView = SelectableQuoteTextView(text: source, messageId: "formula")
+        controller.rootView = AnyView(SelectableQuoteTextView(text: source, messageId: "formula"))
         let math = try await loadedTextView(in: controller, text: "前文 \u{FFFC} 后文，\u{FFFC}次，$8 and $9。", messageId: "formula")
         let fractionRange = (math.text as NSString).range(of: "\u{FFFC}")
         guard let fraction = math.attributedText.attribute(.attachment, at: fractionRange.location, effectiveRange: nil)
@@ -146,5 +157,50 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
                    "display math draws a two-row aligned formula (\(layout?.size.height ?? 0) pt)")
         let invalid = HubInlineMarkdown.nsAttributedString(#"保留 \(\notARealCommand{x}\) 文本"#)
         try expect(invalid.string == #"保留 \(\notARealCommand{x}\) 文本"#, "unrecognized LaTeX falls back to literal source")
+
+        // A long superseded message must never replace the transcript for the session selected afterward.
+        let longLine = String(repeating: "one two three four five ", count: 550)
+        func rich(_ text: String, id: String) -> AnyView {
+            AnyView(RichMarkdownView(text: text, messageId: id, allowPartialQuote: true))
+        }
+        controller.rootView = rich(longLine + "obsolete", id: "old")
+        controller.view.layoutIfNeeded()
+        controller.rootView = rich(longLine + "latest", id: "new")
+        let latest = try await loadedTextView(in: controller, text: longLine + "latest", messageId: "new-p-0")
+        try expect(latest.text.hasSuffix("latest") && latest.isSelectable, "a superseded Markdown render never replaces the latest selectable message")
+
+        // An inline formula keeps this streaming block inspectable through the real UIKit renderer.
+        let streamedMarkdown = #"Value \(x\) "# + longLine + "before"
+        let streamedPlain = "Value \u{FFFC} " + longLine + "before"
+        func renderStream(_ text: String) -> AnyView {
+            AnyView(RichMarkdownView(text: text, messageId: "stream", allowPartialQuote: true, isStreaming: true))
+        }
+        controller.rootView = renderStream(streamedMarkdown)
+        _ = try await loadedTextView(in: controller, text: streamedPlain, messageId: "stream-p-0")
+        controller.rootView = renderStream(streamedMarkdown + " after")
+        controller.view.layoutIfNeeded()
+        try expect(textView(in: controller.view)?.text.hasPrefix(streamedPlain) == true,
+                   "a growing stream keeps its displayed Markdown in the viewport")
+        _ = try await loadedTextView(in: controller, text: streamedPlain + " after", messageId: "stream-p-0")
+        print("PASS a growing long stream eventually renders the newest text")
+
+        let cachedText = String(repeating: "**bold** `code` [link](https://example.com) and ordinary words.\n", count: 500)
+        let cold = HubInlineMarkdown.attributedString(cachedText, cacheable: false)
+        let warm = HubInlineMarkdown.attributedString(cachedText)
+        let started = ContinuousClock.now
+        for _ in 0..<8 {
+            _ = HubInlineMarkdown.attributedString(cachedText)
+        }
+        let elapsed = started.duration(to: .now)
+        try expect(warm == cold && warm.runs.count > 1_000, "large cached Markdown retains inline styles and links")
+        try expect(elapsed < .milliseconds(50), "eight redraws reuse styled long Markdown (\(elapsed))")
+
+        let selectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemBlue)
+        let cachedSelectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemBlue)
+        let recoloredSelectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemRed)
+        let linkRange = (selectable.string as NSString).range(of: "link")
+        try expect(selectable === cachedSelectable, "unchanged UIKit text also reuses styled Markdown")
+        try expect(recoloredSelectable.attribute(.foregroundColor, at: linkRange.location, effectiveRange: nil) as? UIColor == .systemRed,
+                   "selectable Markdown cache separates link colors")
     }
 }

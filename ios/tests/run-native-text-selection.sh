@@ -15,9 +15,10 @@ trap 'rm -rf "$work_dir"' EXIT
 app="$work_dir/SelectionQA.app"
 mkdir -p "$app/Contents/MacOS"
 
-# Compile the unchanged production text view through its next section marker.
-# The sections after it bring in the rest of the iOS UI and its build macros.
-awk '/^\/\/ MARK: - Rich Native Markdown View/ { print "#endif"; found=1; exit } { print } END { if (!found) exit 1 }' \
+# Compile the rendering and selection views. The test replaces the unrelated authenticated image loader.
+awk '/^\/\/ MARK: - User Quote Card View/ { print "#endif"; found=1; exit }
+     { sub(/@State /, "@SwiftUICatalystState "); print }
+     END { if (!found) exit 1 }' \
     "$ios_dir/Sources/HarnessHubApp/SelectableQuoteTextView.swift" > "$work_dir/SelectableQuoteTextView.swift"
 
 cat > "$app/Contents/Info.plist" <<'EOF'
@@ -47,6 +48,7 @@ xcrun swiftc -sdk "$sdk" -target "$target" \
     "$ios_dir/Sources/HarnessHubCore/MarkdownAndDiffModels.swift" \
     "$ios_dir/Sources/HarnessHubCore/QuoteReplyModels.swift" \
     "$ios_dir/Sources/HarnessHubApp/MarkdownMath.swift" \
+    "$ios_dir/Sources/HarnessHubApp/MarkdownTableView.swift" \
     "$ios_dir/Sources/HarnessHubApp/AppTheme.swift" \
     "$work_dir/SelectableQuoteTextView.swift" \
     "$ios_dir/tests/test-native-text-selection.swift" \
