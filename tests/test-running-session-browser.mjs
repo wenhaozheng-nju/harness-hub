@@ -31,6 +31,10 @@ test("a running local Claude session updates without replacing other session car
   sessions[0] = claude;
   const messages = [
     { id: "request", role: "user", text: "Inspect the repository" },
+    {
+      id: "history", role: "assistant",
+      text: Array.from({ length: 65 }, (_, index) => `## Historical section ${index}\n\nReview these notes.`).join("\n\n"),
+    },
     ...Array.from({ length: 110 }, (_, index) => ({
       id: `step-${index}`, role: "tool", title: `Tool ${index}`, text: `Tool output ${index}\n`.repeat(400),
     })),
@@ -92,7 +96,13 @@ test("a running local Claude session updates without replacing other session car
   const claudeCard = rail.locator('[data-harness="claude"][data-id="fixture-0"]');
   await claudeCard.click();
   await page.waitForFunction(() => document.querySelector("#messagesViewport")?.textContent.includes("Claude initial output"));
+  await page.waitForFunction(() => {
+    const viewport = document.querySelector("#messagesViewport");
+    return viewport.scrollTop > 0 && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 8;
+  });
   assert.equal(await rail.locator(".session-item").count(), 120);
+  const pin = claudeCard.locator(".si-pin");
+  await pin.focus();
   await page.evaluate(() => {
     const rail = document.querySelector("#sessionList");
     window.railProbe = {
@@ -109,6 +119,8 @@ test("a running local Claude session updates without replacing other session car
     }
     await page.waitForFunction((step) => document.querySelector('.session-item[data-harness="claude"] .si-sub')?.textContent.includes(`step ${step}`), step);
   }
+  assert.ok(await pin.evaluate((node) => node === document.activeElement), "Focus stays on the changing card's pin control");
+  await page.locator("#messagesViewport").evaluate((node) => { node.scrollTop = 0; });
   for (const client of clients) {
     sendEvent(client, {
       type: "session.transcript", harness: "claude", sessionId: claude.id, session: claude,
@@ -116,12 +128,29 @@ test("a running local Claude session updates without replacing other session car
     });
   }
   await page.waitForFunction(() => document.querySelector("#messagesViewport")?.textContent.includes("Claude live transcript update"));
+  assert.equal(await page.locator("#messagesViewport").evaluate((node) => node.scrollTop), 0);
   assert.deepEqual(await page.evaluate(() => ({
     retained: railProbe.unaffected.filter((node) => node.isConnected).length,
     sameRunningGroup: railProbe.runningGroup?.isConnected,
     active: document.querySelector("#sessionList .session-item.is-active")?.dataset.harness,
   })), { retained: 119, sameRunningGroup: true, active: "claude" });
   assert.ok(focusRequests.some(({ harness, sessionId }) => harness === "claude" && sessionId === claude.id));
+
+  Object.assign(claude, { status: "waiting_input", pendingInteractionCount: 1 });
+  for (const client of clients) {
+    sendEvent(client, { type: "session.snapshot", harness: claude.harness, sessionId: claude.id, session: claude });
+  }
+  await claudeCard.locator(".si-waiting").waitFor();
+  const runningHeader = rail.locator('[data-toggle-group="sys:running"]');
+  await runningHeader.focus();
+  await page.keyboard.press("Enter");
+  await claudeCard.waitFor({ state: "detached" });
+  assert.equal(await runningHeader.getAttribute("aria-expanded"), "false");
+  assert.ok(await runningHeader.evaluate((node) => node === document.activeElement), "Collapse keeps the group header focused");
+  assert.ok(await rail.locator('[data-group-section="sys:running"]').evaluate((node) => node.classList.contains("has-active")));
+  await page.keyboard.press("Enter");
+  await claudeCard.locator(".si-waiting").waitFor();
+  assert.equal(await runningHeader.getAttribute("aria-expanded"), "true");
 
   await rail.locator('.session-item[data-id="fixture-1"]').click();
   await page.waitForFunction(() => document.querySelector("#messagesViewport")?.textContent.includes("Codex still opens"));

@@ -313,14 +313,22 @@ const renderedRailChildren = new WeakMap();
 export function patchSessionRail(container, rows) {
   const previous = renderedRailChildren.get(container) || new Map();
   const next = new Map();
+  const focused = container.ownerDocument.activeElement;
+  let replacementFocus;
   let template;
   for (const row of rows) {
     let entry = previous.get(row.key);
     if (!entry || entry.html !== row.html || entry.node.parentNode !== container) {
       template ||= container.ownerDocument.createElement("template");
       template.innerHTML = row.html;
-      entry = { html: row.html, node: template.content.firstElementChild };
+      const node = template.content.firstElementChild;
+      if (entry && entry.node.contains(focused)) {
+        const index = Array.from(entry.node.querySelectorAll("button")).indexOf(focused);
+        replacementFocus = index === -1 ? node : node.querySelectorAll("button")[index] || node;
+      }
+      entry = { html: row.html, node };
     }
+    if (row.collapsed !== undefined) entry.node.classList.toggle("is-collapsed", row.collapsed);
     if (row.children) patchSessionRail(entry.node, row.children);
     next.set(row.key, entry);
   }
@@ -335,6 +343,10 @@ export function patchSessionRail(container, rows) {
     else container.insertBefore(node, cursor);
   }
   renderedRailChildren.set(container, next);
+  const restore = replacementFocus || focused;
+  if (restore?.isConnected && container.contains(restore) && container.ownerDocument.activeElement !== restore) {
+    restore.focus({ preventScroll: true });
+  }
 }
 
 let activeSharedSheetCleanup = null;

@@ -4372,7 +4372,6 @@ function renderSessionRail({ deferIfBusy = false, selectionOnly = false } = {}) 
     for (const session of sec.items) railGroupBySession.set(session.harness + ":" + session.id, sec.key);
     const groupHtml =
       '<div class="rail-group' +
-      (isCollapsed ? " is-collapsed" : "") +
       (sec.kind === "running" ? " is-running-group" : "") +
       '" data-group-section="' + esc(sec.key) + '"></div>';
     const headerHtml =
@@ -4407,7 +4406,7 @@ function renderSessionRail({ deferIfBusy = false, selectionOnly = false } = {}) 
           : [{ key: "empty", html: '<div class="rail-group-empty">暂无会话，点击任意会话上的 📁 即可归入</div>' }],
       });
     }
-    return [{ key: "group:" + sec.key, html: groupHtml, children }];
+    return [{ key: "group:" + sec.key, html: groupHtml, collapsed: isCollapsed, children }];
   });
   lastRenderedRailHtml = "";
   patchSessionRail(list, railRows);
