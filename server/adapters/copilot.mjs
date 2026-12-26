@@ -2150,6 +2150,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const found = map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
     const nativeSessionId = found?.data.cliSessionId || found?.data.session.nativeSessionId || sessionId;
     const active = activeForSession(sessionId) || activeForSession(nativeSessionId);
+    if (active?.transport === "acp") {
+      throw acpSteerError(409, "COPILOT_ACP_TURN_CHANGED", "The active Copilot turn changed. Refresh the session and try again.");
+    }
     let nativeTurnId = active?.transport === "desktop" && active.desktopClientTurnId === expectedTurnId
       ? active.desktopSteerTurnId || expectedTurnId
       : expectedTurnId;

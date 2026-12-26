@@ -804,13 +804,15 @@ rl.on("line", (line) => {
     await new Promise((r) => setTimeout(r, 20));
   }
 
-  const staleRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
-    method: "POST",
-    headers: { origin: hub.url, "content-type": "application/json" },
-    body: JSON.stringify({ expectedTurnId: "wrong-turn", prompt: "Should reject" }),
-  });
-  assert.equal(staleRes.status, 409);
-  assert.equal((await staleRes.json()).code, "COPILOT_ACP_TURN_CHANGED");
+  for (const staleTurnId of ["wrong-turn", "desktop:wrong-turn"]) {
+    const staleRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
+      method: "POST",
+      headers: { origin: hub.url, "content-type": "application/json" },
+      body: JSON.stringify({ expectedTurnId: staleTurnId, prompt: "Should reject" }),
+    });
+    assert.equal(staleRes.status, 409);
+    assert.equal((await staleRes.json()).code, "COPILOT_ACP_TURN_CHANGED");
+  }
 
   const steerRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
     method: "POST",
