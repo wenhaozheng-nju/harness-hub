@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildMemoryRecall, planMemoryRecall } from "../server/lib/memory-recall.mjs";
+import { buildMemoryRecall, memoryRecallEvidence, planMemoryRecall } from "../server/lib/memory-recall.mjs";
 import { sanitizeMessageText } from "../server/lib/sanitize.mjs";
 
 const problemId = "harness-hub-manual-verification-scope";
@@ -86,4 +86,15 @@ test("malformed records are bypassed and a regressed trial stays visible as a re
   const result = recall("This regression resembles " + problemId, "/work/harness-hub", data);
   assert.deepEqual(result.matches, [{ problemId, attemptId: "rolled-back", status: "regressed" }]);
   assert.match(result.context, /Caused a regression.*readback/);
+});
+
+test("acceptance evidence distinguishes delivery and citation without including KB identifiers", () => {
+  const result = recall("Same issue: " + problemId);
+  const observed = memoryRecallEvidence(result, `${problemId} verified-repair partial`);
+  assert.deepEqual(JSON.parse(observed), {
+    status: "matched", recordsAttached: 1, replyContainsFirstRecordIds: true, firstRecordHistoricalStatus: "partial",
+  });
+  assert.doesNotMatch(observed, /verified-repair|harness-hub-manual-verification-scope/);
+  assert.equal(JSON.parse(memoryRecallEvidence(result, "NO_RECALL")).replyContainsFirstRecordIds, false);
+  assert.equal(JSON.parse(memoryRecallEvidence(recall("同一个问题又有了"), "NO_RECALL")).recordsAttached, 0);
 });

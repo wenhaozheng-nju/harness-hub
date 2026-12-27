@@ -150,3 +150,17 @@ export function buildMemoryRecall(plan, memory, { harness, cwd, scrub = (value) 
   );
   return { status: "matched", matches, context };
 }
+
+export function memoryRecallEvidence(receipt, reply) {
+  if (!receipt || !["matched", "no-match", "unavailable"].includes(receipt.status)) return "";
+  const matches = list(receipt.matches);
+  const first = matches[0];
+  const text = typeof reply === "string" ? reply : "";
+  const referenced = Boolean(first?.problemId && first?.attemptId && text.includes(first.problemId) && text.includes(first.attemptId));
+  return JSON.stringify({
+    status: receipt.status,
+    recordsAttached: matches.length,
+    replyContainsFirstRecordIds: referenced,
+    ...(MEASURED.has(first?.status) ? { firstRecordHistoricalStatus: first.status } : {}),
+  });
+}

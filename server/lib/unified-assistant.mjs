@@ -12,6 +12,7 @@ import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeMod
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
 import { MANUAL_VERIFICATION_POLICY, explicitManualVerificationGate, manualVerificationOnly, reviewManualVerification } from "./assistant-manual-verification.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
+import { memoryRecallEvidence } from "./memory-recall.mjs";
 import {
   detectRequestedHarness,
   extractExplicitWorkspacePath,
@@ -1885,11 +1886,13 @@ function priorNativePatchEvidence(messages, dispatch) {
 }
 
 function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, toolSummary, lang, previewOnly, requireRepair, requireRelated, priorDispatch, priorNativeChange = "" }) {
+  const recallEvidence = memoryRecallEvidence(dispatch.memoryRecall, workerReply);
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Outcome Acceptance Reviewer for Harness Hub Unified Assistant.",
     "Evaluate strictly whether the worker session actually solved the user's request:",
     "Limit gaps to the user's request and the expected outcome criteria. Accept equivalent evidence when the verification method is unspecified. Optional additional checks may be noted but must not become unmetGaps or trigger another run.",
+    ...(recallEvidence ? ["Use the current dispatch's knowledge delivery receipt to tell whether historical records were attached. This establishes delivery and reference to historical records, without establishing any new repair or test result."] : []),
     L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
     "If only deferred manual follow-up remains and executable evidence proves the outcome, pass and record the outstanding manual check in the summary.",
     "If an excerpt omits part of the reply, treat that part as unavailable evidence. The Hub omission marker does not indicate that the worker stopped early.",
@@ -1949,6 +1952,7 @@ function buildAcceptanceMessages({ userPrompt, routing, dispatch, workerReply, t
     "Terminal status: " +
       dispatch.status +
       (dispatch.errorText ? " | Error: " + dispatch.errorText : ""),
+    ...(recallEvidence ? ["Knowledge delivery receipt for this dispatch: " + recallEvidence] : []),
     toolSummary ? "Tool calls: " + toolSummary : "",
     ...(priorDispatch ? [
       "",
