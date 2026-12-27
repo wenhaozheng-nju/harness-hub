@@ -826,21 +826,64 @@ public final class AppCoordinator: ObservableObject {
 
     private func rememberFocusedLiveRun() {
         let stream = liveStreamState
-        guard stream.isStreaming, var detail = activeDetail,
+        guard stream.isStreaming || !stream.liveText.isEmpty, var detail = activeDetail,
               detail.session.harness == stream.targetHarness,
               detail.session.sessionId == stream.targetSessionId else { return }
-        detail.liveRunActive = true
+        detail.liveRunActive = stream.isStreaming
         detail.activeRunId = stream.activeRunId ?? detail.activeRunId
-        detail.activeTurnId = stream.activeTurnId ?? detail.activeTurnId
+        if stream.isStreaming {
+            detail.activeTurnId = stream.activeTurnId ?? detail.activeTurnId
+        } else {
+            detail.terminalTurnId = stream.activeTurnId ?? detail.terminalTurnId
+            detail.activeTurnId = nil
+        }
         detail.liveAssistantText = stream.liveText
-        detail.liveReasoningText = stream.reasoningText
+        detail.liveReasoningText = stream.isStreaming ? stream.reasoningText : ""
         rememberTranscript(detail)
     }
 
-    private func syncLiveRunFromDetail(_ detail: HubSessionDetailPayload) {
+    private func restoreCachedLiveRun(_ detail: HubSessionDetailPayload) {
+        guard detail.liveRunActive || !detail.liveAssistantText.isEmpty else { return }
+        var stream = liveStreamState
+        stream.liveText = detail.liveAssistantText
+        stream.reasoningText = detail.liveReasoningText
+        stream.activeRunId = detail.activeRunId
+        stream.activeTurnId = detail.liveRunActive ? detail.activeTurnId : detail.terminalTurnId
+        stream.isStreaming = detail.liveRunActive
+        if stream != liveStreamState { liveStreamState = stream }
+    }
+
+    private func syncLiveRunFromDetail(_ detail: inout HubSessionDetailPayload, previous: HubSessionDetailPayload?) {
         var next = liveStreamState
         guard next.targetHarness == detail.session.harness, next.targetSessionId == detail.session.sessionId else { return }
         guard detail.liveRunActive else {
+            let reply = next.liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sameTerminal = detail.terminalTurnId != nil && detail.terminalTurnId == next.activeTurnId
+            let unchangedHistory = detail.terminalTurnId == nil && !next.isStreaming &&
+                previous?.session.id == detail.session.id && previous?.messages.last == detail.messages.last
+            if !reply.isEmpty, sameTerminal || unchangedHistory {
+                let observedThrough = previous?.messages.last?.createdAtMs ?? 0
+                let lastUser = detail.messages.lastIndex { $0.role == "user" && !$0.systemContext }
+                let currentTurn = detail.messages.suffix(from: lastUser.map { $0 + 1 } ?? detail.messages.startIndex)
+                let nativeHasReply = currentTurn.contains {
+                    $0.role == "assistant" && $0.phase != "commentary" &&
+                        ($0.text.hasPrefix(reply) || (sameTerminal && !$0.text.isEmpty &&
+                         $0.createdAtMs > observedThrough && $0.phase == "final_answer"))
+                }
+                if !nativeHasReply {
+                    // The previously displayed text remains a live card until native history contains the reply.
+                    detail.liveAssistantText = next.liveText
+                    detail.terminalTurnId = detail.terminalTurnId ?? next.activeTurnId
+                    let turn = next.activeTurnId
+                    let run = next.activeRunId
+                    next.reset()
+                    next.liveText = detail.liveAssistantText
+                    next.activeTurnId = turn
+                    next.activeRunId = run
+                    if next != liveStreamState { liveStreamState = next }
+                    return
+                }
+            }
             next.reset()
             if next != liveStreamState { liveStreamState = next }
             return
@@ -943,7 +986,7 @@ public final class AppCoordinator: ObservableObject {
 
         if liveStreamState.targetHarness != summary.harness || liveStreamState.targetSessionId != summary.sessionId {
             liveStreamState.bind(harness: summary.harness, sessionId: summary.sessionId)
-            if let detail = activeDetail, detail.liveRunActive { syncLiveRunFromDetail(detail) }
+            if let detail = activeDetail { restoreCachedLiveRun(detail) }
         }
         if let cid = sseClientId {
             let ep = activeEndpoint
@@ -955,7 +998,7 @@ public final class AppCoordinator: ObservableObject {
         if activeDetail == nil, let cached = await snapshotStore.transcript(for: summary.id) {
             guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
             activeDetail = cached
-            if cached.liveRunActive { syncLiveRunFromDetail(cached) }
+            restoreCachedLiveRun(cached)
         }
         guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
 
@@ -972,9 +1015,9 @@ public final class AppCoordinator: ObservableObject {
             reconcileDetailInteractions(&detail, requestedAt: pendingRevision)
             Self.retainObservedTranscriptTail(&detail, previous: activeDetail)
             reconcileSteeringTranscript(for: detail.session.id, with: detail.messages)
+            syncLiveRunFromDetail(&detail, previous: activeDetail)
             activeDetail = detail
             rememberTranscript(detail)
-            syncLiveRunFromDetail(detail)
             await snapshotStore.saveTranscript(detail)
             let snapshots = await snapshotStore.snapshot()
             guard !Task.isCancelled, endpoint == activeEndpoint, openSessionRevision == revision else { return }
@@ -2344,6 +2387,9 @@ public final class AppCoordinator: ObservableObject {
                     upsertSessionSummary(s)
                 }
                 Self.retainObservedTranscriptTail(&updated, previous: previous)
+                if !updated.liveRunActive {
+                    syncLiveRunFromDetail(&updated, previous: previous)
+                }
                 reconcileSteeringTranscript(for: "\(h):\(sid)", with: updated.messages)
                 activeDetail = updated
                 rememberTranscript(updated)
@@ -2563,9 +2609,9 @@ public final class AppCoordinator: ObservableObject {
                     freshDetail.messages = existing.messages
                 }
                 self.reconcileSteeringTranscript(for: current.id, with: freshDetail.messages)
+                self.syncLiveRunFromDetail(&freshDetail, previous: self.activeDetail)
                 self.activeDetail = freshDetail
                 self.rememberTranscript(freshDetail)
-                self.syncLiveRunFromDetail(freshDetail)
                 await self.snapshotStore.saveTranscript(freshDetail)
             }
         }

@@ -74,6 +74,7 @@ private struct NativeRefreshQA {
         await verifyRunningClaudeTranscript(coordinator)
         await verifyReopeningSettledTranscript(coordinator)
         await verifyReopeningLiveTranscript(coordinator)
+        await verifyReopeningAcrossCompletion(coordinator)
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
         print("Native refresh regression passed")
@@ -232,6 +233,72 @@ private struct NativeRefreshQA {
         await newer.value
         check(coordinator.liveStreamState.liveText == "New turn",
               "A different active turn does not inherit the preceding live reply")
+        coordinator.closeActiveSession()
+    }
+
+    @MainActor
+    private static func verifyReopeningAcrossCompletion(_ coordinator: AppCoordinator) async {
+        // Case 1: run.completed sets isStreaming=false -> user exits within 250ms -> rememberFocusedLiveRun skips -> liveText wiped!
+        let s1 = HubSessionSummary(harness: "claude", sessionId: "ios-case1", title: "Case 1")
+        let p1 = "/api/sessions/claude/ios-case1"
+        let baseDetail = #"{"session":{"harness":"claude","id":"ios-case1","status":"idle","updatedAtMs":100},"messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}]}"#
+        let open1 = Task { await coordinator.openSession(s1) }
+        await RefreshURLProtocol.nextRequest(p1).respond(baseDetail)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await open1.value
+
+        let completedWait = Task {
+            for await st in coordinator.$liveStreamState.values where st.liveText == "Just completed reply" && !st.isStreaming {
+                return
+            }
+        }
+        coordinator.startForegroundSSE()
+        let doneEvt = #"{"type":"run.completed","harness":"claude","sessionId":"ios-case1","runId":"r1","turnId":"t1","text":"Just completed reply"}"#
+        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(doneEvt)\n\n", contentType: "text/event-stream")
+        _ = await completedWait.value
+        coordinator.stopForegroundSSE()
+
+        coordinator.closeActiveSession()
+        let reopen1 = Task { await coordinator.openSession(s1) }
+        let req1 = await RefreshURLProtocol.nextRequest(p1)
+        let previewLiveText = coordinator.liveStreamState.liveText
+        req1.respond(baseDetail)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await reopen1.value
+        let afterLiveText1 = coordinator.liveStreamState.liveText
+        check(previewLiveText == "Just completed reply" && afterLiveText1 == previewLiveText,
+              "Back after completion preserves the displayed reply through a lagging history response")
+
+        // Case 2: User exits while isStreaming == true (rememberFocusedLiveRun saves liveAssistantText), then turn completes before reopen!
+        let s2 = HubSessionSummary(harness: "copilot", sessionId: "ios-case2", title: "Case 2")
+        let p2 = "/api/sessions/copilot/ios-case2"
+        let running = #"{"session":{"harness":"copilot","id":"ios-case2","status":"running","updatedAtMs":100},"messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}],"liveRun":{"runId":"r2","turnId":"t2","status":"running","assistantText":"Streaming reply before leave"}}"#
+        let open2 = Task { await coordinator.openSession(s2) }
+        await RefreshURLProtocol.nextRequest(p2).respond(running)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await open2.value
+        check(coordinator.liveStreamState.liveText == "Streaming reply before leave", "Live text visible before leaving")
+        coordinator.closeActiveSession()
+
+        let completedLagging = #"{"session":{"harness":"copilot","id":"ios-case2","status":"idle","updatedAtMs":200},"terminalTurnId":"t2","messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}]}"#
+        let reopen2 = Task { await coordinator.openSession(s2) }
+        let req2 = await RefreshURLProtocol.nextRequest(p2)
+        let restoredPreview = coordinator.liveStreamState.liveText
+        req2.respond(completedLagging)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await reopen2.value
+        let afterLiveText2 = coordinator.liveStreamState.liveText
+        check(restoredPreview == "Streaming reply before leave" && afterLiveText2 == restoredPreview && !coordinator.liveStreamState.isStreaming,
+              "A known turn settling before reopen keeps the displayed text while native history catches up")
+
+
+        let persisted = #"{"session":{"harness":"copilot","id":"ios-case2","status":"idle","updatedAtMs":300},"terminalTurnId":"t2","messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90},{"id":"r2-native","role":"assistant","text":"Streaming reply before leave with its final suffix","phase":"final_answer","createdAtMs":220}]}"#
+        let finished = Task { await coordinator.openSession(s2, fresh: true) }
+        await RefreshURLProtocol.nextRequest(p2).respond(persisted)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await finished.value
+        check(coordinator.liveStreamState.liveText.isEmpty && coordinator.activeDetail?.messages.map(\.id) == ["u1", "r2-native"],
+              "Native catch-up replaces the temporary card with one authoritative final reply")
         coordinator.closeActiveSession()
     }
 
