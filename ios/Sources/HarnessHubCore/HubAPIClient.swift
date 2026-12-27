@@ -667,7 +667,10 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
     public var canSteer: Bool
     public var activeTurnId: String?
     public var activeRunId: String?
+    public var terminalTurnId: String?
     public var liveRunActive: Bool
+    public var liveAssistantText: String
+    public var liveReasoningText: String
     public var desktopSyncText: String
     public var externalUrl: String
     public var copilotAppUrl: String
@@ -685,7 +688,10 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
         canSteer: Bool = false,
         activeTurnId: String? = nil,
         activeRunId: String? = nil,
+        terminalTurnId: String? = nil,
         liveRunActive: Bool = false,
+        liveAssistantText: String = "",
+        liveReasoningText: String = "",
         desktopSyncText: String = "",
         externalUrl: String = "",
         copilotAppUrl: String = "",
@@ -702,7 +708,10 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
         self.canSteer = canSteer
         self.activeTurnId = activeTurnId
         self.activeRunId = activeRunId
+        self.terminalTurnId = terminalTurnId
         self.liveRunActive = liveRunActive
+        self.liveAssistantText = liveAssistantText
+        self.liveReasoningText = liveReasoningText
         self.desktopSyncText = desktopSyncText
         self.externalUrl = externalUrl
         self.copilotAppUrl = copilotAppUrl
@@ -711,8 +720,9 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case session, messages, artifacts, links, incomingLinks, outgoingLinks
-        case canReply, canInterrupt, canSteer, activeTurnId, activeRunId
-        case liveRunActive, desktopSyncText, externalUrl, copilotAppUrl, pendingInteractions
+        case canReply, canInterrupt, canSteer, activeTurnId, activeRunId, terminalTurnId
+        case liveRunActive, liveAssistantText, liveReasoningText
+        case desktopSyncText, externalUrl, copilotAppUrl, pendingInteractions
     }
 
     public init(from decoder: Decoder) throws {
@@ -728,7 +738,10 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
         self.canSteer = (try? c.decodeIfPresent(Bool.self, forKey: .canSteer)) ?? false
         self.activeTurnId = try? c.decodeIfPresent(String.self, forKey: .activeTurnId)
         self.activeRunId = try? c.decodeIfPresent(String.self, forKey: .activeRunId)
+        self.terminalTurnId = try? c.decodeIfPresent(String.self, forKey: .terminalTurnId)
         self.liveRunActive = (try? c.decodeIfPresent(Bool.self, forKey: .liveRunActive)) ?? false
+        self.liveAssistantText = (try? c.decodeIfPresent(String.self, forKey: .liveAssistantText)) ?? ""
+        self.liveReasoningText = (try? c.decodeIfPresent(String.self, forKey: .liveReasoningText)) ?? ""
         self.desktopSyncText = (try? c.decodeIfPresent(String.self, forKey: .desktopSyncText)) ?? ""
         self.externalUrl = (try? c.decodeIfPresent(String.self, forKey: .externalUrl)) ?? ""
         self.copilotAppUrl = (try? c.decodeIfPresent(String.self, forKey: .copilotAppUrl)) ?? ""
@@ -1397,9 +1410,12 @@ public actor HubAPIClient {
             canReply: HubJSON.bool(obj, "canReply", default: true),
             canInterrupt: HubJSON.bool(obj, "canInterrupt", default: summary.isRunning),
             canSteer: HubJSON.bool(obj, "canSteer"),
-            activeTurnId: HubJSON.optStr(obj, "activeTurnId"),
+            activeTurnId: HubJSON.optStr(obj, "activeTurnId") ?? liveRunObj.flatMap { HubJSON.optStr($0, "turnId") },
             activeRunId: activeRunId,
+            terminalTurnId: HubJSON.optStr(obj, "terminalTurnId"),
             liveRunActive: liveRunActive,
+            liveAssistantText: liveRunObj.map { HubJSON.str($0, "assistantText", "text") } ?? "",
+            liveReasoningText: liveRunObj.map { HubJSON.str($0, "reasoningText", "reasoning") } ?? "",
             desktopSyncText: desktopSyncText,
             externalUrl: externalUrl,
             copilotAppUrl: copilotAppUrl,

@@ -72,6 +72,8 @@ private struct NativeRefreshQA {
         await verifySessions(coordinator, store: store)
         await verifyTranscript(coordinator)
         await verifyRunningClaudeTranscript(coordinator)
+        await verifyReopeningSettledTranscript(coordinator)
+        await verifyReopeningLiveTranscript(coordinator)
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
         print("Native refresh regression passed")
@@ -132,6 +134,105 @@ private struct NativeRefreshQA {
         await nextTurn.value
         check(coordinator.activeDetail?.messages.map(\.id) == ["first", "new"] && coordinator.activeDetail?.activeTurnId == "turn-2",
               "A different Claude turn replaces the old snapshot without carrying over its tail")
+    }
+
+    @MainActor
+    private static func verifyReopeningSettledTranscript(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "codex", sessionId: "settled-tail", title: "Settled transcript")
+        let path = "/api/sessions/codex/settled-tail"
+        let stale = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}]}"#
+        let complete = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"terminalTurnId":"finished","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100},{"id":"final","role":"assistant","text":"Newest saved reply","createdAtMs":180}]}"#
+
+        let initial = Task { await coordinator.openSession(session) }
+        await RefreshURLProtocol.nextRequest(path).respond(complete)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await initial.value
+        check(coordinator.activeDetail?.messages.last?.id == "final", "The original open reads back the settled reply")
+        coordinator.closeActiveSession()
+        let reopening = Task { await coordinator.openSession(session) }
+        let reopeningRequest = await RefreshURLProtocol.nextRequest(path)
+        check(coordinator.activeDetail?.messages.last?.id == "final", "The reopening preview displays the settled reply")
+        reopeningRequest.respond(stale)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await reopening.value
+        check(coordinator.activeDetail?.messages.map(\.id) == ["anchor", "final"],
+              "Reopening after a same-timestamp idle snapshot keeps the observed settled reply once")
+
+        let staleSSE = #"{"type":"session.transcript","harness":"codex","sessionId":"settled-tail","session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}],"canReply":false}"#
+        let applied = Task {
+            for await detail in coordinator.$activeDetail.values where detail?.canReply == false {
+                return detail
+            }
+            return nil
+        }
+        coordinator.startForegroundSSE()
+        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(staleSSE)\n\n", contentType: "text/event-stream")
+        let updated = await applied.value
+        coordinator.stopForegroundSSE()
+        check(updated?.messages.map(\.id) == ["anchor", "final"],
+              "A lagging focused SSE snapshot cannot erase the observed settled reply")
+
+        let newerSummaryWithSameTerminal = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":250},"terminalTurnId":"finished","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}]}"#
+        let sameTerminal = Task { await coordinator.openSession(session, fresh: true) }
+        await RefreshURLProtocol.nextRequest(path).respond(newerSummaryWithSameTerminal)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await sameTerminal.value
+        check(coordinator.activeDetail?.messages.map(\.id) == ["anchor", "final"],
+              "A newer summary for the same terminal turn cannot erase its observed reply")
+
+        let newNativeHistory = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":300},"terminalTurnId":"replaced","messages":[{"id":"anchor","role":"user","text":"Edited native request","createdAtMs":250}]}"#
+        let newer = Task { await coordinator.openSession(session, fresh: true) }
+        await RefreshURLProtocol.nextRequest(path).respond(newNativeHistory)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await newer.value
+        check(coordinator.activeDetail?.messages.map(\.id) == ["anchor"] &&
+              coordinator.activeDetail?.messages.first?.text == "Edited native request",
+              "A newer native rewrite still replaces the earlier transcript")
+    }
+
+    @MainActor
+    private static func verifyReopeningLiveTranscript(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "copilot", sessionId: "reopen-live", title: "Live transcript")
+        let path = "/api/sessions/copilot/reopen-live"
+        let running = #"{"session":{"harness":"copilot","id":"reopen-live","status":"running"},"messages":[],"liveRun":{"runId":"run","turnId":"turn","status":"running","assistantText":"Already visible","reasoningText":"Thought so far"}}"#
+        let initial = Task { await coordinator.openSession(session) }
+        await RefreshURLProtocol.nextRequest(path).respond(running)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await initial.value
+        check(coordinator.liveStreamState.liveText == "Already visible" &&
+              coordinator.liveStreamState.reasoningText == "Thought so far",
+              "The native coordinator displays the current live content from the HTTP snapshot before a new SSE delta")
+
+        let progressing = Task {
+            for await state in coordinator.$liveStreamState.values where state.liveText == "Already visible with a new suffix" {
+                return
+            }
+        }
+        let event = #"{"type":"run.delta","harness":"copilot","sessionId":"reopen-live","runId":"run","turnId":"turn","text":"Already visible with a new suffix"}"#
+        coordinator.startForegroundSSE()
+        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(event)\n\n", contentType: "text/event-stream")
+        _ = await progressing.value
+        coordinator.stopForegroundSSE()
+        coordinator.closeActiveSession()
+
+        let reopening = Task { await coordinator.openSession(session) }
+        let request = await RefreshURLProtocol.nextRequest(path)
+        check(coordinator.liveStreamState.liveText == "Already visible with a new suffix",
+              "Reopening immediately restores the same turn's stream before the network response")
+        request.respond(running)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await reopening.value
+        check(coordinator.liveStreamState.liveText == "Already visible with a new suffix",
+              "A lagging same-turn HTTP snapshot cannot shorten the live reply after reopening")
+
+        let nextRun = #"{"session":{"harness":"copilot","id":"reopen-live","status":"running"},"messages":[],"liveRun":{"runId":"next","turnId":"new-turn","status":"running","assistantText":"New turn"}}"#
+        let newer = Task { await coordinator.openSession(session, fresh: true) }
+        await RefreshURLProtocol.nextRequest(path).respond(nextRun)
+        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await newer.value
+        check(coordinator.liveStreamState.liveText == "New turn",
+              "A different active turn does not inherit the preceding live reply")
+        coordinator.closeActiveSession()
     }
 
     @MainActor

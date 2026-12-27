@@ -4745,6 +4745,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   }
   activeSessionAbortCtrl = new AbortController();
   const reqSeq = ++sessionLoadSeq;
+  const transcriptSeq = activeTranscriptSeq;
   const interactionRevision = state.interactionRevision;
   state.activeSession = { harness, id };
   followupImages?.update();
@@ -4827,7 +4828,8 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
         signal: activeSessionAbortCtrl.signal,
       });
-      if (reqSeq !== sessionLoadSeq || !state.activeSession || state.activeSession.harness !== harness || state.activeSession.id !== id) return;
+      if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
+          state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
       const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
       state.chatDetail = detail;
       cacheSessionDetail(nextKey, detail);
@@ -6140,7 +6142,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   const changed = !prevSame || commonPrefix !== prevRows.length || nextRows.length !== prevRows.length;
   if (changed) {
     if (prevSame && vp.children.length === prevRows.length) {
-      // Patch open step-groups in place when new steps append so expanded folds never collapse or flicker.
+      // Preserve execution summary targets while new steps arrive.
       while (
         commonPrefix < prevRows.length &&
         commonPrefix < nextRows.length &&
@@ -6153,40 +6155,9 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
           commonPrefix += 1;
           continue;
         }
-        if (
-          prevRow.isStepGroup &&
-          nextRow.isStepGroup &&
-          nextRow.isGrpOpen &&
-          domRow &&
-          typeof domRow.querySelector === "function" &&
-          Array.isArray(prevRow.stepRows) &&
-          Array.isArray(nextRow.stepRows) &&
-          nextRow.stepRows.length >= prevRow.stepRows.length
-        ) {
-          const detEl = domRow.querySelector("details.msg-step-group");
-          const sumEl = detEl?.querySelector(":scope > summary");
-          const bodyEl = detEl?.querySelector(":scope > .msg-step-group-body");
-          if (detEl && detEl.open && sumEl && bodyEl && !bodyEl.hasAttribute("data-lazy-fold")) {
-            let innerPrefix = 0;
-            while (
-              innerPrefix < prevRow.stepRows.length &&
-              innerPrefix < nextRow.stepRows.length &&
-              prevRow.stepRows[innerPrefix].key === nextRow.stepRows[innerPrefix].key &&
-              prevRow.stepRows[innerPrefix].sig === nextRow.stepRows[innerPrefix].sig
-            ) {
-              innerPrefix += 1;
-            }
-            if (innerPrefix === prevRow.stepRows.length && bodyEl.children.length === prevRow.stepRows.length) {
-              sumEl.innerHTML = nextRow.summaryInnerHtml;
-              if (nextRow.stepRows.length > innerPrefix) {
-                const tplStep = document.createElement("template");
-                tplStep.innerHTML = nextRow.stepRows.slice(innerPrefix).map((r) => r.html).join("");
-                bodyEl.appendChild(tplStep.content);
-              }
-              commonPrefix += 1;
-              continue;
-            }
-          }
+        if (patchExecutionGroupRow(domRow, prevRow, nextRow)) {
+          commonPrefix += 1;
+          continue;
         }
         // Patch single trailing streaming row in place without detaching the outer .msg-row.
         if (
@@ -6227,8 +6198,12 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
         const existingSuffix = Array.from(vp.children).slice(commonPrefix);
         for (const [index, row] of remainingPrev.entries()) {
           const node = existingSuffix[index];
-          if (nextByKey.get(row.key)?.sig === row.sig) existingNodes.set(row.key, node);
-          else node.remove();
+          const nextRow = nextByKey.get(row.key);
+          if (nextRow && (nextRow.sig === row.sig || patchExecutionGroupRow(node, row, nextRow))) {
+            existingNodes.set(row.key, node);
+          } else {
+            node.remove();
+          }
         }
         for (const row of remainingNext) {
           const node = existingNodes.get(row.key);
@@ -6338,6 +6313,41 @@ function fastFoldPreview(raw, maxLen = 76) {
   if (!s) return "";
   const sliced = s.length > 2048 ? s.slice(0, 2048) : s;
   return toPlainSummary(stripRawProtocolNoise(sliced), maxLen);
+}
+
+// Keep the native click target mounted from pointer-down through pointer-up.
+function patchExecutionGroupRow(node, previous, next) {
+  if (!previous.isStepGroup || !next.isStepGroup) return false;
+  const details = node?.querySelector?.("details.msg-step-group");
+  const summary = details?.querySelector(":scope > summary");
+  const badge = summary?.querySelector(".fold-badge");
+  const title = summary?.querySelector(".fold-title");
+  const body = details?.querySelector(":scope > .msg-step-group-body");
+  if (!badge || !title || !body) return false;
+
+  if (badge.textContent !== next.summaryBadge) badge.textContent = next.summaryBadge;
+  if (title.textContent !== next.summaryTitle) title.textContent = next.summaryTitle;
+
+  if (!details.open) {
+    // Reopening must hydrate the current steps even if this body was opened before.
+    body.replaceChildren();
+    body.setAttribute("data-lazy-fold", next.key);
+    return true;
+  }
+
+  const appendOnly = !body.hasAttribute("data-lazy-fold") &&
+    body.children.length === previous.stepRows.length &&
+    previous.stepRows.every((row, index) =>
+      next.stepRows[index]?.key === row.key && next.stepRows[index].sig === row.sig);
+  const changedSteps = appendOnly ? next.stepRows.slice(previous.stepRows.length) : next.stepRows;
+  if (!appendOnly) body.replaceChildren();
+  body.removeAttribute("data-lazy-fold");
+  if (changedSteps.length) {
+    const template = document.createElement("template");
+    template.innerHTML = changedSteps.map((row) => row.html).join("");
+    body.appendChild(template.content);
+  }
+  return true;
 }
 
 function hydrateLazyDetailsFold(detailsEl) {
@@ -6666,7 +6676,7 @@ function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderC
       }
       const grpOpen = isGrpOpen ? " open" : "";
       const renderGroupBody = () => slice.map((r) => r.html).join("");
-      if (!isGrpOpen) lazyFoldFactories.set(grpId, renderGroupBody);
+      lazyFoldFactories.set(grpId, renderGroupBody);
       const summaryInnerHtml =
         '<span class="fold-dot is-group" aria-hidden="true"></span><span class="fold-kind">执行过程</span><span class="fold-badge">' +
         count + ' 步</span><span class="fold-title">' + esc(titleDesc) + "</span>";
@@ -6681,7 +6691,8 @@ function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderC
           : '<div class="fold-body msg-step-group-body" data-lazy-fold="' + esc(grpId) + '"></div>') +
         "</details></div>";
       nextRows.push({
-        key: grpId, sig: html, html, isStepGroup: true, isGrpOpen, summaryInnerHtml, stepRows: slice,
+        key: grpId, sig: html, html, isStepGroup: true,
+        summaryBadge: count + " 步", summaryTitle: titleDesc, stepRows: slice,
       });
     }
     i = j - 1;
@@ -7076,6 +7087,7 @@ function connectSSE() {
           artifacts: evt.artifacts || state.chatDetail?.artifacts || [],
           ...(evt.links ? { links: evt.links } : {}),
         };
+        if (typeof cacheSessionDetail === "function") cacheSessionDetail(key, state.chatDetail);
         scheduleActiveChatRender();
       }
       void reconcileNativeQueue(evt.harness, evt.sessionId, evt);

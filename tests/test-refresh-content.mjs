@@ -73,6 +73,22 @@ test("an older native response retains already seen output without overriding ne
   assert.equal(retainObservedTranscriptTail(previous, newTurn), newTurn);
 });
 
+test("an idle snapshot retains an observed terminal tail with the same turn identity", () => {
+  const session = { harness: "codex", id: "one", status: "idle", updatedAtMs: 120 };
+  const prompt = { id: "prompt", role: "user", text: "Inspect the fixture", createdAtMs: 100 };
+  const reply = { id: "reply", role: "assistant", phase: "final_answer", turnId: "turn-a", text: "Complete answer", createdAtMs: 110 };
+  const previous = { session, terminalTurnId: "turn-a", messages: [prompt, reply] };
+  const lagging = { session: { ...session, updatedAtMs: 125 }, terminalTurnId: "turn-a", messages: [prompt] };
+  assert.deepEqual(retainObservedTranscriptTail(previous, lagging).messages, [prompt, reply]);
+  assert.deepEqual(retainObservedTranscriptTail(previous, { ...lagging, messages: [] }).messages, [prompt, reply]);
+  const previouslyActive = { ...previous, terminalTurnId: undefined, activeTurnId: "turn-a" };
+  assert.deepEqual(retainObservedTranscriptTail(previouslyActive, lagging).messages, [prompt, reply]);
+  const differentTurn = { ...lagging, terminalTurnId: "turn-b" };
+  assert.equal(retainObservedTranscriptTail(previous, differentTurn), differentTurn);
+  const corrected = { ...lagging, messages: [prompt, { ...reply, text: "Corrected answer" }] };
+  assert.equal(retainObservedTranscriptTail(previous, corrected), corrected);
+});
+
 test("a blocked auxiliary request does not hold the session or directory", async () => {
   let finishOverview;
   const slowOverview = new Promise((resolve) => { finishOverview = resolve; });
