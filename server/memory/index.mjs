@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { buildMemoryRecall, planMemoryRecall } from "../lib/memory-recall.mjs";
 import {
   DOC_FILES,
   SIM_SCHEMA,
@@ -743,6 +744,18 @@ export function createMemoryService(opts = {}) {
     };
   }
 
+  async function recallForTurn(prompt, { harness, cwd } = {}) {
+    const target = normalizeHarnessName(harness);
+    if (!["codex", "openclaw", "copilot", "claude-code", "antigravity"].includes(target)) return null;
+    const plan = planMemoryRecall(prompt);
+    if (!plan) return null;
+    const [memory, config] = await Promise.all([
+      readJsonIfExists(memoryJsonPath),
+      loadMemoryConfig(memoryDir),
+    ]);
+    return buildMemoryRecall(plan, memory, { harness: target, cwd, scrub: (value) => scrubSecrets(value, config.customSecretPatterns) });
+  }
+
   async function queryEntries(queryOpts = {}) {
     await ensureInitialized();
     const [config, mem, catalog] = await Promise.all([
@@ -980,6 +993,7 @@ export function createMemoryService(opts = {}) {
     getOverview,
     getDoc,
     expandMentions,
+    recallForTurn,
     query: queryEntries,
     queryEntries,
     appendAttempt,

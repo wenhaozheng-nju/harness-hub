@@ -2885,7 +2885,7 @@ export function createUnifiedAssistantManager({
 
     let launched;
     try {
-      launched = await launchSessionTurn(routing.harness, body);
+      launched = await launchSessionTurn(routing.harness, body, { memoryPrompt: taskScopePrompt(turn) });
     } catch (err) {
       const replacement = isMissingCodexResume(err, routing.targetSessionId) && replacementForMissingSession(routing, turn.userPrompt);
       const failedDispatch = {
@@ -2968,6 +2968,7 @@ export function createUnifiedAssistantManager({
       reasoningEffort: runRecord?.reasoningEffort ?? routing.reasoningEffort ?? "",
       runId,
       ...(runRecord?.turnId ? { nativeTurnId: runRecord.turnId } : {}),
+      ...(runRecord?.memoryRecall ? { memoryRecall: runRecord.memoryRecall } : {}),
       status: TERMINAL_DISPATCH_STATUSES.has(runRecord?.status) ? runRecord.status : "running",
       startedAtMs: Number(runRecord?.startedAtMs || nowMs()),
       progressText: isContinue

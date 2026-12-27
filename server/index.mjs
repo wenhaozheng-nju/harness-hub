@@ -1434,7 +1434,7 @@ export async function createHubServer(opts = {}) {
   async function runAdapterTurn(
     harness,
     body,
-    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [] } = {}
+    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt } = {}
   ) {
     const cleanHarness = safeHarnessId(harness);
     const baseHarness = parseRemoteHarnessId(cleanHarness)?.remoteHarness || cleanHarness;
@@ -1515,6 +1515,11 @@ export async function createHubServer(opts = {}) {
         adapters.getSessionDetail(safeHarnessId(refHarness), safeSessionId(refId), { limit: 30 }),
     });
     effectivePrompt = expanded.prompt;
+    const recall = !localOnly && !remoteTarget
+      ? await memory.recallForTurn?.(memoryPrompt ?? parsedDirectives.prompt, { harness: baseHarness, cwd: effectiveCwd })
+      : null;
+    const { context: recallContext, ...memoryRecall } = recall || {};
+    if (recallContext) effectivePrompt += "\n\n" + recallContext;
     if (closed) throw makeHttpError("Hub is shutting down", 503);
 
     const runId = "run_" + crypto.randomBytes(6).toString("hex");
@@ -1528,6 +1533,7 @@ export async function createHubServer(opts = {}) {
       startedAtMs: Date.now(),
       reply: "",
       terminalEmitted: false,
+      ...(recall ? { memoryRecall } : {}),
     };
     activeRuns.set(runId, runRecord);
     if (activeRuns.size > 200) {
@@ -1769,7 +1775,7 @@ export async function createHubServer(opts = {}) {
         }
       }).catch(() => {});
     }
-    return { started: { ...started, ...(expanded.cited.length ? { citedSessions: expanded.cited } : {}), ...(sessionTitle ? { title: sessionTitle } : {}) }, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
+    return { started: { ...started, ...(expanded.cited.length ? { citedSessions: expanded.cited } : {}), ...(sessionTitle ? { title: sessionTitle } : {}), ...(recall ? { memoryRecall } : {}) }, turnPromise, runRecord, ...(upload ? { images: upload.display } : {}) };
   }
 
   async function interruptActiveRunById(runId, reason) {
@@ -1842,8 +1848,8 @@ export async function createHubServer(opts = {}) {
     },
     listSessions: async (q) => decorateSessionList(await adapters.listSessions(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
-    launchSessionTurn: async (harness, body) =>
-      runAdapterTurn(harness, body, { fromAssistant: true, decodedImages: decodeInputImages(body.images) }),
+    launchSessionTurn: async (harness, body, { memoryPrompt } = {}) =>
+      runAdapterTurn(harness, body, { fromAssistant: true, memoryPrompt, decodedImages: decodeInputImages(body.images) }),
     prepareTurnImages: (images, { threadId, turnId, text, createdAtMs }) => {
       const upload = inputImageStore.stage(decodeInputImages(images));
       if (!upload) return [];
@@ -2733,8 +2739,11 @@ export async function createHubServer(opts = {}) {
           }
           const upload = inputImageStore.stage(decodedImages);
           try {
+            const recall = !isRemoteHarness(harness) ? await memory.recallForTurn?.(prompt, { harness }) : null;
+            const { context, ...memoryRecall } = recall || {};
             const steered = await adapters.steerTurn(harness, {
-              sessionId, expectedTurnId, prompt, ...(upload ? { inputImages: upload.inputImages } : {}),
+              sessionId, expectedTurnId, prompt: context ? prompt + "\n\n" + context : prompt,
+              ...(upload ? { inputImages: upload.inputImages } : {}),
             });
             upload?.commit({
               harness,
@@ -2745,7 +2754,7 @@ export async function createHubServer(opts = {}) {
               text: prompt,
               createdAtMs: Date.now(),
             });
-            return { ok: true, ...(sendMatch ? { harness } : {}), ...steered, ...(upload ? { images: upload.display } : {}) };
+            return { ok: true, ...(sendMatch ? { harness } : {}), ...steered, ...(upload ? { images: upload.display } : {}), ...(recall ? { memoryRecall } : {}) };
           } catch (error) {
             upload?.discard();
             throw error;
@@ -3307,7 +3316,7 @@ export async function createHubServer(opts = {}) {
             copilotMode: body.copilotMode,
             museMode: body.museMode,
           },
-          { skipMemoryMentions: true }
+          { skipMemoryMentions: true, memoryPrompt: rawHandoffNote }
         );
         if (built.suggestedTitle && started.sessionId) {
           sessionMeta.setSessionOrg(targetHarness, started.sessionId, {
@@ -3357,7 +3366,8 @@ export async function createHubServer(opts = {}) {
           return;
         }
         const targetHarness = safeHarnessId(String(body.toHarness));
-        let relayPrompt = String(body.prompt || "").trim();
+        const rawRelayPrompt = String(body.prompt || "").trim();
+        let relayPrompt = rawRelayPrompt;
         if (!relayPrompt) throw makeHttpError("Relay prompt is required");
         if (typeof memory.expandMentions === "function") {
           const relayTargetBase = parseRemoteHarnessId(targetHarness)?.remoteHarness || targetHarness;
@@ -3392,7 +3402,7 @@ export async function createHubServer(opts = {}) {
             relayDepth: check.nextDepth,
             relayChain: check.nextChain,
           },
-          { skipMemoryMentions: true }
+          { skipMemoryMentions: true, memoryPrompt: rawRelayPrompt }
         );
 
         const relay = relays.register({

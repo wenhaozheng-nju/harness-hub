@@ -201,6 +201,8 @@ export function sanitizeMessageText(rawText, { role = "assistant" } = {}) {
   if (role === "tool") return sanitizeToolText(rawText);
 
   let s = rawText.replace(/\r\n?/g, "\n");
+  // Prompt-only KB context can be present in native transcripts and cross-harness handoffs.
+  s = s.replace(/(?:^|\n\n)<hub-memory-recall>\n【统一记忆 · 历史排障记录】\n(?:[\s\S]*?\n<\/hub-memory-recall>|[\s\S]*$)/g, "");
 
   // 1. Protect fenced code blocks, inline code spans, and CommonMark angle-bracket links.
   const tokens = [];

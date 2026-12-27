@@ -12,6 +12,7 @@ const SUITES = [
   { name: "security-auth", file: "test-security-auth.mjs" },
   { name: "discovery", file: "test-discovery.mjs" },
   { name: "unified-memory", file: "test-unified-memory.mjs" },
+  { name: "memory-recall", file: "test-memory-recall.mjs" },
   { name: "runtime-telemetry", file: "test-runtime-telemetry.mjs" },
   { name: "adapters-and-api", file: "test-adapters-and-api.mjs" },
   { name: "codex-rollouts", file: "test-codex-rollouts.mjs" },
