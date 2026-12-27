@@ -1,3 +1,4 @@
+import { mergeHubAndNativeMessages } from "../server/adapters/transcript.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { watch } from "node:fs";
@@ -846,4 +847,166 @@ rl.on("line", (line) => {
       ["assistant", "Handled steer: Mid-turn addition"],
     ]
   );
+});
+
+test("Copilot and OpenClaw preserve persisted newer Hub replies over longer or lagging native history", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "hub-cp-oc-reopen-merge-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const stateDir = path.join(root, "state");
+  const copilotStateDir = path.join(root, "copilot-state");
+  const copilotNativeId = "22222222-2222-4222-8222-222222222222";
+  const copilotNativeDir = path.join(copilotStateDir, copilotNativeId);
+  const copilotHubDir = path.join(stateDir, "sessions", "copilot");
+  await fs.mkdir(copilotNativeDir, { recursive: true });
+  await fs.mkdir(copilotHubDir, { recursive: true });
+
+  const t1 = Date.now() - 10_000;
+  const t2 = Date.now() - 1_000;
+  const cpEventsPath = path.join(copilotNativeDir, "events.jsonl");
+  await fs.writeFile(
+    cpEventsPath,
+    [
+      { type: "session.start", timestamp: new Date(t1).toISOString(), data: { cwd: root, selectedModel: "claude-sonnet-4.5" } },
+      { type: "user.message", id: "u-cp-1", timestamp: new Date(t1 + 10).toISOString(), data: { content: "Turn 1 prompt" } },
+      { type: "assistant.reasoning", id: "r-cp-1", timestamp: new Date(t1 + 20).toISOString(), data: { content: "Thinking" } },
+      { type: "tool.execution_start", id: "t-cp-1", timestamp: new Date(t1 + 30).toISOString(), data: { toolCallId: "tc1", toolName: "bash", arguments: { cmd: "pwd" } } },
+      { type: "tool.execution_start", id: "t-cp-2", timestamp: new Date(t1 + 40).toISOString(), data: { toolCallId: "tc2", toolName: "read", arguments: { path: "x" } } },
+      { type: "assistant.message", id: "a-cp-1", timestamp: new Date(t1 + 100).toISOString(), data: { content: "Turn 1 reply" } },
+    ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+    "utf8"
+  );
+  const cpSid = "copilot_reopen_merge";
+  await fs.writeFile(
+    path.join(copilotHubDir, cpSid + ".json"),
+    JSON.stringify({
+      session: {
+        id: cpSid,
+        harness: "copilot",
+        title: "Turn 1 prompt",
+        preview: "Turn 2 latest reply",
+        cwd: root,
+        model: "claude-sonnet-4.5",
+        status: "idle",
+        createdAtMs: t1,
+        updatedAtMs: t2,
+      },
+      cliSessionId: copilotNativeId,
+      messages: [
+        { id: "msg_u1", role: "user", text: "Turn 1 prompt", status: "completed", createdAtMs: t1 },
+        { id: "msg_a1", role: "assistant", text: "Turn 1 reply", status: "completed", createdAtMs: t1 + 100 },
+        { id: "msg_u2", role: "user", text: "Turn 2 prompt", status: "completed", createdAtMs: t2 - 300 },
+        { id: "msg_a2", role: "assistant", text: "Turn 2 latest reply", status: "completed", createdAtMs: t2 },
+      ],
+    }),
+    "utf8"
+  );
+
+  const cpAdapter = createCopilotAdapter({ config: { stateDir, copilotStateDir, allowedRoots: [root] } });
+  const cpDetail = await cpAdapter.getSessionDetail(cpSid, { limit: "all" });
+  assert.equal(cpDetail.session.preview, "Turn 2 latest reply");
+  assert.deepEqual(
+    cpDetail.messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => [m.role, m.text]),
+    [
+      ["user", "Turn 1 prompt"],
+      ["assistant", "Turn 1 reply"],
+      ["user", "Turn 2 prompt"],
+      ["assistant", "Turn 2 latest reply"],
+    ]
+  );
+  assert.equal(cpDetail.messages.filter((m) => m.role === "tool" || m.role === "reasoning").length, 3);
+
+  await fs.appendFile(
+    cpEventsPath,
+    JSON.stringify({ type: "user.message", id: "u-cp-2", timestamp: new Date(t2 + 50).toISOString(), data: { content: "Turn 2 prompt" } }) + "\n",
+    "utf8"
+  );
+  const cpDetailAfterUserFlush = await cpAdapter.getSessionDetail(cpSid, { limit: "all" });
+  assert.equal(cpDetailAfterUserFlush.session.preview, "Turn 2 latest reply");
+  assert.equal(cpDetailAfterUserFlush.messages.at(-1).text, "Turn 2 latest reply");
+  assert.equal(cpDetailAfterUserFlush.messages.filter((m) => m.text === "Turn 2 prompt").length, 1);
+
+  const openclawHome = path.join(root, "openclaw");
+  const ocAgentDir = path.join(openclawHome, "agents", "main", "agent");
+  const ocHubDir = path.join(stateDir, "sessions", "openclaw");
+  await fs.mkdir(ocAgentDir, { recursive: true });
+  await fs.mkdir(ocHubDir, { recursive: true });
+
+  const ocRawSid = "44444444-4444-4444-8444-444444444444";
+  const ocSessionKey = "agent:main:dashboard:" + ocRawSid;
+  const ocSid = "main--" + ocRawSid;
+  const db = new DatabaseSync(path.join(ocAgentDir, "openclaw-agent.sqlite"));
+  t.after(() => {
+    try { db.close(); } catch {}
+  });
+  db.exec("CREATE TABLE session_nodes (session_key TEXT, current_session_id TEXT, display_name TEXT, status TEXT, updated_at INTEGER, created_at INTEGER); CREATE TABLE transcript_events (session_id TEXT, seq INTEGER, message_role TEXT, event_json TEXT, created_at INTEGER);");
+  db.prepare("INSERT INTO session_nodes VALUES (?, ?, ?, ?, ?, ?)").run(ocSessionKey, ocRawSid, "OC Reopen Test", "idle", t1, t1);
+  db.prepare("INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)").run(
+    ocRawSid, 1, "user", JSON.stringify({ id: "oc-u1", message: { role: "user", content: [{ type: "text", text: "Turn 1 prompt" }] } }), t1
+  );
+  db.prepare("INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?)").run(
+    ocRawSid, 2, "assistant", JSON.stringify({ id: "oc-a1", message: { role: "assistant", content: [{ type: "thinking", thinking: "OC Turn 1 thinking" }, { type: "text", text: "Turn 1 reply" }] } }), t1 + 100
+  );
+  await fs.writeFile(
+    path.join(ocHubDir, ocSid + ".json"),
+    JSON.stringify({
+      session: {
+        id: ocSid,
+        rawSessionId: ocRawSid,
+        sessionKey: ocSessionKey,
+        agentId: "main",
+        harness: "openclaw",
+        title: "OC Reopen Test",
+        preview: "Turn 2 latest reply",
+        cwd: openclawHome,
+        status: "idle",
+        createdAtMs: t1,
+        updatedAtMs: t2,
+      },
+      messages: [
+        { id: "msg_u1", role: "user", text: "Turn 1 prompt", status: "completed", createdAtMs: t1 },
+        { id: "msg_a1", role: "assistant", text: "Turn 1 reply", status: "completed", createdAtMs: t1 + 100 },
+        { id: "msg_u2", role: "user", text: "Turn 2 prompt", status: "completed", createdAtMs: t2 - 300 },
+        { id: "msg_a2", role: "assistant", text: "Turn 2 latest reply", status: "completed", createdAtMs: t2 },
+      ],
+    }),
+    "utf8"
+  );
+
+  const ocAdapter = createOpenClawAdapter({ config: { stateDir, openclawHome, allowedRoots: [root] } });
+  const ocList = await ocAdapter.listSessions();
+  assert.equal(ocList[0].preview, "Turn 2 latest reply");
+  assert.equal(ocList[0].updatedAtMs, t2);
+  const ocDetail = await ocAdapter.getSessionDetail(ocSid, { limit: "all" });
+  assert.equal(ocDetail.session.preview, "Turn 2 latest reply");
+  assert.equal(ocDetail.session.updatedAtMs, t2);
+  assert.deepEqual(
+    ocDetail.messages.map((m) => [m.role, m.text]),
+    [
+      ["user", "Turn 1 prompt"],
+      ["reasoning", "OC Turn 1 thinking"],
+      ["assistant", "Turn 1 reply"],
+      ["user", "Turn 2 prompt"],
+      ["assistant", "Turn 2 latest reply"],
+    ]
+  );
+  const ocBounded = await ocAdapter.getSessionDetail(ocSid, { limit: 2 });
+  assert.equal(ocBounded.hasMoreMessages, true);
+  assert.equal(ocBounded.totalMessageCount, 5);
+  assert.equal(ocBounded.messages.at(-1).text, "Turn 2 latest reply");
+});
+
+test("identical prompts and replies in two turns each retain their own chronological occurrence", () => {
+  const pair = (id, at) => [
+    { id: id + "-u", role: "user", text: "Check the same thing", createdAtMs: at },
+    { id: id + "-a", role: "assistant", text: "OK", createdAtMs: at + 100 },
+  ];
+  const hub = [...pair("hub-old", 10_000), ...pair("hub-last", 20_000)];
+  const native = pair("native-old", 10_010);
+  const merged = mergeHubAndNativeMessages({ hubMsgs: hub, nativeMsgs: native, hubUpdated: 20_100, nativeUpdated: 10_110 });
+  assert.deepEqual(merged.messages.map((item) => item.id), ["native-old-u", "native-old-a", "hub-last-u", "hub-last-a"]);
+  const caughtUp = mergeHubAndNativeMessages({
+    hubMsgs: hub, nativeMsgs: [...native, ...pair("native-last", 20_010)], hubUpdated: 20_100, nativeUpdated: 20_110,
+  });
+  assert.deepEqual(caughtUp.messages.map((item) => item.id), ["native-old-u", "native-old-a", "native-last-u", "native-last-a"]);
 });

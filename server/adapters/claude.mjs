@@ -29,7 +29,7 @@ import {
   observeClaudeDesktopReply, readClaudeDesktopPeer, readClaudeDesktopPeerInput,
   stopClaudeDesktopReceiptListeners, submitClaudeDesktopText,
 } from "./claude-desktop-peer.mjs";
-import { sliceMessagesPreservingTurns } from "./transcript.mjs";
+import { mergeHubAndNativeMessages, sliceMessagesPreservingTurns } from "./transcript.mjs";
 
 const SAFE_MODES = Object.freeze(["plan", "default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
 const REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
@@ -468,9 +468,14 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   const hubCreated = Number(hubSession.createdAtMs) || 0;
   const nativeCreated = Number(nativeSession.createdAtMs) || 0;
 
-  const nativeHasMoreMsgs = nativeMsgs.length > hubMsgs.length;
-  const nativeIsFresher = !isRunning && (nativeUpdated > hubUpdated || nativeHasMoreMsgs);
-  const useNativeMessages = nativeIsFresher && nativeMsgs.length > 0;
+  const mergedTranscript = mergeHubAndNativeMessages({
+    hubMsgs,
+    nativeMsgs,
+    hubUpdated,
+    nativeUpdated,
+    isRunning,
+  });
+  const nativeIsFresher = mergedTranscript.nativeIsFresher;
 
   const resolvedNativeId = String(nativeId || nativeSession.id || "").trim();
   const cliSessionId =
@@ -519,7 +524,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   return {
     ...hubRecord,
     session: mergedSession,
-    messages: useNativeMessages ? nativeMsgs.slice() : hubMsgs.slice(),
+    messages: mergedTranscript.messages,
     ...(cliSessionId ? { cliSessionId } : {})
   };
 }
@@ -813,8 +818,17 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     const owner = desktopOwner(owners);
     const waiting = Boolean(active?.desktopHeld || (owner && isClaudeDesktopWaiting(owner)));
     const nativeTurn = claudeDesktopTurnId(owner);
-    const nativeMessages = (owner || active?.nativeMode) && found.nativeData?.messages?.length
-      ? found.nativeData.messages : null;
+    const nativeMessages = active?.nativeMode && found.nativeData?.messages?.length
+      ? found.nativeData.messages
+      : owner && found.nativeData?.messages?.length
+        ? mergeHubAndNativeMessages({
+            hubMsgs: found.rawHubData?.messages || found.data.messages || [],
+            nativeMsgs: found.nativeData.messages,
+            hubUpdated: Number(found.rawHubData?.session?.updatedAtMs ?? found.data.session?.updatedAtMs) || 0,
+            nativeUpdated: Number(found.nativeData.session?.updatedAtMs) || 0,
+            isRunning: false,
+          }).messages
+        : null;
     const history = nativeMessages || found.data.messages || [];
     const messages = sliceMessagesPreservingTurns(history, limit);
     return {

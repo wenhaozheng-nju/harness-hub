@@ -337,3 +337,103 @@ test("The local Claude adapter continues and steers a verified Claude Desktop se
   assert.equal(result.delivery, "pending");
   assert.deepEqual(observed.map(frame => frame.message.content), [input, "Insert text"]);
 });
+
+test("Claude mergeHubWithNative preserves newer Hub replies over longer older native transcripts", async (t) => {
+  const f = await fixture(t);
+  const claudeProjectsDir = path.join(f.claudeHome, "projects", "sample-workspace");
+  const hubStoreDir = path.join(path.dirname(f.claudeHome), "state", "sessions", "claude");
+  await fs.mkdir(claudeProjectsDir, { recursive: true });
+  await fs.mkdir(hubStoreDir, { recursive: true });
+
+  const sid = "claude_reopen_merge";
+  const t1 = Date.now() - 10_000;
+  const t2 = Date.now() - 1_000;
+  await fs.writeFile(
+    f.transcript,
+    [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-nat-1",
+        sessionId: nativeId,
+        cwd: f.workDir,
+        timestamp: new Date(t1).toISOString(),
+        message: { role: "user", content: "Turn 1 prompt" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "a-nat-1",
+        sessionId: nativeId,
+        cwd: f.workDir,
+        timestamp: new Date(t1 + 400).toISOString(),
+        message: {
+          role: "assistant",
+          model: "sonnet",
+          content: [
+            { type: "thinking", thinking: "Turn 1 reasoning" },
+            { type: "tool_use", id: "tool_1", name: "Bash", input: { cmd: "ls" } },
+            { type: "tool_use", id: "tool_2", name: "Read", input: { file: "a.txt" } },
+            { type: "text", text: "Turn 1 reply" },
+          ],
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  await fs.utimes(f.transcript, new Date(t1), new Date(t1));
+  await fs.writeFile(
+    path.join(hubStoreDir, sid + ".json"),
+    JSON.stringify({
+      session: {
+        id: sid,
+        harness: "claude",
+        title: "Turn 1 prompt",
+        preview: "Turn 2 latest reply",
+        cwd: f.workDir,
+        model: "sonnet",
+        status: "idle",
+        createdAtMs: t1,
+        updatedAtMs: t2,
+      },
+      cliSessionId: nativeId,
+      messages: [
+        { id: "u-hub-1", role: "user", text: "Turn 1 prompt", status: "completed", createdAtMs: t1 },
+        { id: "a-hub-1", role: "assistant", text: "Turn 1 reply", status: "completed", createdAtMs: t1 + 400 },
+        { id: "u-hub-2", role: "user", text: "Turn 2 prompt", status: "completed", createdAtMs: t2 - 300 },
+        { id: "a-hub-2", role: "assistant", text: "Turn 2 latest reply", status: "completed", createdAtMs: t2 },
+      ],
+    }),
+    "utf8"
+  );
+
+  const detail = await f.adapter.getSessionDetail(sid, { limit: "all" });
+  assert.equal(detail.session.preview, "Turn 2 latest reply");
+  assert.equal(detail.session.updatedAtMs, t2);
+  assert.deepEqual(
+    detail.messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => [m.role, m.text]),
+    [
+      ["user", "Turn 1 prompt"],
+      ["assistant", "Turn 1 reply"],
+      ["user", "Turn 2 prompt"],
+      ["assistant", "Turn 2 latest reply"],
+    ]
+  );
+  assert.equal(detail.messages.filter((m) => m.role === "tool" || m.role === "reasoning").length, 3);
+
+  // Even if native flushes only Turn 2's user line later (bumping mtimeMs), Hub's Turn 2 reply stays intact.
+  await fs.appendFile(
+    f.transcript,
+    JSON.stringify({
+      type: "user",
+      uuid: "u-nat-2",
+      sessionId: nativeId,
+      cwd: f.workDir,
+      timestamp: new Date(t2 + 50).toISOString(),
+      message: { role: "user", content: "Turn 2 prompt" },
+    }) + "\n",
+    "utf8"
+  );
+  const detailAfterUserFlush = await f.adapter.getSessionDetail(sid, { limit: "all" });
+  assert.equal(detailAfterUserFlush.session.preview, "Turn 2 latest reply");
+  assert.equal(detailAfterUserFlush.messages.at(-1).text, "Turn 2 latest reply");
+  assert.equal(detailAfterUserFlush.messages.filter((m) => m.text === "Turn 2 prompt").length, 1);
+});

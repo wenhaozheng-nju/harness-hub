@@ -19,7 +19,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
-import { sliceMessagesPreservingTurns } from "./transcript.mjs";
+import { mergeHubAndNativeMessages, sliceMessagesPreservingTurns } from "./transcript.mjs";
 
 const SAFE_MODES = Object.freeze(["standard"]);
 const MAX_STDOUT_BYTES = 512 * 1024;
@@ -1280,9 +1280,26 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     for (const s of nativeSessions) {
       const id = aliases.get(s.sessionKey) || s.id;
       const active = findActive([id, s.id], s.sessionKey);
-      byId.set(id, { ...s, id, nativeSessionId: s.rawSessionId,
-        nativeClient: "openclaw", nativeResumeMode: "shared",
-        ...(active && !s.archived ? { status: "running" } : {}) });
+      const existing = byId.get(id);
+      const hubFresher = Boolean(
+        existing &&
+          !s.archived &&
+          !active &&
+          (existing.updatedAtMs || 0) > (s.updatedAtMs || 0)
+      );
+      byId.set(id, {
+        ...s,
+        id,
+        nativeSessionId: s.rawSessionId,
+        nativeClient: "openclaw",
+        nativeResumeMode: "shared",
+        ...(hubFresher ? {
+          updatedAtMs: existing.updatedAtMs,
+          ...(existing.preview ? { preview: existing.preview } : {}),
+          ...(existing.status && existing.status !== "running" ? { status: existing.status } : {}),
+        } : {}),
+        ...(active && !s.archived ? { status: "running" } : {}),
+      });
     }
 
     const list = Array.from(byId.values());
@@ -1306,18 +1323,39 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
   const getSessionDetail = async (sessionId, { limit = 200 } = {}) => {
     const cleanId = safeSessionId(sessionId);
     const cached = findActive([cleanId])?.record || await loadSession(cleanId).catch(() => null);
+    const hasCachedMessages = Array.isArray(cached?.messages) && cached.messages.length > 0;
     const nativeDetail = await readNativeSqliteSessionDetail(cleanId, {
-      limit, sessionKey: cached?.session?.sessionKey,
+      limit: hasCachedMessages ? Infinity : limit,
+      sessionKey: cached?.session?.sessionKey,
     });
     if (nativeDetail) {
       const active = findActive([cleanId, nativeDetail.session.id], nativeDetail.session.sessionKey);
       const cachedSession = cached?.session || active?.record.session;
+      const mergedTranscript = hasCachedMessages
+        ? mergeHubAndNativeMessages({
+            hubMsgs: sanitizeStoredMessages(cached.messages),
+            nativeMsgs: nativeDetail.messages || [],
+            hubUpdated: Number(cachedSession?.updatedAtMs) || 0,
+            nativeUpdated: Number(nativeDetail.session.updatedAtMs) || 0,
+            isRunning: false,
+          })
+        : { messages: nativeDetail.messages || [], nativeIsFresher: true };
+      const allMessages = mergedTranscript.messages;
+      const messages = hasCachedMessages ? sliceMessagesPreservingTurns(allMessages, limit) : allMessages;
+      const totalMessageCount = hasCachedMessages ? allMessages.length : nativeDetail.totalMessageCount;
+      const hubIsFresher = !mergedTranscript.nativeIsFresher && (Number(cachedSession?.updatedAtMs) || 0) > (Number(nativeDetail.session.updatedAtMs) || 0);
       return {
         ...nativeDetail,
+        messages,
+        totalMessageCount,
+        hasMoreMessages: messages.length < totalMessageCount,
         session: { ...nativeDetail.session, id: cachedSession?.id || nativeDetail.session.id,
           cwd: cachedSession?.cwd || nativeDetail.session.cwd,
           nativeSessionId: nativeDetail.session.rawSessionId,
           nativeClient: "openclaw", nativeResumeMode: "shared",
+          updatedAtMs: Math.max(Number(nativeDetail.session.updatedAtMs) || 0, Number(cachedSession?.updatedAtMs) || 0),
+          ...(hubIsFresher && cachedSession?.preview ? { preview: cachedSession.preview } : {}),
+          ...(hubIsFresher && cachedSession?.status && cachedSession.status !== "running" ? { status: cachedSession.status } : {}),
           ...(active && !nativeDetail.session.archived ? { status: "running" } : {}) },
         activeTurnId: active?.turnId || null,
       };

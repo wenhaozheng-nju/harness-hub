@@ -20,7 +20,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
-import { mergeAssistantText, transcriptMessageLimit } from "./transcript.mjs";
+import { mergeAssistantText, mergeHubAndNativeMessages, transcriptMessageLimit } from "./transcript.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCopilotDesktopSteerer } from "../lib/copilot-desktop-steering.mjs";
@@ -587,9 +587,14 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   const hubCreated = Number(hubSession.createdAtMs) || 0;
   const nativeCreated = Number(nativeSession.createdAtMs) || 0;
 
-  const nativeHasMoreMsgs = nativeMsgs.length > hubMsgs.length;
-  const nativeIsFresher = !isRunning && (nativeUpdated > hubUpdated || nativeHasMoreMsgs);
-  const useNativeMessages = nativeIsFresher && nativeMsgs.length > 0;
+  const mergedTranscript = mergeHubAndNativeMessages({
+    hubMsgs,
+    nativeMsgs,
+    hubUpdated,
+    nativeUpdated,
+    isRunning,
+  });
+  const nativeIsFresher = mergedTranscript.nativeIsFresher;
 
   const resolvedNativeId = String(nativeId || nativeSession.id || "").trim();
   const cliSessionId =
@@ -642,7 +647,7 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   return {
     ...hubRecord,
     session: mergedSession,
-    messages: useNativeMessages ? nativeMsgs.slice() : hubMsgs.slice(),
+    messages: mergedTranscript.messages,
     ...(cliSessionId ? { cliSessionId } : {})
   };
 }

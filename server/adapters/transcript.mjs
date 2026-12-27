@@ -29,6 +29,147 @@ export function sliceMessagesPreservingTurns(messages, limit = Infinity) {
   return indices.sort((a, b) => a - b).map((index) => messages[index]);
 }
 
+function hasMessagePayload(message) {
+  return Boolean(
+    message &&
+      (String(message.text || "").trim() ||
+        (Array.isArray(message.images) && message.images.length > 0))
+  );
+}
+
+export function isDialogueMessage(message) {
+  return Boolean(
+    message &&
+      (message.role === "user" || (message.role === "assistant" && message.phase !== "commentary")) &&
+      hasMessagePayload(message)
+  );
+}
+
+export function countDialogueMessages(messages) {
+  if (!Array.isArray(messages)) return 0;
+  let count = 0;
+  for (const message of messages) {
+    if (isDialogueMessage(message)) count += 1;
+  }
+  return count;
+}
+
+function normalizedMessageSignature(message, stripUserMarkers) {
+  const raw =
+    message?.role === "user" && typeof stripUserMarkers === "function"
+      ? stripUserMarkers(message.text)
+      : message?.text;
+  const text = String(raw || "").trim();
+  const images =
+    Array.isArray(message?.images) && message.images.length > 0
+      ? message.images.map((im) => im?.url || im?.sourcePath || "").join(",")
+      : "";
+  return String(message?.role || "") + ":" + text + (images ? "\0" + images : "");
+}
+
+export function mergeHubAndNativeMessages({
+  hubMsgs = [],
+  nativeMsgs = [],
+  hubUpdated = 0,
+  nativeUpdated = 0,
+  nativeDialogueCount = undefined,
+  isRunning = false,
+  stripUserMarkers = null,
+} = {}) {
+  const hub = Array.isArray(hubMsgs) ? hubMsgs : [];
+  const native = Array.isArray(nativeMsgs) ? nativeMsgs : [];
+  const hubDialogues = countDialogueMessages(hub);
+  const nativeDialogues = Number.isFinite(nativeDialogueCount)
+    ? nativeDialogueCount
+    : countDialogueMessages(native);
+  const nativeFresherByTime =
+    !isRunning &&
+    (nativeUpdated > hubUpdated || (nativeUpdated === hubUpdated && nativeDialogues > hubDialogues));
+
+  if (isRunning) {
+    return { messages: hub.slice(), nativeIsFresher: false, usedNative: false };
+  }
+  if (native.length === 0) {
+    const hubHasMoreDialogues = Number.isFinite(nativeDialogueCount) && hubDialogues > nativeDialogueCount;
+    return {
+      messages: hub.slice(),
+      nativeIsFresher: !hubHasMoreDialogues && nativeFresherByTime,
+      usedNative: false,
+    };
+  }
+  if (hub.length === 0) {
+    return { messages: native.slice(), nativeIsFresher: true, usedNative: true };
+  }
+
+  const nativeIndexById = new Map();
+  const nativeIndexBySig = new Map();
+  for (let i = 0; i < native.length; i++) {
+    const item = native[i];
+    if (!item) continue;
+    if (item.id) nativeIndexById.set(String(item.role || "") + ":" + String(item.id), i);
+    if (hasMessagePayload(item)) {
+      const signature = normalizedMessageSignature(item, stripUserMarkers);
+      const matches = nativeIndexBySig.get(signature) || [];
+      matches.push(i);
+      nativeIndexBySig.set(signature, matches);
+    }
+  }
+
+  let anchorHubIdx = -1;
+  let anchorNativeIdx = -1;
+  for (let i = hub.length - 1; i >= 0; i--) {
+    const item = hub[i];
+    if (!hasMessagePayload(item)) continue;
+    const byId = item.id ? nativeIndexById.get(String(item.role || "") + ":" + String(item.id)) : undefined;
+    if (byId !== undefined) {
+      anchorHubIdx = i;
+      anchorNativeIdx = byId;
+      break;
+    }
+    const timestamp = Number(item.createdAtMs || 0);
+    const compatible = (nativeIndexBySig.get(normalizedMessageSignature(item, stripUserMarkers)) || []).filter((index) => {
+      const candidate = native[index];
+      if (item.turnId && candidate.turnId) return item.turnId === candidate.turnId;
+      const nativeTimestamp = Number(candidate.createdAtMs || 0);
+      return timestamp > 0 && nativeTimestamp > 0 && Math.abs(timestamp - nativeTimestamp) <= 2_000;
+    });
+    if (compatible.length === 1) {
+      anchorHubIdx = i;
+      anchorNativeIdx = compatible[0];
+      break;
+    }
+  }
+
+  if (anchorHubIdx < 0) {
+    return nativeFresherByTime
+      ? { messages: native.slice(), nativeIsFresher: true, usedNative: true }
+      : { messages: hub.slice(), nativeIsFresher: false, usedNative: false };
+  }
+
+  const hubTail = hub.slice(anchorHubIdx + 1).filter(hasMessagePayload);
+  if (hubTail.length === 0) {
+    return { messages: native.slice(), nativeIsFresher: nativeFresherByTime, usedNative: true };
+  }
+
+  const nativeAfter = native.slice(anchorNativeIdx + 1);
+  const nativeHasDialogueAfterAnchor = nativeAfter.some(isDialogueMessage);
+  if (!nativeHasDialogueAfterAnchor) {
+    const merged = native.slice();
+    const seenIds = new Set(merged.filter((m) => m?.id).map((m) => String(m.role || "") + ":" + String(m.id)));
+    for (const item of hubTail) {
+      const idKey = item.id ? String(item.role || "") + ":" + String(item.id) : "";
+      if (idKey && seenIds.has(idKey)) continue;
+      if (idKey) seenIds.add(idKey);
+      merged.push({ ...item });
+    }
+    return { messages: merged, nativeIsFresher: false, usedNative: true };
+  }
+
+  return nativeFresherByTime
+    ? { messages: native.slice(), nativeIsFresher: true, usedNative: true }
+    : { messages: hub.slice(), nativeIsFresher: false, usedNative: false };
+}
+
 export function mergeAssistantText(previous, incoming) {
   const a = String(previous || "");
   const b = String(incoming || "");

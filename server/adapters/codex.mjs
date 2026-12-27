@@ -19,9 +19,10 @@ import {
   sanitizeChildEnv,
   scrubSecrets
 } from "../lib/security.mjs";
-import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
+import { COPILOT_IMAGE_ONLY_PROMPT, stripInputImageMarkers } from "../lib/input-images.mjs";
 import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
+import { countDialogueMessages, mergeHubAndNativeMessages } from "./transcript.mjs";
 import {
   CODEX_HANDOFF_CONFIG,
   createCodexAppServer,
@@ -924,10 +925,16 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   const hubCreated = Number(hubSession.createdAtMs) || 0;
   const nativeCreated = Number(nativeSession.createdAtMs) || 0;
 
-  const nativeMsgCount = Number.isFinite(nativeRecord?.messageCount) ? nativeRecord.messageCount : nativeMsgs.length;
-  const nativeHasMoreMsgs = nativeMsgCount > hubMsgs.length;
-  const nativeIsFresher = !isRunning && (nativeUpdated > hubUpdated || nativeHasMoreMsgs);
-  const useNativeMessages = nativeIsFresher && nativeMsgs.length > 0;
+  const mergedTranscript = mergeHubAndNativeMessages({
+    hubMsgs,
+    nativeMsgs,
+    hubUpdated,
+    nativeUpdated,
+    nativeDialogueCount: nativeRecord?.dialogueCount,
+    isRunning,
+    stripUserMarkers: stripInputImageMarkers,
+  });
+  const nativeIsFresher = mergedTranscript.nativeIsFresher;
 
   const resolvedNativeId = String(nativeId || nativeSession.id || "").trim();
   const cliSessionId =
@@ -978,13 +985,13 @@ function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = fal
   const mergedRecord = {
     ...hubRecord,
     session: mergedSession,
-    messages: useNativeMessages ? nativeMsgs.slice() : hubMsgs.slice(),
+    messages: mergedTranscript.messages,
     ...(cliSessionId ? { cliSessionId } : {})
   };
 
   return {
     record: mergedRecord,
-    syncedFromNative: Boolean(useNativeMessages || (nativeIsFresher && (nativeUpdated > hubUpdated || nativeHasMoreMsgs)))
+    syncedFromNative: Boolean(mergedTranscript.usedNative || nativeIsFresher)
   };
 }
 
@@ -1677,7 +1684,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
           parsed = {
             session: { ...cachedSummary.summary.session },
             messages: [],
-            messageCount: cachedSummary.summary.messageCount
+            messageCount: cachedSummary.summary.messageCount,
+            dialogueCount: cachedSummary.summary.dialogueCount
           };
         } else {
           const text = await readBoundedText(confined, compressedCache);
@@ -1689,7 +1697,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
             size: fileInfo.size,
             summary: {
               session: { ...fullParsed.session },
-              messageCount: fullParsed.messages.length
+              messageCount: fullParsed.messages.length,
+              dialogueCount: countDialogueMessages(fullParsed.messages)
             }
           };
           rolloutSummaryCache.delete(confined);

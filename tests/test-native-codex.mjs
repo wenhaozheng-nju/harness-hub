@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -403,6 +403,10 @@ test("focused Codex clients follow a native turn, steer its exact ID, and see na
     assert.deepEqual(app.calls.filter(({ method }) => method === "turn/steer").map(({ params, passive }) => [params.expectedTurnId, passive]), [[turnId, true]]);
     assert.equal(app.calls.filter(({ method }) => method === "turn/start").length, 1);
     assert.ok(app.calls.some(({ method, passive }) => method === "thread/resume" && passive));
+    dispose();
+    const reopened = await app.service.getSessionDetail(threadId);
+    assert.equal(reopened.messages.filter((item) => item.id === "native-live").length, 1,
+      "reopening retains the last observed native reply while thread/read catches up");
   } finally {
     clearTimeout(keepAlive);
     dispose();
@@ -1152,4 +1156,74 @@ test("Codex App Server retries once on the same thread when a turn stops after r
   assert.equal(turnStarts.length, 2, "must automatically issue exactly one continuation turn/start");
   assert.equal(out.sessionId, "reasoning-retry-thread");
   assert.equal(out.reply, "Recovered answer on automatic continuation.");
+});
+
+test("Codex CLI mergeHubWithNative preserves newer Hub replies over longer older native rollouts", async (t) => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-codex-reopen-merge-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const stateDir = path.join(tmp, "state");
+  const codexHome = path.join(tmp, "codex-home");
+  const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "28");
+  const hubDir = path.join(stateDir, "sessions", "codex");
+  await mkdir(rolloutDir, { recursive: true });
+  await mkdir(hubDir, { recursive: true });
+
+  const nativeId = "33333333-3333-4333-8333-333333333333";
+  const sid = "codex_reopen_merge";
+  const t1 = Date.now() - 10_000;
+  const t2 = Date.now() - 1_000;
+  await writeFile(
+    path.join(rolloutDir, "rollout-" + nativeId + ".jsonl"),
+    [
+      { type: "session_meta", timestamp: new Date(t1).toISOString(), payload: { id: nativeId, cwd: tmp } },
+      { type: "response_item", timestamp: new Date(t1 + 10).toISOString(), payload: { id: "u1", type: "message", role: "user", content: [{ type: "input_text", text: "Turn 1 prompt" }] } },
+      { type: "response_item", timestamp: new Date(t1 + 20).toISOString(), payload: { id: "r1", type: "reasoning", summary: [{ text: "Turn 1 reasoning" }] } },
+      { type: "response_item", timestamp: new Date(t1 + 30).toISOString(), payload: { call_id: "c1", type: "function_call", name: "shell", arguments: "{}" } },
+      { type: "response_item", timestamp: new Date(t1 + 40).toISOString(), payload: { call_id: "c2", type: "function_call", name: "shell", arguments: "{}" } },
+      { type: "response_item", timestamp: new Date(t1 + 100).toISOString(), payload: { id: "a1", type: "message", role: "assistant", content: [{ type: "output_text", text: "Turn 1 reply" }] } },
+    ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    "utf8"
+  );
+  await writeFile(
+    path.join(hubDir, sid + ".json"),
+    JSON.stringify({
+      session: {
+        id: sid,
+        harness: "codex",
+        title: "Turn 1 prompt",
+        preview: "Turn 2 latest reply",
+        cwd: tmp,
+        model: "gpt-5-codex",
+        status: "idle",
+        createdAtMs: t1,
+        updatedAtMs: t2,
+      },
+      cliSessionId: nativeId,
+      messages: [
+        { id: "msg_u1", role: "user", text: "Turn 1 prompt", status: "completed", createdAtMs: t1 },
+        { id: "msg_a1", role: "assistant", text: "Turn 1 reply", status: "completed", createdAtMs: t1 + 100 },
+        { id: "msg_u2", role: "user", text: "Turn 2 prompt", status: "completed", createdAtMs: t2 - 300 },
+        { id: "msg_a2", role: "assistant", text: "Turn 2 latest reply", status: "completed", createdAtMs: t2 },
+      ],
+    }),
+    "utf8"
+  );
+
+  const adapter = createCodexAdapter({ config: { stateDir, codexHome, allowedRoots: [tmp] } });
+  const listedFirst = await adapter.listSessions();
+  assert.equal(listedFirst[0].preview, "Turn 2 latest reply");
+  const listedCached = await adapter.listSessions();
+  assert.equal(listedCached[0].preview, "Turn 2 latest reply");
+  const detail = await adapter.getSessionDetail(sid, { limit: "all" });
+  assert.equal(detail.session.preview, "Turn 2 latest reply");
+  assert.deepEqual(
+    detail.messages.filter((m) => m.role === "user" || m.role === "assistant").map((m) => [m.role, m.text]),
+    [
+      ["user", "Turn 1 prompt"],
+      ["assistant", "Turn 1 reply"],
+      ["user", "Turn 2 prompt"],
+      ["assistant", "Turn 2 latest reply"],
+    ]
+  );
+  assert.equal(detail.messages.filter((m) => m.role === "tool" || m.role === "reasoning").length, 3);
 });

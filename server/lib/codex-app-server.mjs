@@ -21,6 +21,8 @@ const MAX_STREAM_TEXT = 256 * 1024;
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_WATCHED_THREADS = 16;
 const MAX_WATCH_MESSAGES = 40;
+const MAX_RECENT_WATCH_THREADS = 8;
+const RECENT_WATCH_TTL_MS = 2 * 60_000;
 const MAX_WATCH_MESSAGE_TEXT = 64 * 1024;
 const WATCH_RECONNECT_DELAYS = [1000, 5000, 20_000, 60_000];
 export const CODEX_HANDOFF_CONFIG = Object.freeze({ thread_unload_delay_secs: 0 });
@@ -328,6 +330,7 @@ export function createCodexAppServer({
   const activeByRun = new Map();
   const pendingThreads = new Set();
   const watchedThreads = new Map();
+  const recentWatchTails = new Map();
 
   function requireWorkspace(cwd) {
     const cleaned = stripWinVerbatimPrefix(expandUserPath(typeof cwd === "string" ? cwd : ""));
@@ -408,6 +411,15 @@ export function createCodexAppServer({
         clearTimeout(watch.reconnectTimer);
         watch.client?.close();
         watchedThreads.delete(threadId);
+        if (watch.turnId && watch.messages.size) {
+          recentWatchTails.delete(threadId);
+          recentWatchTails.set(threadId, {
+            turnId: watch.turnId, messages: watch.messages, expiresAt: Date.now() + RECENT_WATCH_TTL_MS,
+          });
+          if (recentWatchTails.size > MAX_RECENT_WATCH_THREADS) {
+            recentWatchTails.delete(recentWatchTails.keys().next().value);
+          }
+        }
       };
     }).catch(() => {});
     return () => {
@@ -591,13 +603,17 @@ export function createCodexAppServer({
           if (message) messages.set(message.id, { ...message, turnId: turn.id });
         }
       }
-      const stream = live || watched;
+      const recent = recentWatchTails.get(threadId);
+      const activeTurnId = live?.turnId || nativeActiveTurnId(thread);
+      const currentTurnId = activeTurnId || lastTurns.at(-1)?.id;
+      const recentMatches = recent && !session.archived && Date.now() < recent.expiresAt && recent.turnId === currentTurnId;
+      if (recent && !recentMatches) recentWatchTails.delete(threadId);
+      const stream = live || (watched?.messages.size ? watched : null) || (recentMatches ? recent : null);
       for (const message of stream?.messages.values() || []) {
         if (!messages.has(message.id) || messages.get(message.id).text.length <= message.text.length) {
           messages.set(message.id, { ...message, turnId: stream.turnId });
         }
       }
-      const activeTurnId = live?.turnId || nativeActiveTurnId(thread);
       const failedTurn = nativeTurnId && thread.turns?.find((turn) =>
         turn.id === nativeTurnId && (turn.status === "failed" || Boolean(turn.error?.message))
       );
