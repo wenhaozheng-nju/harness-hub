@@ -44,6 +44,7 @@ const SUITES = [
   { name: "running-session-browser", file: "test-running-session-browser.mjs" },
   { name: "cross-harness-return", file: "test-cross-harness-return.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
+  { name: "freeze-hardening", file: "test-freeze-hardening.mjs" },
   { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },
 ];
 

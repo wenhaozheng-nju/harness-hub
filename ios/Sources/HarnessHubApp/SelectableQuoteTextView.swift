@@ -732,10 +732,18 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         override public func layoutSubviews() {
             super.layoutSubviews()
             guard !disablesWrapping else { return }
-            if bounds.width > 20 && abs(bounds.width - lastLayoutWidth) > 0.5 {
-                lastLayoutWidth = bounds.width
-                preferredMaxLayoutWidth = bounds.width
-                invalidateIntrinsicContentSize()
+            let width = bounds.width
+            guard width > 20 else { return }
+            if preferredMaxLayoutWidth > 20 && abs(width - preferredMaxLayoutWidth) <= 1.0 {
+                lastLayoutWidth = width
+                return
+            }
+            if abs(width - lastLayoutWidth) > 0.5 {
+                lastLayoutWidth = width
+                preferredMaxLayoutWidth = width
+                DispatchQueue.main.async { [weak self] in
+                    self?.invalidateIntrinsicContentSize()
+                }
             }
         }
     }

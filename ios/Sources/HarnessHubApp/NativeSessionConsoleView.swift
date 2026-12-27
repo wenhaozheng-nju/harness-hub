@@ -85,14 +85,28 @@ final class NativeTranscriptScrollActivity {
     weak var scrollView: UIScrollView?
     private var pendingFollow: Task<Void, Never>?
     private var lastFollow: ContinuousClock.Instant?
+    private var followGate = HubAutoFollowGate(maxNonNearRetries: 3)
 
     var isUserScrolling: Bool {
         guard let scrollView else { return false }
         return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
     }
 
-    func requestFollow(_ follow: @escaping @MainActor () -> Void) {
+    var canAutoFollowFromNonNear: Bool {
+        followGate.canFollowFromNonNear
+    }
+
+    func markNearBottom() {
+        followGate.markNearBottom()
+    }
+
+    func resetFollowBackoff() {
+        followGate.resetBackoff()
+    }
+
+    func requestFollow(fromNonNearProximity: Bool = false, _ follow: @escaping @MainActor () -> Void) {
         guard !isUserScrolling, pendingFollow == nil else { return }
+        guard followGate.consumePermission(fromNonNearProximity: fromNonNearProximity) else { return }
         let clock = ContinuousClock()
         let earliest = lastFollow?.advanced(by: .milliseconds(220)) ?? clock.now
         pendingFollow = Task { @MainActor [weak self] in
@@ -2237,6 +2251,7 @@ public struct SessionChatDetailView: View {
                     measuresInitialRows: true,
                     onProximityChange: { isNear in
                         if isNear {
+                            transcriptScrollActivity.markNearBottom()
                             isNearBottom = true
                             followBottomIntent = true
                             if hasNewProgressBelow { hasNewProgressBelow = false }
@@ -2245,7 +2260,11 @@ public struct SessionChatDetailView: View {
                             followBottomIntent = false
                             transcriptScrollActivity.cancelFollow()
                         } else if followBottomIntent && selectedTranscriptMessageId == nil {
-                            requestAutomaticFollow(proxy)
+                            if transcriptScrollActivity.canAutoFollowFromNonNear {
+                                requestAutomaticFollow(proxy, fromNonNearProximity: true)
+                            } else {
+                                isNearBottom = false
+                            }
                         } else {
                             isNearBottom = false
                         }
@@ -2386,14 +2405,17 @@ public struct SessionChatDetailView: View {
         }
     }
 
-    private func requestAutomaticFollow(_ proxy: ScrollViewProxy) {
+    private func requestAutomaticFollow(_ proxy: ScrollViewProxy, fromNonNearProximity: Bool = false) {
+        if !fromNonNearProximity {
+            transcriptScrollActivity.resetFollowBackoff()
+        }
         guard pendingScrollTargetId == nil, pendingSteeringRevealId == nil else { return }
         guard (isNearBottom || followBottomIntent), selectedTranscriptMessageId == nil,
               !transcriptScrollActivity.isUserScrolling else {
             if !hasNewProgressBelow { hasNewProgressBelow = true }
             return
         }
-        transcriptScrollActivity.requestFollow {
+        transcriptScrollActivity.requestFollow(fromNonNearProximity: fromNonNearProximity) {
             guard coordinator.activeDetail?.session.id == initialSummary.id,
                   selectedTranscriptMessageId == nil, pendingScrollTargetId == nil,
                   pendingSteeringRevealId == nil else { return }

@@ -747,8 +747,16 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false } = {}) 
       }
       configureMermaid(mermaid, liveTheme);
       const uid = "hh_mmd_" + (++mermaidRenderSeq) + "_" + Date.now().toString(36);
+      let timeoutHandle = null;
       try {
-        const rendered = await mermaid.render(uid, item.code);
+        const rendered = await Promise.race([
+          mermaid.render(uid, item.code),
+          new Promise((_, reject) => {
+            timeoutHandle = setTimeout(() => {
+              reject(new Error("Mermaid 渲染超时 (>8s)"));
+            }, 8000);
+          }),
+        ]);
         const svg = typeof rendered === "string" ? rendered : rendered?.svg || "";
         if (!svg) throw new Error("Empty Mermaid SVG output");
         if (mermaidSvgCache.size >= MERMAID_CACHE_MAX) mermaidSvgCache.clear();
@@ -772,6 +780,11 @@ export async function hydrateMermaidBlocks(rootEl, { forceTheme = false } = {}) 
           item.el.querySelector(".mermaid-src")?.classList.remove("hidden");
           item.el.querySelector("[data-mermaid-zoom]")?.classList.add("hidden");
           item.el.dataset.mermaidState = "error";
+        }
+      } finally {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
         }
       }
     });
@@ -1142,16 +1155,18 @@ export function renderMarkdown(md, ctx = {}) {
 
     s = s.replace(/<br\s*\/?>/gi, () => stash("<br/>"));
 
-    for (let pass = 0; pass < 3; pass += 1) {
-      const prev = s;
-      s = s.replace(
-        /<(b|strong|i|em|kbd|sub|sup|del|s|mark)\s*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi,
-        (_, rawTag, inner) => {
-          const tag = rawTag.toLowerCase();
-          return stash(`<${tag}>${fmtInline(inner, { insideLink: opts.insideLink, tokens: inlineTokens })}</${tag}>`);
-        }
-      );
-      if (s === prev) break;
+    if (s.includes("</") && s.length <= 200_000) {
+      for (let pass = 0; pass < 3; pass += 1) {
+        const prev = s;
+        s = s.replace(
+          /<(b|strong|i|em|kbd|sub|sup|del|s|mark)\s*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi,
+          (_, rawTag, inner) => {
+            const tag = rawTag.toLowerCase();
+            return stash(`<${tag}>${fmtInline(inner, { insideLink: opts.insideLink, tokens: inlineTokens })}</${tag}>`);
+          }
+        );
+        if (s === prev) break;
+      }
     }
 
     s = escHtml(s);
@@ -1476,22 +1491,24 @@ export function renderMarkdown(md, ctx = {}) {
     return out.join("");
   }
 
-  for (let pass = 0; pass < 4; pass += 1) {
-    const prev = withPlaceholders;
-    withPlaceholders = withPlaceholders.replace(
-      /<details(\s+open(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)?\s*>\s*<summary\s*>([\s\S]*?)<\/summary>((?:(?!<details\b)[\s\S])*?)<\/details>/gi,
-      (_, openAttr, sumRaw, bodyRaw) => {
-        const hIdx = htmlBlocks.length;
-        const isOpen = Boolean(openAttr);
-        const sumHtml = fmtInline(sumRaw.trim());
-        const bodyHtml = renderBlocks(bodyRaw.trim());
-        htmlBlocks.push(
-          `<details class="md-details"${isOpen ? " open" : ""}><summary>${sumHtml}</summary><div class="md-details-body">${bodyHtml}</div></details>`
-        );
-        return "\n\u0000HTMLBLOCK_" + hIdx + "\u0000\n";
-      }
-    );
-    if (withPlaceholders === prev) break;
+  if (withPlaceholders.includes("</details") && withPlaceholders.length <= 400_000) {
+    for (let pass = 0; pass < 4; pass += 1) {
+      const prev = withPlaceholders;
+      withPlaceholders = withPlaceholders.replace(
+        /<details(\s+open(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)?\s*>\s*<summary\s*>([\s\S]*?)<\/summary>((?:(?!<details\b)[\s\S])*?)<\/details>/gi,
+        (_, openAttr, sumRaw, bodyRaw) => {
+          const hIdx = htmlBlocks.length;
+          const isOpen = Boolean(openAttr);
+          const sumHtml = fmtInline(sumRaw.trim());
+          const bodyHtml = renderBlocks(bodyRaw.trim());
+          htmlBlocks.push(
+            `<details class="md-details"${isOpen ? " open" : ""}><summary>${sumHtml}</summary><div class="md-details-body">${bodyHtml}</div></details>`
+          );
+          return "\n\u0000HTMLBLOCK_" + hIdx + "\u0000\n";
+        }
+      );
+      if (withPlaceholders === prev) break;
+    }
   }
 
   return frontmatterHtml + renderBlocks(withPlaceholders);

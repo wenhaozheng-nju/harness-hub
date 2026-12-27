@@ -478,7 +478,7 @@ async function readOpenClawCronFromSqlite(openclawHome) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
     const jobColsRaw = db.prepare("PRAGMA table_info(cron_jobs)").all();
     if (!Array.isArray(jobColsRaw) || jobColsRaw.length === 0) {
       return null;
@@ -652,7 +652,7 @@ async function readCodexUsageRollup(codexHome, nowMs) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
     const colsRaw = db.prepare("PRAGMA table_info(threads)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -738,7 +738,7 @@ async function readCopilotUsageRollup(copilotHome, nowMs) {
 
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
+    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
     const colsRaw = db.prepare("PRAGMA table_info(assistant_usage_events)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -877,7 +877,7 @@ async function readOpenClawUsageRollup(openclawHome, nowMs) {
 
     let db = null;
     try {
-      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 1500 });
+      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
       const colsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
       if (!Array.isArray(colsRaw) || colsRaw.length === 0) continue;
       const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));

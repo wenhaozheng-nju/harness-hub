@@ -1223,7 +1223,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const dbPath = assertPathUnderRoots(database, [copilotDbRoot]);
       if (!statSync(dbPath).isFile()) return null;
       const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2500 });
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
       return reader(db);
     } catch {
       return null;

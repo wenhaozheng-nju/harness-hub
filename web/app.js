@@ -7003,7 +7003,7 @@ function connectSSE() {
         applyActiveSessionSummary(evt.session, evt);
       }
       if (evt.harness === "codex" || evt.harness === "copilot") {
-        await reconcileNativeQueue(evt.harness, evt.sessionId, evt);
+        void reconcileNativeQueue(evt.harness, evt.sessionId, evt);
       }
       return;
     }
@@ -7078,7 +7078,7 @@ function connectSSE() {
         };
         scheduleActiveChatRender();
       }
-      await reconcileNativeQueue(evt.harness, evt.sessionId, evt);
+      void reconcileNativeQueue(evt.harness, evt.sessionId, evt);
       return;
     }
 
@@ -9431,16 +9431,23 @@ function bindEvents() {
     }
   });
 
+  let syncActiveInFlight = null;
   const syncActiveIfVisible = async () => {
+    if (syncActiveInFlight) return syncActiveInFlight;
     if (document.visibilityState !== "visible" || !state.authenticated) return;
-    if (!state.es || state.es.readyState === EventSource.CLOSED) {
-      connectSSE();
-    }
-    await refreshBootstrapSilent();
-    if (state.activeSession) {
-      const { harness, id } = state.activeSession;
-      await refreshActiveSessionInPlace(harness, id);
-    }
+    syncActiveInFlight = (async () => {
+      if (!state.es || state.es.readyState === EventSource.CLOSED) {
+        connectSSE();
+      }
+      await refreshBootstrapSilent();
+      if (state.activeSession) {
+        const { harness, id } = state.activeSession;
+        await refreshActiveSessionInPlace(harness, id);
+      }
+    })().finally(() => {
+      syncActiveInFlight = null;
+    });
+    return syncActiveInFlight;
   };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") probeHealthAndReconnect();

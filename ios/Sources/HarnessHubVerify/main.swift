@@ -562,6 +562,34 @@ struct HarnessHubVerifyMain {
             t.check(!configuredEndpoints.isEmpty, "Preset endpoint configuration valid")
         }
 
+        print("=== 7. Freeze Hardening: Auto-Follow Gate & SSE Delta Coalescer ===")
+        var followGate = HubAutoFollowGate(maxNonNearRetries: 3)
+        t.check(followGate.consumePermission(fromNonNearProximity: true), "Non-near retry 1 allowed")
+        t.check(followGate.consumePermission(fromNonNearProximity: true), "Non-near retry 2 allowed")
+        t.check(followGate.consumePermission(fromNonNearProximity: true), "Non-near retry 3 allowed")
+        t.check(!followGate.consumePermission(fromNonNearProximity: true) && !followGate.canFollowFromNonNear,
+                "Auto-follow stops looping after 3 consecutive non-near failures")
+        followGate.markNearBottom()
+        t.check(followGate.canFollowFromNonNear && followGate.consumePermission(fromNonNearProximity: true),
+                "Reaching near bottom resets auto-follow retry budget")
+
+        var coalescer = HubSSEDeltaCoalescer(maxBufferedUTF16Count: 16, maxBufferedFrames: 3)
+        let f1 = HubSSEFrame(type: "run.delta", seq: 10, harness: "codex", sessionId: "s1", runId: "r1", turnId: "t1", delta: "Hello ", itemId: "m1")
+        let f2 = HubSSEFrame(type: "run.delta", seq: 11, harness: "codex", sessionId: "s1", runId: "r1", turnId: "t1", delta: "world!", itemId: "m1")
+        let f3 = HubSSEFrame(type: "run.completed", seq: 12, harness: "codex", sessionId: "s1", runId: "r1", turnId: "t1")
+        let r1 = coalescer.ingest(f1)
+        let r2 = coalescer.ingest(f2)
+        t.check(r1.flushed == nil && r1.immediate == nil && r2.flushed == nil && r2.immediate == nil,
+                "Small consecutive deltas buffer inside coalescer")
+        let r3 = coalescer.ingest(f3)
+        t.check(r3.flushed?.delta == "Hello world!" && r3.flushed?.seq == 11 && r3.immediate?.type == "run.completed",
+                "Non-delta event flushes coalesced delta before dispatching completion")
+
+        let big1 = HubSSEFrame(type: "run.delta", seq: 20, harness: "codex", sessionId: "s1", runId: "r1", turnId: "t2", delta: String(repeating: "x", count: 16))
+        let rBig = coalescer.ingest(big1)
+        t.check(rBig.flushed?.delta?.count == 16 && rBig.immediate == nil && !coalescer.hasBufferedFrame,
+                "Oversized delta flushes immediately at threshold")
+
         print("\nSummary: \(t.passed) passed, \(t.failed) failed")
         if t.failed > 0 {
             Foundation.exit(1)

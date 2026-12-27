@@ -1293,7 +1293,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
         return archivedIds;
       }
       const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
       if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
         sqliteArchivedCache = { sig, archivedIds: new Set() };
         return archivedIds;
@@ -1449,7 +1449,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     let db = null;
     try {
       const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 2000 });
+      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
       const tableInfo = db.prepare("PRAGMA table_info(threads)").all();
       if (!Array.isArray(tableInfo) || tableInfo.length === 0) {
         return dbMap;

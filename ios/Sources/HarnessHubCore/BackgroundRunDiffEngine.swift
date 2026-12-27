@@ -768,3 +768,114 @@ public struct LiveRunStreamState: Equatable, Sendable {
         stepCount += 1
     }
 }
+
+/// Bounds repeated automatic bottom-follow attempts when proximity remains non-near
+/// (e.g., when keyboard overlap or layout prevents the bottom anchor from becoming visible).
+public struct HubAutoFollowGate: Equatable, Sendable {
+    public let maxNonNearRetries: Int
+    public private(set) var consecutiveNonNearFollows: Int = 0
+
+    public init(maxNonNearRetries: Int = 3) {
+        self.maxNonNearRetries = max(1, maxNonNearRetries)
+    }
+
+    public var canFollowFromNonNear: Bool {
+        consecutiveNonNearFollows < maxNonNearRetries
+    }
+
+    public mutating func markNearBottom() {
+        consecutiveNonNearFollows = 0
+    }
+
+    public mutating func resetBackoff() {
+        consecutiveNonNearFollows = 0
+    }
+
+    public mutating func consumePermission(fromNonNearProximity: Bool) -> Bool {
+        if fromNonNearProximity {
+            guard consecutiveNonNearFollows < maxNonNearRetries else {
+                return false
+            }
+            consecutiveNonNearFollows += 1
+            return true
+        }
+        consecutiveNonNearFollows = 0
+        return true
+    }
+}
+
+/// Coalesces rapid `run.delta` / `run.reasoning` SSE chunks for the same target stream
+/// so fast streaming outputs do not trigger per-token MainActor SwiftUI diff storms.
+public struct HubSSEDeltaCoalescer: Sendable {
+    public let maxBufferedUTF16Count: Int
+    public let maxBufferedFrames: Int
+    private var buffered: HubSSEFrame?
+    private var bufferedCount: Int = 0
+
+    public init(maxBufferedUTF16Count: Int = 512, maxBufferedFrames: Int = 12) {
+        self.maxBufferedUTF16Count = max(16, maxBufferedUTF16Count)
+        self.maxBufferedFrames = max(1, maxBufferedFrames)
+    }
+
+    public var hasBufferedFrame: Bool {
+        buffered != nil
+    }
+
+    public static func isCoalescable(_ frame: HubSSEFrame) -> Bool {
+        guard frame.type == "run.delta" || frame.type == "run.reasoning" else { return false }
+        guard let delta = frame.delta, !delta.isEmpty else { return false }
+        return true
+    }
+
+    private static func sharesStreamKey(_ lhs: HubSSEFrame, _ rhs: HubSSEFrame) -> Bool {
+        lhs.type == rhs.type
+            && lhs.harness == rhs.harness
+            && lhs.sessionId == rhs.sessionId
+            && lhs.runId == rhs.runId
+            && lhs.turnId == rhs.turnId
+            && lhs.itemId == rhs.itemId
+    }
+
+    public mutating func ingest(_ frame: HubSSEFrame) -> (flushed: HubSSEFrame?, immediate: HubSSEFrame?) {
+        guard Self.isCoalescable(frame) else {
+            let previous = flush()
+            return (previous, frame)
+        }
+
+        if var current = buffered {
+            if Self.sharesStreamKey(current, frame) {
+                current.delta = (current.delta ?? "") + (frame.delta ?? "")
+                if let seq = frame.seq { current.seq = seq }
+                if let p = frame.progressText, !p.isEmpty { current.progressText = p }
+                if let hb = frame.heartbeatState, !hb.isEmpty { current.heartbeatState = hb }
+                bufferedCount += 1
+                if (current.delta?.utf16.count ?? 0) >= maxBufferedUTF16Count || bufferedCount >= maxBufferedFrames {
+                    buffered = nil
+                    bufferedCount = 0
+                    return (current, nil)
+                }
+                buffered = current
+                return (nil, nil)
+            } else {
+                buffered = frame
+                bufferedCount = 1
+                return (current, nil)
+            }
+        }
+
+        if (frame.delta?.utf16.count ?? 0) >= maxBufferedUTF16Count || maxBufferedFrames <= 1 {
+            return (frame, nil)
+        }
+        buffered = frame
+        bufferedCount = 1
+        return (nil, nil)
+    }
+
+    public mutating func flush() -> HubSSEFrame? {
+        defer {
+            buffered = nil
+            bufferedCount = 0
+        }
+        return buffered
+    }
+}

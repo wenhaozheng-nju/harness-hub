@@ -725,7 +725,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       await fs.access(confinedStateDb);
       const DatabaseSync = await loadDatabaseSync();
       if (DatabaseSync) {
-        const db = new DatabaseSync(confinedStateDb, { readOnly: true, timeout: 2000 });
+        const db = new DatabaseSync(confinedStateDb, { readOnly: true, timeout: 400 });
         try {
           const colsRaw = db.prepare("PRAGMA table_info(agent_databases)").all();
           if (Array.isArray(colsRaw) && colsRaw.length > 0) {
@@ -903,7 +903,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       const meta = agentMeta.get(aid) || { id: aid, name: aid, model: "default" };
       let db = null;
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
+        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
         const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
         if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
         const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -1084,7 +1084,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
 
       let db = null;
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 2000 });
+        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
         const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
         if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
         const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
