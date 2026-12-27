@@ -28,6 +28,7 @@ const SUITES = [
   { name: "antigravity-desktop", file: "test-antigravity-desktop.mjs" },
   { name: "muse", file: "test-muse.mjs" },
   { name: "runtime-recovery", file: "test-runtime-recovery.mjs" },
+  { name: "session-directory-concurrency", file: "test-session-directory-concurrency.mjs" },
   { name: "unified-assistant", file: "test-unified-assistant.mjs" },
   { name: "assistant-interruption", file: "test-assistant-interruption.mjs" },
   { name: "assistant-status", file: "test-assistant-status.mjs" },

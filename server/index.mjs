@@ -9,6 +9,7 @@ import { createMuseSync } from "./adapters/muse.mjs";
 import { transcriptMessageLimit } from "./adapters/transcript.mjs";
 import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
 import { createAuthManager } from "./lib/auth.mjs";
+import { createInFlightRequests } from "./lib/in-flight-requests.mjs";
 import {
   expandUserPath,
   isDirectModuleRun,
@@ -601,8 +602,17 @@ export async function createHubServer(opts = {}) {
     return deduped;
   }
 
+  const sessionDirectoryRequests = createInFlightRequests();
+
+  function listSessionDirectory({ harness = "all", search = "", cwd = "", fresh = false, limit = 80 } = {}) {
+    const key = JSON.stringify([harness, search, cwd, fresh, limit]);
+    return sessionDirectoryRequests.run(key, () => adapters.listSessions({ harness, search, cwd, fresh, limit }));
+  }
+
   function invalidateBootstrapFast() {
     bootstrapFastCache = null;
+    bootstrapFastPromise = null;
+    sessionDirectoryRequests.clear();
   }
 
   async function getBootstrapFast() {
@@ -611,19 +621,20 @@ export async function createHubServer(opts = {}) {
       return bootstrapFastCache.value;
     }
     if (bootstrapFastPromise) return bootstrapFastPromise;
-    bootstrapFastPromise = Promise.all([
+    const request = Promise.all([
       adapters.listModels(),
-      adapters.listSessions({ limit: 120 }),
+      listSessionDirectory({ limit: 120 }),
     ])
       .then(([models, rawSessions]) => {
         const value = { models, rawSessions };
-        bootstrapFastCache = { at: Date.now(), value };
+        if (bootstrapFastPromise === request) bootstrapFastCache = { at: Date.now(), value };
         return value;
       })
       .finally(() => {
-        bootstrapFastPromise = null;
+        if (bootstrapFastPromise === request) bootstrapFastPromise = null;
       });
-    return bootstrapFastPromise;
+    bootstrapFastPromise = request;
+    return request;
   }
 
   async function getBootstrapAux() {
@@ -1825,7 +1836,7 @@ export async function createHubServer(opts = {}) {
       const [discSnap, models, rawSessions, resources, localUsageRollups] = await Promise.all([
         discovery.discoverAll({ fresh: false }).catch(() => ({ localHarnesses: [], lanPeers: [] })),
         adapters.listModels().catch(() => ({})),
-        adapters.listSessions({ limit: 80 }).catch(() => []),
+        listSessionDirectory({ limit: 80 }).catch(() => []),
         collectHostResources().catch(() => null),
         readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
       ]);
@@ -1846,7 +1857,7 @@ export async function createHubServer(opts = {}) {
         resources,
       };
     },
-    listSessions: async (q) => decorateSessionList(await adapters.listSessions(q || { limit: 150 })),
+    listSessions: async (q) => decorateSessionList(await listSessionDirectory(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
     launchSessionTurn: async (harness, body, { memoryPrompt } = {}) =>
       runAdapterTurn(harness, body, { fromAssistant: true, memoryPrompt, decodedImages: decodeInputImages(body.images) }),
@@ -2243,7 +2254,7 @@ export async function createHubServer(opts = {}) {
           const harness = url.searchParams.get("harness") || "all";
           const search = url.searchParams.get("search") || "";
           const limit = Number(url.searchParams.get("limit")) || 80;
-          const all = await adapters.listSessions({ harness, search, limit });
+          const all = await listSessionDirectory({ harness, search, limit });
           const localOnly = all.filter((s) => !isRemoteHarness(s.harness));
           sendJson(res, 200, { sessions: decorateSessionList(localOnly) });
           return;
@@ -2681,7 +2692,7 @@ export async function createHubServer(opts = {}) {
         const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 120));
         const cwd = url.searchParams.get("cwd") || "";
         const fresh = url.searchParams.get("fresh") === "1";
-        const raw = await adapters.listSessions({ harness, search, cwd, fresh, limit: cwd ? 500 : limit });
+        const raw = await listSessionDirectory({ harness, search, cwd, fresh, limit: cwd ? 500 : limit });
         const matched = cwd ? raw.filter((session) => session.cwd === cwd).slice(0, limit) : raw;
         sendJson(res, 200, { ok: true, sessions: decorateSessionList(matched) });
         return;
@@ -3121,7 +3132,7 @@ export async function createHubServer(opts = {}) {
         const limit = Number(url.searchParams.get("limit")) || 28;
         const need = (name) => category === "all" || category === name;
         const [sessions, skillsData, kbEntries, agents] = await Promise.all([
-          need("session") ? adapters.listSessions({ limit: 50 }).catch(() => []) : [],
+          need("session") ? listSessionDirectory({ limit: 50 }).catch(() => []) : [],
           need("skill") ? memory.getSkillsMatrix().catch(() => null) : null,
           need("kb") || need("memory") ? getKbMentionEntries(q) : [],
           need("agent") && !config.demo ? adapters.getAdapter?.("openclaw")?.listAgents?.().catch(() => []) : [],
@@ -3168,7 +3179,7 @@ export async function createHubServer(opts = {}) {
         const harness = url.searchParams.get("harness") || "all";
         const search = url.searchParams.get("search") || url.searchParams.get("q") || "";
         const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit")) || 50));
-        const raw = await adapters.listSessions({ harness, search, limit });
+        const raw = await listSessionDirectory({ harness, search, limit });
         const decorated = decorateSessionList(raw).map((s) => ({
           id: s.id,
           harness: s.harness,
