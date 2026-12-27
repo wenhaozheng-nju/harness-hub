@@ -59,10 +59,12 @@ export function retainObservedTranscriptTail(previous, incoming) {
   const sameTurn = !previous.activeTurnId || !incoming.activeTurnId || previous.activeTurnId === incoming.activeTurnId;
   const terminal = incoming.terminalTurnId;
   const sameTerminal = Boolean(terminal && terminal === previous.terminalTurnId);
+  const knownAfterAnchor = matchingIndex >= 0 ? known.slice(matchingIndex + 1) : [];
   const confirmedEnding = terminal && previous.activeTurnId === terminal &&
-    known.some((item) => item.role === "assistant" && item.turnId === terminal &&
-      (item.phase === "final_answer" || (item.status === "completed" && item.phase !== "commentary")));
-  if (!sameTurn || (terminal && previous.terminalTurnId && !sameTerminal && !confirmedEnding) ||
+    knownAfterAnchor.some((item) => item.role === "assistant" && (!item.turnId || item.turnId === terminal) &&
+      (item.phase === "final_answer" || (item.status === "completed" && item.phase !== "commentary")) &&
+      typeof item.text === "string" && item.text.trim());
+  if (!sameTurn || (terminal && previous.terminalTurnId && !sameTerminal && !confirmedEnding && !summaryOlder) ||
       (terminal && !sameTerminal && !confirmedEnding && !summaryOlder)) return incoming;
 
   const extendsKnown = matchingIndex >= 0 &&
@@ -87,9 +89,38 @@ export function retainObservedTranscriptTail(previous, incoming) {
   return {
     ...incoming,
     session: summaryOlder ? { ...incoming.session, ...previous.session } : incoming.session,
+    ...(summaryOlder && previous.terminalTurnId ? {
+      terminalTurnId: previous.terminalTurnId,
+      terminalTurnStatus: previous.terminalTurnStatus,
+      terminalTurnEndedAtMs: previous.terminalTurnEndedAtMs,
+    } : {}),
     messages,
     totalMessageCount,
     hasMoreMessages: totalMessageCount > messages.length && Boolean(incoming.hasMoreMessages || previous.hasMoreMessages),
+  };
+}
+
+// Bridge completion can precede the native transcript write, including while the
+// user is on another screen. Keep the explicitly completed reply in that session.
+export function cacheCompletedTranscriptReply(detail, event, turnId) {
+  const text = String(event.text || event.reply || "").trim();
+  const runId = event.runId || turnId;
+  if (!detail || !Array.isArray(detail.messages) || !text || !runId ||
+      event.replayed || event.interrupted || event.aborted || event.retired || event.stillRunning ||
+      event.status === "interrupted" || event.phase === "commentary" ||
+      (detail.activeTurnId && turnId && detail.activeTurnId !== turnId)) return detail;
+  const anchor = detail.messages.findLastIndex((item) => item.role === "user");
+  const alreadySaved = detail.messages.slice(anchor + 1).some((item) =>
+    item.role === "assistant" && item.phase !== "commentary" && item.text?.trim() === text);
+  if (alreadySaved) return detail;
+  const messages = [...detail.messages, {
+    id: "hub-final-" + runId, role: "assistant", phase: "final_answer", status: "completed",
+    text, turnId, createdAtMs: Number(event.ts || event.timestampMs || Date.now()),
+  }];
+  return {
+    ...detail, messages, totalMessageCount: Math.max(messages.length, (detail.totalMessageCount || 0) + 1),
+    ...(turnId ? { terminalTurnId: turnId } : {}),
+    activeTurnId: null, liveRun: null,
   };
 }
 

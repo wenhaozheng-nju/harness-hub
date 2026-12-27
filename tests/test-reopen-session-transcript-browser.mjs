@@ -78,32 +78,56 @@ test("a completed reply survives back to launchpad and reopening before native h
   await card.click();
   await transcript.getByText(prompt.text, { exact: true }).waitFor();
   await page.locator("#sseStatusText").filter({ hasText: "实时在线" }).waitFor();
-  const frame = { type: "session.transcript", harness: session.harness, sessionId: session.id,
-    ...detail(), messages: [prompt, reply], totalMessageCount: 2, seq: ++seq, ts: now };
-  for (const client of clients) client.write("data: " + JSON.stringify(frame) + "\n\n");
+  const emit = (event) => {
+    const frame = { harness: session.harness, sessionId: session.id, ...event, seq: ++seq, ts: Date.now() };
+    for (const client of clients) client.write("data: " + JSON.stringify(frame) + "\n\n");
+  };
+  emit({ type: "session.transcript", ...detail(), messages: [prompt, reply], totalMessageCount: 2 });
   await final.waitFor();
 
-  const reopen = async () => {
+  const reopen = async (title) => {
+    session.title = title;
     await page.locator("#btnBrandHome").click();
     await page.locator("#heroStage").waitFor({ state: "visible" });
     const read = page.waitForResponse((res) => res.url().includes("/api/sessions/codex/history") && res.ok());
     await card.click();
     const payload = await (await read).json();
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForFunction((title) => document.querySelector("#chatTitle")?.textContent === title, title);
     return payload;
   };
-  assert.deepEqual((await reopen()).messages.map(({ id }) => id), ["prompt"]);
+  assert.deepEqual((await reopen("Lagging history received")).messages.map(({ id }) => id), ["prompt"]);
   assert.equal(await final.count(), 1, "the completed reply remains visible after the stale read settles");
   assert.match(await final.innerText(), /Latest native final reply/);
 
   messages = [prompt, reply];
-  assert.equal((await reopen()).messages.length, 2);
+  assert.equal((await reopen("Native history received")).messages.length, 2);
   assert.equal(await final.count(), 1, "native readback must not duplicate the retained reply");
 
   messages = [prompt, correction];
   terminalTurnId = "turn-b";
-  await reopen();
+  await reopen("New terminal turn received");
   await transcript.getByText(correction.text, { exact: true }).waitFor();
   assert.equal(await final.count(), 0, "an authoritative different turn replaces the old snapshot");
+
+  const streamedText = "Turn completed while the session was closed";
+  const currentPrompt = { ...prompt, id: "prompt-c", text: "Another request", createdAtMs: now + 30 };
+  messages = [...messages, currentPrompt];
+  emit({ type: "session.transcript", ...detail(), session: { ...session, status: "running" }, activeTurnId: "turn-c" });
+  await transcript.getByText(currentPrompt.text, { exact: true }).waitFor();
+  emit({ type: "run.started", runId: "run-c", turnId: "turn-c" });
+  emit({ type: "run.delta", runId: "run-c", turnId: "turn-c", text: streamedText });
+  const streamed = transcript.getByText(streamedText, { exact: true });
+  await streamed.waitFor();
+  await page.locator("#btnBrandHome").click();
+  await page.locator("#heroStage").waitFor({ state: "visible" });
+  emit({ type: "run.completed", runId: "run-c", turnId: "turn-c", text: streamedText });
+  terminalTurnId = "turn-c";
+  assert.deepEqual((await reopen("History still waiting for the new final")).messages.map(({ id }) => id),
+    ["prompt", "authoritative-reply", "prompt-c"]);
+  assert.equal(await streamed.count(), 1, "the completed stream remains visible until native history catches up");
+
+  messages = [...messages, { ...reply, id: "native-reply-c", text: streamedText, turnId: "turn-c" }];
+  await reopen("Native completion received");
+  assert.equal(await streamed.count(), 1, "native completion replaces the temporary row without duplicating it");
   assert.deepEqual(errors, []);
 });

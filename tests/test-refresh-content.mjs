@@ -85,6 +85,11 @@ test("an idle snapshot retains an observed terminal tail with the same turn iden
   assert.deepEqual(retainObservedTranscriptTail(previouslyActive, lagging).messages, [prompt, reply]);
   const differentTurn = { ...lagging, terminalTurnId: "turn-b" };
   assert.equal(retainObservedTranscriptTail(previous, differentTurn), differentTurn);
+  const olderTurn = { ...differentTurn, session: { ...session, updatedAtMs: 115 } };
+  assert.equal(retainObservedTranscriptTail(previous, olderTurn).terminalTurnId, "turn-a");
+  assert.deepEqual(retainObservedTranscriptTail(previous, olderTurn).messages, [prompt, reply]);
+  const unlabeled = { ...previouslyActive, messages: [prompt, { ...reply, turnId: undefined }] };
+  assert.equal(retainObservedTranscriptTail(unlabeled, lagging).messages.length, 2);
   const corrected = { ...lagging, messages: [prompt, { ...reply, text: "Corrected answer" }] };
   assert.equal(retainObservedTranscriptTail(previous, corrected), corrected);
 });

@@ -28,7 +28,7 @@ import {
 } from "./session-groups.js";
 import { createComposerAssist } from "./composer-assist.js";
 import { scrollTranscriptToBottom } from "./transcript-scroll.js";
-import { clearTranscriptPreview, readTranscriptPreview, refreshSections, retainObservedTranscriptTail, saveTranscriptPreview } from "./refresh-content.js";
+import { cacheCompletedTranscriptReply, clearTranscriptPreview, readTranscriptPreview, refreshSections, retainObservedTranscriptTail, saveTranscriptPreview } from "./refresh-content.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
 import {
@@ -7197,6 +7197,18 @@ function connectSSE() {
       if (typeof evt.text === "string" && evt.text.trim()) {
         if (!cur.text || evt.text.length >= cur.text.length || cur.text.includes("…[已截断")) {
           cur.text = evt.text;
+        }
+      }
+      if (typeof cacheCompletedTranscriptReply === "function" && typeof sessionDetailCache !== "undefined") {
+        const focused = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId;
+        const previousDetail = focused ? state.chatDetail : sessionDetailCache.get(key);
+        const completedDetail = cacheCompletedTranscriptReply(previousDetail, evt, terminalTurnId);
+        if (completedDetail !== previousDetail) {
+          cacheSessionDetail(key, completedDetail);
+          if (focused) {
+            state.chatDetail = completedDetail;
+            scheduleActiveChatRender();
+          }
         }
       }
       cur.status = "idle";
