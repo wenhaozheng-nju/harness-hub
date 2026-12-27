@@ -340,18 +340,23 @@ export function buildCodexInteractionFromRpcRequest(
     const questions = (Array.isArray(params.questions) ? params.questions : []).map((q, idx) => ({
       id: String(q?.id || `q${idx + 1}`),
       header: String(q?.header || ""),
-      question: String(q?.question || ""),
+      question: String(q?.question || q?.title || ""),
       options: Array.isArray(q?.options)
-        ? q.options.map((o) => ({
-            label: String(o?.label || ""),
-            description: String(o?.description || ""),
-            ...(typeof o?.value === "string" && o.value ? { value: o.value } : {}),
-          }))
+        ? q.options.map((o) =>
+            typeof o === "string"
+              ? { label: o, description: "" }
+              : {
+                  label: String(o?.label ?? o?.title ?? o?.text ?? o?.value ?? ""),
+                  description: String(o?.description || ""),
+                  ...(typeof o?.value === "string" && o.value ? { value: o.value } : {}),
+                }
+          )
         : [],
       allowFreeform: q?.allowFreeform !== false,
       multiSelect: Boolean(q?.multiSelect || q?.isMultiSelect),
       isOther: q?.isOther !== undefined ? Boolean(q.isOther) : true,
       isSecret: Boolean(q?.isSecret),
+      ...(q?.allowEmpty === true ? { allowEmpty: true } : {}),
     }));
     const firstHeader = questions.length === 1 && questions[0].header ? questions[0].header : "";
     return normalizeInteraction({

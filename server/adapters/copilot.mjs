@@ -514,6 +514,8 @@ function getAcpElicitationResponse(interaction, body) {
       }
       const allowed = Array.isArray(field?.items?.enum)
         ? field.items.enum.map(String)
+        : Array.isArray(field?.items?.oneOf)
+        ? field.items.oneOf.map((item) => item?.const).filter((item) => item !== undefined).map(String)
         : Array.isArray(field?.items?.anyOf)
         ? field.items.anyOf.map((item) => item?.const).filter((item) => item !== undefined).map(String)
         : null;
@@ -527,6 +529,8 @@ function getAcpElicitationResponse(interaction, body) {
         ? field.enum.map(String)
         : Array.isArray(field?.oneOf)
         ? field.oneOf.map((item) => item?.const).filter((item) => item !== undefined).map(String)
+        : Array.isArray(field?.anyOf)
+        ? field.anyOf.map((item) => item?.const).filter((item) => item !== undefined).map(String)
         : null;
       const text = String(value);
       if (allowed && !allowed.includes(text)) {
@@ -543,21 +547,33 @@ function getDesktopUserInputResponse(interaction, body) {
   if (!question) throw Object.assign(new Error("Copilot user_input question definition is missing"), { statusCode: 400 });
   const normalized = normalizeUserInputAnswers(body?.answers, interaction.questions);
   const rawSelection = body?.answers?.[question.id];
-  const answers = Array.isArray(rawSelection?.answers)
+  const rawAnswers = Array.isArray(rawSelection?.answers)
     ? rawSelection.answers
     : Array.isArray(rawSelection)
     ? rawSelection
     : typeof rawSelection === "string"
     ? [rawSelection]
     : normalized[question.id]?.answers || [];
-  const answer = String(answers[0] ?? "").trim();
-  if (!answer) throw Object.assign(new Error("Please select or enter an answer"), { statusCode: 400 });
-  const options = Array.isArray(question.options) ? question.options.map((item) => String(item.label ?? item)) : [];
-  const isChoice = options.includes(answer);
-  if (!isChoice && options.length && question.allowFreeform === false) {
-    throw Object.assign(new Error("This question only accepts predefined options"), { statusCode: 400 });
+  const cleaned = rawAnswers.map((item) => String(item ?? "").trim()).filter(Boolean);
+  if (!cleaned.length || (!question.multiSelect && cleaned.length > 1)) {
+    throw Object.assign(new Error("Please select or enter an answer"), { statusCode: 400 });
   }
-  return { answer, wasFreeform: !isChoice };
+  const resolved = [];
+  let allChoices = true;
+  for (const ans of cleaned) {
+    const matched = (Array.isArray(question.options) ? question.options : []).find(
+      (item) => (typeof item === "string" ? item === ans : item.value === ans || item.label === ans)
+    );
+    if (matched) {
+      resolved.push(typeof matched === "string" ? matched : String(matched.label ?? matched));
+    } else if (question.allowFreeform !== false || !question.options?.length) {
+      allChoices = false;
+      resolved.push(ans);
+    } else {
+      throw Object.assign(new Error("This question only accepts predefined options"), { statusCode: 400 });
+    }
+  }
+  return { answer: resolved.join(", "), wasFreeform: !allChoices };
 }
 
 function mergeHubWithNative(hubRecord, nativeRecord, { nativeId, isRunning = false } = {}) {
@@ -876,10 +892,26 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     } else {
       const questionText = typeof reqPayload.question === "string" ? reqPayload.question.trim() : "";
       if (!questionText) return null;
-      const choices = Array.isArray(reqPayload.choices)
-        ? reqPayload.choices.filter((c) => typeof c === "string")
+      const rawChoices = Array.isArray(reqPayload.choices)
+        ? reqPayload.choices
+        : Array.isArray(reqPayload.options)
+        ? reqPayload.options
         : [];
-      const allowFreeform = reqPayload.allowFreeform !== false || choices.length === 0;
+      const options = rawChoices
+        .map((choice) => {
+          if (typeof choice === "string") return { label: choice, description: "" };
+          if (!choice || typeof choice !== "object") return null;
+          const label = String(choice.label ?? choice.title ?? choice.text ?? choice.value ?? "").trim();
+          if (!label) return null;
+          const value = typeof choice.value === "string" && choice.value ? choice.value : "";
+          return {
+            label,
+            description: String(choice.description || ""),
+            ...(value ? { value } : {}),
+          };
+        })
+        .filter(Boolean);
+      const allowFreeform = reqPayload.allowFreeform !== false || options.length === 0;
       interaction = {
         requestId,
         rawRequestId: rawId,
@@ -895,9 +927,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             id: "answer",
             header: "Copilot Desktop",
             question: questionText,
-            options: choices.map((label) => ({ label: String(label), description: "" })),
+            options,
             allowFreeform,
             isOther: allowFreeform,
+            ...(reqPayload.multiSelect === true || reqPayload.isMultiSelect === true || reqPayload.allowMultiSelect === true
+              ? { multiSelect: true }
+              : {}),
           },
         ],
         details: { source: "copilot-desktop", nativeSessionId, canDismiss: false },

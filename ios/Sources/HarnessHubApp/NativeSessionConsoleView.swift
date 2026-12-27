@@ -3727,6 +3727,7 @@ struct PendingInteractionCardView: View {
     @State private var selectedOptionsByQ: [String: [String]] = [:]
     @State private var freeformByQ: [String: String] = [:]
     @State private var formValues: [String: String] = [:]
+    @State private var multiFormValues: [String: [String]] = [:]
 
     private var normalizedKind: String {
         switch interaction.kind.lowercased() {
@@ -3966,6 +3967,7 @@ struct PendingInteractionCardView: View {
                                                     .stroke(isSelected ? HubTheme.accent : HubTheme.border, lineWidth: 1)
                                             )
                                     )
+                                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -4091,6 +4093,41 @@ struct PendingInteractionCardView: View {
                                 .foregroundStyle(HubTheme.textSecondary)
                         }
                         .tint(HubTheme.accent)
+                    } else if field.isMultiSelect && !field.enumValues.isEmpty {
+                        let currentList = multiFormValues[field.name] ?? field.defaultValues
+                        HubFlowLayout(spacing: 6, lineSpacing: 6) {
+                            ForEach(field.enumValues, id: \.self) { val in
+                                let selected = currentList.contains(val)
+                                Button {
+                                    var next = multiFormValues[field.name] ?? field.defaultValues
+                                    if let idx = next.firstIndex(of: val) {
+                                        next.remove(at: idx)
+                                    } else {
+                                        next.append(val)
+                                    }
+                                    multiFormValues[field.name] = next
+                                    coordinator.triggerHaptic(.light)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: selected ? "checkmark.square.fill" : "square")
+                                            .font(.system(size: 11))
+                                        Text(field.displayTitle(for: val))
+                                            .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundStyle(selected ? .white : HubTheme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? HubTheme.accent : HubTheme.surface)
+                                            .overlay(Capsule().stroke(selected ? HubTheme.accent : HubTheme.border, lineWidth: 1))
+                                    )
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
                     } else if !field.enumValues.isEmpty {
                         let current = formValues[field.name] ?? field.defaultValue
                         HubFlowLayout(spacing: 6, lineSpacing: 6) {
@@ -4100,7 +4137,7 @@ struct PendingInteractionCardView: View {
                                     formValues[field.name] = val
                                     coordinator.triggerHaptic(.light)
                                 } label: {
-                                    Text(val)
+                                    Text(field.displayTitle(for: val))
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(selected ? .white : HubTheme.textPrimary)
                                         .padding(.horizontal, 10)
@@ -4110,6 +4147,7 @@ struct PendingInteractionCardView: View {
                                                 .fill(selected ? HubTheme.accent : HubTheme.surface)
                                                 .overlay(Capsule().stroke(selected ? HubTheme.accent : HubTheme.border, lineWidth: 1))
                                         )
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -4254,7 +4292,14 @@ struct PendingInteractionCardView: View {
     }
 
     private func seedFormDefaults() {
-        for field in interaction.formFields where formValues[field.name] == nil {
+        for field in interaction.formFields {
+            if field.isMultiSelect {
+                if multiFormValues[field.name] == nil && !field.defaultValues.isEmpty {
+                    multiFormValues[field.name] = field.defaultValues
+                }
+                continue
+            }
+            guard formValues[field.name] == nil else { continue }
             if !field.defaultValue.isEmpty {
                 formValues[field.name] = field.defaultValue
             } else if field.type.lowercased() == "boolean" {
@@ -4264,15 +4309,45 @@ struct PendingInteractionCardView: View {
     }
 
     private func submitFormElicitation() async {
-        var payload: [String: String] = [:]
+        var payload: [String: HubJSONValue] = [:]
         for field in interaction.formFields {
+            if field.isMultiSelect {
+                let selected = multiFormValues[field.name] ?? field.defaultValues
+                if field.required && selected.isEmpty {
+                    coordinator.showToast("请先选择：\(field.title)", isError: true)
+                    return
+                }
+                if !selected.isEmpty || field.required {
+                    payload[field.name] = .stringArray(selected)
+                }
+                continue
+            }
             let raw = (formValues[field.name] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
             if field.required && raw.isEmpty {
                 coordinator.showToast("请填写必填项：\(field.title)", isError: true)
                 return
             }
             if !raw.isEmpty {
-                payload[field.name] = raw
+                switch field.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "boolean":
+                    if raw.lowercased() == "true" || raw == "1" { payload[field.name] = .bool(true) }
+                    else if raw.lowercased() == "false" || raw == "0" { payload[field.name] = .bool(false) }
+                    else { payload[field.name] = .string(raw) }
+                case "integer":
+                    if let v = Int(raw) { payload[field.name] = .int(v) }
+                    else {
+                        coordinator.showToast("「\(field.title)」需要填写整数", isError: true)
+                        return
+                    }
+                case "number":
+                    if let v = Double(raw), v.isFinite { payload[field.name] = .double(v) }
+                    else {
+                        coordinator.showToast("「\(field.title)」需要填写数字", isError: true)
+                        return
+                    }
+                default:
+                    payload[field.name] = .string(raw)
+                }
             }
         }
         await submitPayload(.formElicitation(action: "accept", content: payload))

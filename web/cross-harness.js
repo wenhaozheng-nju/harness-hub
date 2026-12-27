@@ -497,6 +497,10 @@ export function createCrossHarnessController({
   getOpenClawAgents,
   getHarnessOnline,
   getExtraHarnesses,
+  renderInteractionCardHtml,
+  bindInteractionContainer,
+  clearInteractionDraft,
+  onInteractionResolved,
   onOpenSession,
   onInsertIntoComposer,
 } = {}) {
@@ -550,10 +554,23 @@ export function createCrossHarnessController({
   let relayResult = null;
   let relayPromptSent = "";
   let relayTargetSent = "";
+  let answeredRelayInteractionId = "";
+  let inlineInteractionSubmitting = false;
   const pendingRelaysBySource = new Map();
 
   function relaySourceKey() {
     return JSON.stringify([sourceCtx.harness, sourceCtx.sessionId]);
+  }
+
+  function getScopedPendingInteraction(res) {
+    const item = res?.pendingInteraction;
+    if (!item || typeof item !== "object" || !item.requestId) return null;
+    if (String(res.status || "").toLowerCase() !== "waiting_input") return null;
+    if (!res.runId || !res.harness || !res.sessionId) return null;
+    if (item.harness !== res.harness || String(item.sessionId || "") !== String(res.sessionId)) return null;
+    if (item.runId && item.runId !== res.runId) return null;
+    if (answeredRelayInteractionId && item.requestId === answeredRelayInteractionId) return null;
+    return item;
   }
 
   function canResumeRelay(result) {
@@ -1126,6 +1143,14 @@ export function createCrossHarnessController({
       res.pendingInteraction?.message ||
       "";
 
+    const inlineInteraction = getScopedPendingInteraction(res);
+    const inlineInteractionHtml =
+      inlineInteraction && typeof renderInteractionCardHtml === "function"
+        ? '<div class="ch-relay-interaction">' +
+          renderInteractionCardHtml(inlineInteraction, 1, inlineInteractionSubmitting) +
+          "</div>"
+        : "";
+
     return (
       '<div class="ch-relay-result ' +
       statusMeta.cls +
@@ -1145,7 +1170,9 @@ export function createCrossHarnessController({
       (dur ? '<span class="ch-meta-chip">' + escHtml(dur) + "</span>" : "") +
       "</div>" +
       "</div>" +
-      (status === "waiting_input"
+      (inlineInteractionHtml
+        ? inlineInteractionHtml
+        : status === "waiting_input"
         ? '<div class="ch-relay-note">目标引擎需要人工审批或回答问题' +
           (pendingPrompt ? "：「" + escHtml(truncateText(pendingPrompt, 120)) + "」" : "，请跳转到对方会话继续确认。") +
           "</div>"
@@ -1359,6 +1386,8 @@ export function createCrossHarnessController({
     relayStartedAt = Date.now();
     relayError = "";
     relayResult = null;
+    answeredRelayInteractionId = "";
+    inlineInteractionSubmitting = false;
     pendingRelaysBySource.delete(relaySourceKey());
     relayPromptSent = cleanPrompt;
     relayTargetSent = targetHarness;
@@ -1614,6 +1643,59 @@ export function createCrossHarnessController({
       close();
       onOpenSession?.(destH, destId);
     });
+
+    const inlineWrap = mountEl.querySelector(".ch-relay-interaction");
+    if (inlineWrap && typeof bindInteractionContainer === "function") {
+      bindInteractionContainer(inlineWrap, {
+        getInteraction: (reqId) => {
+          const item = getScopedPendingInteraction(relayResult);
+          return item && item.requestId === reqId ? item : null;
+        },
+        isSubmitting: () => inlineInteractionSubmitting,
+        onSubmit: async (interaction, body, { successMsg = "已发送回答" } = {}) => {
+          if (inlineInteractionSubmitting || typeof api !== "function") return;
+          inlineInteractionSubmitting = true;
+          render();
+          try {
+            const url =
+              "/api/sessions/" +
+              encodeURIComponent(interaction.harness) +
+              "/" +
+              encodeURIComponent(interaction.sessionId) +
+              "/interactions/" +
+              encodeURIComponent(interaction.requestId) +
+              "/respond";
+            const result = await api(url, {
+              method: "POST",
+              body: JSON.stringify(body),
+            });
+            if (result?.ok === false) throw new Error(result.error || "引擎未接收此回复");
+            inlineInteractionSubmitting = false;
+            answeredRelayInteractionId = interaction.requestId;
+            clearInteractionDraft?.(interaction.requestId);
+            onInteractionResolved?.(interaction);
+            toast?.(successMsg);
+            if (relayResult && relayResult.runId === (interaction.runId || relayResult.runId)) {
+              relayResult = {
+                ...relayResult,
+                status: "running",
+                pendingInteraction: null,
+                pendingInteractionTitle: "",
+              };
+            }
+            if (openState && relayResult?.runId) {
+              void refreshRelay({ wait: true });
+            } else {
+              render();
+            }
+          } catch (err) {
+            inlineInteractionSubmitting = false;
+            toast?.("提交回答失败：" + (err?.message || err));
+            render();
+          }
+        },
+      });
+    }
   }
 
   function render() {
@@ -1704,6 +1786,8 @@ export function createCrossHarnessController({
     relayResult = pending?.result || null;
     relayPromptSent = pending?.prompt || "";
     relayTargetSent = pending?.result.harness || "";
+    answeredRelayInteractionId = "";
+    inlineInteractionSubmitting = false;
 
     openState = true;
     render();

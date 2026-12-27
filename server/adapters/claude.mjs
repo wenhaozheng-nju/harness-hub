@@ -93,14 +93,19 @@ export function createClaudeInteractionChannel({ runId = "", getSessionId = () =
         .map((q, idx) => ({
           id: `q${idx + 1}`,
           header: String(q?.header || `Question ${idx + 1}`),
-          question: String(q?.question || "").trim(),
+          question: String(q?.question || q?.title || "").trim(),
           options: (Array.isArray(q?.options) ? q.options : [])
-            .map((o) => ({
-              label: String(o?.label || "").trim(),
-              description: String(o?.description || ""),
-            }))
+            .map((o) =>
+              typeof o === "string"
+                ? { label: o.trim(), description: "" }
+                : {
+                    label: String(o?.label ?? o?.title ?? o?.text ?? o?.value ?? "").trim(),
+                    description: String(o?.description || ""),
+                    ...(typeof o?.value === "string" && o.value ? { value: o.value } : {}),
+                  }
+            )
             .filter((o) => o.label),
-          multiSelect: q?.multiSelect === true,
+          multiSelect: q?.multiSelect === true || q?.isMultiSelect === true,
           allowFreeform: true,
           isOther: true,
         }))

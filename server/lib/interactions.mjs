@@ -65,7 +65,7 @@ export function normalizeQuestionOption(opt) {
   if (!opt || typeof opt !== "object") {
     return { label: "", description: "", recommended: false };
   }
-  const label = String(opt.label ?? opt.title ?? opt.value ?? "").trim();
+  const label = String(opt.label ?? opt.title ?? opt.text ?? opt.value ?? "").trim();
   const value = typeof opt.value === "string" && opt.value.trim() ? opt.value.trim() : undefined;
   const recommended =
     opt.recommended !== undefined
@@ -105,16 +105,17 @@ export function normalizeQuestion(q, idx = 0) {
       : options.length === 0
       ? true
       : isOther;
+  const multiSelect = q.multiSelect === true || q.isMultiSelect === true;
   return {
     id: String(q.id || q.questionId || "q" + (idx + 1)),
     header: String(q.header || ""),
-    question: String(q.question ?? q.prompt ?? ""),
+    question: String(q.question ?? q.prompt ?? q.title ?? ""),
     options,
     allowFreeform,
     isOther,
     isSecret: Boolean(q.isSecret),
     required: q.required !== false && q.allowEmpty !== true,
-    ...(q.multiSelect === true ? { multiSelect: true } : {}),
+    ...(multiSelect ? { multiSelect: true } : {}),
     ...(q.allowEmpty === true ? { allowEmpty: true } : {}),
     ...(q.canDismiss === true ? { canDismiss: true } : {}),
   };

@@ -421,8 +421,8 @@ export function normalizeOpenClawQuestionInteraction(rec, { resolveSession = nul
       const options = Array.isArray(q?.options)
         ? q.options
             .map((o) => ({
-              label: String(typeof o === "string" ? o : o?.label || o?.value || "").trim(),
-              value: String(typeof o === "string" ? o : o?.value ?? o?.label ?? "").trim(),
+              label: String(typeof o === "string" ? o : o?.label ?? o?.title ?? o?.text ?? o?.value ?? "").trim(),
+              value: String(typeof o === "string" ? o : (typeof o?.value === "string" && o.value ? o.value : o?.label ?? o?.title ?? o?.text ?? "")).trim(),
               description: String(o?.description || ""),
             }))
             .filter((o) => o.label)
@@ -432,12 +432,12 @@ export function normalizeOpenClawQuestionInteraction(rec, { resolveSession = nul
       return {
         id: String(q?.questionId || q?.id || `q${idx + 1}`),
         header: String(q?.header || ""),
-        question: String(q?.question || "").trim(),
+        question: String(q?.question || q?.title || "").trim(),
         options,
         allowFreeform,
         isOther: allowFreeform,
         isSecret: Boolean(q?.isSecret),
-        multiSelect: q?.multiSelect === true,
+        multiSelect: q?.multiSelect === true || q?.isMultiSelect === true,
         allowEmpty: q?.allowEmpty === true,
       };
     })

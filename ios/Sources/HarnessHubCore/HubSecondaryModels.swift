@@ -780,7 +780,7 @@ public struct HubInteractionOption: Identifiable, Codable, Equatable, Hashable, 
     }
 
     public static func fromJSON(_ dict: [String: Any], index: Int = 0) -> HubInteractionOption? {
-        let label = HubJSON.trimmedStr(dict, "label", "title", "value")
+        let label = HubJSON.trimmedStr(dict, "label", "title", "text", "value")
         guard !label.isEmpty else { return nil }
         let value = HubJSON.trimmedStr(dict, "value", "id", default: label)
         let desc = HubJSON.trimmedStr(dict, "description")
@@ -821,7 +821,7 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
     public static func fromJSON(_ dict: [String: Any], index: Int = 0) -> HubInteractionQuestion {
         let id = HubJSON.trimmedStr(dict, "id", default: "q\(index + 1)")
         let header = HubJSON.trimmedStr(dict, "header")
-        let question = HubJSON.trimmedStr(dict, "question", "prompt")
+        let question = HubJSON.trimmedStr(dict, "question", "prompt", "title")
         let rawOpts = (dict["options"] as? [Any]) ?? (dict["choices"] as? [Any]) ?? []
         let options: [HubInteractionOption] = rawOpts.enumerated().compactMap { idx, raw in
             if let s = raw as? String {
@@ -841,10 +841,28 @@ public struct HubInteractionQuestion: Identifiable, Codable, Equatable, Hashable
             question: question,
             options: options,
             allowFreeform: allowFreeform,
-            multiSelect: HubJSON.bool(dict, "multiSelect"),
+            multiSelect: HubJSON.bool(dict, "multiSelect", "isMultiSelect"),
             isSecret: HubJSON.bool(dict, "isSecret"),
             allowEmpty: HubJSON.optBool(dict, "allowEmpty")
         )
+    }
+}
+
+public enum HubJSONValue: Sendable, Equatable {
+    case string(String)
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case stringArray([String])
+
+    public var jsonObject: Any {
+        switch self {
+        case let .string(v): return v
+        case let .bool(v): return v
+        case let .int(v): return v
+        case let .double(v): return v
+        case let .stringArray(v): return v
+        }
     }
 }
 
@@ -856,7 +874,10 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
     public var type: String
     public var required: Bool
     public var enumValues: [String]
+    public var enumTitles: [String: String]
     public var defaultValue: String
+    public var isMultiSelect: Bool
+    public var defaultValues: [String]
 
     public init(
         name: String,
@@ -865,7 +886,10 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
         type: String = "string",
         required: Bool = false,
         enumValues: [String] = [],
-        defaultValue: String = ""
+        enumTitles: [String: String] = [:],
+        defaultValue: String = "",
+        isMultiSelect: Bool = false,
+        defaultValues: [String] = []
     ) {
         self.name = name
         self.title = title.isEmpty ? name : title
@@ -873,7 +897,85 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
         self.type = type
         self.required = required
         self.enumValues = enumValues
+        self.enumTitles = enumTitles
         self.defaultValue = defaultValue
+        self.isMultiSelect = isMultiSelect
+        self.defaultValues = defaultValues
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, title, description, type, required, enumValues, enumTitles, defaultValue, isMultiSelect, defaultValues
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let name = try c.decode(String.self, forKey: .name)
+        self.name = name
+        let title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        self.title = title.isEmpty ? name : title
+        self.description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        self.type = (try? c.decodeIfPresent(String.self, forKey: .type)) ?? "string"
+        self.required = (try? c.decodeIfPresent(Bool.self, forKey: .required)) ?? false
+        self.enumValues = (try? c.decodeIfPresent([String].self, forKey: .enumValues)) ?? []
+        self.enumTitles = (try? c.decodeIfPresent([String: String].self, forKey: .enumTitles)) ?? [:]
+        self.defaultValue = (try? c.decodeIfPresent(String.self, forKey: .defaultValue)) ?? ""
+        self.isMultiSelect = (try? c.decodeIfPresent(Bool.self, forKey: .isMultiSelect)) ?? false
+        self.defaultValues = (try? c.decodeIfPresent([String].self, forKey: .defaultValues)) ?? []
+    }
+
+    public func displayTitle(for enumValue: String) -> String {
+        enumTitles[enumValue] ?? enumValue
+    }
+
+    private static func extractScalarChoices(from spec: [String: Any]) -> (values: [String], titles: [String: String]) {
+        var values: [String] = []
+        var titles: [String: String] = [:]
+        if let rawEnum = spec["enum"] as? [Any] {
+            let enumNames = spec["enumNames"] as? [Any] ?? []
+            for (idx, item) in rawEnum.enumerated() {
+                let strVal: String?
+                if let s = item as? String {
+                    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    strVal = t.isEmpty ? nil : t
+                } else if let b = item as? Bool {
+                    strVal = b ? "true" : "false"
+                } else if let n = item as? NSNumber {
+                    strVal = n.stringValue
+                } else {
+                    strVal = nil
+                }
+                if let strVal {
+                    values.append(strVal)
+                    if idx < enumNames.count, let label = enumNames[idx] as? String {
+                        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedLabel.isEmpty && trimmedLabel != strVal {
+                            titles[strVal] = trimmedLabel
+                        }
+                    }
+                }
+            }
+        }
+        if values.isEmpty {
+            let union = (spec["oneOf"] as? [[String: Any]]) ?? (spec["anyOf"] as? [[String: Any]]) ?? []
+            for entry in union {
+                let constVal: String?
+                if let s = HubJSON.optStr(entry, "const") {
+                    constVal = s
+                } else if let b = entry["const"] as? Bool {
+                    constVal = b ? "true" : "false"
+                } else {
+                    constVal = nil
+                }
+                if let constVal {
+                    values.append(constVal)
+                    let label = HubJSON.trimmedStr(entry, "title", "label")
+                    if !label.isEmpty && label != constVal {
+                        titles[constVal] = label
+                    }
+                }
+            }
+        }
+        return (values, titles)
     }
 
     public static func listFromSchema(_ schema: [String: Any]?) -> [HubInteractionFormField] {
@@ -882,6 +984,7 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
         let keys = props.keys.sorted()
         return keys.compactMap { key in
             guard let fieldDict = props[key] as? [String: Any] else { return nil }
+            let fieldType = HubJSON.trimmedStr(fieldDict, "type", default: "string")
             let defaultVal: String
             if let s = fieldDict["default"] as? String {
                 defaultVal = s
@@ -892,14 +995,28 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
             } else {
                 defaultVal = ""
             }
+            var isMultiSelect = false
+            var defaultValues: [String] = []
+            var extracted = extractScalarChoices(from: fieldDict)
+            if extracted.values.isEmpty, fieldType.lowercased() == "array", let items = fieldDict["items"] as? [String: Any] {
+                let itemChoices = extractScalarChoices(from: items)
+                if !itemChoices.values.isEmpty {
+                    extracted = itemChoices
+                    isMultiSelect = true
+                    defaultValues = HubJSON.strArray(fieldDict, "default")
+                }
+            }
             return HubInteractionFormField(
                 name: key,
                 title: HubJSON.trimmedStr(fieldDict, "title", default: key),
                 description: HubJSON.trimmedStr(fieldDict, "description"),
-                type: HubJSON.trimmedStr(fieldDict, "type", default: "string"),
+                type: fieldType,
                 required: requiredSet.contains(key),
-                enumValues: HubJSON.strArray(fieldDict, "enum"),
-                defaultValue: defaultVal
+                enumValues: extracted.values,
+                enumTitles: extracted.titles,
+                defaultValue: defaultVal,
+                isMultiSelect: isMultiSelect,
+                defaultValues: defaultValues
             )
         }
     }
@@ -909,7 +1026,7 @@ public enum HubInteractionResponsePayload: Sendable, Equatable {
     case approval(decision: String)
     case exitPlanMode(action: String, feedback: String?)
     case userInput(answers: [String: [String]])
-    case formElicitation(action: String, content: [String: String])
+    case formElicitation(action: String, content: [String: HubJSONValue])
     case raw(decision: String?, answer: String?, value: String?)
 
     public func toJSON() -> [String: Any] {
@@ -937,7 +1054,7 @@ public enum HubInteractionResponsePayload: Sendable, Equatable {
         case let .formElicitation(action, content):
             return [
                 "action": action,
-                "content": content,
+                "content": content.mapValues(\.jsonObject),
             ]
         case let .raw(decision, answer, value):
             var body: [String: Any] = [:]

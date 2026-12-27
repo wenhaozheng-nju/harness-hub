@@ -109,6 +109,29 @@ struct HarnessHubVerifyMain {
         let runOnlyQuestion = HubPendingInteraction(requestId: "fixture-run", harness: "codex", sessionId: "", title: "Fixture", prompt: "Choose", runId: "active-run")
         t.check(runOnlyQuestion.belongs(to: questionSession), "Run-scoped question matches when no session ID was sent")
         t.check(questionFixture?.belongs(to: HubSessionSummary(harness: "copilot", sessionId: "native-alias", title: "Other harness")) == false, "A question with the same ID cannot leak into another harness")
+        let agyQuestion = HubInteractionQuestion.fromJSON([
+            "title": "Pick modules",
+            "isMultiSelect": true,
+            "options": [["text": "Bridge", "id": "b1"], "Web"],
+        ])
+        t.check(agyQuestion.question == "Pick modules" && agyQuestion.multiSelect && agyQuestion.options.count == 2 && agyQuestion.options[0].label == "Bridge" && agyQuestion.options[0].value == "b1",
+                "HubInteractionQuestion handles title, isMultiSelect, text, and string options")
+        let formSchemaJSON = #"{"properties":{"env":{"type":"string","oneOf":[{"const":"prod","title":"Prod"}]},"targets":{"type":"array","items":{"anyOf":[{"const":"web","title":"Web"},{"const":"ios","title":"iOS"}]},"default":["web"]}},"required":["env","targets"]}"#
+        if let schemaObj = (try? JSONSerialization.jsonObject(with: Data(formSchemaJSON.utf8))) as? [String: Any] {
+            let fields = HubInteractionFormField.listFromSchema(schemaObj)
+            let targetsField = fields.first(where: { $0.name == "targets" })
+            t.check(targetsField?.isMultiSelect == true && targetsField?.enumValues == ["web", "ios"] && targetsField?.defaultValues == ["web"],
+                    "listFromSchema parses array anyOf multi-select options")
+            let formPayload = HubInteractionResponsePayload.formElicitation(action: "accept", content: ["env": .string("prod"), "targets": .stringArray(["web", "ios"])])
+            if let wireData = try? JSONSerialization.data(withJSONObject: formPayload.toJSON(), options: [.sortedKeys]),
+               let wireText = String(data: wireData, encoding: .utf8) {
+                t.check(wireText.contains(#""targets":["web","ios"]"#), "form_elicitation serializes array field cleanly")
+            } else {
+                t.check(false, "form_elicitation payload failed JSON serialization")
+            }
+        } else {
+            t.check(false, "Failed to parse open-source form schema fixture")
+        }
 
         print("=== Native Composer Triggers ===")
         func trigger(_ text: String, cursor: Int? = nil, length: Int = 0) -> HubComposerTrigger? {

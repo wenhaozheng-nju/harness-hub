@@ -365,7 +365,7 @@ export function extractStepInteraction(
       return {
         id: "q" + (idx + 1),
         header: rawQs.length > 1 ? "Question " + (idx + 1) : "Antigravity Question",
-        question: String(q?.question || ""),
+        question: String(q?.question || q?.title || ""),
         options,
         multiSelect,
         isMultiSelect: multiSelect,

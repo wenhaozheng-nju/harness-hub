@@ -288,6 +288,33 @@ await test("elicitation sends typed choice values and retains the card on a refu
   assert.match(toasts.at(-1)?.msg || "", /Fixture transport refused the reply/);
 });
 
+await test("elicitation supports anyOf and array multi-select pills and dock recovers after clear", async () => {
+  const { app, emit, requests, dock, click } = setup();
+  const multiForm = {
+    ...question,
+    requestId: "copilot:fixture/session:multi-form",
+    kind: "form_elicitation",
+    schema: {
+      properties: {
+        mode: { anyOf: [{ const: "fast", title: "Fast" }, { const: "safe", title: "Safe" }] },
+        scopes: { type: "array", items: { anyOf: [{ const: "web", title: "Web" }, { const: "ios", title: "iOS" }] } },
+      },
+      required: ["mode", "scopes"],
+    },
+  };
+  await emit("interaction.requested", { seq: 21, interaction: multiForm });
+  assert.match(dock.innerHTML, /Fast/);
+  assert.match(dock.innerHTML, /Web/);
+  dock.innerHTML = "";
+  app.renderInteractionDock();
+  assert.match(dock.innerHTML, /Web/, "renderInteractionDock must rebuild if DOM was cleared");
+  await click("[data-iq-enum]", { reqId: multiForm.requestId, field: "mode", optIndex: "1" });
+  await click("[data-iq-enum]", { reqId: multiForm.requestId, field: "scopes", optIndex: "0" });
+  await click("[data-iq-enum]", { reqId: multiForm.requestId, field: "scopes", optIndex: "1" });
+  await click("[data-iq-action]", { reqId: multiForm.requestId, iqAction: "form_accept" });
+  assert.deepEqual(requests[0].body, { action: "accept", content: { mode: "safe", scopes: ["web", "ios"] } });
+});
+
 await test("late terminal SSE events do not stop the current turn or pause its queue", async () => {
   const paused = [];
   const { state, emit } = setup({
