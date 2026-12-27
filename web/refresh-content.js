@@ -50,7 +50,7 @@ export function retainObservedTranscriptTail(previous, incoming) {
 
   const last = incoming.messages.at(-1);
   const known = previous.messages;
-  const matchingIndex = last?.id ? known.findLastIndex((item) => item.id === last.id && item.role === last.role) : -1;
+  let matchingIndex = last?.id ? known.findLastIndex((item) => item.id === last.id && item.role === last.role) : -1;
   const incomingTime = Number(last?.createdAtMs || 0);
   const previousTime = Number(known.at(-1)?.createdAtMs || 0);
   const summaryOlder = Number(incoming.session.updatedAtMs || 0) < Number(previous.session.updatedAtMs || 0);
@@ -59,11 +59,17 @@ export function retainObservedTranscriptTail(previous, incoming) {
   const sameTurn = !previous.activeTurnId || !incoming.activeTurnId || previous.activeTurnId === incoming.activeTurnId;
   const terminal = incoming.terminalTurnId;
   const sameTerminal = Boolean(terminal && terminal === previous.terminalTurnId);
+  if (sameTerminal && matchingIndex < 0 && incomingTime > 0 && last.text?.trim()) {
+    const isAnchor = (item) => item.role === last.role && Number(item.createdAtMs) === incomingTime && item.text === last.text;
+    if (known.filter(isAnchor).length === 1) matchingIndex = known.findIndex(isAnchor);
+  }
   const knownAfterAnchor = matchingIndex >= 0 ? known.slice(matchingIndex + 1) : [];
-  const confirmedEnding = terminal && previous.activeTurnId === terminal &&
+  const confirmedEnding = terminal && (previous.activeTurnId === terminal || (!previous.activeTurnId && !knownBusy)) &&
     knownAfterAnchor.some((item) => item.role === "assistant" && (!item.turnId || item.turnId === terminal) &&
       (item.phase === "final_answer" || (item.status === "completed" && item.phase !== "commentary")) &&
-      typeof item.text === "string" && item.text.trim());
+      typeof item.text === "string" && item.text.trim() &&
+      (item.turnId === terminal || previous.activeTurnId === terminal ||
+        (incomingTime > 0 && Number(item.createdAtMs) > incomingTime)));
   if (!sameTurn || (terminal && previous.terminalTurnId && !sameTerminal && !confirmedEnding && !summaryOlder) ||
       (terminal && !sameTerminal && !confirmedEnding && !summaryOlder)) return incoming;
 
@@ -102,13 +108,15 @@ export function retainObservedTranscriptTail(previous, incoming) {
 
 // Bridge completion can precede the native transcript write, including while the
 // user is on another screen. Keep the explicitly completed reply in that session.
-export function cacheCompletedTranscriptReply(detail, event, turnId) {
-  const text = String(event.text || event.reply || "").trim();
+export function cacheCompletedTranscriptReply(detail, event, turnId, live) {
+  const sameRun = Boolean(event.runId && live?.runId === event.runId);
+  const text = String(event.text || event.reply || (sameRun ? live.text : "") || "").trim();
   const runId = event.runId || turnId;
   if (!detail || !Array.isArray(detail.messages) || !text || !runId ||
       event.replayed || event.interrupted || event.aborted || event.retired || event.stillRunning ||
       event.status === "interrupted" || event.phase === "commentary" ||
-      (detail.activeTurnId && turnId && detail.activeTurnId !== turnId)) return detail;
+      (detail.activeTurnId && turnId && detail.activeTurnId !== turnId &&
+        !(sameRun && live.turnId === detail.activeTurnId))) return detail;
   const anchor = detail.messages.findLastIndex((item) => item.role === "user");
   const alreadySaved = detail.messages.slice(anchor + 1).some((item) =>
     item.role === "assistant" && item.phase !== "commentary" && item.text?.trim() === text);

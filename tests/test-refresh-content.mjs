@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  cacheCompletedTranscriptReply,
   clearTranscriptPreview,
   readTranscriptPreview,
   refreshSections,
@@ -90,8 +91,21 @@ test("an idle snapshot retains an observed terminal tail with the same turn iden
   assert.deepEqual(retainObservedTranscriptTail(previous, olderTurn).messages, [prompt, reply]);
   const unlabeled = { ...previouslyActive, messages: [prompt, { ...reply, turnId: undefined }] };
   assert.equal(retainObservedTranscriptTail(unlabeled, lagging).messages.length, 2);
+  const differentNativeId = { ...lagging, messages: [{ ...prompt, id: "native-prompt" }] };
+  assert.deepEqual(retainObservedTranscriptTail(previous, differentNativeId).messages.map((item) => item.id),
+    ["native-prompt", "reply"]);
+  const settledWithoutTurn = { ...previous, terminalTurnId: undefined, messages: [prompt, { ...reply, turnId: undefined }] };
+  assert.equal(retainObservedTranscriptTail(settledWithoutTurn, lagging).messages.length, 2);
   const corrected = { ...lagging, messages: [prompt, { ...reply, text: "Corrected answer" }] };
   assert.equal(retainObservedTranscriptTail(previous, corrected), corrected);
+});
+
+test("a terminal event can promote the buffered reply from the exact same run", () => {
+  const detail = { activeTurnId: "provisional", messages: [] };
+  const event = { runId: "run", turnId: "native" };
+  const live = { runId: "run", turnId: "provisional", text: "Latest stream text" };
+  assert.equal(cacheCompletedTranscriptReply(detail, event, "native", live).messages[0].text, live.text);
+  assert.equal(cacheCompletedTranscriptReply(detail, event, "native", { ...live, runId: "other" }), detail);
 });
 
 test("a blocked auxiliary request does not hold the session or directory", async () => {

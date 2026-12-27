@@ -4946,6 +4946,7 @@ function cacheSessionDetail(key, detail) {
 }
 
 function showHeroLaunchpad({ syncHash = true } = {}) {
+  flushPreviewPersist();
   if (state.activeSession && $("followupInput")) {
     draftHistoryStore?.saveDraft?.(state.activeSession.harness + ":" + state.activeSession.id, $("followupInput").value || "");
   }
@@ -7202,7 +7203,7 @@ function connectSSE() {
       if (typeof cacheCompletedTranscriptReply === "function" && typeof sessionDetailCache !== "undefined") {
         const focused = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId;
         const previousDetail = focused ? state.chatDetail : sessionDetailCache.get(key);
-        const completedDetail = cacheCompletedTranscriptReply(previousDetail, evt, terminalTurnId);
+        const completedDetail = cacheCompletedTranscriptReply(previousDetail, evt, terminalTurnId, cur);
         if (completedDetail !== previousDetail) {
           cacheSessionDetail(key, completedDetail);
           if (focused) {
