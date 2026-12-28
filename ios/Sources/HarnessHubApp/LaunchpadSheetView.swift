@@ -4,15 +4,16 @@ import HarnessHubCore
 #endif
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 public struct LaunchpadSheetView: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
-    @State private var promptFocused = false
+    @State private var promptFocused: Bool = false
 
     @State private var selectedHarness: String = "codex"
     @State private var titleText: String = ""
-    @State private var promptText: String = ""
+    @State private var promptComposer = HubComposerState()
 
     // Dynamic per-harness capability selections
     @State private var selectedCwd: String = ""
@@ -23,6 +24,7 @@ public struct LaunchpadSheetView: View {
     @State private var selectedPermission: String = ""
     @State private var selectedMode: String = ""
     @State private var selectedAgentId: String = ""
+    @State private var selectedDeliverChannel: String = ""
     @State private var selectedContextPreset: String = "none"
     @State private var networkAccess: Bool = true
 
@@ -63,6 +65,11 @@ public struct LaunchpadSheetView: View {
             "检查当前 Windows 工作目录的 Git 状态与近期修改并汇总重点",
             "在 Windows 本机排查当前项目依赖、运行进程与日志异常",
             "制定实施计划并直接在 Windows 工程目录完成改动与测试验收",
+        ],
+        "claude-mac": [
+            "检查当前 Mac 工作目录的 Git 状态与近期修改并汇总重点",
+            "在本机运行相关测试并定位修复失败原因",
+            "先给出简明实施计划，确认后再推进代码修改与验收",
         ],
         "gemini": [
             "联网梳理今日科技与 AI 行业最值得关注的核心动态",
@@ -136,9 +143,22 @@ public struct LaunchpadSheetView: View {
         return selectedCwd == "__general__" ? "__general__" : selectedCwd
     }
 
+    private var supportsImageInput: Bool {
+        coordinator.capabilities[selectedHarness.lowercased()]?.supportsImageInput == true
+    }
+
+    private var openClawChannels: [HubOpenClawChannel] {
+        if let ch = coordinator.capabilities["openclaw"]?.channels, !ch.isEmpty {
+            return ch
+        }
+        return [
+            HubOpenClawChannel(id: "", name: "仅同步在 OpenClaw 面板"),
+        ]
+    }
+
     private var canLaunch: Bool {
-        let hasText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return (hasText || !images.isEmpty) && !coordinator.isSendingTurn
+        let hasValidImages = supportsImageInput && !images.isEmpty
+        return (promptComposer.hasText || hasValidImages) && !coordinator.isSendingTurn
     }
 
     public var body: some View {
@@ -161,7 +181,13 @@ public struct LaunchpadSheetView: View {
                 .scrollDismissesKeyboard(.interactively)
             }
             .safeAreaInset(edge: .bottom) {
-                launchFooterBar
+                LaunchpadFooterBar(
+                    composer: promptComposer,
+                    harness: selectedHarness,
+                    hasImages: supportsImageInput && !images.isEmpty,
+                    isSending: coordinator.isSendingTurn,
+                    onSubmit: { Task { await submitLaunch() } }
+                )
             }
             .navigationTitle("新开会话")
             .navigationBarTitleDisplayMode(.inline)
@@ -195,6 +221,10 @@ public struct LaunchpadSheetView: View {
             .sheet(isPresented: $showPhotoPicker) {
                 let remaining = max(1, HubComposerImageProcessor.maxImages - images.count)
                 HubNativePhotoPickerSheet(maxSelectionCount: remaining) { rawDatas in
+                    guard supportsImageInput else {
+                        coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                        return
+                    }
                     guard !rawDatas.isEmpty else { return }
                     Task {
                         let res = await HubComposerImageProcessor.loadItems(from: rawDatas, existingCount: images.count)
@@ -375,6 +405,7 @@ public struct LaunchpadSheetView: View {
                     openClawAgentPickerRow
                     modelPickerRow(label: "白名单模型", allowDefault: true, defaultTitle: "沿用 Agent 默认模型", showQuotaAnnotation: false, groupByProvider: true, groupByModelGroup: false)
                     effortPickerRow(label: "思考深度", emptyLabel: "默认")
+                    openClawDeliverChannelPickerRow
 
                 case "copilot":
                     workspacePickerRow(label: "会话归属", includeGeneralOption: true)
@@ -399,6 +430,12 @@ public struct LaunchpadSheetView: View {
 
                 case "claude":
                     workspacePickerRow(label: "Windows 目录", includeGeneralOption: false)
+                    modelPickerRow(label: "模型", allowDefault: true, showQuotaAnnotation: false, groupByProvider: false, groupByModelGroup: false)
+                    effortPickerRow(label: "思考档位", emptyLabel: "默认")
+                    permissionPickerRow(label: "权限模式")
+
+                case "claude-mac":
+                    workspacePickerRow(label: "工作目录", includeGeneralOption: false)
                     modelPickerRow(label: "模型", allowDefault: true, showQuotaAnnotation: false, groupByProvider: false, groupByModelGroup: false)
                     effortPickerRow(label: "思考档位", emptyLabel: "默认")
                     permissionPickerRow(label: "权限模式")
@@ -432,6 +469,8 @@ public struct LaunchpadSheetView: View {
             HubPillTag("Mac 桌面 · Gemini.app", color: HubTheme.harnessColor("gemini"), icon: "sparkle")
         case "claude":
             HubPillTag("Windows 远程终端", color: HubTheme.harnessColor("claude"), icon: "desktopcomputer")
+        case "claude-mac":
+            HubPillTag("Mac 本机 CLI", color: HubTheme.harnessColor("claude-mac"), icon: "laptopcomputer")
         case "openclaw":
             if let ag = coordinator.openclawAgents.first(where: { $0.id == selectedAgentId }), !ag.workspace.isEmpty {
                 let leaf = (ag.workspace as NSString).lastPathComponent
@@ -771,6 +810,33 @@ public struct LaunchpadSheetView: View {
         }
     }
 
+    private var openClawDeliverChannelPickerRow: some View {
+        let channels = openClawChannels
+        let currentLabel = channels.first(where: { $0.id == selectedDeliverChannel })?.name
+            ?? (selectedDeliverChannel.isEmpty ? "仅同步在 OpenClaw 面板" : selectedDeliverChannel)
+        return HStack {
+            Text("同步推送")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HubTheme.textSecondary)
+            Spacer()
+            Menu {
+                ForEach(channels) { ch in
+                    Button {
+                        selectedDeliverChannel = ch.id
+                    } label: {
+                        if selectedDeliverChannel == ch.id {
+                            Label(ch.name, systemImage: "checkmark")
+                        } else {
+                            Text(ch.name)
+                        }
+                    }
+                }
+            } label: {
+                pickerValueBadge(currentLabel)
+            }
+        }
+    }
+
     private var museContextPickerRow: some View {
         let currentLabel = museContextPresets.first(where: { $0.id == selectedContextPreset })?.label ?? "纯联网研究"
         return HStack {
@@ -832,7 +898,7 @@ public struct LaunchpadSheetView: View {
                 ForEach(starters, id: \.self) { starter in
                     Button {
                         coordinator.triggerHaptic(.light)
-                        promptText = starter
+                        promptComposer.text = starter
                         promptFocused = true
                     } label: {
                         HStack(spacing: 8) {
@@ -874,25 +940,27 @@ public struct LaunchpadSheetView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
                 Spacer()
-                let imageCount = images.count
-                let remaining = max(0, HubComposerImageProcessor.maxImages - imageCount)
-                Button {
-                    coordinator.triggerHaptic(.light)
-                    showPhotoPicker = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text(imageCount == 0 ? "图片" : "图片 (\(imageCount)/4)")
-                            .font(.system(size: 11.5, weight: .semibold))
+                if supportsImageInput {
+                    let imageCount = images.count
+                    let remaining = max(0, HubComposerImageProcessor.maxImages - imageCount)
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        showPhotoPicker = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "photo.badge.plus")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(imageCount == 0 ? "图片" : "图片 (\(imageCount)/4)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(remaining > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(HubTheme.surfaceElevated))
                     }
-                    .foregroundStyle(remaining > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(HubTheme.surfaceElevated))
+                    .buttonStyle(.plain)
+                    .disabled(remaining == 0)
                 }
-                .buttonStyle(.plain)
-                .disabled(remaining == 0)
 
                 Button {
                     coordinator.triggerHaptic(.light)
@@ -922,30 +990,44 @@ public struct LaunchpadSheetView: View {
             }
 
             if !images.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(images) { img in
-                            ComposerImageThumbnailChip(item: img) {
-                                images.removeAll { $0.id == img.id }
+                VStack(alignment: .leading, spacing: 4) {
+                    if !supportsImageInput {
+                        Text("当前引擎不支持图片输入，请移除后再发送")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HubTheme.warn)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(images) { img in
+                                ComposerImageThumbnailChip(item: img) {
+                                    images.removeAll { $0.id == img.id }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            NativeAssistedComposer(
+            NativeObservedAssistedComposer(
                 coordinator: coordinator,
                 harness: selectedHarness,
                 cwd: effectiveCwd,
                 isChat: false,
                 isRunning: false,
                 placeholder: "向 \(HubTheme.harnessTitle(selectedHarness)) 描述你的目标、背景或具体验收标准…",
-                draft: .binding($promptText),
+                composer: promptComposer,
                 isFocused: $promptFocused,
                 minHeight: 100,
                 maxHeight: 220,
+                canAcceptImagePaste: { supportsImageInput },
+                onImagePasteRejected: {
+                    coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                },
                 canSubmit: { canLaunch },
-                onSubmit: { Task { await submitLaunch() } },
+                onSubmit: {
+                    promptFocused = false
+                    Task { await submitLaunch() }
+                },
                 onSlashAction: performSlashAction
             )
             .padding(4)
@@ -957,41 +1039,11 @@ public struct LaunchpadSheetView: View {
                             .stroke(promptFocused ? HubTheme.harnessColor(selectedHarness).opacity(0.7) : HubTheme.border, lineWidth: 1.2)
                     )
             )
-        }
-    }
-
-    private var launchFooterBar: some View {
-        let brand = HubTheme.harnessColor(selectedHarness)
-        return VStack(spacing: 0) {
-            Divider().overlay(HubTheme.border)
-            Button {
-                Task { await submitLaunch() }
-            } label: {
-                HStack(spacing: 8) {
-                    if coordinator.isSendingTurn {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(0.85)
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                            .font(.system(size: 14, weight: .bold))
-                    }
-                    Text(coordinator.isSendingTurn ? "正在启动 \(HubTheme.harnessShortTitle(selectedHarness))…" : "发送并启动")
-                        .font(.system(size: 15, weight: .bold))
-                }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(canLaunch ? brand : HubTheme.textTertiary.opacity(0.35))
-                )
+            .onDrop(of: [.image], isTargeted: nil) { _ in
+                guard !supportsImageInput else { return false }
+                coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                return true
             }
-            .buttonStyle(.plain)
-            .disabled(!canLaunch)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(HubTheme.surface)
         }
     }
 
@@ -1003,7 +1055,7 @@ public struct LaunchpadSheetView: View {
 
         // Default model
         if let def = desc?.defaultModel, !def.isEmpty {
-            selectedModel = (harness == "codex" || harness == "openclaw" || harness == "claude") ? "" : def
+            selectedModel = (harness == "codex" || harness == "openclaw" || harness == "claude" || harness == "claude-mac") ? "" : def
         } else if harness == "copilot" || harness == "antigravity" || harness == "gemini" {
             selectedModel = list.first?.id ?? ""
         } else {
@@ -1029,12 +1081,15 @@ public struct LaunchpadSheetView: View {
             selectedAgentId = ""
             selectedEffort = ""
         }
+        selectedDeliverChannel = ""
 
         // Default mode & permission
         let modeList = HubSessionDisplayHelper.modeOptions(for: harness, descriptor: desc)
         selectedMode = modeList.first?.id ?? ""
         let permList = HubSessionDisplayHelper.permissionOptions(for: harness, descriptor: desc)
-        selectedPermission = permList.first?.id ?? ""
+        let defaultPermission = HubHarnessDescriptor.defaultPermissions(for: harness).first
+        selectedPermission = defaultPermission.flatMap { wanted in permList.first(where: { $0.id == wanted })?.id }
+            ?? permList.first?.id ?? ""
         selectedContextPreset = "none"
         syncEffortAfterModelChange()
     }
@@ -1048,12 +1103,12 @@ public struct LaunchpadSheetView: View {
 
     private func insertIntoPrompt(_ snippet: String) {
         guard !snippet.isEmpty else { return }
-        if promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            promptText = snippet
-        } else if promptText.hasSuffix(" ") || promptText.hasSuffix("\n") {
-            promptText += snippet
+        if promptComposer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            promptComposer.text = snippet
+        } else if promptComposer.text.hasSuffix(" ") || promptComposer.text.hasSuffix("\n") {
+            promptComposer.text += snippet
         } else {
-            promptText += " " + snippet
+            promptComposer.text += " " + snippet
         }
         promptFocused = true
     }
@@ -1081,15 +1136,20 @@ public struct LaunchpadSheetView: View {
     }
 
     private func submitLaunch() async {
+        NativeComposerTextView.flushActiveMarkedText()
         promptFocused = false
-        let cleanPrompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = promptComposer.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPrompt.isEmpty || !images.isEmpty else { return }
+        if !images.isEmpty && !supportsImageInput {
+            coordinator.showToast("当前引擎不支持图片输入，请先移除图片附件", isError: true)
+            return
+        }
 
         var req = HubSendTurnRequest(prompt: cleanPrompt)
         let cleanTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanTitle.isEmpty { req.title = cleanTitle }
         if !selectedModel.isEmpty { req.model = selectedModel }
-        req.images = images
+        req.images = supportsImageInput ? images : []
 
         let cwd = effectiveCwd
         if !cwd.isEmpty { req.cwd = cwd }
@@ -1104,6 +1164,7 @@ public struct LaunchpadSheetView: View {
         case "openclaw":
             req.agentId = selectedAgentId.isEmpty ? "main" : selectedAgentId
             if !selectedEffort.isEmpty { req.thinking = selectedEffort }
+            if !selectedDeliverChannel.isEmpty { req.deliverChannel = selectedDeliverChannel }
 
         case "copilot":
             if !selectedEffort.isEmpty { req.reasoningEffort = selectedEffort }
@@ -1119,7 +1180,7 @@ public struct LaunchpadSheetView: View {
             if !selectedMode.isEmpty { req.museMode = selectedMode }
             req.contextPreset = selectedContextPreset
 
-        case "claude":
+        case "claude", "claude-mac":
             if !selectedEffort.isEmpty { req.reasoningEffort = selectedEffort }
             if !selectedPermission.isEmpty { req.claudeMode = selectedPermission }
 
@@ -1134,6 +1195,48 @@ public struct LaunchpadSheetView: View {
         let launched = await coordinator.launchNewSession(harness: selectedHarness, request: req)
         if launched {
             dismiss()
+        }
+    }
+}
+
+private struct LaunchpadFooterBar: View {
+    let composer: HubComposerState
+    let harness: String
+    let hasImages: Bool
+    let isSending: Bool
+    let onSubmit: () -> Void
+
+    var body: some View {
+        let canLaunch = (composer.hasText || hasImages) && !isSending
+        let brand = HubTheme.harnessColor(harness)
+        VStack(spacing: 0) {
+            Divider().overlay(HubTheme.border)
+            Button(action: onSubmit) {
+                HStack(spacing: 8) {
+                    if isSending {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 14, weight: .bold))
+                    }
+                    Text(isSending ? "正在启动 \(HubTheme.harnessShortTitle(harness))…" : "发送并启动")
+                        .font(.system(size: 15, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(canLaunch ? brand : HubTheme.textTertiary.opacity(0.35))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canLaunch)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(HubTheme.surface)
         }
     }
 }

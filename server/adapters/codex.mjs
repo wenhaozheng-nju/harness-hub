@@ -22,6 +22,7 @@ import {
 import { COPILOT_IMAGE_ONLY_PROMPT, stripInputImageMarkers } from "../lib/input-images.mjs";
 import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
+import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { countDialogueMessages, mergeHubAndNativeMessages } from "./transcript.mjs";
 import {
   CODEX_HANDOFF_CONFIG,
@@ -1299,8 +1300,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
         }
         return archivedIds;
       }
-      const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
+      db = openReadOnlyDb(dbPath, { timeout: 400 });
+      if (!db) return archivedIds;
       if (!db.prepare("PRAGMA table_info(threads)").all().some((col) => col.name === "archived")) {
         sqliteArchivedCache = { sig, archivedIds: new Set() };
         return archivedIds;
@@ -1455,8 +1456,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
 
     let db = null;
     try {
-      const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
+      db = openReadOnlyDb(confinedDbPath, { timeout: 400 });
+      if (!db) return dbMap;
       const tableInfo = db.prepare("PRAGMA table_info(threads)").all();
       if (!Array.isArray(tableInfo) || tableInfo.length === 0) {
         return dbMap;

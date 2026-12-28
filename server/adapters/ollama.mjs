@@ -82,53 +82,66 @@ export function createOllamaAdapter({ config = {}, discovery } = {}) {
     };
   };
 
+  const modelsInFlight = new Map();
+
   const listModels = async () => {
-    try {
-      const ep = resolveEndpoint();
-      if (ep.kind === "ollama") {
-        const res = await fetch(`${ep.baseUrl}/api/tags`, {
+    const ep = resolveEndpoint();
+    const flightKey = `${ep.kind}|${ep.baseUrl}|${ep.apiKey ? "1" : "0"}`;
+    const existing = modelsInFlight.get(flightKey);
+    if (existing) return existing;
+    const task = (async () => {
+      try {
+        if (ep.kind === "ollama") {
+          const res = await fetch(`${ep.baseUrl}/api/tags`, {
+            signal: AbortSignal.timeout(1000)
+          });
+          if (!res.ok) return [];
+          const data = await res.json();
+          const models = Array.isArray(data?.models) ? data.models : [];
+          return models
+            .map((m, idx) => ({
+              id: String(m?.name || m?.model || ""),
+              label: String(m?.name || m?.model || ""),
+              provider: "ollama",
+              ...(idx === 0 ? { default: true } : {})
+            }))
+            .filter((m) => m.id);
+        }
+
+        const headers = {};
+        if (ep.apiKey) headers.Authorization = `Bearer ${ep.apiKey}`;
+        const res = await fetch(`${ep.baseUrl}/models`, {
+          headers,
           signal: AbortSignal.timeout(1000)
         });
         if (!res.ok) return [];
         const data = await res.json();
-        const models = Array.isArray(data?.models) ? data.models : [];
+        const models = Array.isArray(data?.data) ? data.data : [];
         return models
+          .slice(0, 40)
           .map((m, idx) => ({
-            id: String(m?.name || m?.model || ""),
-            label: String(m?.name || m?.model || ""),
-            provider: "ollama",
+            id: String(m?.id || ""),
+            label: String(m?.id || ""),
+            provider: "openai-compatible",
             ...(idx === 0 ? { default: true } : {})
           }))
           .filter((m) => m.id);
-      }
-
-      const headers = {};
-      if (ep.apiKey) headers.Authorization = `Bearer ${ep.apiKey}`;
-      const res = await fetch(`${ep.baseUrl}/models`, {
-        headers,
-        signal: AbortSignal.timeout(1000)
-      });
-      if (!res.ok) return [];
-      const data = await res.json();
-      const models = Array.isArray(data?.data) ? data.data : [];
-      return models
-        .slice(0, 40)
-        .map((m, idx) => ({
-          id: String(m?.id || ""),
-          label: String(m?.id || ""),
-          provider: "openai-compatible",
+      } catch {
+        const discovered = getDiscovered();
+        return (discovered?.models || []).map((id, idx) => ({
+          id,
+          label: id,
+          provider: "ollama",
           ...(idx === 0 ? { default: true } : {})
-        }))
-        .filter((m) => m.id);
-    } catch {
-      const discovered = getDiscovered();
-      return (discovered?.models || []).map((id, idx) => ({
-        id,
-        label: id,
-        provider: "ollama",
-        ...(idx === 0 ? { default: true } : {})
-      }));
-    }
+        }));
+      }
+    })().finally(() => {
+      if (modelsInFlight.get(flightKey) === task) {
+        modelsInFlight.delete(flightKey);
+      }
+    });
+    modelsInFlight.set(flightKey, task);
+    return task;
   };
 
   const loadSession = async (sessionId) => {

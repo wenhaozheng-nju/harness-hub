@@ -169,43 +169,56 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return descriptors;
   };
 
+  const modelsInFlight = new Map();
+
   const listModels = async (harnessId) => {
-    if (harnessId) {
-      if (harnessId === "antigravity" && listAntigravityModels) {
-        return { antigravity: await listAntigravityModels() };
+    const flightKey = harnessId ? String(harnessId) : "__all__";
+    const inflight = modelsInFlight.get(flightKey);
+    if (inflight) return inflight;
+    const task = (async () => {
+      if (harnessId) {
+        if (harnessId === "antigravity" && listAntigravityModels) {
+          return { antigravity: await listAntigravityModels() };
+        }
+        const adapter = getAdapter(harnessId);
+        if (!adapter) return {};
+        const models = await adapter.listModels().catch(() => []);
+        return { [adapter.id]: models };
       }
-      const adapter = getAdapter(harnessId);
-      if (!adapter) return {};
-      const models = await adapter.listModels().catch(() => []);
-      return { [adapter.id]: models };
-    }
 
-    syncRemoteAdapters();
-    const targets = [];
-    for (const adapter of localAdapters.values()) {
-      if (adapter.id === "demo" && !config.demo) continue;
-      if (config.demo && adapter.id !== "demo") continue;
-      targets.push(adapter);
-    }
-    for (const remote of remoteAdapterCache.values()) {
-      if (remote.getDescriptor().available) {
-        targets.push(remote);
+      syncRemoteAdapters();
+      const targets = [];
+      for (const adapter of localAdapters.values()) {
+        if (adapter.id === "demo" && !config.demo) continue;
+        if (config.demo && adapter.id !== "demo") continue;
+        targets.push(adapter);
       }
-    }
+      for (const remote of remoteAdapterCache.values()) {
+        if (remote.getDescriptor().available) {
+          targets.push(remote);
+        }
+      }
 
-    const queries = targets.map(async (adapter) => [adapter.id, await adapter.listModels()]);
-    if (listAntigravityModels) {
-      queries.push(listAntigravityModels().then((models) => ["antigravity", models]));
-    }
-    const settled = await Promise.allSettled(queries);
-    const result = {};
-    for (const item of settled) {
-      if (item.status === "fulfilled") {
-        const [id, models] = item.value;
-        result[id] = Array.isArray(models) ? models : [];
+      const queries = targets.map(async (adapter) => [adapter.id, await adapter.listModels()]);
+      if (listAntigravityModels) {
+        queries.push(listAntigravityModels().then((models) => ["antigravity", models]));
       }
-    }
-    return result;
+      const settled = await Promise.allSettled(queries);
+      const result = {};
+      for (const item of settled) {
+        if (item.status === "fulfilled") {
+          const [id, models] = item.value;
+          result[id] = Array.isArray(models) ? models : [];
+        }
+      }
+      return result;
+    })().finally(() => {
+      if (modelsInFlight.get(flightKey) === task) {
+        modelsInFlight.delete(flightKey);
+      }
+    });
+    modelsInFlight.set(flightKey, task);
+    return task;
   };
 
   const listSessions = async ({ harness = "all", search = "", limit = 80 } = {}) => {
@@ -451,9 +464,20 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     }
   };
 
+  const hasActiveRun = (runId) => {
+    if (!runId) return false;
+    const entry = activeRuns.get(runId);
+    if (!entry) return false;
+    if (typeof entry.adapter?.hasActiveRun === "function") {
+      return Boolean(entry.adapter.hasActiveRun(runId));
+    }
+    return true;
+  };
+
   return {
     listAdapters,
     getAdapter,
+    hasActiveRun,
     listModels,
     listSessions,
     getSessionDetail,

@@ -1,21 +1,28 @@
+import CoreFoundation
 import Foundation
 
 // MARK: - Defensive JSON Helpers
 
-enum HubJSON {
-    static func str(_ dict: [String: Any], _ keys: String..., default fallback: String = "") -> String {
+public enum HubJSON {
+    static func isCFBoolean(_ value: Any) -> Bool {
+        guard let num = value as? NSNumber else { return false }
+        return CFGetTypeID(num) == CFBooleanGetTypeID()
+    }
+
+    public static func str(_ dict: [String: Any], _ keys: String..., default fallback: String = "") -> String {
         for key in keys {
-            if let s = dict[key] as? String {
+            guard let raw = dict[key] else { continue }
+            if let s = raw as? String {
                 return s
             }
-            if let num = dict[key] as? NSNumber, !(dict[key] is Bool) {
+            if !isCFBoolean(raw), let num = raw as? NSNumber {
                 return num.stringValue
             }
         }
         return fallback
     }
 
-    static func trimmedStr(_ dict: [String: Any], _ keys: String..., default fallback: String = "") -> String {
+    public static func trimmedStr(_ dict: [String: Any], _ keys: String..., default fallback: String = "") -> String {
         for key in keys {
             if let s = dict[key] as? String {
                 let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,23 +32,25 @@ enum HubJSON {
         return fallback
     }
 
-    static func optStr(_ dict: [String: Any], _ keys: String...) -> String? {
+    public static func optStr(_ dict: [String: Any], _ keys: String...) -> String? {
         for key in keys {
-            if let s = dict[key] as? String {
+            guard let raw = dict[key] else { continue }
+            if let s = raw as? String {
                 let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !t.isEmpty { return t }
-            } else if let num = dict[key] as? NSNumber, !(dict[key] is Bool) {
+            } else if !isCFBoolean(raw), let num = raw as? NSNumber {
                 return num.stringValue
             }
         }
         return nil
     }
 
-    static func bool(_ dict: [String: Any], _ keys: String..., default fallback: Bool = false) -> Bool {
+    public static func bool(_ dict: [String: Any], _ keys: String..., default fallback: Bool = false) -> Bool {
         for key in keys {
-            if let b = dict[key] as? Bool { return b }
-            if let n = dict[key] as? NSNumber { return n.boolValue }
-            if let s = dict[key] as? String {
+            guard let raw = dict[key] else { continue }
+            if isCFBoolean(raw), let num = raw as? NSNumber { return num.boolValue }
+            if let n = raw as? NSNumber { return n.boolValue }
+            if let s = raw as? String {
                 switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 case "true", "1", "yes": return true
                 case "false", "0", "no": return false
@@ -52,10 +61,11 @@ enum HubJSON {
         return fallback
     }
 
-    static func optBool(_ dict: [String: Any], _ keys: String...) -> Bool? {
+    public static func optBool(_ dict: [String: Any], _ keys: String...) -> Bool? {
         for key in keys {
-            if let b = dict[key] as? Bool { return b }
-            if let s = dict[key] as? String {
+            guard let raw = dict[key] else { continue }
+            if isCFBoolean(raw), let num = raw as? NSNumber { return num.boolValue }
+            if let s = raw as? String {
                 switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 case "true", "1": return true
                 case "false", "0": return false
@@ -66,49 +76,59 @@ enum HubJSON {
         return nil
     }
 
-    static func int(_ dict: [String: Any], _ keys: String..., default fallback: Int = 0) -> Int {
+    public static func int(_ dict: [String: Any], _ keys: String..., default fallback: Int = 0) -> Int {
         optInt(dict, keys) ?? fallback
     }
 
-    static func optInt(_ dict: [String: Any], _ keys: String...) -> Int? {
+    public static func optInt(_ dict: [String: Any], _ keys: String...) -> Int? {
         optInt(dict, keys)
     }
 
     private static func optInt(_ dict: [String: Any], _ keys: [String]) -> Int? {
         for key in keys {
-            if let i = dict[key] as? Int { return i }
-            if let n = dict[key] as? NSNumber, !(dict[key] is Bool) { return n.intValue }
-            if let s = dict[key] as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
-            if let s = dict[key] as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
-                return Int(d.rounded())
+            guard let raw = dict[key] else { continue }
+            if !isCFBoolean(raw) {
+                if let i = raw as? Int { return i }
+                if let n = raw as? NSNumber { return n.intValue }
+            }
+            if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+            if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
+                let rounded = d.rounded()
+                guard rounded >= -9_223_372_036_854_775_808.0, rounded < 9_223_372_036_854_775_808.0 else {
+                    continue
+                }
+                return Int(rounded)
             }
         }
         return nil
     }
 
-    static func double(_ dict: [String: Any], _ keys: String..., default fallback: Double = 0) -> Double {
+    public static func double(_ dict: [String: Any], _ keys: String..., default fallback: Double = 0) -> Double {
         optDouble(dict, keys) ?? fallback
     }
 
-    static func optDouble(_ dict: [String: Any], _ keys: String...) -> Double? {
+    public static func optDouble(_ dict: [String: Any], _ keys: String...) -> Double? {
         optDouble(dict, keys)
     }
 
     private static func optDouble(_ dict: [String: Any], _ keys: [String]) -> Double? {
         for key in keys {
-            if let d = dict[key] as? Double, d.isFinite { return d }
-            if let n = dict[key] as? NSNumber, !(dict[key] is Bool) {
-                let d = n.doubleValue
-                if d.isFinite { return d }
+            guard let raw = dict[key] else { continue }
+            if !isCFBoolean(raw) {
+                if let d = raw as? Double, d.isFinite { return d }
+                if let n = raw as? NSNumber {
+                    let d = n.doubleValue
+                    if d.isFinite { return d }
+                }
             }
-            if let s = dict[key] as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
+            if let s = raw as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), d.isFinite {
                 return d
             }
         }
         return nil
     }
 
-    static func strArray(_ dict: [String: Any], _ keys: String...) -> [String] {
+    public static func strArray(_ dict: [String: Any], _ keys: String...) -> [String] {
         for key in keys {
             if let arr = dict[key] as? [Any] {
                 return arr.compactMap { item in
@@ -116,7 +136,7 @@ enum HubJSON {
                         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
                         return t.isEmpty ? nil : t
                     }
-                    if let n = item as? NSNumber, !(item is Bool) {
+                    if !isCFBoolean(item), let n = item as? NSNumber {
                         return n.stringValue
                     }
                     return nil
@@ -126,28 +146,28 @@ enum HubJSON {
         return []
     }
 
-    static func dict(_ dict: [String: Any], _ keys: String...) -> [String: Any]? {
+    public static func dict(_ dict: [String: Any], _ keys: String...) -> [String: Any]? {
         for key in keys {
             if let d = dict[key] as? [String: Any] { return d }
         }
         return nil
     }
 
-    static func dictArray(_ dict: [String: Any], _ keys: String...) -> [[String: Any]] {
+    public static func dictArray(_ dict: [String: Any], _ keys: String...) -> [[String: Any]] {
         for key in keys {
             if let arr = dict[key] as? [[String: Any]] { return arr }
         }
         return []
     }
 
-    static func doubleMap(_ dict: [String: Any], _ keys: String...) -> [String: Double] {
+    public static func doubleMap(_ dict: [String: Any], _ keys: String...) -> [String: Double] {
         for key in keys {
             if let raw = dict[key] as? [String: Any] {
                 var out: [String: Double] = [:]
                 for (k, v) in raw {
-                    if let d = v as? Double, d.isFinite {
+                    if !isCFBoolean(v), let d = v as? Double, d.isFinite {
                         out[k] = d
-                    } else if let n = v as? NSNumber, !(v is Bool), n.doubleValue.isFinite {
+                    } else if !isCFBoolean(v), let n = v as? NSNumber, n.doubleValue.isFinite {
                         out[k] = n.doubleValue
                     } else if let s = v as? String, let d = Double(s), d.isFinite {
                         out[k] = d
@@ -159,14 +179,14 @@ enum HubJSON {
         return [:]
     }
 
-    static func intMap(_ dict: [String: Any], _ keys: String...) -> [String: Int] {
+    public static func intMap(_ dict: [String: Any], _ keys: String...) -> [String: Int] {
         for key in keys {
             if let raw = dict[key] as? [String: Any] {
                 var out: [String: Int] = [:]
                 for (k, v) in raw {
-                    if let i = v as? Int {
+                    if !isCFBoolean(v), let i = v as? Int {
                         out[k] = i
-                    } else if let n = v as? NSNumber, !(v is Bool) {
+                    } else if !isCFBoolean(v), let n = v as? NSNumber {
                         out[k] = n.intValue
                     } else if let s = v as? String, let i = Int(s) {
                         out[k] = i
@@ -178,13 +198,13 @@ enum HubJSON {
         return [:]
     }
 
-    static func boolMap(_ dict: [String: Any], _ keys: String...) -> [String: Bool] {
+    public static func boolMap(_ dict: [String: Any], _ keys: String...) -> [String: Bool] {
         for key in keys {
             if let raw = dict[key] as? [String: Any] {
                 var out: [String: Bool] = [:]
                 for (k, v) in raw {
-                    if let b = v as? Bool {
-                        out[k] = b
+                    if isCFBoolean(v), let n = v as? NSNumber {
+                        out[k] = n.boolValue
                     } else if let n = v as? NSNumber {
                         out[k] = n.boolValue
                     }
@@ -416,9 +436,25 @@ public struct HubOpenClawAgent: Identifiable, Codable, Equatable, Hashable, Send
     }
 }
 
+public struct HubOpenClawChannel: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+
+    public static func fromJSON(_ dict: [String: Any]) -> HubOpenClawChannel? {
+        let id = HubJSON.trimmedStr(dict, "id", "channel", "value")
+        let name = HubJSON.trimmedStr(dict, "name", "label", default: id.isEmpty ? "仅同步在 OpenClaw 面板" : id)
+        return HubOpenClawChannel(id: id, name: name)
+    }
+}
+
 public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, Sendable {
     public static let allHarnessIds: [String] = [
-        "codex", "openclaw", "copilot", "antigravity", "muse", "claude", "gemini"
+        "codex", "openclaw", "copilot", "antigravity", "muse", "claude", "claude-mac", "gemini"
     ]
 
     public var id: String
@@ -430,6 +466,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
     public var efforts: [String]
     public var permissions: [String]
     public var modes: [String]
+    public var channels: [HubOpenClawChannel]
     public var online: Bool
 
     public init(
@@ -442,6 +479,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
         efforts: [String] = [],
         permissions: [String] = [],
         modes: [String] = [],
+        channels: [HubOpenClawChannel] = [],
         online: Bool = true
     ) {
         self.id = id
@@ -453,6 +491,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
         self.efforts = efforts
         self.permissions = permissions
         self.modes = modes
+        self.channels = channels
         self.online = online
     }
 
@@ -464,6 +503,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
         case "antigravity": return ("反重力 Antigravity", "反重力")
         case "muse": return ("Muse", "Muse")
         case "claude": return ("Claude Win", "Claude")
+        case "claude-mac": return ("Claude Mac", "Claude Mac")
         case "gemini": return ("Gemini", "Gemini")
         default: return (harness, harness)
         }
@@ -472,7 +512,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
     public static func defaultPermissions(for harness: String) -> [String] {
         switch harness.lowercased() {
         case "codex": return ["danger-full-access", "workspace-write", "read-only"]
-        case "claude": return ["bypassPermissions", "manual", "dontAsk", "acceptEdits", "plan", "auto"]
+        case "claude", "claude-mac": return ["bypassPermissions", "manual", "dontAsk", "acceptEdits", "plan", "auto"]
         case "copilot": return ["allow-all", "sandbox"]
         case "antigravity": return ["turbo", "auto", "default", "request_review"]
         default: return []
@@ -517,6 +557,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
             modes = rawModes.compactMap { HubJSON.optStr($0, "id", "value", "name") }
         }
         let defaultModel = HubJSON.trimmedStr(dict, "defaultModel", "model", default: models.first?.id ?? "")
+        let channels = HubJSON.dictArray(dict, "channels").compactMap(HubOpenClawChannel.fromJSON)
         return HubHarnessDescriptor(
             id: key,
             label: HubJSON.trimmedStr(dict, "label", "name", default: names.label),
@@ -527,6 +568,7 @@ public struct HubHarnessDescriptor: Identifiable, Codable, Equatable, Hashable, 
             efforts: efforts,
             permissions: permissions,
             modes: modes,
+            channels: channels,
             online: HubJSON.bool(dict, "online", "ok", default: true)
         )
     }
@@ -927,6 +969,27 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
         enumTitles[enumValue] ?? enumValue
     }
 
+    /// Converts a string form input into the JSON-typed value expected by the field's schema type.
+    public func coerceFormValue(_ raw: String) -> HubJSONValue? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "boolean":
+            switch trimmed.lowercased() {
+            case "true", "1", "yes": return .bool(true)
+            case "false", "0", "no": return .bool(false)
+            default: return nil
+            }
+        case "integer":
+            guard let v = Int(trimmed) else { return nil }
+            return .int(v)
+        case "number":
+            guard let v = Double(trimmed), v.isFinite else { return nil }
+            return .double(v)
+        default:
+            return .string(trimmed)
+        }
+    }
+
     private static func extractScalarChoices(from spec: [String: Any]) -> (values: [String], titles: [String: String]) {
         var values: [String] = []
         var titles: [String: String] = [:]
@@ -937,8 +1000,8 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
                 if let s = item as? String {
                     let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
                     strVal = t.isEmpty ? nil : t
-                } else if let b = item as? Bool {
-                    strVal = b ? "true" : "false"
+                } else if HubJSON.isCFBoolean(item), let n = item as? NSNumber {
+                    strVal = n.boolValue ? "true" : "false"
                 } else if let n = item as? NSNumber {
                     strVal = n.stringValue
                 } else {
@@ -961,8 +1024,8 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
                 let constVal: String?
                 if let s = HubJSON.optStr(entry, "const") {
                     constVal = s
-                } else if let b = entry["const"] as? Bool {
-                    constVal = b ? "true" : "false"
+                } else if let rawConst = entry["const"], HubJSON.isCFBoolean(rawConst), let n = rawConst as? NSNumber {
+                    constVal = n.boolValue ? "true" : "false"
                 } else {
                     constVal = nil
                 }
@@ -988,8 +1051,8 @@ public struct HubInteractionFormField: Identifiable, Codable, Equatable, Hashabl
             let defaultVal: String
             if let s = fieldDict["default"] as? String {
                 defaultVal = s
-            } else if let b = fieldDict["default"] as? Bool {
-                defaultVal = b ? "true" : "false"
+            } else if let rawDefault = fieldDict["default"], HubJSON.isCFBoolean(rawDefault), let n = rawDefault as? NSNumber {
+                defaultVal = n.boolValue ? "true" : "false"
             } else if let n = fieldDict["default"] as? NSNumber {
                 defaultVal = n.stringValue
             } else {
@@ -1080,6 +1143,7 @@ public struct HubComposerTrigger: Hashable, Sendable {
         try! NSRegularExpression(pattern: #"(?:^|[\s，。、：；！？（【「])([/／])([^/／\s:]*|(?:effort|think)[ \t]+[^/／\s:]*)\z"#, options: .caseInsensitive),
     ]
     private static let normalizedMarkers = ["＠": "@", "／": "/", "＄": "$"]
+    private static let triggerCharacters = CharacterSet(charactersIn: "@＠/／$＄")
 
     public static func detect(in text: String, selection: NSRange) -> Self? {
         let value = text as NSString
@@ -1092,9 +1156,11 @@ public struct HubComposerTrigger: Hashable, Sendable {
             start -= 1
         }
         let matchRange = NSRange(location: start, length: selection.location - start)
+        // Fast UTF-16 scan avoids substring allocation on every ordinary keystroke.
+        guard value.rangeOfCharacter(from: triggerCharacters, options: [], range: matchRange).location != NSNotFound else {
+            return nil
+        }
         let input = value.substring(with: matchRange)
-        guard input.contains("@") || input.contains("＠") || input.contains("/")
-                || input.contains("／") || input.contains("$") || input.contains("＄") else { return nil }
         let windowStart = start
         let candidates = patterns.compactMap { pattern -> Self? in
             guard let match = pattern.firstMatch(in: input, range: NSRange(location: 0, length: matchRange.length)) else { return nil }
@@ -1239,6 +1305,41 @@ public struct HubMentionItem: Identifiable, Codable, Equatable, Hashable, Sendab
             harness: HubJSON.trimmedStr(dict, "harness"),
             sessionId: HubJSON.trimmedStr(dict, "sessionId")
         )
+    }
+}
+
+/// Bounds repeated automatic bottom-follow attempts when proximity remains non-near
+/// (e.g., when keyboard overlap or layout prevents the bottom anchor from becoming visible).
+public struct HubAutoFollowGate: Equatable, Sendable {
+    public let maxNonNearRetries: Int
+    public private(set) var consecutiveNonNearFollows: Int = 0
+
+    public init(maxNonNearRetries: Int = 3) {
+        self.maxNonNearRetries = max(1, maxNonNearRetries)
+    }
+
+    public var canFollowFromNonNear: Bool {
+        consecutiveNonNearFollows < maxNonNearRetries
+    }
+
+    public mutating func markNearBottom() {
+        consecutiveNonNearFollows = 0
+    }
+
+    public mutating func resetBackoff() {
+        consecutiveNonNearFollows = 0
+    }
+
+    public mutating func consumePermission(fromNonNearProximity: Bool) -> Bool {
+        if fromNonNearProximity {
+            guard consecutiveNonNearFollows < maxNonNearRetries else {
+                return false
+            }
+            consecutiveNonNearFollows += 1
+            return true
+        }
+        consecutiveNonNearFollows = 0
+        return true
     }
 }
 
@@ -3407,68 +3508,17 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.attempts = attempts
     }
 
-    public static func normalizeHarnessKey(_ raw: String) -> String {
-        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code", "claude_code", "claude-mac", "claude-windows", "mac-claude-code":
-            return "claude-code"
-        case "agy", "antigravity":
-            return "antigravity"
-        case "claw", "openclaw":
-            return "openclaw"
-        case "github-copilot", "copilot":
-            return "copilot"
-        case "gemini", "gemini-app", "gemini-desktop":
-            return "gemini"
-        case "shared", "cross-harness", "all", "global":
-            return "shared"
-        default:
-            return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
-    }
-
-    public func matchesHarnessFilter(_ filter: String) -> Bool {
-        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.lowercased() != "all" else { return true }
-        let normalizedScope = Self.normalizeHarnessKey(scope)
-        if normalizedScope == "shared" {
-            return true
-        }
-        let target = Self.normalizeHarnessKey(trimmed)
-        if normalizedScope == target {
-            return true
-        }
-        let pool = verifiedHarnesses + partialHarnesses + regressedHarnesses + attempts.flatMap(\.harnesses)
-        return pool.contains { Self.normalizeHarnessKey($0) == target }
-    }
-
     public static func fromJSON(_ dict: [String: Any]) -> HubKBEntry? {
         let id = HubJSON.trimmedStr(dict, "id")
         guard !id.isEmpty else { return nil }
         let gMeta = HubJSON.dict(dict, "guardrailMeta") ?? [:]
-        let gLabelDict = HubJSON.dict(gMeta, "label") ?? HubJSON.dict(gMeta, "labelI18n")
-        let resolvedGuardrailLabel: String = {
-            let direct = HubJSON.trimmedStr(gMeta, "label")
-            if !direct.isEmpty { return direct }
-            if let gLabelDict {
-                let i18n = HubJSON.trimmedStr(gLabelDict, "zh", "en")
-                if !i18n.isEmpty { return i18n }
-            }
-            return HubJSON.trimmedStr(dict, "guardrailLabel")
-        }()
         let attempts = HubJSON.dictArray(dict, "attempts").enumerated().map { HubKBAttempt.fromJSON($1, index: $0) }
         var cFiles = HubJSON.strArray(dict, "canonicalFiles", "canonical_files")
         if cFiles.isEmpty {
-            var seen = Set<String>()
-            for att in attempts where att.installState != "superseded" && att.installState != "reverted" {
-                for f in att.files where !f.isEmpty && seen.insert(f).inserted {
-                    cFiles.append(f)
-                }
-            }
+            cFiles = Array(Set(attempts.flatMap(\.files))).sorted()
         }
-        let hasProposed =
-            HubJSON.bool(dict, "hasProposed") ||
-            HubJSON.trimmedStr(dict, "latestInstallState") == "proposed" ||
-            attempts.contains(where: { $0.installState == "proposed" })
+        let hasProp = HubJSON.optBool(dict, "hasProposed")
+            ?? attempts.contains { $0.installState.lowercased() == "proposed" }
         return HubKBEntry(
             id: id,
             entryKind: HubJSON.trimmedStr(dict, "entry_kind", "entryKind", default: "problem"),
@@ -3490,13 +3540,38 @@ public struct HubKBEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
             aliasesList: HubJSON.strArray(dict, "aliasesList", "aliases"),
             parentId: HubJSON.trimmedStr(dict, "parentId", "parent_id"),
             canonicalFiles: cFiles,
-            hasProposed: hasProposed,
+            hasProposed: hasProp,
             unresolved: HubJSON.bool(dict, "unresolved"),
             resolutionState: HubJSON.trimmedStr(dict, "resolutionState", default: "observing"),
             guardrailVariant: HubJSON.trimmedStr(gMeta, "variant", default: HubJSON.trimmedStr(dict, "guardrailVariant")),
-            guardrailLabel: resolvedGuardrailLabel,
+            guardrailLabel: HubJSON.trimmedStr(gMeta, "label", default: HubJSON.trimmedStr(dict, "guardrailLabel")),
             attempts: attempts
         )
+    }
+
+    public static func normalizeHarnessKey(_ raw: String) -> String {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch cleaned {
+        case "claude", "claude-code", "claude_code": return "claude-code"
+        case "agy", "antigravity": return "antigravity"
+        case "claw", "openclaw": return "openclaw"
+        case "github-copilot", "copilot": return "copilot"
+        default: return cleaned
+        }
+    }
+
+    public func matchesHarnessFilter(_ filter: String) -> Bool {
+        let trimmed = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normScope = Self.normalizeHarnessKey(scope)
+        if normScope == "shared" || normScope == "cross-harness" {
+            return true
+        }
+        let target = Self.normalizeHarnessKey(trimmed)
+        let pool = verifiedHarnesses + partialHarnesses + regressedHarnesses
+            + attempts.flatMap(\.harnesses)
+            + [scope]
+        return pool.contains { Self.normalizeHarnessKey($0) == target }
     }
 }
 
@@ -3620,7 +3695,6 @@ public struct HubKBHotspotFile: Identifiable, Codable, Equatable, Hashable, Send
     public var guardrailCount: Int
     public var unresolvedCount: Int
     public var domains: [String]
-    public var entryIds: [String]
 
     public init(
         file: String,
@@ -3628,8 +3702,7 @@ public struct HubKBHotspotFile: Identifiable, Codable, Equatable, Hashable, Send
         problemCount: Int = 0,
         guardrailCount: Int = 0,
         unresolvedCount: Int = 0,
-        domains: [String] = [],
-        entryIds: [String] = []
+        domains: [String] = []
     ) {
         self.file = file
         self.count = count
@@ -3637,7 +3710,6 @@ public struct HubKBHotspotFile: Identifiable, Codable, Equatable, Hashable, Send
         self.guardrailCount = guardrailCount
         self.unresolvedCount = unresolvedCount
         self.domains = domains
-        self.entryIds = entryIds
     }
 
     public static func fromJSON(_ dict: [String: Any]) -> HubKBHotspotFile? {
@@ -3649,8 +3721,7 @@ public struct HubKBHotspotFile: Identifiable, Codable, Equatable, Hashable, Send
             problemCount: HubJSON.int(dict, "problemCount"),
             guardrailCount: HubJSON.int(dict, "guardrailCount"),
             unresolvedCount: HubJSON.int(dict, "unresolvedCount"),
-            domains: HubJSON.strArray(dict, "domains"),
-            entryIds: HubJSON.strArray(dict, "entryIds", "entry_ids")
+            domains: HubJSON.strArray(dict, "domains")
         )
     }
 }
@@ -3742,7 +3813,7 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
     public static func fromJSON(_ dict: [String: Any]) -> HubKBSnapshot {
         let stats = HubJSON.dict(dict, "stats") ?? dict
         let freshness = HubJSON.dict(dict, "freshness") ?? [:]
-        let skillStats = HubJSON.dict(stats, "skillStats", "skills") ?? [:]
+        let skillStats = HubJSON.dict(stats, "skillStats") ?? [:]
         let gates = HubJSON.dict(dict, "antiRecurrenceGates") ?? [:]
         var docs: [String: String] = [:]
         if let rawDocs = HubJSON.dict(dict, "docs") {
@@ -3750,7 +3821,7 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
                 if let s = v as? String { docs[k] = s }
             }
         }
-        let currentMd = HubJSON.str(dict, "currentMd", default: docs["currentMd"] ?? docs["CURRENT.md"] ?? "")
+        let currentMd = HubJSON.str(dict, "currentMd", default: docs["currentMd"] ?? "")
         let entries = HubJSON.dictArray(dict, "entries").compactMap(HubKBEntry.fromJSON)
         let guardrails = HubJSON.dictArray(dict, "guardrails").compactMap(HubKBEntry.fromJSON)
         let hotspotFiles = HubJSON.dictArray(dict, "hotspotFiles").compactMap(HubKBHotspotFile.fromJSON)
@@ -3769,23 +3840,6 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
             aliasesCount = 0
         }
 
-        let proposedCount = HubJSON.int(
-            gates,
-            "proposedEntryCount",
-            default: HubJSON.int(dict, "proposedCount", default: HubJSON.int(stats, "proposedCount"))
-        )
-        let fileIndexCount = HubJSON.int(
-            gates,
-            "fileIndexCount",
-            default: HubJSON.int(stats, "fileIndexCount", default: hotspotFiles.count)
-        )
-        let hotspotCount = HubJSON.int(
-            gates,
-            "hotspotCount",
-            default: HubJSON.int(stats, "hotspotCount", default: hotspotFiles.filter { $0.count >= 2 }.count)
-        )
-        let mcpConfigured = HubJSON.bool(gates, "mcpConfigured")
-
         return HubKBSnapshot(
             builtAt: HubJSON.trimmedStr(dict, "builtAt"),
             checkedAt: HubJSON.trimmedStr(freshness, "checked_at", "checkedAt", default: HubJSON.trimmedStr(dict, "checkedAt")),
@@ -3797,11 +3851,11 @@ public struct HubKBSnapshot: Codable, Equatable, Sendable {
             observingCount: HubJSON.int(stats, "observingCount"),
             actionNeededCount: HubJSON.int(stats, "actionNeededCount"),
             unresolvedCount: HubJSON.int(stats, "unresolvedCount"),
-            proposedCount: proposedCount,
-            fileIndexCount: fileIndexCount,
-            hotspotCount: hotspotCount,
+            proposedCount: HubJSON.int(gates, "proposedEntryCount", default: HubJSON.int(stats, "proposedCount")),
+            fileIndexCount: HubJSON.int(gates, "fileIndexCount", default: HubJSON.int(stats, "fileIndexCount", default: hotspotFiles.count)),
+            hotspotCount: HubJSON.int(gates, "hotspotCount", default: HubJSON.int(stats, "hotspotCount")),
             preEditHookConfigured: HubJSON.bool(gates, "preEditHookConfigured"),
-            macMcpOk: HubJSON.bool(gates, "macMcpOk") || mcpConfigured,
+            macMcpOk: HubJSON.bool(gates, "macMcpOk"),
             winMcpOk: HubJSON.bool(gates, "winMcpOk"),
             aliasCount: aliasesCount,
             currentMd: currentMd,

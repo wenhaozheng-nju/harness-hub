@@ -16,6 +16,10 @@ import {
   getAssistantQuoteCount,
   syncAssistantLiveSessions,
   clearAssistantComposerDrafts,
+  getAssistantComposerTypingUntil,
+  hasActiveAssistantTurns,
+  isAssistantComposerTypingBusy,
+  isAssistantImeComposing,
 } from "./assistant-console.js";
 import {
   GROUP_COLORS_FALLBACK,
@@ -294,14 +298,18 @@ const state = {
   interactionDrafts: new Map(),
   interactionSubmitting: new Set(),
   es: null,
+  sseConnectStartedAt: 0,
   lastSseEventAt: 0,
   lastDataEventAt: 0,
+  lastBootstrapSyncAt: 0,
   lastSseSeq: 0,
   sseRetryAttempt: 0,
   sseReconnectTimer: null,
   macOffline: false,
   activeRunStartedAtMs: 0,
 };
+
+let lastActiveSessionEventAt = 0;
 
 let composerAssist = null;
 let launchImages = null;
@@ -324,6 +332,7 @@ let crossHarnessCtrl = null;
 let activeSessionAbortCtrl = null;
 let sessionLoadSeq = 0;
 let activeTranscriptSeq = 0;
+let activeSessionStateSeq = 0;
 let activeSessionLoadInFlight = { key: "", promise: null };
 let activeSessionRefreshInFlight = { key: "", promise: null };
 let refreshBootstrapInFlight = null;
@@ -568,52 +577,70 @@ async function api(path, opts = {}) {
   const isMutating = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
   const csrf = isMutating ? getCsrfToken() : "";
   const generation = authGeneration;
-  const res = await fetch(path, {
-    credentials: "same-origin",
-    ...restOpts,
-    headers: {
-      ...(restOpts.body ? { "Content-Type": "application/json" } : {}),
-      ...(csrf ? { "X-Harness-CSRF": csrf } : {}),
-      ...(callerHeaders || {}),
-    },
-  });
-  if (res.status === 401 && !path.startsWith("/api/auth/")) {
-    if (generation === authGeneration) showAuth(true);
-    throw new Error("AUTH_REQUIRED");
-  }
-  const data = await res.json().catch(() => ({}));
-  if (generation !== authGeneration && !path.startsWith("/api/auth/")) {
-    throw new DOMException("Authentication changed", "AbortError");
-  }
-  if (data?.csrfToken) {
-    setCsrfToken(data.csrfToken);
-  }
-  if (res.status === 503 && data?.macOffline) {
-    setMacOffline(true, data.error || "统一桥接服务暂未响应，当前展示已缓存的会话与内容。");
-    const err = new Error(data.error || "桥接服务暂未响应 (503)");
-    err.status = res.status;
-    if (data.code) err.code = data.code;
-    const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
-    if (retryAfter > 0) err.retryAfterSec = retryAfter;
-    err.macOffline = true;
-    throw err;
-  }
-  if (!res.ok || data.ok === false) {
-    const error = new Error(data.error || "请求失败 (" + res.status + ")");
-    error.status = res.status;
-    if (data.code) error.code = data.code;
-    const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
-    if (retryAfter > 0) error.retryAfterSec = retryAfter;
-    if (res.status === 409 && data.code === "COPILOT_SESSION_BUSY") {
-      error.code = data.code;
-      error.activeTurnId = data.activeTurnId;
+  const useReadTimeout =
+    (method === "GET" || method === "HEAD") &&
+    !restOpts.signal &&
+    typeof AbortController !== "undefined" &&
+    !String(path || "").includes("wait=1");
+  const timeoutCtrl = useReadTimeout ? new AbortController() : null;
+  const timeoutId = timeoutCtrl
+    ? setTimeout(() => {
+        try {
+          timeoutCtrl.abort(new Error("请求响应超时"));
+        } catch {}
+      }, 25_000)
+    : null;
+  try {
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      ...restOpts,
+      ...(timeoutCtrl ? { signal: timeoutCtrl.signal } : {}),
+      headers: {
+        ...(restOpts.body ? { "Content-Type": "application/json" } : {}),
+        ...(csrf ? { "X-Harness-CSRF": csrf } : {}),
+        ...(callerHeaders || {}),
+      },
+    });
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      if (generation === authGeneration) showAuth(true);
+      throw new Error("AUTH_REQUIRED");
     }
-    throw error;
+    const data = await res.json().catch(() => ({}));
+    if (generation !== authGeneration && !path.startsWith("/api/auth/")) {
+      throw new DOMException("Authentication changed", "AbortError");
+    }
+    if (data?.csrfToken) {
+      setCsrfToken(data.csrfToken);
+    }
+    if (res.status === 503 && data?.macOffline) {
+      setMacOffline(true, data.error || "统一桥接服务暂未响应，当前展示已缓存的会话与内容。");
+      const err = new Error(data.error || "桥接服务暂未响应 (503)");
+      err.status = res.status;
+      if (data.code) err.code = data.code;
+      const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
+      if (retryAfter > 0) err.retryAfterSec = retryAfter;
+      err.macOffline = true;
+      throw err;
+    }
+    if (!res.ok || data.ok === false) {
+      const error = new Error(data.error || "请求失败 (" + res.status + ")");
+      error.status = res.status;
+      if (data.code) error.code = data.code;
+      const retryAfter = Number(data.retryAfterSec) || Number(res.headers.get("Retry-After")) || 0;
+      if (retryAfter > 0) error.retryAfterSec = retryAfter;
+      if (res.status === 409 && data.code === "COPILOT_SESSION_BUSY") {
+        error.code = data.code;
+        error.activeTurnId = data.activeTurnId;
+      }
+      throw error;
+    }
+    if (state.macOffline && path.startsWith("/api/")) {
+      setMacOffline(false);
+    }
+    return data;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
-  if (state.macOffline && path.startsWith("/api/")) {
-    setMacOffline(false);
-  }
-  return data;
 }
 
 function showAuth(visible) {
@@ -3096,6 +3123,8 @@ async function submitInteractionResponse(interaction, body, { successMsg = "已�
     state.interactionSubmitting.delete(reqId);
     toast("提交回答失败：" + err.message);
     renderInteractionDock({ force: true });
+  } finally {
+    state.interactionSubmitting.delete(reqId);
   }
 }
 
@@ -4190,16 +4219,30 @@ let _railFlushTimer = null;
 
 function isRailInteractionBusy() {
   const now = Date.now();
-  const typingBusy = typeof _chatTypingUntil !== "undefined" && now < _chatTypingUntil;
+  const astTypingUntil = typeof getAssistantComposerTypingUntil === "function" ? getAssistantComposerTypingUntil() : 0;
+  const typingBusy = (typeof _chatTypingUntil !== "undefined" && now < _chatTypingUntil) || now < astTypingUntil;
   const scrollBusy = typeof _chatScrollingUntil !== "undefined" && now < _chatScrollingUntil;
-  const imeBusy = typeof _activeImeComposing !== "undefined" && Boolean(_activeImeComposing);
+  const imeBusy =
+    (typeof _activeImeComposing !== "undefined" && Boolean(_activeImeComposing)) ||
+    (typeof isAssistantImeComposing === "function" && isAssistantImeComposing());
   return now < _railPointerPressedUntil || now < _railScrollingUntil || typingBusy || scrollBusy || imeBusy;
 }
 
 function scheduleDeferredRailFlush() {
   if (_railFlushTimer) return;
   const now = Date.now();
-  const waitMs = Math.max(16, Math.min(320, Math.max(_railPointerPressedUntil - now, _railScrollingUntil - now) + 16));
+  const astTypingUntil = typeof getAssistantComposerTypingUntil === "function" ? getAssistantComposerTypingUntil() : 0;
+  const typingRem = Math.max(
+    typeof _chatTypingUntil !== "undefined" ? _chatTypingUntil - now : 0,
+    astTypingUntil - now
+  );
+  const scrollRem = typeof _chatScrollingUntil !== "undefined" ? _chatScrollingUntil - now : 0;
+  const imeBusy =
+    (typeof _activeImeComposing !== "undefined" && Boolean(_activeImeComposing)) ||
+    (typeof isAssistantImeComposing === "function" && isAssistantImeComposing());
+  const waitMs = imeBusy
+    ? 220
+    : Math.max(16, Math.min(480, Math.max(_railPointerPressedUntil - now, _railScrollingUntil - now, typingRem, scrollRem) + 16));
   _railFlushTimer = setTimeout(() => {
     _railFlushTimer = null;
     if (isRailInteractionBusy()) {
@@ -4649,6 +4692,237 @@ function applyActiveSessionSummary(session, turnState = {}) {
   scheduleActiveChatRender();
 }
 
+function reconcileFetchedSessionDetail(
+  key,
+  detail,
+  { prevDetail = state.chatDetail, transcriptAdvanced = false, stateAdvanced = false, expandedFull = false } = {}
+) {
+  if (!detail || typeof detail !== "object") return { skip: true, detail };
+  let next = detail;
+  if (typeof retainObservedTranscriptTail === "function") {
+    next = retainObservedTranscriptTail(prevDetail, next);
+  }
+  const incomingMsgs = Array.isArray(next.messages) ? next.messages : [];
+  const prevMsgs = Array.isArray(prevDetail?.messages) ? prevDetail.messages : null;
+  if (transcriptAdvanced && prevMsgs && prevMsgs.length > 0) {
+    const mergeHint = {
+      hasMoreMessages: prevDetail.hasMoreMessages !== false || incomingMsgs.length > prevMsgs.length,
+    };
+    const mergedMsgs =
+      typeof mergeWindowedTranscriptMessages === "function"
+        ? mergeWindowedTranscriptMessages(incomingMsgs, prevMsgs, mergeHint)
+        : prevMsgs;
+    const widerWindow = expandedFull || incomingMsgs.length >= prevMsgs.length;
+    const resolvedNoMore =
+      expandedFull ||
+      (prevDetail.hasMoreMessages === true && next.hasMoreMessages === false && widerWindow);
+    if (mergedMsgs === prevMsgs && !resolvedNoMore) {
+      return { skip: true, detail: prevDetail };
+    }
+    const nextTotalCount =
+      prevDetail.totalMessageCount != null || next.totalMessageCount != null
+        ? Math.max(mergedMsgs.length, Number(prevDetail.totalMessageCount) || 0, Number(next.totalMessageCount) || 0)
+        : undefined;
+    const nextHasMore = expandedFull
+      ? false
+      : widerWindow && typeof next.hasMoreMessages === "boolean"
+      ? next.hasMoreMessages
+      : nextTotalCount != null && mergedMsgs.length >= nextTotalCount
+      ? false
+      : Boolean(prevDetail.hasMoreMessages);
+    next = {
+      ...next,
+      ...prevDetail,
+      session: {
+        ...(next.session || {}),
+        ...(prevDetail.session || {}),
+        updatedAtMs: Math.max(Number(next.session?.updatedAtMs || 0), Number(prevDetail.session?.updatedAtMs || 0)),
+      },
+      messages: mergedMsgs,
+      ...(nextTotalCount !== undefined ? { totalMessageCount: nextTotalCount } : {}),
+      hasMoreMessages: nextHasMore,
+      activeTurnId: prevDetail.activeTurnId !== undefined ? prevDetail.activeTurnId : (next.activeTurnId || null),
+      artifacts: prevDetail.artifacts?.length ? prevDetail.artifacts : (next.artifacts || []),
+      ...(prevDetail.links || next.links ? { links: prevDetail.links || next.links } : {}),
+    };
+  } else {
+    if (prevMsgs && incomingMsgs.length > 0 && typeof mergeWindowedTranscriptMessages === "function") {
+      const merged = mergeWindowedTranscriptMessages(prevMsgs, incomingMsgs, next);
+      if (merged !== incomingMsgs) {
+        next = { ...next, messages: merged };
+      }
+    }
+    if (expandedFull) {
+      next = { ...next, hasMoreMessages: false };
+    }
+  }
+
+  if (
+    typeof pendingOptimisticUser !== "undefined" &&
+    pendingOptimisticUser &&
+    pendingOptimisticUser.sessionKey === key &&
+    Array.isArray(next.messages)
+  ) {
+    const optText = String(pendingOptimisticUser.text || "").trim();
+    const optImages = Array.isArray(pendingOptimisticUser.images) ? pendingOptimisticUser.images : [];
+    const alreadyPresent = next.messages.some((m) => {
+      if (m?.role !== "user") return false;
+      if (m.id === pendingOptimisticUser.id) return true;
+      if (pendingOptimisticUser.priorUserIds?.has?.(m.id)) return false;
+      if (optText && String(m.text || "").trim() === optText) return true;
+      if (!optText && optImages.length && Array.isArray(m.images) && m.images.length === optImages.length) {
+        return m.images.every((im, i) => im?.url && im.url === optImages[i]?.url);
+      }
+      return false;
+    });
+    if (!alreadyPresent && (optText || optImages.length)) {
+      next = {
+        ...next,
+        messages: [
+          ...next.messages,
+          {
+            id: pendingOptimisticUser.id,
+            role: "user",
+            text: optText,
+            ...(optImages.length ? { images: optImages } : {}),
+            createdAtMs: Date.now(),
+          },
+        ],
+      };
+    }
+  }
+
+  const live = state.liveStream?.get?.(key);
+  const isActive = (st) => st === "running" || st === "waiting_input";
+  const liveActive = Boolean(live && isActive(live.status));
+  const recentlyStarted = Boolean(live?.localStartedAtMs && Date.now() - Number(live.localStartedAtMs) < 5000);
+  const confirmedLiveTurnEnded =
+    !recentlyStarted &&
+    Boolean(
+      next.terminalTurnId &&
+        live?.turnId &&
+        next.terminalTurnId === live.turnId &&
+        next.session &&
+        !isActive(next.session.status)
+    );
+  const shouldKeepLiveActive =
+    liveActive &&
+    !confirmedLiveTurnEnded &&
+    (stateAdvanced ||
+      recentlyStarted ||
+      isActive(next.session?.status) ||
+      Boolean(next.terminalTurnId && live.turnId && live.turnId !== next.terminalTurnId));
+
+  if (shouldKeepLiveActive) {
+    const activeStatus =
+      (stateAdvanced && prevDetail?.session?.status === "waiting_input") || live.status === "waiting_input"
+        ? "waiting_input"
+        : isActive(next.session?.status)
+        ? next.session.status
+        : live.status;
+    const activeTurnId =
+      (stateAdvanced && prevDetail?.activeTurnId) ||
+      live.turnId ||
+      next.activeTurnId ||
+      prevDetail?.activeTurnId ||
+      null;
+    const canSteer =
+      typeof live.canSteer === "boolean"
+        ? live.canSteer
+        : stateAdvanced && typeof prevDetail?.canSteer === "boolean"
+        ? prevDetail.canSteer
+        : typeof next.canSteer === "boolean"
+        ? next.canSteer
+        : false;
+    const canInterrupt =
+      stateAdvanced && typeof prevDetail?.canInterrupt === "boolean"
+        ? prevDetail.canInterrupt
+        : next.canInterrupt ?? true;
+    const syncedLiveRun =
+      next.liveRun && (!live.runId || !next.liveRun.runId || live.runId === next.liveRun.runId)
+        ? {
+            ...next.liveRun,
+            runId: live.runId || next.liveRun.runId,
+            turnId: activeTurnId || next.liveRun.turnId,
+            status: activeStatus,
+            ...(typeof live.canSteer === "boolean" ? { canSteer: live.canSteer } : {}),
+          }
+        : undefined;
+    next = {
+      ...next,
+      session: {
+        ...(next.session || {}),
+        status: activeStatus,
+        updatedAtMs: Math.max(Number(next.session?.updatedAtMs || 0), Number(prevDetail?.session?.updatedAtMs || 0)),
+      },
+      activeTurnId,
+      canSteer,
+      canInterrupt,
+      ...(stateAdvanced && typeof prevDetail?.canReply === "boolean" ? { canReply: prevDetail.canReply } : {}),
+      ...(next.liveRun ? (syncedLiveRun ? { liveRun: syncedLiveRun } : { liveRun: null }) : {}),
+    };
+    if (next.terminalTurnId && (!activeTurnId || next.terminalTurnId !== activeTurnId)) {
+      delete next.terminalTurnId;
+      delete next.terminalTurnStatus;
+      delete next.terminalTurnEndedAtMs;
+    }
+  } else if (
+    stateAdvanced &&
+    !recentlyStarted &&
+    live &&
+    (live.status === "idle" || live.status === "error") &&
+    isActive(next.session?.status) &&
+    (!next.activeTurnId || !live.turnId || next.activeTurnId === live.turnId)
+  ) {
+    next = {
+      ...next,
+      session: {
+        ...(next.session || {}),
+        status: live.status,
+        updatedAtMs: Math.max(Number(next.session?.updatedAtMs || 0), Number(prevDetail?.session?.updatedAtMs || 0)),
+      },
+      activeTurnId: null,
+      liveRun: null,
+      canSteer: false,
+      canInterrupt: false,
+      ...(prevDetail?.terminalTurnId && !next.terminalTurnId
+        ? {
+            terminalTurnId: prevDetail.terminalTurnId,
+            terminalTurnStatus: prevDetail.terminalTurnStatus,
+            terminalTurnEndedAtMs: prevDetail.terminalTurnEndedAtMs,
+          }
+        : {}),
+    };
+  } else if (
+    stateAdvanced &&
+    !liveActive &&
+    prevDetail?.session &&
+    !isActive(prevDetail.session.status) &&
+    isActive(next.session?.status) &&
+    Number(prevDetail.session.updatedAtMs || 0) >= Number(next.session?.updatedAtMs || 0)
+  ) {
+    next = {
+      ...next,
+      session: {
+        ...(next.session || {}),
+        ...prevDetail.session,
+      },
+      activeTurnId: null,
+      liveRun: null,
+      canSteer: false,
+      canInterrupt: false,
+      ...(prevDetail.terminalTurnId
+        ? {
+            terminalTurnId: prevDetail.terminalTurnId,
+            terminalTurnStatus: prevDetail.terminalTurnStatus,
+            terminalTurnEndedAtMs: prevDetail.terminalTurnEndedAtMs,
+          }
+        : {}),
+    };
+  }
+  return { skip: false, detail: next };
+}
+
 function mergeWindowedTranscriptMessages(prevMsgs, nextMsgs, { hasMoreMessages } = {}) {
   if (hasMoreMessages === false || !Array.isArray(prevMsgs) || !Array.isArray(nextMsgs) || nextMsgs.length === 0) {
     return nextMsgs;
@@ -4660,6 +4934,17 @@ function mergeWindowedTranscriptMessages(prevMsgs, nextMsgs, { hasMoreMessages }
     const nextIds = new Set(nextMsgs.map((m) => m?.id).filter(Boolean));
     const prefix = prevMsgs.slice(0, overlapIdx).filter((m) => !nextIds.has(m?.id));
     return prefix.length ? prefix.concat(nextMsgs) : nextMsgs;
+  }
+  if (overlapIdx < 0 && hasMoreMessages === true) {
+    const nextIds = new Set(nextMsgs.map((m) => m?.id).filter(Boolean));
+    const nonOptPrev = prevMsgs.filter((m) => m && !m.optimistic && !nextIds.has(m.id));
+    if (nonOptPrev.length > 0) {
+      const lastPrevTs = Number(nonOptPrev[nonOptPrev.length - 1]?.createdAtMs || 0);
+      const firstNextTs = Number(nextMsgs[0]?.createdAtMs || 0);
+      if (!(lastPrevTs > 0 && firstNextTs > 0 && lastPrevTs > firstNextTs)) {
+        return nonOptPrev.concat(nextMsgs);
+      }
+    }
   }
   if (overlapIdx === 0 && prevMsgs.length > nextMsgs.length) {
     const prevIdxById = new Map();
@@ -4698,19 +4983,26 @@ async function refreshActiveSessionInPlace(harness, id, { skipNativeQueueReconci
   }
   const reqSeq = sessionLoadSeq;
   const transcriptSeq = activeTranscriptSeq;
+  const stateSeq = activeSessionStateSeq;
   const interactionRevision = state.interactionRevision;
+  const expandedFull = String(limit) === "all";
   const task = (async () => {
     try {
       const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=" + limit);
-      if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
-          state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
-      const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
-      detail.messages = mergeWindowedTranscriptMessages(state.chatDetail?.messages, detail.messages, detail);
+      if (reqSeq !== sessionLoadSeq || state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
+      const reconciled = reconcileFetchedSessionDetail(key, incoming, {
+        prevDetail: state.chatDetail,
+        transcriptAdvanced: transcriptSeq !== activeTranscriptSeq,
+        stateAdvanced: stateSeq !== activeSessionStateSeq,
+        expandedFull,
+      });
+      if (reconciled.skip) return;
+      const detail = reconciled.detail;
       state.chatDetail = detail;
       cacheSessionDetail(key, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, detail);
-      renderSessionRail();
+      renderSessionRail({ deferIfBusy: true });
       renderGlobalInteractionBanner();
       scheduleActiveChatRender();
       renderChatControlsBar();
@@ -4747,6 +5039,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   activeSessionAbortCtrl = new AbortController();
   const reqSeq = ++sessionLoadSeq;
   const transcriptSeq = activeTranscriptSeq;
+  const stateSeq = activeSessionStateSeq;
   const interactionRevision = state.interactionRevision;
   state.activeSession = { harness, id };
   followupImages?.update();
@@ -4829,9 +5122,32 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
         signal: activeSessionAbortCtrl.signal,
       });
-      if (reqSeq !== sessionLoadSeq || transcriptSeq !== activeTranscriptSeq ||
-          state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
-      const detail = retainObservedTranscriptTail(state.chatDetail, incoming);
+      if (reqSeq !== sessionLoadSeq || state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
+      const transcriptAdvanced = transcriptSeq !== activeTranscriptSeq;
+      const stateAdvanced = stateSeq !== activeSessionStateSeq;
+      const liveNow = state.liveStream?.get?.(nextKey);
+      const detailActive = Boolean(
+        incoming?.liveRun || incoming?.session?.status === "running" || incoming?.session?.status === "waiting_input"
+      );
+      if (
+        !state.chatDetail &&
+        stateAdvanced &&
+        !transcriptAdvanced &&
+        !liveNow &&
+        (!Array.isArray(incoming?.messages) || incoming.messages.length === 0) &&
+        !detailActive
+      ) {
+        void refreshActiveSessionInPlace(harness, id);
+        return;
+      }
+      const reconciled = reconcileFetchedSessionDetail(nextKey, incoming, {
+        prevDetail: state.chatDetail,
+        transcriptAdvanced,
+        stateAdvanced,
+        expandedFull: true,
+      });
+      if (reconciled.skip) return;
+      const detail = reconciled.detail;
       state.chatDetail = detail;
       cacheSessionDetail(nextKey, detail);
       reconcileSessionInteractions(harness, id, detail, interactionRevision);
@@ -4841,8 +5157,12 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       const viewport = $("messagesViewport");
       const preservePreviewOffset = preview && previewWasScrolled && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 96;
       const oldScrollTop = viewport.scrollTop;
-      renderActiveChat({ scrollToBottom: !sameSession && !cachedDetail && !preservePreviewOffset });
-      if (preservePreviewOffset) viewport.scrollTop = oldScrollTop;
+      if (sameSession && deferBusyChatRender()) {
+        // User is actively typing in this session; flush once typing pauses.
+      } else {
+        renderActiveChat({ scrollToBottom: !sameSession && !cachedDetail && !preservePreviewOffset });
+        if (preservePreviewOffset) viewport.scrollTop = oldScrollTop;
+      }
       void reconcileNativeQueue(harness, id, detail);
     } catch (err) {
       if (err?.name === "AbortError" || reqSeq !== sessionLoadSeq) return;
@@ -6381,19 +6701,24 @@ function hydrateLazyDetailsFold(detailsEl) {
 }
 
 
+function deferBusyChatRender() {
+  const now = Date.now();
+  const astTypingUntil = typeof getAssistantComposerTypingUntil === "function" ? getAssistantComposerTypingUntil() : 0;
+  const imeComposing = _activeImeComposing || (typeof isAssistantImeComposing === "function" && isAssistantImeComposing());
+  const waitUntil = Math.max(_chatTypingUntil, _chatScrollingUntil, astTypingUntil);
+  if (!imeComposing && now >= waitUntil) return false;
+  if (!_deferredChatRenderTimer) {
+    _deferredChatRenderTimer = setTimeout(() => {
+      _deferredChatRenderTimer = null;
+      scheduleActiveChatRender();
+    }, imeComposing ? 220 : Math.max(20, Math.min(480, waitUntil - now + 16)));
+  }
+  return true;
+}
+
 function scheduleActiveChatRender({ immediate = false } = {}) {
-  if (!immediate) {
-    const now = Date.now();
-    const waitUntil = Math.max(_chatTypingUntil, _chatScrollingUntil);
-    if (_activeImeComposing || now < waitUntil) {
-      if (!_deferredChatRenderTimer) {
-        _deferredChatRenderTimer = setTimeout(() => {
-          _deferredChatRenderTimer = null;
-          scheduleActiveChatRender();
-        }, _activeImeComposing ? 220 : Math.max(20, waitUntil - now + 16));
-      }
-      return;
-    }
+  if (!immediate && deferBusyChatRender()) {
+    return;
   }
   if (_deferredChatRenderTimer) {
     clearTimeout(_deferredChatRenderTimer);
@@ -6751,6 +7076,7 @@ function connectSSE() {
   const qs = "?format=console" + (state.lastSseSeq > 0 ? "&afterSeq=" + encodeURIComponent(state.lastSseSeq) : "");
   const es = new EventSource("/api/events" + qs);
   state.es = es;
+  state.sseConnectStartedAt = Date.now();
   es.onopen = () => {
     if (state.es !== es) return;
     state.sseRetryAttempt = 0;
@@ -6793,6 +7119,13 @@ function connectSSE() {
       return;
     }
     state.lastDataEventAt = now;
+    if (
+      state.activeSession &&
+      (evt.harness || evt.session?.harness) === state.activeSession.harness &&
+      String(evt.sessionId || evt.session?.id || "") === String(state.activeSession.id)
+    ) {
+      lastActiveSessionEventAt = now;
+    }
     if (evt.type === "connected") {
       state.sseClientId = evt.clientId || "";
       setMacOffline(false);
@@ -6990,6 +7323,7 @@ function connectSSE() {
         live.turnId = evt.turnId;
       }
       if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId && state.chatDetail?.session) {
+        activeSessionStateSeq += 1;
         state.chatDetail.activeTurnId = evt.turnId;
         applyCopilotSteeringStart(state.chatDetail, evt);
         renderActiveChat();
@@ -7000,7 +7334,9 @@ function connectSSE() {
       const live = state.liveStream.get(key);
       if ((evt.harness === "codex" || evt.harness === "copilot") && evt.session.status === "idle" && evt.terminalTurnId &&
           live?.status === "running" && live.turnId && live.turnId !== evt.terminalTurnId) return;
-      const isActiveChat = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId && state.chatDetail;
+      const isActiveSession = state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId;
+      if (isActiveSession) activeSessionStateSeq += 1;
+      const isActiveChat = isActiveSession && state.chatDetail;
       const idx = findSessionIdx(evt.harness, evt.sessionId, evt.session);
       if (idx >= 0) {
         state.sessions[idx] = { ...state.sessions[idx], ...evt.session };
@@ -7050,6 +7386,7 @@ function connectSSE() {
       renderGlobalInteractionBanner();
       if (isFocused) {
         activeTranscriptSeq += 1;
+        activeSessionStateSeq += 1;
         let nextMessages = mergeWindowedTranscriptMessages(state.chatDetail?.messages, observed.messages, observed);
         if (pendingOptimisticUser && pendingOptimisticUser.sessionKey === key) {
           const optText = String(pendingOptimisticUser.text || "").trim();
@@ -7130,6 +7467,9 @@ function connectSSE() {
     }
     if (evt.runId && (matchingRun || evt.type === "run.started") && !(evt.steered && cur.runId && evt.turnId === cur.turnId)) cur.runId = evt.runId;
     if (!cur.startedAtMs) cur.startedAtMs = Date.now();
+    if (state.activeSession?.harness === evt.harness && state.activeSession?.id === evt.sessionId) {
+      activeSessionStateSeq += 1;
+    }
 
     if (evt.type === "run.started") {
       cur.status = "running";
@@ -7951,6 +8291,7 @@ async function refreshBootstrapSilent({ preserveSessions = () => false } = {}) {
     try {
       const data = await api("/api/bootstrap");
       if (!state.authenticated || generation !== authGeneration) return;
+      state.lastBootstrapSyncAt = Date.now();
       applyBootstrap(data, { interactionRevision, preserveSessions: preserveSessions() });
       ensureSubscriptionsLoaded({ silent: true });
       try {
@@ -8617,7 +8958,50 @@ function bindEvents() {
   if (savedLaunchDraft && $("inputPrompt") && !$("inputPrompt").value) {
     $("inputPrompt").value = savedLaunchDraft;
   }
-  $("inputPrompt")?.addEventListener("input", () => {
+  const CHAT_COMPOSER_TYPING_HOLDOFF_MS = 850;
+  const CHAT_COMPOSER_IME_HOLDOFF_MS = 900;
+  const CHAT_COMPOSER_IME_END_HOLDOFF_MS = 480;
+  const CHAT_NON_EDITING_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock", "Escape", "Tab"]);
+  let launchPromptComposing = false;
+  $("inputPrompt")?.addEventListener("keydown", (e) => {
+    if (e && !CHAT_NON_EDITING_KEYS.has(e.key) && !e.metaKey && !e.ctrlKey) {
+      _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+    }
+  });
+  $("inputPrompt")?.addEventListener("beforeinput", () => {
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+  });
+  $("inputPrompt")?.addEventListener("compositionstart", () => {
+    launchPromptComposing = true;
+    _activeImeComposing = true;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_HOLDOFF_MS;
+  });
+  $("inputPrompt")?.addEventListener("compositionupdate", () => {
+    _activeImeComposing = true;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_HOLDOFF_MS;
+  });
+  $("inputPrompt")?.addEventListener("compositionend", () => {
+    launchPromptComposing = false;
+    _activeImeComposing = false;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_END_HOLDOFF_MS;
+    draftHistoryStore?.saveDraft?.("launchpad", $("inputPrompt")?.value || "");
+    renderComposerPermissionNotice("launchpad");
+  });
+  $("inputPrompt")?.addEventListener("compositioncancel", () => {
+    launchPromptComposing = false;
+    _activeImeComposing = false;
+  });
+  $("inputPrompt")?.addEventListener("blur", () => {
+    launchPromptComposing = false;
+    _activeImeComposing = false;
+  });
+  $("inputPrompt")?.addEventListener("input", (e) => {
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+    if (launchPromptComposing && e?.isComposing === false && e?.inputType !== "insertCompositionText" && e?.inputType !== "deleteCompositionText") {
+      launchPromptComposing = false;
+      _activeImeComposing = false;
+    }
+    if (_activeImeComposing || e?.isComposing) return;
     draftHistoryStore?.saveDraft?.("launchpad", $("inputPrompt").value || "");
     renderComposerPermissionNotice("launchpad");
   });
@@ -8961,27 +9345,48 @@ function bindEvents() {
     historyCursor = -1;
     historyDraftBackup = "";
   };
+  let followupComposing = false;
+  $("followupInput").addEventListener("keydown", (e) => {
+    if (e && !CHAT_NON_EDITING_KEYS.has(e.key) && !e.metaKey && !e.ctrlKey) {
+      _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+    }
+  });
+  $("followupInput").addEventListener("beforeinput", () => {
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+  });
   $("followupInput").addEventListener("compositionstart", () => {
+    followupComposing = true;
     _activeImeComposing = true;
-    _chatTypingUntil = Date.now() + 400;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_HOLDOFF_MS;
   });
   $("followupInput").addEventListener("compositionupdate", () => {
     _activeImeComposing = true;
-    _chatTypingUntil = Date.now() + 400;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_HOLDOFF_MS;
   });
   $("followupInput").addEventListener("compositionend", () => {
+    followupComposing = false;
     _activeImeComposing = false;
-    _chatTypingUntil = Date.now() + 260;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_IME_END_HOLDOFF_MS;
+    renderComposerPermissionNotice("followup");
+    if (state.activeSession) {
+      draftHistoryStore?.saveDraft?.(state.activeSession.harness + ":" + state.activeSession.id, $("followupInput").value || "");
+    }
   });
   $("followupInput").addEventListener("compositioncancel", () => {
+    followupComposing = false;
     _activeImeComposing = false;
   });
   $("followupInput").addEventListener("blur", () => {
+    followupComposing = false;
     _activeImeComposing = false;
   });
   $("followupInput").addEventListener("input", (e) => {
-    _chatTypingUntil = Date.now() + 360;
-    if (e?.isComposing) return;
+    _chatTypingUntil = Date.now() + CHAT_COMPOSER_TYPING_HOLDOFF_MS;
+    if (followupComposing && e?.isComposing === false && e?.inputType !== "insertCompositionText" && e?.inputType !== "deleteCompositionText") {
+      followupComposing = false;
+      _activeImeComposing = false;
+    }
+    if (_activeImeComposing || e?.isComposing) return;
     historyCursor = -1;
     renderComposerPermissionNotice("followup");
     if (state.activeSession) {
@@ -9462,32 +9867,58 @@ function bindEvents() {
   });
 
   let syncActiveInFlight = null;
-  const syncActiveIfVisible = async () => {
+  let lastWatchdogDetailSyncAt = 0;
+  let lastWatchdogAssistantSyncAt = 0;
+  const isAnyComposerBusy = (now = Date.now()) => {
+    const chatTypingBusy = typeof _chatTypingUntil !== "undefined" && now < _chatTypingUntil;
+    const chatImeBusy = typeof _activeImeComposing !== "undefined" && Boolean(_activeImeComposing);
+    const astTypingUntil = typeof getAssistantComposerTypingUntil === "function" ? getAssistantComposerTypingUntil() : 0;
+    const astImeBusy = typeof isAssistantImeComposing === "function" && Boolean(isAssistantImeComposing());
+    const astTypingBusy =
+      (typeof isAssistantComposerTypingBusy === "function" && Boolean(isAssistantComposerTypingBusy())) ||
+      now < astTypingUntil;
+    return chatTypingBusy || chatImeBusy || astImeBusy || astTypingBusy;
+  };
+  const syncActiveIfVisible = async ({ skipBootstrap = false, syncDetail = true, syncAssistant = true } = {}) => {
     if (syncActiveInFlight) return syncActiveInFlight;
     if (document.visibilityState !== "visible" || !state.authenticated) return;
     syncActiveInFlight = (async () => {
       if (!state.es || state.es.readyState === EventSource.CLOSED) {
         connectSSE();
       }
-      await refreshBootstrapSilent();
-      if (state.activeSession) {
+      if (!skipBootstrap) {
+        await refreshBootstrapSilent();
+      }
+      if (syncDetail && state.activeSession) {
         const { harness, id } = state.activeSession;
         await refreshActiveSessionInPlace(harness, id);
+      }
+      if (syncAssistant && state.activeView === "assistant") {
+        await ensureAssistantLoaded({ force: true, probe: false });
       }
     })().finally(() => {
       syncActiveInFlight = null;
     });
     return syncActiveInFlight;
   };
+  const flushUnloadState = () => {
+    if (typeof flushPendingDraftSave === "function") flushPendingDraftSave();
+    if (typeof flushPreviewPersist === "function") flushPreviewPersist();
+  };
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") probeHealthAndReconnect();
-    else pauseSSE();
+    else {
+      flushUnloadState();
+      pauseSSE();
+    }
   });
+  window.addEventListener("pagehide", flushUnloadState);
   window.addEventListener("pagehide", pauseSSE);
+  window.addEventListener("beforeunload", flushUnloadState);
   window.addEventListener("beforeunload", pauseSSE);
   window.addEventListener("pageshow", () => probeHealthAndReconnect());
   window.addEventListener("online", () => probeHealthAndReconnect());
-  window.addEventListener("focus", () => probeHealthAndReconnect());
+  window.addEventListener("focus", () => probeHealthAndReconnect({ fromFocus: true }));
   window.addEventListener("hashchange", applyCurrentHashRoute);
   window.addEventListener("popstate", applyCurrentHashRoute);
 
@@ -9496,22 +9927,66 @@ function bindEvents() {
       const timerEl = $("liveProgressTimer");
       if (timerEl) timerEl.textContent = fmtElapsed(state.activeRunStartedAtMs);
     }
+    if (state.activeView === "assistant" && typeof tickAssistantElapsedTimers === "function") {
+      tickAssistantElapsedTimers();
+    }
   }, 1000);
 
   setInterval(() => {
     if (document.visibilityState !== "visible" || !state.authenticated) return;
     const now = Date.now();
-    const stalledConnecting = state.es?.readyState === EventSource.CONNECTING && now - state.lastSseEventAt > 15_000;
-    if (now - state.lastSseEventAt > 45_000 || stalledConnecting) {
-      probeHealthAndReconnect();
-      return;
+    if (!state.sseReconnectTimer) {
+      const connectAge = now - (state.sseConnectStartedAt || 0);
+      const isConnecting = state.es?.readyState === EventSource.CONNECTING;
+      const isOpen = state.es?.readyState === EventSource.OPEN;
+      const stalledConnecting = isConnecting && connectAge > 15_000;
+      const stalledOpen =
+        isOpen && (state.lastSseEventAt ? now - state.lastSseEventAt > 26_000 : true) && connectAge > 26_000;
+      const disconnected = !state.es || state.es.readyState === EventSource.CLOSED;
+      if (disconnected || stalledConnecting || stalledOpen) {
+        probeHealthAndReconnect();
+        return;
+      }
     }
-    if (document.documentElement.classList.contains("kbd-open")) return;
-    const anyRunning = state.sessions.some(isSessionRunning);
-    if (anyRunning && now - (state.lastDataEventAt || state.lastSseEventAt) > 6500) {
-      syncActiveIfVisible();
+    if (document.documentElement?.classList?.contains("kbd-open")) return;
+    const activeSess = state.activeSession;
+    const activeRunning = Boolean(
+      activeSess &&
+        (isSessionRunning(state.chatDetail?.session) ||
+          isActiveJobStatus(state.liveStream.get(activeSess.harness + ":" + activeSess.id)?.status))
+    );
+    const assistantRunning = typeof hasActiveAssistantTurns === "function" && hasActiveAssistantTurns();
+    const anyRunning = activeRunning || assistantRunning || state.sessions.some(isSessionRunning);
+    const sseOpen = state.es?.readyState === EventSource.OPEN;
+    const silentThresholdMs = sseOpen ? 12_000 : 4500;
+    const lastRelevantEventAt = activeRunning
+      ? (typeof lastActiveSessionEventAt !== "undefined" ? lastActiveSessionEventAt : 0) ||
+        state.lastDataEventAt ||
+        state.lastSseEventAt
+      : state.lastDataEventAt || state.lastSseEventAt;
+    if (anyRunning && now - lastRelevantEventAt > silentThresholdMs) {
+      if (sseOpen) {
+        if (syncActiveInFlight || isAnyComposerBusy(now)) return;
+        const wantBootstrap = Boolean(anyRunning && now - (state.lastBootstrapSyncAt || 0) >= 20_000);
+        const wantDetail = Boolean(activeSess && activeRunning && now - lastWatchdogDetailSyncAt >= 16_000);
+        const wantAssistant = Boolean(
+          state.activeView === "assistant" && assistantRunning && now - lastWatchdogAssistantSyncAt >= 16_000
+        );
+        if (wantBootstrap || wantDetail || wantAssistant) {
+          if (wantBootstrap) state.lastBootstrapSyncAt = now;
+          if (wantDetail) lastWatchdogDetailSyncAt = now;
+          if (wantAssistant) lastWatchdogAssistantSyncAt = now;
+          syncActiveIfVisible({
+            skipBootstrap: !wantBootstrap,
+            syncDetail: wantDetail,
+            syncAssistant: wantAssistant,
+          });
+        }
+      } else {
+        syncActiveIfVisible();
+      }
     }
-  }, 6000);
+  }, 4000);
 
   setInterval(() => {
     if (document.visibilityState === "visible" && state.authenticated &&

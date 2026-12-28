@@ -4,14 +4,15 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
+import { openReadOnlyDb } from "./db-utils.mjs";
 import {
   findAntigravityModelQuota,
   findAntigravityModelQuotaDetail,
   indexAntigravityQuotaDetails,
   readAntigravityAiCredits,
 } from "./antigravity-quota.mjs";
+import { discoverHub, invalidateAntigravityDaemonCache } from "./antigravity-desktop.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -576,32 +577,13 @@ async function collectCopilotSubscription({ config, homes, nowMs, lang }) {
 
 function findLiveAntigravityDaemon(geminiHome) {
   const daemonDir = path.join(geminiHome, "antigravity", "daemon");
-  let entries = [];
-  try {
-    entries = fs.readdirSync(daemonDir, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-  const candidates = [];
-  for (const entry of entries) {
-    if (!entry.isFile() || !DAEMON_FILE_RE.test(entry.name)) continue;
-    const full = path.join(daemonDir, entry.name);
-    try {
-      const lst = fs.lstatSync(full);
-      if (!lst.isFile() || lst.isSymbolicLink() || lst.size > 65_536) continue;
-      if (typeof process.getuid === "function" && lst.uid !== process.getuid()) continue;
-      const parsed = safeReadJsonSync(full);
-      const pid = Number(parsed?.pid);
-      const port = Number(parsed?.httpPort || parsed?.port);
-      const token = parsed?.csrfToken;
-      if (!Number.isInteger(pid) || pid < 1 || !isPidAlive(pid)) continue;
-      if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
-      if (typeof token !== "string" || !token.trim()) continue;
-      candidates.push({ port, token: token.trim(), mtimeMs: lst.mtimeMs || 0 });
-    } catch {}
-  }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates[0] || null;
+  const hub = discoverHub({ daemonDir });
+  if (!hub?.online || !hub.httpPort || !hub.csrfToken) return null;
+  return {
+    port: hub.httpPort,
+    token: hub.csrfToken,
+    daemonDir,
+  };
 }
 
 async function callAntigravityDaemonRpc(daemon, rpcPath, body, timeoutMs = PROBE_TIMEOUT_MS) {
@@ -638,6 +620,9 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
           PROBE_TIMEOUT_MS
         ).catch(() => null),
       ]);
+      if (!statusRes && !quotaSummaryRes && daemon.daemonDir) {
+        invalidateAntigravityDaemonCache(daemon.daemonDir);
+      }
 
       const us = statusRes?.userStatus || {};
       const planInfo = us.planStatus?.planInfo || {};
@@ -871,7 +856,8 @@ function readCodexSqliteStats(codexHome, nowMs) {
   if (!fs.existsSync(sqlitePath)) return null;
   let db = null;
   try {
-    db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 500 });
+    db = openReadOnlyDb(sqlitePath, { timeout: 400 });
+    if (!db) return null;
     const sevenDaysAgoSec = Math.floor((nowMs - 7 * 86400_000) / 1000);
     const thirtyDaysAgoSec = Math.floor((nowMs - 30 * 86400_000) / 1000);
     const r7 = db
@@ -2489,6 +2475,7 @@ export function createSubscriptionsCollector({ config = {}, discovery = null, ad
   const getCachedSnapshot = async ({
     maxAgeMs = DEFAULT_CACHE_TTL_MS,
     background = true,
+    triggerWarmup,
     fresh = false,
     force = false,
     ...opts
@@ -2501,16 +2488,20 @@ export function createSubscriptionsCollector({ config = {}, discovery = null, ad
     if (cachedSnapshot && ageMs >= 0 && ageMs <= maxAgeMs) {
       return { ...cachedSnapshot, cached: true };
     }
-    if (background) {
-      triggerBackgroundRefresh(opts, { defer: true });
+    const useNonBlocking = triggerWarmup !== undefined ? true : Boolean(background);
+    if (useNonBlocking) {
+      const shouldWarm = triggerWarmup !== false;
+      if (shouldWarm) {
+        triggerBackgroundRefresh(opts, { defer: true });
+      }
       if (cachedSnapshot) {
-        return { ...cachedSnapshot, cached: true, stale: true, refreshing: true };
+        return { ...cachedSnapshot, cached: true, stale: true, refreshing: shouldWarm };
       }
       const mergedConfig = opts?.config ? { ...config, ...opts.config } : config;
       return {
         ...buildSkeletonSnapshot({ config: mergedConfig, models: opts?.models || null }),
         cached: false,
-        refreshing: true,
+        refreshing: shouldWarm,
       };
     }
     return triggerBackgroundRefresh(opts, { defer: false });

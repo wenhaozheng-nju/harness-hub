@@ -7,6 +7,7 @@ import UIKit
 
 public struct SkillsAndModelsView: View {
     @ObservedObject public var coordinator: AppCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     private enum Segment: String, CaseIterable, Identifiable {
         case skills = "跨端技能"
@@ -66,6 +67,7 @@ public struct SkillsAndModelsView: View {
                     .padding(.top, 4)
                     .padding(.bottom, 28)
                 }
+                .id(selectedSegment)
                 .background(HubTheme.canvas.ignoresSafeArea())
                 .refreshable {
                     await refreshActiveSegment()
@@ -119,6 +121,7 @@ public struct SkillsAndModelsView: View {
             }
             .sheet(item: $selectedSkill) { skill in
                 SkillDetailSheet(coordinator: coordinator, skill: skill)
+                    .hubArtifactPreviewHost(coordinator: coordinator)
             }
         }
     }
@@ -242,7 +245,12 @@ public struct SkillsAndModelsView: View {
                         : "请调整搜索关键词或切换至「全部」状态查看。"
                 )
             } else {
-                LazyVStack(spacing: 10) {
+                LazyVGrid(
+                    columns: horizontalSizeClass == .regular
+                        ? [GridItem(.adaptive(minimum: 340), spacing: 12, alignment: .top)]
+                        : [GridItem(.flexible(), spacing: 10, alignment: .top)],
+                    spacing: 10
+                ) {
                     ForEach(rows) { skill in
                         Button {
                             coordinator.triggerHaptic(.light)
@@ -280,7 +288,7 @@ public struct SkillsAndModelsView: View {
             return ResolvedModelsResult(models: overviewModels, isFromOverview: true)
         }
 
-        let preferredOrder = ["copilot", "codex", "openclaw", "antigravity", "claude", "muse", "gemini"]
+        let preferredOrder = ["copilot", "codex", "openclaw", "antigravity", "claude", "claude-mac", "muse", "gemini"]
         var orderedKeys: [String] = []
         var seenKeys = Set<String>()
         for key in preferredOrder where coordinator.modelOptionsByHarness[key] != nil {
@@ -395,7 +403,12 @@ public struct SkillsAndModelsView: View {
                     subtitle: "请更换关键词搜索模型 ID、家族或推理强度。"
                 )
             } else {
-                LazyVStack(spacing: 10) {
+                LazyVGrid(
+                    columns: horizontalSizeClass == .regular
+                        ? [GridItem(.adaptive(minimum: 340), spacing: 12, alignment: .top)]
+                        : [GridItem(.flexible(), spacing: 10, alignment: .top)],
+                    spacing: 10
+                ) {
                     ForEach(visibleModels) { model in
                         ModelCatalogCardView(model: model) {
                             UIPasteboard.general.string = model.id

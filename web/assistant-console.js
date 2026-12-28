@@ -77,7 +77,12 @@ const ast = {
   pendingMessage: null,
   expandedCustomEscalate: new Set(),
   overrideDrafts: new Map(),
+  turnHtmlCache: new Map(),
+  threadRevisions: new Map(),
+  pendingLiveThreadUpdates: new Map(),
+  dirty: { list: false, conversation: false, header: false, quota: false },
   renderedThreadId: "",
+  renderedConversationKey: "",
   renderedConversationHtml: null,
   pendingConversationRender: null,
   selectingPointer: null,
@@ -232,8 +237,96 @@ function hasComposerDraft() {
   );
 }
 
+export function getAssistantComposerTypingUntil() {
+  return _astTypingUntil;
+}
+
+export function isAssistantImeComposing() {
+  return _astComposingActive;
+}
+
+export function isAssistantComposerTypingBusy() {
+  return _astComposingActive || Date.now() < _astTypingUntil;
+}
+
 const _astResizeCache = typeof WeakMap === "function" ? new WeakMap() : null;
-let _astResizeRaf = 0;
+let _astComposerResizeRaf = 0;
+let _astTypingUntil = 0;
+let _astScrollingUntil = 0;
+let _astComposingActive = false;
+let _astDeferredConvTimer = null;
+const AST_TYPING_HOLDOFF_MS = 850;
+const AST_IME_HOLDOFF_MS = 900;
+const AST_COMPOSITION_END_HOLDOFF_MS = 480;
+const NON_EDITING_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock", "Escape", "Tab"]);
+
+function isAssistantViewActive() {
+  if (ast.drawerOpen) return true;
+  const el = typeof document !== "undefined" ? document.getElementById?.("view-assistant") : null;
+  if (!el) return Boolean(ast.mounted);
+  return !el.classList?.contains?.("hidden");
+}
+
+function isAssistantInteractionBusy() {
+  const now = Date.now();
+  return _astComposingActive || now < _astTypingUntil || now < _astScrollingUntil;
+}
+
+function queueDeferredConversationRender(opts = {}) {
+  const prev = ast.pendingConversationRender || {};
+  ast.pendingConversationRender = {
+    scrollBottom: Boolean(prev.scrollBottom || opts.scrollBottom),
+    preserveScroll:
+      prev.scrollBottom || opts.scrollBottom
+        ? false
+        : opts.preserveScroll !== undefined
+        ? opts.preserveScroll
+        : Boolean(prev.preserveScroll),
+  };
+  ast.dirty.conversation = true;
+}
+
+function scheduleDeferredAssistantFlush() {
+  if (_astDeferredConvTimer) return;
+  const now = Date.now();
+  const waitMs = _astComposingActive
+    ? 220
+    : Math.max(24, Math.min(480, Math.max(_astTypingUntil - now, _astScrollingUntil - now) + 16));
+  _astDeferredConvTimer = setTimeout(() => {
+    _astDeferredConvTimer = null;
+    const hasDeferredWork =
+      Boolean(ast.pendingConversationRender) ||
+      ast.dirty.quota ||
+      ast.dirty.list ||
+      ast.dirty.header ||
+      ast.dirty.conversation;
+    if (!hasDeferredWork) return;
+    if (!ast.mounted || !isAssistantViewActive()) return;
+    if (isAssistantInteractionBusy()) {
+      scheduleDeferredAssistantFlush();
+      return;
+    }
+    if (ast.dirty.quota) {
+      ast.dirty.quota = false;
+      renderQuotaPulse();
+    }
+    if (ast.dirty.list) {
+      ast.dirty.list = false;
+      renderThreadList();
+    }
+    if (ast.dirty.header) {
+      ast.dirty.header = false;
+      renderHeaderControls();
+    }
+    if (ast.pendingConversationRender || ast.dirty.conversation) {
+      const opts = ast.pendingConversationRender || { preserveScroll: true };
+      ast.pendingConversationRender = null;
+      ast.dirty.conversation = false;
+      renderConversation(opts);
+    }
+    updateTopbarBadge();
+  }, waitMs);
+}
 
 function applyComposerResizeNow(input) {
   if (!input?.style) return;
@@ -275,9 +368,9 @@ function resizeComposer(input) {
     applyComposerResizeNow(input);
     return;
   }
-  if (_astResizeRaf) return;
-  _astResizeRaf = requestAnimationFrame(() => {
-    _astResizeRaf = 0;
+  if (_astComposerResizeRaf) return;
+  _astComposerResizeRaf = requestAnimationFrame(() => {
+    _astComposerResizeRaf = 0;
     applyComposerResizeNow(input);
   });
 }
@@ -297,8 +390,12 @@ function selectAssistantThread(threadId, thread) {
   const changed = threadId !== ast.activeThreadId;
   ast.activeThreadId = threadId;
   ast.activeThread = thread;
+  if (thread && threadId) {
+    ast.pendingLiveThreadUpdates?.delete?.(threadId);
+  }
   if (changed) {
     ast.threadSelection += 1;
+    ast.pendingLiveThreadUpdates?.clear?.();
     ast.overrideDrafts.clear();
     ast.selectingPointer = null;
     ast.deps?.composerAssist?.closeFor(document.getElementById("astComposerInput"));
@@ -503,11 +600,59 @@ function bindStaticEvents() {
     getKey: composerKey,
     notify: (message) => ast.deps.toast?.(message),
   });
-  ta?.addEventListener("input", () => {
+  let astComposing = false;
+  ta?.addEventListener("keydown", (ev) => {
+    if (ev && !NON_EDITING_KEYS.has(ev.key) && !ev.metaKey && !ev.ctrlKey) {
+      _astTypingUntil = Date.now() + AST_TYPING_HOLDOFF_MS;
+    }
+  });
+  ta?.addEventListener("beforeinput", () => {
+    _astTypingUntil = Date.now() + AST_TYPING_HOLDOFF_MS;
+  });
+  ta?.addEventListener("compositionstart", () => {
+    astComposing = true;
+    _astComposingActive = true;
+    _astTypingUntil = Date.now() + AST_IME_HOLDOFF_MS;
+  });
+  ta?.addEventListener("compositionupdate", () => {
+    _astComposingActive = true;
+    _astTypingUntil = Date.now() + AST_IME_HOLDOFF_MS;
+  });
+  ta?.addEventListener("compositionend", () => {
+    astComposing = false;
+    _astComposingActive = false;
+    _astTypingUntil = Date.now() + AST_COMPOSITION_END_HOLDOFF_MS;
+    if (ta.value) ast.composerDrafts.set(composerKey(), ta.value);
+    else ast.composerDrafts.delete(composerKey());
+    resizeComposer(ta);
+  });
+  ta?.addEventListener("compositioncancel", () => {
+    astComposing = false;
+    _astComposingActive = false;
+  });
+  ta?.addEventListener("blur", () => {
+    astComposing = false;
+    _astComposingActive = false;
+  });
+  ta?.addEventListener("input", (ev) => {
+    _astTypingUntil = Date.now() + AST_TYPING_HOLDOFF_MS;
+    if (astComposing && ev?.isComposing === false && ev?.inputType !== "insertCompositionText" && ev?.inputType !== "deleteCompositionText") {
+      astComposing = false;
+      _astComposingActive = false;
+    }
+    if (_astComposingActive || ev?.isComposing) return;
     resizeComposer(ta);
     if (ta.value) ast.composerDrafts.set(composerKey(), ta.value);
     else ast.composerDrafts.delete(composerKey());
   });
+  const vp = document.getElementById("astViewport");
+  vp?.addEventListener(
+    "scroll",
+    () => {
+      _astScrollingUntil = Date.now() + 220;
+    },
+    { passive: true }
+  );
   bindComposerEnter(ta, form, {
     handleKeyDown: (event) => Boolean(ast.deps.composerAssist?.isOpen() && !event.metaKey && !event.ctrlKey),
     getSubmitter: () => document.getElementById("astBtnSend"),
@@ -1819,6 +1964,161 @@ function renderWelcomeHtml() {
   );
 }
 
+function recordPendingLiveThreadUpdate(threadId, evt) {
+  if (!threadId || !ast.pendingLiveThreadUpdates) return;
+  let bucket = ast.pendingLiveThreadUpdates.get(threadId);
+  if (!bucket) {
+    bucket = { turnsById: new Map(), dispatchesByTurnAttempt: new Map(), title: "" };
+    ast.pendingLiveThreadUpdates.set(threadId, bucket);
+  }
+  if (evt.thread?.title) {
+    bucket.title = evt.thread.title;
+  }
+  if (evt.turn?.id) {
+    bucket.turnsById.set(evt.turn.id, evt.turn);
+    for (const k of Array.from(bucket.dispatchesByTurnAttempt.keys())) {
+      if (k.startsWith(evt.turn.id + ":")) bucket.dispatchesByTurnAttempt.delete(k);
+    }
+  } else if (evt.turnId && evt.dispatch) {
+    bucket.dispatchesByTurnAttempt.set(evt.turnId + ":" + String(evt.attempt ?? evt.dispatch.attempt ?? ""), {
+      turnId: evt.turnId,
+      attempt: evt.attempt ?? evt.dispatch.attempt,
+      dispatch: evt.dispatch,
+    });
+  }
+}
+
+function consumePendingLiveThreadUpdates(threadId, baseThread) {
+  const bucket = ast.pendingLiveThreadUpdates?.get(threadId);
+  ast.pendingLiveThreadUpdates?.delete(threadId);
+  if (!bucket || !baseThread || typeof baseThread !== "object") return baseThread;
+  const turns = Array.isArray(baseThread.turns) ? baseThread.turns.slice() : [];
+  for (const [turnId, liveTurn] of bucket.turnsById.entries()) {
+    const idx = turns.findIndex((t) => t?.id === turnId);
+    if (idx >= 0) turns[idx] = liveTurn;
+    else turns.push(liveTurn);
+  }
+  for (const { turnId, attempt, dispatch } of bucket.dispatchesByTurnAttempt.values()) {
+    const tIdx = turns.findIndex((t) => t?.id === turnId);
+    if (tIdx < 0) continue;
+    const prevTurn = turns[tIdx];
+    const dispatches = Array.isArray(prevTurn.dispatches) ? prevTurn.dispatches.slice() : [];
+    const dIdx = dispatches.findIndex((d) => d?.attempt === attempt);
+    if (dIdx >= 0) dispatches[dIdx] = dispatch;
+    else dispatches.push(dispatch);
+    turns[tIdx] = { ...prevTurn, dispatches };
+  }
+  return {
+    ...baseThread,
+    ...(bucket.title ? { title: bucket.title } : {}),
+    turns,
+  };
+}
+
+function hashTurnStr(val) {
+  const s = String(val || "");
+  if (!s) return "0";
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return s.length + ":" + (h >>> 0).toString(36);
+}
+
+function renderLoadingSkeleton() {
+  return (
+    '<div class="ast-skeleton-stream" aria-hidden="true">' +
+    '<div class="ast-skeleton-card"></div><div class="ast-skeleton-card short"></div>' +
+    "</div>"
+  );
+}
+
+function getTurnRenderKey(turn, latestActiveDispatchBySession, relBucket, secBucket) {
+  const masterSpec = ast.masterModels.find((m) => m.id === (turn.masterModelUsed || turn.masterModelRequested));
+  const masterLabel = masterSpec?.label || turn.masterModelUsed || turn.masterModelRequested || "主 Agent";
+  const r = turn.routing;
+  const routeSig = r
+    ? [
+        r.action || "",
+        r.difficulty || "",
+        r.harness || "",
+        r.projectName || "",
+        r.projectCwd || "",
+        r.agentId || "",
+        r.model || "",
+        r.reasoningEffort || "",
+        r.targetSessionId || "",
+        r.targetSessionTitle || "",
+        r.contextMatchReason || "",
+        hashTurnStr(r.rationale),
+        hashTurnStr(r.quotaRationale),
+        r.modelScore?.total ?? "",
+        Array.isArray(r.outcomeCriteria) ? hashTurnStr(r.outcomeCriteria.join("\n")) : "",
+      ].join("|")
+    : "";
+  const dispatches = turn.dispatches || [];
+  let dispSig = "";
+  let hasRunningDispatch = false;
+  for (let i = 0; i < dispatches.length; i++) {
+    const d = dispatches[i];
+    const isLastDispatchInTurn = i === dispatches.length - 1;
+    const sessKey = d.harness && d.sessionId ? d.harness + ":" + d.sessionId : "";
+    const isLatestActiveForSession =
+      sessKey && latestActiveDispatchBySession ? latestActiveDispatchBySession.get(sessKey) === d : isLastDispatchInTurn;
+    const eff = resolveEffectiveDispatchStatus(d, isLatestActiveForSession);
+    if (eff.status === "running") hasRunningDispatch = true;
+    const a = d.acceptance;
+    const accSig = a
+      ? `${a.verdict || ""}:${a.shouldEscalate !== false ? 1 : 0}:${a.verifierModel || ""}:${hashTurnStr(a.summary)}:${Array.isArray(a.unmetGaps) ? hashTurnStr(a.unmetGaps.join("\n")) : ""}:${a.escalationPlan ? hashTurnStr(JSON.stringify(a.escalationPlan)) : ""}:${a.repairEvidence ? hashTurnStr(JSON.stringify(a.repairEvidence)) : ""}`
+      : "";
+    dispSig += `${d.attempt}:${d.harness || ""}:${d.model || ""}:${d.reasoningEffort || ""}:${d.projectName || ""}:${d.sessionTitle || ""}:${d.status}:${eff.status}:${eff.isLiveOverride ? 1 : 0}:${eff.liveProgress}:${d.progressText || ""}:${d.sessionId || ""}:${d.emptyOutput ? 1 : 0}:${d.replyImagesCount || 0}:${hashTurnStr(d.replyPreview)}:${accSig}:${d.startedAtMs || 0}:${d.finishedAtMs || 0};`;
+  }
+  const expanded = ast.expandedCustomEscalate.has(turn.id) ? 1 : 0;
+  const confirmDraft = ast.overrideDrafts.get(overrideDraftKey(turn.id, "confirm-dispatch"));
+  const escDraft = ast.overrideDrafts.get(overrideDraftKey(turn.id, "escalate-custom"));
+  const draftSig = [
+    confirmDraft ? `${confirmDraft.harness}|${confirmDraft.projectCwd}|${confirmDraft.agentId}|${confirmDraft.model}|${confirmDraft.effort}` : "",
+    escDraft ? `${escDraft.harness}|${escDraft.projectCwd}|${escDraft.agentId}|${escDraft.model}|${escDraft.effort}` : "",
+  ].join("~");
+  const key = [
+    ast.activeThreadId,
+    turn.id,
+    turn.status || "",
+    turn.lang || "",
+    turn.masterFallbackUsed ? 1 : 0,
+    turn.createdAtMs || 0,
+    turn.images?.length || 0,
+    masterLabel,
+    hashTurnStr(turn.userPrompt),
+    hashTurnStr(turn.assistantReply),
+    turn.errorText || "",
+    routeSig,
+    dispatches.length,
+    dispSig,
+    expanded,
+    draftSig,
+    relBucket,
+    hasRunningDispatch ? secBucket : 0,
+  ].join("\x01");
+  return { key };
+}
+
+function renderTurnMemoized(turn, entry, latestActiveDispatchBySession) {
+  const cached = ast.turnHtmlCache.get(turn.id);
+  if (cached && cached.key === entry.key) {
+    cached.turnRef = turn;
+    return cached.html;
+  }
+  const html = renderTurnHtml(turn, latestActiveDispatchBySession);
+  if (ast.turnHtmlCache.size >= 240 && !ast.turnHtmlCache.has(turn.id)) {
+    const oldest = ast.turnHtmlCache.keys().next().value;
+    if (oldest !== undefined) ast.turnHtmlCache.delete(oldest);
+  }
+  ast.turnHtmlCache.set(turn.id, { turnRef: turn, key: entry.key, html });
+  return html;
+}
+
 function hasConversationSelection(stream) {
   const selection = document.getSelection?.();
   return Boolean(stream && selection?.rangeCount && !selection.isCollapsed &&
@@ -1831,7 +2131,6 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
   if (!stream) return;
 
   const wasBottom = isNearBottom(vp);
-  const prevTop = vp ? vp.scrollTop : 0;
 
   const turns = ast.activeThread?.turns || [];
   const latestActiveDispatchBySession = new Map();
@@ -1842,9 +2141,46 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
       latestActiveDispatchBySession.set(last.harness + ":" + last.sessionId, last);
     }
   }
-  const focused = document.activeElement;
-  const html = turns.length ? turns.map((t) => renderTurnHtml(t, latestActiveDispatchBySession)).join("") : renderWelcomeHtml();
   const sameThread = ast.renderedThreadId === ast.activeThreadId;
+  const isThreadLoading = Boolean(ast.activeThreadId && !ast.activeThread);
+  const nowMs = Date.now();
+  const relBucket = Math.floor(nowMs / 60_000);
+  const secBucket = Math.floor(nowMs / 1000);
+  let turnEntries = null;
+  let convKey = "";
+  if (turns.length) {
+    turnEntries = turns.map((t) => getTurnRenderKey(t, latestActiveDispatchBySession, relBucket, secBucket));
+    convKey =
+      "t:" +
+      turnEntries
+        .map((e, idx) => {
+          const c = ast.turnHtmlCache.get(turns[idx].id);
+          return e.key + (c && c.key === e.key ? "\x021" : "\x020");
+        })
+        .join("\x03");
+    if (sameThread && ast.renderedConversationHtml !== null && convKey === ast.renderedConversationKey && !scrollBottom) {
+      return;
+    }
+  } else if (isThreadLoading) {
+    convKey = "loading:" + ast.activeThreadId;
+    if (sameThread && ast.renderedConversationHtml !== null && convKey === ast.renderedConversationKey && !scrollBottom) {
+      return;
+    }
+  } else {
+    const engines = ["codex", "antigravity", "copilot", "openclaw", "claude", "gemini", "muse"];
+    convKey = "w:" + ast.activeThreadId + ":" + engines.map((h) => (ast.harnessOnline[h] !== false ? "1" : "0")).join("");
+    if (sameThread && ast.renderedConversationHtml !== null && convKey === ast.renderedConversationKey && !scrollBottom) {
+      return;
+    }
+  }
+
+  const focused = document.activeElement;
+  const html = turns.length
+    ? turns.map((t, idx) => renderTurnMemoized(t, turnEntries[idx], latestActiveDispatchBySession)).join("")
+    : isThreadLoading
+    ? renderLoadingSkeleton()
+    : renderWelcomeHtml();
+  const nextConvKey = turns.length ? "t:" + turnEntries.map((e) => e.key + "\x021").join("\x03") : convKey;
   const unchanged = sameThread && html === ast.renderedConversationHtml;
   const usingOverride = focused instanceof HTMLSelectElement && focused.closest(".ast-override-form") && stream.contains(focused);
   const selecting = ast.selectingPointer !== null || hasConversationSelection(stream);
@@ -1855,6 +2191,7 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
   }
   ast.pendingConversationRender = null;
   ast.renderedThreadId = ast.activeThreadId;
+  ast.renderedConversationKey = nextConvKey;
   let contentReady;
   if (!unchanged) {
     stream.innerHTML = html;
@@ -1874,6 +2211,10 @@ function renderConversation({ scrollBottom = false, preserveScroll = false } = {
 }
 
 function renderAll({ scrollBottom = false, preserveScroll = false } = {}) {
+  ast.dirty.quota = false;
+  ast.dirty.list = false;
+  ast.dirty.header = false;
+  ast.dirty.conversation = false;
   renderQuotaPulse();
   renderThreadList();
   renderHeaderControls();
@@ -1894,6 +2235,7 @@ export async function openAssistantThread(threadId, { syncHash = false } = {}) {
   const previous = changed ? null : ast.activeThread;
   selectAssistantThread(threadId, previous);
   const selection = ast.threadSelection;
+  const revAtStart = ast.threadRevisions.get(threadId) || 0;
   if (changed) renderAll({ scrollBottom: true });
   if (syncHash) {
     ast.deps?.syncHashRoute?.({ view: "assistant", id: threadId });
@@ -1901,9 +2243,21 @@ export async function openAssistantThread(threadId, { syncHash = false } = {}) {
   try {
     const res = await ast.deps.api("/api/assistant/threads/" + encodeURIComponent(threadId));
     if (res?.thread && !ast.deletedThreadIds.has(threadId) && selection === ast.threadSelection) {
-      upsertThreadSummary(res.thread);
-      ast.activeThread = res.thread;
-      renderAll({ scrollBottom: true });
+      if ((ast.threadRevisions.get(threadId) || 0) === revAtStart) {
+        ast.pendingLiveThreadUpdates?.delete?.(threadId);
+        upsertThreadSummary(res.thread);
+        ast.activeThread = res.thread;
+        renderAll({ scrollBottom: true });
+      } else if (ast.pendingLiveThreadUpdates?.has?.(threadId)) {
+        const merged = consumePendingLiveThreadUpdates(threadId, res.thread);
+        upsertThreadSummary(merged);
+        ast.activeThread = merged;
+        renderAll({ scrollBottom: true });
+      } else if (!ast.activeThread) {
+        upsertThreadSummary(res.thread);
+        ast.activeThread = res.thread;
+        renderAll({ scrollBottom: true });
+      }
     }
   } catch (err) {
     if (!ast.deletedThreadIds.has(threadId) && selection === ast.threadSelection) {
@@ -1922,6 +2276,7 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
   ast.loading = true;
   const loadSeq = (ast.loadSeq = (ast.loadSeq || 0) + 1);
   const selection = ast.threadSelection;
+  const revSnapshot = new Map(ast.threadRevisions);
   try {
     const q = new URLSearchParams();
     if (threadId || ast.activeThreadId) q.set("threadId", threadId || ast.activeThreadId);
@@ -1951,9 +2306,20 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
       if (Array.isArray(res.threads)) ast.threads = res.threads.filter((thread) => !ast.deletedThreadIds.has(thread.id));
       const newDraft = !ast.activeThreadId && hasComposerDraft();
       let openFallbackId = "";
+      const fetchedTid = res.activeThread?.id || "";
+      const revMatch =
+        !fetchedTid || (ast.threadRevisions.get(fetchedTid) || 0) === (revSnapshot.get(fetchedTid) || 0);
       if (selection === ast.threadSelection && !newDraft) {
         if (res.activeThread && !ast.deletedThreadIds.has(res.activeThread.id)) {
-          selectAssistantThread(res.activeThread.id, res.activeThread);
+          if (revMatch) {
+            ast.pendingLiveThreadUpdates?.delete?.(fetchedTid);
+            selectAssistantThread(res.activeThread.id, res.activeThread);
+          } else if (!ast.activeThread && ast.pendingLiveThreadUpdates?.has?.(fetchedTid)) {
+            const merged = consumePendingLiveThreadUpdates(fetchedTid, res.activeThread);
+            selectAssistantThread(merged.id, merged);
+          } else if (!ast.activeThread) {
+            selectAssistantThread(res.activeThread.id, res.activeThread);
+          }
         } else if (!ast.activeThreadId && ast.threads[0]?.id) {
           openFallbackId = ast.threads[0].id;
         }
@@ -1977,6 +2343,7 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
 async function removeAssistantThread(threadId) {
   if (ast.deletedThreadIds.has(threadId)) return;
   ast.deletedThreadIds.add(threadId);
+  ast.pendingLiveThreadUpdates?.delete?.(threadId);
   ast.threads = ast.threads.filter((t) => t.id !== threadId);
   clearThreadDraft(threadId);
   updateTopbarBadge();
@@ -1997,20 +2364,39 @@ async function removeAssistantThread(threadId) {
 
 export function handleAssistantSseEvent(evt) {
   if (!evt || !String(evt.type || "").startsWith("assistant.")) return;
-  if (ast.deletedThreadIds.has(evt.threadId || evt.thread?.id)) return;
+  const evtTid = evt.threadId || evt.thread?.id || "";
+  if (ast.deletedThreadIds.has(evtTid)) return;
+  const visible = ast.mounted && isAssistantViewActive();
+  const busy = visible && isAssistantInteractionBusy();
   if (evt.type === "assistant.preferences.updated" && evt.preferences) {
     applyAssistantPreferences(evt);
-    if (ast.mounted) renderHeaderControls();
+    if (visible && !busy) {
+      renderHeaderControls();
+    } else if (ast.mounted) {
+      ast.dirty.header = true;
+      if (busy) scheduleDeferredAssistantFlush();
+    }
     return;
   }
   if (evt.type === "assistant.thread.updated" && evt.thread) {
+    ast.threadRevisions.set(evt.thread.id, (ast.threadRevisions.get(evt.thread.id) || 0) + 1);
     upsertThreadSummary(evt.thread);
+    let titleChanged = false;
     if (ast.activeThread?.id === evt.thread.id) {
-      if (evt.thread.title) ast.activeThread.title = evt.thread.title;
-      if (ast.mounted) renderHeaderControls();
+      if (evt.thread.title && ast.activeThread.title !== evt.thread.title) {
+        ast.activeThread.title = evt.thread.title;
+        titleChanged = true;
+      }
+    } else if (!ast.activeThread && ast.activeThreadId === evt.thread.id && evt.thread.title) {
+      recordPendingLiveThreadUpdate(evt.thread.id, evt);
     }
-    if (ast.mounted) {
+    if (visible && !busy) {
+      if (titleChanged) renderHeaderControls();
       renderThreadList();
+    } else if (ast.mounted) {
+      if (titleChanged) ast.dirty.header = true;
+      ast.dirty.list = true;
+      if (busy) scheduleDeferredAssistantFlush();
     }
     return;
   }
@@ -2022,6 +2408,7 @@ export function handleAssistantSseEvent(evt) {
     evt.threadId &&
     evt.turn
   ) {
+    ast.threadRevisions.set(evt.threadId, (ast.threadRevisions.get(evt.threadId) || 0) + 1);
     if (ast.activeThread && ast.activeThread.id === evt.threadId) {
       const turns = ast.activeThread.turns || [];
       const idx = turns.findIndex((t) => t.id === evt.turn.id);
@@ -2029,19 +2416,39 @@ export function handleAssistantSseEvent(evt) {
       else turns.push(evt.turn);
       ast.activeThread.turns = turns;
       upsertThreadSummary(ast.activeThread);
-      if (ast.mounted) renderAll({ preserveScroll: false });
+      if (visible && !busy) {
+        renderAll({ preserveScroll: false });
+      } else if (ast.mounted) {
+        ast.dirty.quota = true;
+        ast.dirty.list = true;
+        ast.dirty.header = true;
+        queueDeferredConversationRender({ preserveScroll: false });
+        updateTopbarBadge();
+        if (busy) scheduleDeferredAssistantFlush();
+      }
+    } else if (!ast.activeThread && ast.activeThreadId === evt.threadId) {
+      recordPendingLiveThreadUpdate(evt.threadId, evt);
     }
     return;
   }
   if (evt.type === "assistant.dispatch.progress" && evt.threadId && evt.turnId && evt.dispatch) {
+    ast.threadRevisions.set(evt.threadId, (ast.threadRevisions.get(evt.threadId) || 0) + 1);
     if (ast.activeThread && ast.activeThread.id === evt.threadId) {
       const turn = (ast.activeThread.turns || []).find((t) => t.id === evt.turnId);
       if (turn) {
         const idx = (turn.dispatches || []).findIndex((d) => d.attempt === evt.attempt);
         if (idx >= 0) turn.dispatches[idx] = evt.dispatch;
         upsertThreadSummary(ast.activeThread);
-        if (ast.mounted) renderConversation({ preserveScroll: true });
+        if (visible && !busy) {
+          renderConversation({ preserveScroll: true });
+        } else if (ast.mounted) {
+          ast.dirty.list = true;
+          queueDeferredConversationRender({ preserveScroll: true });
+          if (busy) scheduleDeferredAssistantFlush();
+        }
       }
+    } else if (!ast.activeThread && ast.activeThreadId === evt.threadId) {
+      recordPendingLiveThreadUpdate(evt.threadId, evt);
     }
   }
 }
@@ -2054,6 +2461,19 @@ export function syncAssistantLiveSessions() {
     updateTopbarBadge();
     return;
   }
+  if (!isAssistantViewActive()) {
+    ast.dirty.list = true;
+    ast.dirty.conversation = true;
+    updateTopbarBadge();
+    return;
+  }
+  if (isAssistantInteractionBusy()) {
+    ast.dirty.list = true;
+    queueDeferredConversationRender({ preserveScroll: true });
+    updateTopbarBadge();
+    scheduleDeferredAssistantFlush();
+    return;
+  }
   renderThreadList();
   renderConversation({ preserveScroll: true });
   updateTopbarBadge();
@@ -2061,6 +2481,13 @@ export function syncAssistantLiveSessions() {
 
 export function initUnifiedAssistant(deps) {
   if (!document?.getElementById?.("astStream")) {
+    if (_astDeferredConvTimer) {
+      clearTimeout(_astDeferredConvTimer);
+      _astDeferredConvTimer = null;
+    }
+    _astTypingUntil = 0;
+    _astScrollingUntil = 0;
+    _astComposingActive = false;
     ast.mounted = false;
     ast.loaded = false;
     ast.loading = false;
@@ -2091,11 +2518,23 @@ export function initUnifiedAssistant(deps) {
     ast.composerDrafts.clear();
     ast.expandedCustomEscalate.clear();
     ast.overrideDrafts.clear();
+    ast.turnHtmlCache.clear();
+    ast.threadRevisions.clear();
+    ast.pendingLiveThreadUpdates.clear();
+    ast.dirty = { list: false, conversation: false, header: false, quota: false };
     ast.renderedThreadId = "";
+    ast.renderedConversationKey = "";
     ast.renderedConversationHtml = null;
     ast.pendingConversationRender = null;
     ast.selectingPointer = null;
   }
   ast.deps = deps;
 }
+
+export function hasActiveAssistantTurns() {
+  const activeStatuses = new Set(["routing", "dispatching", "worker_running", "verifying"]);
+  if ((ast.activeThread?.turns || []).some((turn) => activeStatuses.has(turn?.status))) return true;
+  return (ast.threads || []).some((th) => th?.status === "running" || th?.status === "waiting_input");
+}
+
 

@@ -42,6 +42,26 @@ public enum NativeEditMenuBridge {
         let imp = unsafeBitCast(method_getImplementation(method), to: ImpFn.self)
         return imp(UIMenu.self, sel, title as NSString, nil, nil, options.rawValue, children as NSArray)
     }
+
+    @available(iOS 17.0, *)
+    public static func textItemLink(_ textItem: UITextItem) -> URL? {
+        let sel = NSSelectorFromString("link")
+        guard textItem.responds(to: sel),
+              let unmanaged = textItem.perform(sel) else {
+            return nil
+        }
+        return (unmanaged.takeUnretainedValue() as? NSURL) as URL?
+    }
+
+    @available(iOS 17.0, *)
+    public static func makeTextItemMenuConfiguration(menu: UIMenu) -> UITextItem.MenuConfiguration? {
+        guard let cls: AnyClass = NSClassFromString("UITextItemMenuConfiguration") else { return nil }
+        let sel = NSSelectorFromString("configurationWithMenu:")
+        guard let method = class_getClassMethod(cls, sel) else { return nil }
+        typealias ImpFn = @convention(c) (AnyClass, Selector, UIMenu) -> UITextItem.MenuConfiguration
+        let imp = unsafeBitCast(method_getImplementation(method), to: ImpFn.self)
+        return imp(cls, sel, menu)
+    }
 }
 
 // MARK: - Adaptive Inline Markdown Renderer
@@ -49,38 +69,20 @@ public enum NativeEditMenuBridge {
 public enum HubInlineMarkdown {
     private final class BoxedAttributedString: NSObject {
         let value: AttributedString
-        init(_ value: AttributedString) { self.value = value }
+        init(_ value: AttributedString) {
+            self.value = value
+        }
     }
+
+    nonisolated(unsafe) private static let nsAttrCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     nonisolated(unsafe) private static let swiftUIAttrCache: NSCache<NSString, BoxedAttributedString> = {
         let cache = NSCache<NSString, BoxedAttributedString>()
         cache.countLimit = 512
-        cache.totalCostLimit = 4 * 1024 * 1024
-        return cache
-    }()
-
-    private final class UIKitCacheKey: NSObject {
-        let signature: String
-        let textColor: UIColor
-        let linkColor: UIColor
-
-        init(_ signature: String, textColor: UIColor, linkColor: UIColor) {
-            self.signature = signature
-            self.textColor = textColor
-            self.linkColor = linkColor
-        }
-
-        override var hash: Int { signature.hashValue }
-
-        override func isEqual(_ object: Any?) -> Bool {
-            guard let other = object as? UIKitCacheKey else { return false }
-            return signature == other.signature && textColor == other.textColor && linkColor == other.linkColor
-        }
-    }
-
-    @MainActor private static let uiKitAttrCache: NSCache<UIKitCacheKey, NSAttributedString> = {
-        let cache = NSCache<UIKitCacheKey, NSAttributedString>()
-        cache.countLimit = 384
         cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
@@ -108,6 +110,24 @@ public enum HubInlineMarkdown {
     /// Builds a UIKit NSAttributedString with adaptive dark/light colors and inline Markdown styles
     /// (**bold**, *italic*, ~~strike~~, `code`, [link](url)) suitable for UITextView selection.
     @MainActor
+    private static func resolvedColorKey(_ color: UIColor, appearance: UIUserInterfaceStyle) -> String {
+        let traits = appearance == .unspecified ? UITraitCollection.current : UITraitCollection(userInterfaceStyle: appearance)
+        let resolved = color.resolvedColor(with: traits)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if resolved.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return String(format: "%.3f,%.3f,%.3f,%.3f", r, g, b, a)
+        }
+        var white: CGFloat = 0
+        if resolved.getWhite(&white, alpha: &a) {
+            return String(format: "w%.3f,%.3f", white, a)
+        }
+        return String(describing: resolved.cgColor)
+    }
+
+    @MainActor
     public static func nsAttributedString(
         _ raw: String,
         fontSize: CGFloat = 15,
@@ -119,6 +139,14 @@ public enum HubInlineMarkdown {
         appearance: UIUserInterfaceStyle = .unspecified,
         cacheable: Bool = true
     ) -> NSAttributedString {
+        let shouldCache = cacheable && raw.utf16.count <= 8_192
+        let cacheKey: NSString? = shouldCache
+            ? "\(fontSize)|\(weight.rawValue)|\(lineSpacing)|\(preserveLineWrapping ? 1 : 0)|\(resolvedColorKey(textColor, appearance: appearance))|\(resolvedColorKey(linkColor, appearance: appearance))|\(appearance.rawValue)|\(raw)" as NSString
+            : nil
+        if let cacheKey, let cached = nsAttrCache.object(forKey: cacheKey) {
+            return cached
+        }
+
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = lineSpacing
         paragraph.lineBreakMode = preserveLineWrapping ? .byWordWrapping : .byClipping
@@ -135,16 +163,6 @@ public enum HubInlineMarkdown {
             )
         }
 
-        let length = raw.utf16.count
-        let canCache = cacheable && length <= 65_536
-        let cacheKey = canCache ? UIKitCacheKey(
-            "\(fontSize)|\(weight.rawValue)|\(lineSpacing)|\(preserveLineWrapping)|\(appearance.rawValue)|\(raw)",
-            textColor: textColor, linkColor: linkColor
-        ) : nil
-        if let cacheKey, let hit = uiKitAttrCache.object(forKey: cacheKey) {
-            return hit
-        }
-
         let formulas = MarkdownFormula.inlineMatches(in: raw)
         var parseSource = raw
         var markerPrefix = "HHFORMULA"
@@ -156,6 +174,7 @@ public enum HubInlineMarkdown {
             }
             parseSource = protected as String
         }
+        parseSource = HubArtifactReference.preprocessInlineMarkdown(parseSource)
         guard let parsed = try? AttributedString(markdown: parseSource, options: parsingOptions) else {
             return NSAttributedString(
                 string: raw,
@@ -201,12 +220,10 @@ public enum HubInlineMarkdown {
                 }
             }
 
-            if let url = run.link {
+            if let rawURL = run.link, let openableURL = resolveOpenableLink(rawURL) {
                 attrs[.foregroundColor] = linkColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                if isOpenableURL(url) {
-                    attrs[.link] = url
-                }
+                attrs[.link] = openableURL
             }
 
             result.append(NSAttributedString(string: segment, attributes: attrs))
@@ -228,11 +245,11 @@ public enum HubInlineMarkdown {
             result.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: attributes))
         }
 
-        let attributed = NSAttributedString(attributedString: result)
-        if let cacheKey, attributed.length > 0, formulas.isEmpty {
-            uiKitAttrCache.setObject(attributed, forKey: cacheKey, cost: length * 8)
+        let immutable = NSAttributedString(attributedString: result)
+        if let cacheKey {
+            nsAttrCache.setObject(immutable, forKey: cacheKey)
         }
-        return attributed
+        return immutable
     }
 
     /// Builds a lightweight SwiftUI AttributedString for non-UITextView surfaces (headings, tables, previews, KB docs).
@@ -244,9 +261,16 @@ public enum HubInlineMarkdown {
     ) -> AttributedString {
         guard !raw.isEmpty else { return AttributedString("") }
         let length = raw.utf16.count
-        let cacheKey: NSString? = cacheable && length <= 65_536 ? "\(fontSize)|\(weight)|\(raw)" as NSString : nil
-        if let cacheKey, let hit = swiftUIAttrCache.object(forKey: cacheKey) { return hit.value }
-        guard var parsed = try? AttributedString(markdown: raw, options: parsingOptions) else {
+        let shouldCache = cacheable && length <= 65_536
+        let cacheKey: NSString? = shouldCache
+            ? "\(fontSize)|\(String(describing: weight))|\(raw)" as NSString
+            : nil
+        if let cacheKey, let cached = swiftUIAttrCache.object(forKey: cacheKey) {
+            return cached.value
+        }
+
+        let parseSource = HubArtifactReference.preprocessInlineMarkdown(raw)
+        guard var parsed = try? AttributedString(markdown: parseSource, options: parsingOptions) else {
             return AttributedString(raw)
         }
 
@@ -277,10 +301,12 @@ public enum HubInlineMarkdown {
                 parsed[range].strikethroughStyle = .single
             }
 
-            if let url = run.link {
-                parsed[range].foregroundColor = HubTheme.accent
-                parsed[range].underlineStyle = .single
-                if !isOpenableURL(url) {
+            if let rawURL = run.link {
+                if let openableURL = resolveOpenableLink(rawURL) {
+                    parsed[range].link = openableURL
+                    parsed[range].foregroundColor = HubTheme.accent
+                    parsed[range].underlineStyle = .single
+                } else {
                     parsed[range].link = nil
                 }
             }
@@ -315,9 +341,27 @@ public enum HubInlineMarkdown {
         return base
     }
 
-    private static func isOpenableURL(_ url: URL) -> Bool {
+    public static func resolveOpenableLink(_ url: URL) -> URL? {
+        if url.scheme?.lowercased() == HubArtifactReference.scheme {
+            return url
+        }
+        if let artifactReq = HubArtifactReference.extractFromOpenURL(url),
+           let previewURL = HubArtifactReference.buildPreviewURL(artifactReq) {
+            return previewURL
+        }
+        if isOpenableURL(url) {
+            return url
+        }
+        return nil
+    }
+
+    public static func isOpenableURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased() else { return false }
-        return scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel"
+        return scheme == "http"
+            || scheme == "https"
+            || scheme == "mailto"
+            || scheme == "tel"
+            || scheme == HubArtifactReference.scheme
     }
 }
 
@@ -337,10 +381,13 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
     public let lineSpacing: CGFloat
     public let preserveHorizontalScrollWidth: Bool
     public let enableQuoteAction: Bool
+    public let isStreaming: Bool
     public let onQuoteReply: (QuoteReplyItem) -> Void
     public let onSelectionDraftChange: (QuoteReplyItem?) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
+    @Environment(\.hubOpenArtifact) private var hubOpenArtifact
 
     public init(
         text: String,
@@ -355,6 +402,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         lineSpacing: CGFloat = 4,
         preserveHorizontalScrollWidth: Bool = false,
         enableQuoteAction: Bool = true,
+        isStreaming: Bool = false,
         onQuoteReply: @escaping (QuoteReplyItem) -> Void = { _ in },
         onSelectionDraftChange: @escaping (QuoteReplyItem?) -> Void = { _ in }
     ) {
@@ -370,6 +418,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         self.lineSpacing = lineSpacing
         self.preserveHorizontalScrollWidth = preserveHorizontalScrollWidth
         self.enableQuoteAction = enableQuoteAction
+        self.isStreaming = isStreaming
         self.onQuoteReply = onQuoteReply
         self.onSelectionDraftChange = onSelectionDraftChange
     }
@@ -420,7 +469,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         tv.backgroundColor = .clear
         tv.textContainerInset = .zero
         tv.textContainer.lineFragmentPadding = 0
-        tv.dataDetectorTypes = isMonospace ? [] : [.link]
+        tv.dataDetectorTypes = (!isMonospace && !renderInlineMarkdown && text.contains("://")) ? [.link] : []
         tv.delegate = context.coordinator
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tv.setContentHuggingPriority(.required, for: .vertical)
@@ -455,6 +504,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
             }
             context.coordinator.isApplyingContent = false
             context.coordinator.lastSignature = signature
+            context.coordinator.invalidateSizeCache()
             uiView.invalidateIntrinsicContentSize()
             if priorRange.length > 0 {
                 let coordinator = context.coordinator
@@ -462,34 +512,45 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                     guard let uiView else { return }
                     coordinator?.textViewDidChangeSelection(uiView)
                 }
-            }        }
+            }
+        }
     }
 
     public func sizeThatFits(_ proposal: ProposedViewSize, uiView: IntrinsicTextView, context: Context) -> CGSize? {
+        let signature = currentSignature
         if preserveHorizontalScrollWidth {
+            if let cached = context.coordinator.cachedSize(for: signature, widthBucket: -1) {
+                return cached
+            }
             let natural = uiView.sizeThatFits(
                 CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             )
-            return CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+            let resolved = CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+            context.coordinator.storeSize(resolved, for: signature, widthBucket: -1)
+            return resolved
         }
 
         if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            let widthBucket = Int((proposedWidth * 2.0).rounded())
+            if let cached = context.coordinator.cachedSize(for: signature, widthBucket: widthBucket) {
+                return cached
+            }
             uiView.preferredMaxLayoutWidth = proposedWidth
             let fitted = uiView.sizeThatFits(CGSize(width: proposedWidth, height: CGFloat.greatestFiniteMagnitude))
-            let compactWidth = min(proposedWidth, max(ceil(fitted.width) + 1, 1))
-            if compactWidth < proposedWidth - 1 {
-                let verify = uiView.sizeThatFits(CGSize(width: compactWidth, height: CGFloat.greatestFiniteMagnitude))
-                if verify.height <= fitted.height + 0.5 {
-                    return CGSize(width: compactWidth, height: max(ceil(verify.height), 1))
-                }
-            }
-            return CGSize(width: proposedWidth, height: max(ceil(fitted.height), 1))
+            let resolved = CGSize(width: proposedWidth, height: max(ceil(fitted.height), 1))
+            context.coordinator.storeSize(resolved, for: signature, widthBucket: widthBucket)
+            return resolved
         }
 
+        if let cached = context.coordinator.cachedSize(for: signature, widthBucket: -2) {
+            return cached
+        }
         let natural = uiView.sizeThatFits(
             CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         )
-        return CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+        let resolved = CGSize(width: max(ceil(natural.width), 1), height: max(ceil(natural.height), 1))
+        context.coordinator.storeSize(resolved, for: signature, widthBucket: -2)
+        return resolved
     }
 
     private var resolvedFontSize: CGFloat {
@@ -514,7 +575,7 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
 
     private func configureWrapping(on tv: IntrinsicTextView) {
         tv.disablesWrapping = preserveHorizontalScrollWidth
-        tv.dataDetectorTypes = isMonospace ? [] : [.link]
+        tv.dataDetectorTypes = (!isMonospace && !renderInlineMarkdown && text.contains("://")) ? [.link] : []
         tv.linkTextAttributes = [
             .foregroundColor: linkColor,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -562,7 +623,8 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
                 linkColor: linkColor,
                 lineSpacing: lineSpacing,
                 preserveLineWrapping: !preserveHorizontalScrollWidth,
-                appearance: colorScheme == .dark ? .dark : .light
+                appearance: colorScheme == .dark ? .dark : .light,
+                cacheable: !isStreaming
             )
         }
     }
@@ -638,9 +700,15 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
 
         func updateContent(_ content: NSAttributedString, retaining range: NSRange?) {
             let length = textStorage.length
-            if length > 0, length < content.length,
-               textStorage.isEqual(to: content.attributedSubstring(from: NSRange(location: 0, length: length))) {
-                textStorage.append(content.attributedSubstring(from: NSRange(location: length, length: content.length - length)))
+            let existingString = textStorage.string
+            let incomingString = content.string
+            if existingString != incomingString {
+                if length > 0, length < content.length, incomingString.hasPrefix(existingString),
+                   textStorage.isEqual(to: content.attributedSubstring(from: NSRange(location: 0, length: length))) {
+                    textStorage.append(content.attributedSubstring(from: NSRange(location: length, length: content.length - length)))
+                } else {
+                    attributedText = content
+                }
             } else if !textStorage.isEqual(to: content) {
                 attributedText = content
             }
@@ -754,9 +822,31 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
         var lastSignature: ContentSignature?
         var isApplyingContent = false
         private var lastSnippet: String?
+        private var measuredSignature: ContentSignature?
+        private var measuredSizesByBucket: [Int: CGSize] = [:]
 
         init(parent: SelectableQuoteTextView) {
             self.parent = parent
+        }
+
+        func invalidateSizeCache() {
+            measuredSignature = nil
+            measuredSizesByBucket.removeAll(keepingCapacity: true)
+        }
+
+        func cachedSize(for signature: ContentSignature, widthBucket: Int) -> CGSize? {
+            guard measuredSignature == signature else { return nil }
+            return measuredSizesByBucket[widthBucket]
+        }
+
+        func storeSize(_ size: CGSize, for signature: ContentSignature, widthBucket: Int) {
+            if measuredSignature != signature {
+                measuredSignature = signature
+                measuredSizesByBucket.removeAll(keepingCapacity: true)
+            } else if measuredSizesByBucket.count >= 8 {
+                measuredSizesByBucket.removeAll(keepingCapacity: true)
+            }
+            measuredSizesByBucket[widthBucket] = size
         }
 
         public func textViewDidChangeSelection(_ textView: UITextView) {
@@ -799,6 +889,80 @@ public struct SelectableQuoteTextView: UIViewRepresentable {
 
             return NativeEditMenuBridge.makeMenu(children: suggestedActions + [quoteAction])
         }
+
+        private func openArtifactRequest(_ request: HubArtifactPreviewRequest, fallbackURL: URL) {
+            if let localOpener = parent.hubOpenArtifact {
+                localOpener(request)
+                return
+            }
+            if let globalOpener = HubArtifactLinkDispatcher.openHandler, globalOpener(request) {
+                return
+            }
+            parent.openURL(fallbackURL)
+        }
+
+        @available(iOS 17.0, *)
+        public func textView(
+            _ textView: UITextView,
+            primaryActionFor textItem: UITextItem,
+            defaultAction: UIAction
+        ) -> UIAction? {
+            if let url = NativeEditMenuBridge.textItemLink(textItem),
+               let artifactReq = HubArtifactReference.extractFromOpenURL(url) {
+                return NativeEditMenuBridge.makeAction(
+                    title: "站内预览",
+                    systemImage: "eye",
+                    handler: { [weak self] in
+                        self?.openArtifactRequest(artifactReq, fallbackURL: url)
+                    }
+                ) ?? defaultAction
+            }
+            return defaultAction
+        }
+
+        @available(iOS 17.0, *)
+        public func textView(
+            _ textView: UITextView,
+            menuConfigurationFor textItem: UITextItem,
+            defaultMenu: UIMenu
+        ) -> UITextItem.MenuConfiguration? {
+            if let url = NativeEditMenuBridge.textItemLink(textItem),
+               let artifactReq = HubArtifactReference.extractFromOpenURL(url),
+               let openAct = NativeEditMenuBridge.makeAction(
+                   title: "站内预览",
+                   systemImage: "eye",
+                   handler: { [weak self] in
+                       self?.openArtifactRequest(artifactReq, fallbackURL: url)
+                   }
+               ),
+               let copyAct = NativeEditMenuBridge.makeAction(
+                   title: "复制文件路径",
+                   systemImage: "doc.on.doc",
+                   handler: {
+                       UIPasteboard.general.string = artifactReq.path
+                   }
+               ),
+               let menu = NativeEditMenuBridge.makeMenu(children: [openAct, copyAct]) {
+                return NativeEditMenuBridge.makeTextItemMenuConfiguration(menu: menu)
+            }
+            return NativeEditMenuBridge.makeTextItemMenuConfiguration(menu: defaultMenu)
+        }
+
+        @available(iOS, introduced: 10.0, deprecated: 17.0)
+        public func textView(
+            _ textView: UITextView,
+            shouldInteractWith URL: URL,
+            in characterRange: NSRange,
+            interaction: UITextItemInteraction
+        ) -> Bool {
+            if let artifactReq = HubArtifactReference.extractFromOpenURL(URL) {
+                if interaction == .invokeDefaultAction {
+                    openArtifactRequest(artifactReq, fallbackURL: URL)
+                }
+                return false
+            }
+            return true
+        }
     }
 }
 
@@ -818,6 +982,7 @@ public struct RichMarkdownView: View {
 
         var needsBackgroundParsing: Bool { text.utf16.count > 4_096 }
         var styleKey: String { groupParagraphs ? "q" : "p" }
+        var streamSlotKey: String { "\(styleKey)\0\(messageId)" }
         var cacheKey: NSString { "\(styleKey)\0\(messageId)\0\(text)" as NSString }
 
         func extends(_ previous: BlockRequest) -> Bool {
@@ -838,32 +1003,164 @@ public struct RichMarkdownView: View {
         }
     }
 
+    @MainActor
+    private final class StreamingMessageCache {
+        private let capacity: Int
+        private var entries: [String: PreparedMessage] = [:]
+        private var order: [String] = []
+
+        init(capacity: Int = 32) {
+            self.capacity = max(4, capacity)
+        }
+
+        func get(_ slotKey: String) -> PreparedMessage? {
+            guard let hit = entries[slotKey] else { return nil }
+            if order.last != slotKey {
+                order.removeAll { $0 == slotKey }
+                order.append(slotKey)
+            }
+            return hit
+        }
+
+        func set(_ slotKey: String, value: PreparedMessage) {
+            if entries[slotKey] != nil {
+                order.removeAll { $0 == slotKey }
+            } else if order.count >= capacity, let oldest = order.first {
+                order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            entries[slotKey] = value
+            order.append(slotKey)
+        }
+    }
+
     nonisolated(unsafe) private static let parsedBlocksCache: NSCache<NSString, BoxedBlocks> = {
         let cache = NSCache<NSString, BoxedBlocks>()
         cache.countLimit = 384
         cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
+    @MainActor private static let streamingMessageCache = StreamingMessageCache(capacity: 32)
+
+    private nonisolated static func splitStreamingPrefixAndTail(_ text: String) -> (prefix: String, tail: String)? {
+        guard text.utf16.count > 480 else { return nil }
+        var inFence = false
+        var lastSafeBoundary: String.Index? = nil
+        var idx = text.startIndex
+        var prevWasBlank = false
+        while idx < text.endIndex {
+            let lineEnd = text[idx...].firstIndex(of: "\n") ?? text.endIndex
+            let line = text[idx..<lineEnd]
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence.toggle()
+                prevWasBlank = false
+            } else if !inFence && trimmed.isEmpty {
+                if !prevWasBlank, lineEnd < text.endIndex {
+                    let afterBlank = text.index(after: lineEnd)
+                    if afterBlank < text.endIndex {
+                        lastSafeBoundary = afterBlank
+                    }
+                }
+                prevWasBlank = true
+            } else {
+                prevWasBlank = false
+            }
+            if lineEnd == text.endIndex { break }
+            idx = text.index(after: lineEnd)
+        }
+        guard let split = lastSafeBoundary, split > text.startIndex, split < text.endIndex else {
+            return nil
+        }
+        let prefix = String(text[..<split])
+        let tail = String(text[split...])
+        guard !prefix.isEmpty, !tail.isEmpty else { return nil }
+        return (prefix, tail)
+    }
 
     private nonisolated static func parseBlocks(for request: BlockRequest) -> [MarkdownBlock] {
-        guard !Task.isCancelled, !request.text.isEmpty else { return [] }
-        if !request.isStreaming, let hit = parsedBlocksCache.object(forKey: request.cacheKey) {
+        let text = request.text
+        let messageId = request.messageId
+        guard !text.isEmpty, !Task.isCancelled else { return [] }
+        func parseText(_ raw: String, idPrefix: String, cacheable: Bool) -> [MarkdownBlock] {
+            let blocks = MarkdownBlockParser.parse(raw, messageId: idPrefix, cacheable: cacheable)
+            return request.groupParagraphs ? MarkdownBlock.groupingAdjacentParagraphs(blocks) : blocks
+        }
+        if request.isStreaming {
+            if let parts = splitStreamingPrefixAndTail(text) {
+                let prefixKey = "\(request.styleKey)\0\(messageId)-pre\0\(parts.prefix)" as NSString
+                let prefixBlocks: [MarkdownBlock]
+                if let hit = parsedBlocksCache.object(forKey: prefixKey) {
+                    prefixBlocks = hit.blocks
+                } else {
+                    let freshPrefix = parseText(parts.prefix, idPrefix: "\(messageId)-p", cacheable: true)
+                    cacheBlocks(freshPrefix, forKey: prefixKey, textLength: parts.prefix.utf16.count)
+                    prefixBlocks = freshPrefix
+                }
+                guard !Task.isCancelled else { return [] }
+                let tailBlocks = parseText(parts.tail, idPrefix: "\(messageId)-t", cacheable: false)
+                return prefixBlocks + tailBlocks
+            }
+            return parseText(text, idPrefix: messageId, cacheable: false)
+        }
+        let key = request.cacheKey
+        if let hit = parsedBlocksCache.object(forKey: key) {
             return hit.blocks
         }
-        let blocks = MarkdownBlockParser.parse(request.text, messageId: request.messageId)
-        let result = request.groupParagraphs ? MarkdownBlock.groupingAdjacentParagraphs(blocks) : blocks
-        let length = request.text.utf16.count
-        if !request.isStreaming, length <= 65_536, !Task.isCancelled {
-            parsedBlocksCache.setObject(BoxedBlocks(result), forKey: request.cacheKey,
-                                        cost: length * 6 + result.count * 64)
+        let length = text.utf16.count
+        let parsed = parseText(text, idPrefix: messageId, cacheable: length <= 65_536)
+        if !request.needsBackgroundParsing { cacheBlocks(parsed, forKey: key, textLength: length) }
+        return parsed
+    }
+
+    private nonisolated static func cacheBlocks(_ blocks: [MarkdownBlock], forKey key: NSString, textLength: Int) {
+        guard textLength <= 65_536 else { return }
+        parsedBlocksCache.setObject(BoxedBlocks(blocks), forKey: key,
+                                    cost: textLength * 6 + blocks.count * 64)
+    }
+
+    private nonisolated static func inlineHeadingStyle(_ level: Int) -> (size: CGFloat, weight: Font.Weight) {
+        let size: CGFloat = switch level {
+        case 1: 20
+        case 2: 18
+        case 3: 16
+        default: 15
         }
-        return result
+        return (size, level <= 2 ? .bold : .semibold)
+    }
+
+    private nonisolated static func prepareInlineMarkdown(_ blocks: [MarkdownBlock], isStreaming: Bool) {
+        for block in blocks {
+            guard !Task.isCancelled else { return }
+            let isVolatileTail = isStreaming && block.id == blocks.last?.id
+            if isVolatileTail && block.rawText.utf16.count <= 4_096 { continue }
+            switch block.kind {
+            case let .heading(level, content) where !block.hasInlineFormula:
+                let style = inlineHeadingStyle(max(1, min(level, 6)))
+                _ = HubInlineMarkdown.attributedString(content, fontSize: style.size, weight: style.weight)
+            case let .paragraph(content) where !block.hasInlineFormula:
+                _ = HubInlineMarkdown.attributedString(content)
+            case let .blockquote(lines) where !block.hasInlineFormula:
+                _ = HubInlineMarkdown.attributedString(lines.joined(separator: "\n"), fontSize: 14.5)
+            case let .bulletList(items):
+                for item in items where !item.hasInlineFormula {
+                    _ = HubInlineMarkdown.attributedString(item.text, fontSize: 14.5)
+                }
+            case let .orderedList(items):
+                for item in items where !item.hasInlineFormula {
+                    _ = HubInlineMarkdown.attributedString(item.text, fontSize: 14.5)
+                }
+            default:
+                break
+            }
+        }
     }
 
     public let text: String
     public let sourceLabel: String
     public let messageId: String
     public let allowPartialQuote: Bool
+    public let forceInteractiveSelection: Bool
     public let isStreaming: Bool
     public let textColor: UIColor
     public let loadImage: (@Sendable (String) async -> Data?)?
@@ -871,6 +1168,7 @@ public struct RichMarkdownView: View {
     public let onSelectionDraftChange: ((QuoteReplyItem?) -> Void)?
 
     @State private var copiedBlockId: String?
+    @State private var interactiveBlockId: String?
     @State private var preparedMessage: PreparedMessage?
     @Environment(\.colorScheme) private var colorScheme
 
@@ -878,7 +1176,8 @@ public struct RichMarkdownView: View {
         text: String,
         sourceLabel: String = "消息片段",
         messageId: String = "m",
-        allowPartialQuote: Bool = true,
+        allowPartialQuote: Bool = false,
+        forceInteractiveSelection: Bool = false,
         isStreaming: Bool = false,
         textColor: UIColor = .label,
         loadImage: (@Sendable (String) async -> Data?)? = nil,
@@ -889,6 +1188,7 @@ public struct RichMarkdownView: View {
         self.sourceLabel = sourceLabel
         self.messageId = messageId
         self.allowPartialQuote = allowPartialQuote
+        self.forceInteractiveSelection = forceInteractiveSelection
         self.isStreaming = isStreaming
         self.textColor = textColor
         self.loadImage = loadImage
@@ -900,7 +1200,7 @@ public struct RichMarkdownView: View {
         text: String,
         sourceLabel: String = "消息片段",
         messageId: String = "m",
-        allowPartialQuote: Bool = true,
+        allowPartialQuote: Bool = false,
         textColor: UIColor = .label,
         loadImage: (@Sendable (String) async -> Data?)? = nil,
         onQuoteReply: ((QuoteReplyItem) -> Void)? = nil,
@@ -919,8 +1219,12 @@ public struct RichMarkdownView: View {
     }
 
     public var body: some View {
-        let request = BlockRequest(text: text, messageId: messageId,
-                                   groupParagraphs: allowPartialQuote, isStreaming: isStreaming)
+        let request = BlockRequest(
+            text: text,
+            messageId: messageId,
+            groupParagraphs: allowPartialQuote,
+            isStreaming: isStreaming
+        )
         let blocks = renderedBlocks(for: request)
         Group {
             if blocks.isEmpty, request.needsBackgroundParsing, preparedMessage?.request != request {
@@ -929,9 +1233,10 @@ public struct RichMarkdownView: View {
                     .accessibilityLabel("正在排版消息")
                     .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
             } else if !blocks.isEmpty {
+                let lastIdx = blocks.count - 1
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-                        blockView(block, isFirst: index == 0)
+                        blockView(block, isFirst: index == 0, isVolatileTail: isStreaming && index == lastIdx)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -939,14 +1244,25 @@ public struct RichMarkdownView: View {
         }
         .task(id: request) {
             guard request.needsBackgroundParsing, preparedMessage?.request != request else { return }
-            let worker = Task.detached(priority: .userInitiated) { Self.parseBlocks(for: request) }
-            let blocks = await withTaskCancellationHandler {
+            let worker = Task.detached(priority: .userInitiated) {
+                let result = Self.parseBlocks(for: request)
+                Self.prepareInlineMarkdown(result, isStreaming: request.isStreaming)
+                if !request.isStreaming, !Task.isCancelled {
+                    Self.cacheBlocks(result, forKey: request.cacheKey, textLength: request.text.utf16.count)
+                }
+                return result
+            }
+            let result = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
             }
             guard !Task.isCancelled else { return }
-            preparedMessage = PreparedMessage(request: request, blocks: blocks)
+            let prepared = PreparedMessage(request: request, blocks: result)
+            preparedMessage = prepared
+            if request.isStreaming {
+                Self.streamingMessageCache.set(request.streamSlotKey, value: prepared)
+            }
         }
     }
 
@@ -956,20 +1272,35 @@ public struct RichMarkdownView: View {
             if !request.isStreaming, let hit = Self.parsedBlocksCache.object(forKey: request.cacheKey) {
                 return hit.blocks
             }
-            if let preparedMessage, request.extends(preparedMessage.request) { return preparedMessage.blocks }
+            // Keep the last rendered slice visible while an append to the same stream is parsed.
+            let slotHit = Self.streamingMessageCache.get(request.streamSlotKey)
+            if let slotHit, slotHit.request == request {
+                return slotHit.blocks
+            }
+            if let previous = preparedMessage ?? slotHit, request.extends(previous.request) {
+                return previous.blocks
+            }
             return []
+        }
+        if request.isStreaming {
+            if let cached = Self.streamingMessageCache.get(request.streamSlotKey), cached.request == request {
+                return cached.blocks
+            }
+            let parsed = Self.parseBlocks(for: request)
+            Self.streamingMessageCache.set(request.streamSlotKey, value: PreparedMessage(request: request, blocks: parsed))
+            return parsed
         }
         return Self.parseBlocks(for: request)
     }
 
     @ViewBuilder
-    private func blockView(_ block: MarkdownBlock, isFirst: Bool) -> some View {
+    private func blockView(_ block: MarkdownBlock, isFirst: Bool, isVolatileTail: Bool) -> some View {
         switch block.kind {
         case let .heading(level, content):
-            headingView(level: level, content: content, blockId: block.id, isFirst: isFirst)
+            headingView(level: level, content: content, blockId: block.id, hasInlineFormula: block.hasInlineFormula, isFirst: isFirst, isVolatileTail: isVolatileTail)
 
         case let .paragraph(content):
-            inlineTextBlock(content, blockId: block.id, fontSize: 15, textColor: textColor)
+            inlineTextBlock(content, blockId: block.id, fontSize: 15, textColor: textColor, hasInlineFormula: block.hasInlineFormula, isVolatileTail: isVolatileTail)
 
         case let .displayMath(tex):
             displayMath(tex, original: block.rawText, blockId: block.id)
@@ -988,10 +1319,10 @@ public struct RichMarkdownView: View {
             orderedListView(items: items, blockId: block.id)
 
         case let .blockquote(lines):
-            blockquoteView(lines: lines, blockId: block.id)
+            blockquoteView(lines: lines, blockId: block.id, hasInlineFormula: block.hasInlineFormula, isVolatileTail: isVolatileTail)
 
         case let .table(headers, rows):
-            MarkdownTableView(headers: headers, rows: rows)
+            MarkdownTableView(headers: headers, rows: rows, hasInlineFormula: block.hasInlineFormula, isStreaming: isVolatileTail)
 
         case .thematicBreak:
             Divider()
@@ -1019,19 +1350,14 @@ public struct RichMarkdownView: View {
     }
 
     @ViewBuilder
-    private func headingView(level: Int, content: String, blockId: String, isFirst: Bool) -> some View {
+    private func headingView(level: Int, content: String, blockId: String, hasInlineFormula: Bool, isFirst: Bool, isVolatileTail: Bool = false) -> some View {
         let clampedLevel = max(1, min(level, 6))
-        let size: CGFloat = switch clampedLevel {
-        case 1: 20
-        case 2: 18
-        case 3: 16
-        default: 15
-        }
+        let size = Self.inlineHeadingStyle(clampedLevel).size
         let topPad: CGFloat = isFirst ? 0 : (clampedLevel <= 2 ? 6 : 3)
         let headingColor: UIColor = clampedLevel <= 4 ? textColor : .secondaryLabel
 
         inlineTextBlock(content, blockId: blockId, fontSize: size, textColor: headingColor,
-                        emphasized: clampedLevel <= 2 ? .bold : .semibold)
+                        emphasized: clampedLevel <= 2 ? .bold : .semibold, hasInlineFormula: hasInlineFormula, isVolatileTail: isVolatileTail)
         .padding(.top, topPad)
     }
 
@@ -1068,9 +1394,13 @@ public struct RichMarkdownView: View {
         fontSize: CGFloat,
         textColor: UIColor,
         lineSpacing: CGFloat = 4,
-        emphasized: UIFont.Weight = .regular
+        emphasized: UIFont.Weight = .regular,
+        hasInlineFormula: Bool = false,
+        isVolatileTail: Bool = false
     ) -> some View {
-        if allowPartialQuote || !MarkdownFormula.inlineMatches(in: content).isEmpty {
+        let useTextView = hasInlineFormula
+            || (!isStreaming && allowPartialQuote && (forceInteractiveSelection || interactiveBlockId == blockId))
+        if useTextView {
             SelectableQuoteTextView(
                 text: content,
                 sourceLabel: sourceLabel,
@@ -1082,17 +1412,36 @@ public struct RichMarkdownView: View {
                 textColor: textColor,
                 lineSpacing: lineSpacing,
                 enableQuoteAction: onQuoteReply != nil,
+                isStreaming: isVolatileTail,
                 onQuoteReply: onQuoteReply ?? { _ in },
                 onSelectionDraftChange: onSelectionDraftChange ?? { _ in }
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text(HubInlineMarkdown.attributedString(content, fontSize: fontSize,
-                                                    weight: emphasized == .regular ? .regular : emphasized == .bold ? .bold : .semibold))
+            let swiftUIWeight: Font.Weight = emphasized == .regular ? .regular : (emphasized == .bold ? .bold : .semibold)
+            let plainText = Text(HubInlineMarkdown.attributedString(content, fontSize: fontSize, weight: swiftUIWeight,
+                                                                  cacheable: !isVolatileTail || content.utf16.count > 4_096))
                 .foregroundStyle(Color(uiColor: textColor))
                 .lineSpacing(lineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if allowPartialQuote && !isStreaming {
+                plainText.contextMenu {
+                    Button("复制此段", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = content
+                    }
+                    if let onQuoteReply {
+                        Button("引用此段", systemImage: "quote.bubble") {
+                            onQuoteReply(QuoteReplyItem(sourceLabel: sourceLabel, messageId: blockId, selectedText: content))
+                        }
+                    }
+                    Button("自由选词引用", systemImage: "selection.pin.in.out") {
+                        interactiveBlockId = blockId
+                    }
+                }
+            } else {
+                plainText
+            }
         }
     }
 
@@ -1166,7 +1515,7 @@ public struct RichMarkdownView: View {
 
             ScrollView(.horizontal, showsIndicators: true) {
                 Group {
-                    if allowPartialQuote {
+                    if allowPartialQuote && !isStreaming && (forceInteractiveSelection || interactiveBlockId == id) {
                         SelectableQuoteTextView(
                             text: code,
                             sourceLabel: codeSourceLabel,
@@ -1178,6 +1527,7 @@ public struct RichMarkdownView: View {
                             lineSpacing: 3.5,
                             preserveHorizontalScrollWidth: true,
                             enableQuoteAction: onQuoteReply != nil,
+                            isStreaming: isStreaming,
                             onQuoteReply: onQuoteReply ?? { _ in },
                             onSelectionDraftChange: onSelectionDraftChange ?? { _ in }
                         )
@@ -1187,6 +1537,16 @@ public struct RichMarkdownView: View {
                             .foregroundStyle(Color(red: 0.89, green: 0.93, blue: 0.98))
                             .lineSpacing(3.5)
                             .fixedSize(horizontal: true, vertical: true)
+                            .contextMenu {
+                                Button("复制代码", systemImage: "doc.on.doc") {
+                                    UIPasteboard.general.string = code
+                                }
+                                if allowPartialQuote && !isStreaming {
+                                    Button("自由选词引用", systemImage: "selection.pin.in.out") {
+                                        interactiveBlockId = id
+                                    }
+                                }
+                            }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1224,7 +1584,8 @@ public struct RichMarkdownView: View {
                         blockId: "\(blockId):\(item.id)",
                         fontSize: 14.5,
                         textColor: item.checked == true ? .secondaryLabel : textColor,
-                        lineSpacing: 3.5
+                        lineSpacing: 3.5,
+                        hasInlineFormula: item.hasInlineFormula
                     )
                 }
                 .padding(.leading, indentWidth)
@@ -1265,7 +1626,8 @@ public struct RichMarkdownView: View {
                         blockId: "\(blockId):\(item.id)",
                         fontSize: 14.5,
                         textColor: textColor,
-                        lineSpacing: 3.5
+                        lineSpacing: 3.5,
+                        hasInlineFormula: item.hasInlineFormula
                     )
                 }
             }
@@ -1273,7 +1635,7 @@ public struct RichMarkdownView: View {
     }
 
     @ViewBuilder
-    private func blockquoteView(lines: [String], blockId: String) -> some View {
+    private func blockquoteView(lines: [String], blockId: String, hasInlineFormula: Bool, isVolatileTail: Bool = false) -> some View {
         let joined = lines.joined(separator: "\n")
         HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 2, style: .continuous)
@@ -1285,7 +1647,9 @@ public struct RichMarkdownView: View {
                 blockId: blockId,
                 fontSize: 14.5,
                 textColor: .secondaryLabel,
-                lineSpacing: 3.5
+                lineSpacing: 3.5,
+                hasInlineFormula: hasInlineFormula,
+                isVolatileTail: isVolatileTail
             )
         }
         .padding(.horizontal, 10)
@@ -1334,11 +1698,21 @@ public struct UserQuoteCardView: View {
         }
     }
 
+    private static func exceedsLineLimit(_ text: String, limit: Int) -> Bool {
+        var newlines = 0
+        for byte in text.utf8 {
+            if byte == 0x0A {
+                newlines += 1
+                if newlines >= limit { return true }
+            }
+        }
+        return false
+    }
+
     @ViewBuilder
     private func quoteCard(_ quote: ParsedUserQuote) -> some View {
         let isExpanded = expandedQuoteIds.contains(quote.id)
-        let lineCount = quote.text.split(separator: "\n", omittingEmptySubsequences: false).count
-        let isLong = quote.text.count > 160 || lineCount > maxPreviewLines
+        let isLong = quote.text.count > 160 || Self.exceedsLineLimit(quote.text, limit: maxPreviewLines)
 
         HStack(alignment: .top, spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
@@ -1402,66 +1776,174 @@ public final class HubDecodedImageCache: @unchecked Sendable {
     public static let shared = HubDecodedImageCache()
 
     private let cache = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
 
     private init() {
         cache.countLimit = 120
         cache.totalCostLimit = 64 * 1024 * 1024
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("io.harnesshub.ios.sessionCachesDidReset"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.removeAll()
+        }
+    }
+
+    public var currentGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
     }
 
     public func image(forKey key: String) -> UIImage? {
-        cache.object(forKey: key as NSString)
+        lock.lock()
+        defer { lock.unlock() }
+        return cache.object(forKey: key as NSString)
     }
 
-    public func store(_ image: UIImage, forKey key: String) {
+    public func store(_ image: UIImage, forKey key: String, expectedGeneration: UInt64? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
         let pixels = image.size.width * image.scale * image.size.height * image.scale
         let cost = max(1, Int(pixels * 4))
         cache.setObject(image, forKey: key as NSString, cost: cost)
     }
 
     public func removeAll() {
+        lock.lock()
+        generation &+= 1
         cache.removeAllObjects()
+        lock.unlock()
+        Task { await HubImageInFlightCoordinator.shared.reset() }
+    }
+}
+
+private actor HubImageInFlightCoordinator {
+    static let shared = HubImageInFlightCoordinator()
+
+    private struct RequestKey: Hashable {
+        let generation: UInt64
+        let key: String
+    }
+
+    private let failureCooldownSeconds: TimeInterval = 6.0
+    private var inFlight: [RequestKey: Task<UIImage?, Never>] = [:]
+    private var recentFailures: [RequestKey: Date] = [:]
+
+    func fetch(
+        generation: UInt64,
+        key: String,
+        forceReload: Bool,
+        work: @escaping @Sendable () async -> UIImage?
+    ) async -> UIImage? {
+        let reqKey = RequestKey(generation: generation, key: key)
+        if let existing = inFlight[reqKey] {
+            return await existing.value
+        }
+        let now = Date()
+        if !forceReload, let failedAt = recentFailures[reqKey] {
+            if now.timeIntervalSince(failedAt) < failureCooldownSeconds {
+                return nil
+            }
+            recentFailures.removeValue(forKey: reqKey)
+        } else if forceReload {
+            recentFailures.removeValue(forKey: reqKey)
+        }
+
+        let task = Task<UIImage?, Never> {
+            await work()
+        }
+        inFlight[reqKey] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: reqKey)
+        if result == nil {
+            if recentFailures.count >= 256 {
+                recentFailures.removeAll(keepingCapacity: true)
+            }
+            recentFailures[reqKey] = Date()
+        } else {
+            recentFailures.removeValue(forKey: reqKey)
+        }
+        return result
+    }
+
+    func reset() {
+        for task in inFlight.values {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        recentFailures.removeAll()
     }
 }
 
 private enum HubImageLoader {
+    private nonisolated static func decodeAndPrepare(_ data: Data) async -> UIImage? {
+        guard !data.isEmpty, let decoded = UIImage(data: data) else { return nil }
+        return await decoded.byPreparingForDisplay() ?? decoded
+    }
+
     static func fetchImage(
         for key: String,
-        loadImage: (@Sendable (String) async -> Data?)?
+        loadImage: (@Sendable (String) async -> Data?)?,
+        forceReload: Bool = false
     ) async -> UIImage? {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let startGeneration = HubDecodedImageCache.shared.currentGeneration
 
         if let cached = HubDecodedImageCache.shared.image(forKey: trimmed) {
             return cached
         }
 
-        if let inlineData = decodeDataURL(trimmed), let decoded = UIImage(data: inlineData) {
-            HubDecodedImageCache.shared.store(decoded, forKey: trimmed)
-            return decoded
-        }
-
-        var rawData: Data?
-        if let loadImage {
-            rawData = await loadImage(trimmed)
-        }
-
-        if rawData == nil, isPublicHTTPURL(trimmed), let remoteURL = URL(string: trimmed) {
-            var request = URLRequest(url: remoteURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 25)
-            request.httpMethod = "GET"
-            if let (data, response) = try? await URLSession.shared.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode),
-               !data.isEmpty {
-                rawData = data
+        return await HubImageInFlightCoordinator.shared.fetch(
+            generation: startGeneration,
+            key: trimmed,
+            forceReload: forceReload
+        ) {
+            if let cached = HubDecodedImageCache.shared.image(forKey: trimmed) {
+                return cached
             }
-        }
 
-        guard let data = rawData, !data.isEmpty, let decoded = UIImage(data: data) else {
-            return nil
-        }
+            if let inlineData = decodeDataURL(trimmed),
+               let prepared = await Task.detached(priority: .utility, operation: {
+                   await decodeAndPrepare(inlineData)
+               }).value {
+                HubDecodedImageCache.shared.store(prepared, forKey: trimmed, expectedGeneration: startGeneration)
+                return prepared
+            }
 
-        HubDecodedImageCache.shared.store(decoded, forKey: trimmed)
-        return decoded
+            var rawData: Data?
+            if let loadImage {
+                rawData = await loadImage(trimmed)
+            }
+
+            if rawData == nil, isPublicHTTPURL(trimmed), let remoteURL = URL(string: trimmed) {
+                var request = URLRequest(url: remoteURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 25)
+                request.httpMethod = "GET"
+                if let (data, response) = try? await URLSession.shared.data(for: request),
+                   let http = response as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   !data.isEmpty {
+                    rawData = data
+                }
+            }
+
+            guard !Task.isCancelled,
+                  let data = rawData, !data.isEmpty,
+                  let prepared = await Task.detached(priority: .utility, operation: {
+                      await decodeAndPrepare(data)
+                  }).value else {
+                return nil
+            }
+
+            HubDecodedImageCache.shared.store(prepared, forKey: trimmed, expectedGeneration: startGeneration)
+            return prepared
+        }
     }
 
     private static func isPublicHTTPURL(_ raw: String) -> Bool {
@@ -1483,30 +1965,12 @@ private enum HubImageLoader {
 }
 
 private struct HubShimmerPlaceholder: View {
-    @State private var animate = false
-
     var body: some View {
         ZStack {
             HubTheme.surfaceElevated
-            LinearGradient(
-                colors: [
-                    Color.white.opacity(0.0),
-                    Color.white.opacity(0.11),
-                    Color.white.opacity(0.0),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .offset(x: animate ? 220 : -220)
-            .animation(.linear(duration: 1.35).repeatForever(autoreverses: false), value: animate)
-
-            ProgressView()
-                .controlSize(.small)
-                .tint(HubTheme.textSecondary)
-        }
-        .clipped()
-        .onAppear {
-            animate = true
+            Image(systemName: "photo")
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(HubTheme.textTertiary.opacity(0.6))
         }
     }
 }
@@ -1691,8 +2155,13 @@ public struct HubRemoteImageView: View {
 
         isLoading = true
         failed = false
-        let loaded = await HubImageLoader.fetchImage(for: key, loadImage: loadImage)
-        guard !Task.isCancelled else { return }
+        let startGeneration = HubDecodedImageCache.shared.currentGeneration
+        let loaded = await HubImageLoader.fetchImage(
+            for: key,
+            loadImage: loadImage,
+            forceReload: reloadToken > 0
+        )
+        guard !Task.isCancelled, HubDecodedImageCache.shared.currentGeneration == startGeneration else { return }
         if let loaded {
             uiImage = loaded
             failed = false
@@ -2092,8 +2561,13 @@ public struct HubImageLightboxSheet: View {
         if loadedImages[index] != nil { return }
         let item = images[index]
         let key = item.url.isEmpty ? item.localPath : item.url
-        let loaded = await HubImageLoader.fetchImage(for: key, loadImage: loadImage)
-        guard !Task.isCancelled else { return }
+        let startGeneration = HubDecodedImageCache.shared.currentGeneration
+        let loaded = await HubImageLoader.fetchImage(
+            for: key,
+            loadImage: loadImage,
+            forceReload: reloadToken > 0
+        )
+        guard !Task.isCancelled, HubDecodedImageCache.shared.currentGeneration == startGeneration else { return }
         if let loaded {
             loadedImages[index] = loaded
             failedIndices.remove(index)
@@ -2189,7 +2663,13 @@ private struct LightboxActivitySheet: UIViewControllerRepresentable {
 final class HubComposerUITextView: UITextView {
     var onHardwareSubmit: (() -> Void)?
     var canHardwareSubmit: (() -> Bool)?
-    private var measuredHeights: [CGFloat: CGFloat] = [:]
+    var canAcceptImagePaste: (() -> Bool)?
+    var onImagePasteRejected: (() -> Void)?
+    private var measuredHeights: [Int: CGFloat] = [:]
+    private var lastReportedHeight: CGFloat = -1
+    private var lastMeasuredWidth: CGFloat = 0
+    private var lastMeasuredRawHeight: CGFloat = -1
+    private var lastMeasuredTextLength: Int = 0
 
     let placeholderLabel: UILabel = {
         let label = UILabel()
@@ -2229,17 +2709,78 @@ final class HubComposerUITextView: UITextView {
         }
     }
 
+    private static func widthBucket(for width: CGFloat) -> Int {
+        Int((width * 2.0).rounded())
+    }
+
     func naturalHeight(for width: CGFloat) -> CGFloat {
-        if let existing = measuredHeights[width] { return existing }
+        let bucket = Self.widthBucket(for: width)
+        if let existing = measuredHeights[bucket] { return existing }
         let height = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         if measuredHeights.count >= 4 { measuredHeights.removeAll(keepingCapacity: true) }
-        measuredHeights[width] = height
+        measuredHeights[bucket] = height
+        lastMeasuredWidth = width
+        lastMeasuredRawHeight = height
+        lastMeasuredTextLength = (text ?? "").utf16.count
         return height
+    }
+
+    func updateMeasuredHeightIfNeeded(minHeight: CGFloat, maxHeight: CGFloat) {
+        let width = bounds.width > 20 ? bounds.width : lastMeasuredWidth
+        guard width > 20 else {
+            invalidateIntrinsicContentSize()
+            return
+        }
+        let currentLen = (text ?? "").utf16.count
+        let bucket = Self.widthBucket(for: width)
+        if isScrollEnabled && lastReportedHeight >= maxHeight - 0.5 &&
+            lastMeasuredRawHeight > maxHeight + 24 &&
+            currentLen >= lastMeasuredTextLength &&
+            abs(width - lastMeasuredWidth) < 0.5 {
+            measuredHeights.removeAll(keepingCapacity: true)
+            measuredHeights[bucket] = lastMeasuredRawHeight
+            lastMeasuredTextLength = currentLen
+            return
+        }
+        let rawHeight = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        measuredHeights.removeAll(keepingCapacity: true)
+        measuredHeights[bucket] = rawHeight
+        lastMeasuredWidth = width
+        lastMeasuredRawHeight = rawHeight
+        lastMeasuredTextLength = currentLen
+        let clamped = min(max(rawHeight, minHeight), maxHeight)
+        let needsScroll = rawHeight > maxHeight + 1
+        let enabledScrollNow = !isScrollEnabled && needsScroll
+        if isScrollEnabled != needsScroll {
+            isScrollEnabled = needsScroll
+            if enabledScrollNow {
+                scrollRangeToVisible(selectedRange)
+            }
+        }
+        if lastReportedHeight < 0 || abs(clamped - lastReportedHeight) > 0.5 {
+            lastReportedHeight = clamped
+            super.invalidateIntrinsicContentSize()
+        }
+    }
+
+    func recordReportedHeight(_ height: CGFloat, width: CGFloat) {
+        lastReportedHeight = height
+        lastMeasuredWidth = width
     }
 
     override func invalidateIntrinsicContentSize() {
         measuredHeights.removeAll(keepingCapacity: true)
+        lastReportedHeight = -1
+        lastMeasuredRawHeight = -1
         super.invalidateIntrinsicContentSize()
+    }
+
+    override func paste(_ sender: Any?) {
+        if UIPasteboard.general.hasImages && canAcceptImagePaste?() == false {
+            onImagePasteRejected?()
+            guard UIPasteboard.general.hasStrings else { return }
+        }
+        super.paste(sender)
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -2279,6 +2820,42 @@ struct NativeComposerTextView: UIViewRepresentable {
     var onSubmit: (() -> Void)? = nil
     var onTextChanged: ((String) -> Void)? = nil
     var selection: Binding<NSRange?>? = nil
+    var programmaticSelection: NSRange? = nil
+    var programmaticSelectionRevision: Int = 0
+    var onSelectionOrTextUpdated: ((String, NSRange?) -> Void)? = nil
+    var onUserEditActivity: ((Bool) -> Void)? = nil
+    var onMarkedTextEnded: (() -> Void)? = nil
+    var canAcceptImagePaste: (() -> Bool)? = nil
+    var onImagePasteRejected: (() -> Void)? = nil
+
+    @MainActor
+    static func flushActiveMarkedText() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where window.isKeyWindow {
+                if let composer = findFirstResponderComposer(in: window) {
+                    composer.unmarkText()
+                    if let delegate = composer.delegate {
+                        delegate.textViewDidChange?(composer)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private static func findFirstResponderComposer(in view: UIView) -> HubComposerUITextView? {
+        if view.isFirstResponder, let composer = view as? HubComposerUITextView {
+            return composer
+        }
+        for sub in view.subviews {
+            if let found = findFirstResponderComposer(in: sub) {
+                return found
+            }
+        }
+        return nil
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -2296,6 +2873,8 @@ struct NativeComposerTextView: UIViewRepresentable {
         tv.text = text
         tv.canHardwareSubmit = canSubmit
         tv.onHardwareSubmit = onSubmit
+        tv.canAcceptImagePaste = canAcceptImagePaste
+        tv.onImagePasteRejected = onImagePasteRejected
         tv.syncPlaceholderVisibility()
         tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         context.coordinator.lastFocusToken = focusRequestToken
@@ -2307,6 +2886,8 @@ struct NativeComposerTextView: UIViewRepresentable {
         context.coordinator.parent = self
         uiView.canHardwareSubmit = canSubmit
         uiView.onHardwareSubmit = onSubmit
+        uiView.canAcceptImagePaste = canAcceptImagePaste
+        uiView.onImagePasteRejected = onImagePasteRejected
         if uiView.font?.pointSize != fontSize {
             let font = UIFont.systemFont(ofSize: fontSize)
             uiView.font = font
@@ -2324,6 +2905,10 @@ struct NativeComposerTextView: UIViewRepresentable {
         uiView.syncPlaceholderVisibility()
 
         let coord = context.coordinator
+        if let pending = coord.pendingFocusTransition, isFocused == pending {
+            coord.pendingFocusTransition = nil
+        }
+
         if focusRequestToken != coord.lastFocusToken {
             coord.lastFocusToken = focusRequestToken
             coord.pendingFocusTransition = nil
@@ -2360,6 +2945,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         if uiView.isScrollEnabled != needsScroll {
             uiView.isScrollEnabled = needsScroll
         }
+        uiView.recordReportedHeight(clamped, width: width)
         return CGSize(width: width, height: clamped)
     }
 
@@ -2368,7 +2954,9 @@ struct NativeComposerTextView: UIViewRepresentable {
         var parent: NativeComposerTextView
         var lastFocusToken: Int = 0
         var lastCommittedText: String = ""
+        var lastProgrammaticSelectionRevision: Int = 0
         var pendingFocusTransition: Bool? = nil
+        var lastUserEditAt: CFAbsoluteTime = 0
         private var isApplyingModelText = false
 
         init(parent: NativeComposerTextView) {
@@ -2391,6 +2979,7 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onMarkedTextEnded?()
             if textView.markedTextRange == nil {
                 let liveText = textView.text ?? ""
                 if parent.text == lastCommittedText && liveText != lastCommittedText {
@@ -2416,16 +3005,32 @@ struct NativeComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            if !isApplyingModelText {
+                lastUserEditAt = CFAbsoluteTimeGetCurrent()
+                parent.onUserEditActivity?(textView.markedTextRange != nil)
+            }
             if let composerView = textView as? HubComposerUITextView {
                 composerView.syncPlaceholderVisibility()
+                composerView.updateMeasuredHeightIfNeeded(minHeight: parent.minHeight, maxHeight: parent.maxHeight)
+            } else {
+                textView.invalidateIntrinsicContentSize()
             }
-            textView.invalidateIntrinsicContentSize()
             guard !isApplyingModelText, textView.markedTextRange == nil else {
                 publishSelection(from: textView)
                 return
             }
             if parent.text != lastCommittedText {
-                applyModelText(to: textView)
+                let liveText = textView.text ?? ""
+                if liveText != lastCommittedText && liveText.hasPrefix(lastCommittedText) {
+                    let committedSuffix = String(liveText.dropFirst(lastCommittedText.count))
+                    let merged = parent.text + committedSuffix
+                    lastCommittedText = merged
+                    parent.text = merged
+                    parent.onTextChanged?(merged)
+                    applyModelText(to: textView)
+                } else {
+                    applyModelText(to: textView)
+                }
             } else {
                 let nextText = textView.text ?? ""
                 if parent.text != nextText {
@@ -2443,44 +3048,63 @@ struct NativeComposerTextView: UIViewRepresentable {
 
         func applyModelText(to textView: UITextView) {
             let modelText = parent.text
-            if modelText == lastCommittedText {
+            let hasPendingSelection = parent.programmaticSelectionRevision != lastProgrammaticSelectionRevision
+            let liveText = textView.text ?? ""
+            if modelText == lastCommittedText && liveText == modelText && !hasPendingSelection {
+                return
+            }
+            if textView.isFirstResponder,
+               !hasPendingSelection,
+               !modelText.isEmpty,
+               liveText != modelText,
+               (CFAbsoluteTimeGetCurrent() - lastUserEditAt) < 0.35,
+               liveText.hasPrefix(modelText) {
+                lastCommittedText = liveText
+                if parent.text != liveText {
+                    parent.text = liveText
+                }
                 return
             }
             lastCommittedText = modelText
-            guard textView.text != modelText else { return }
-            isApplyingModelText = true
-            defer { isApplyingModelText = false }
-            textView.text = modelText
-            if let range = parent.selection?.wrappedValue, NSMaxRange(range) <= modelText.utf16.count {
-                textView.selectedRange = range
+            if liveText != modelText {
+                isApplyingModelText = true
+                defer { isApplyingModelText = false }
+                textView.text = modelText
+                textView.invalidateIntrinsicContentSize()
+                (textView as? HubComposerUITextView)?.syncPlaceholderVisibility()
             }
-            textView.invalidateIntrinsicContentSize()
-            (textView as? HubComposerUITextView)?.syncPlaceholderVisibility()
+            if hasPendingSelection {
+                lastProgrammaticSelectionRevision = parent.programmaticSelectionRevision
+                if let range = parent.programmaticSelection, NSMaxRange(range) <= modelText.utf16.count {
+                    isApplyingModelText = true
+                    defer { isApplyingModelText = false }
+                    textView.selectedRange = range
+                }
+            } else if !textView.isFirstResponder || (CFAbsoluteTimeGetCurrent() - lastUserEditAt) >= 0.35 {
+                if let range = parent.selection?.wrappedValue, NSMaxRange(range) <= modelText.utf16.count, textView.selectedRange != range {
+                    isApplyingModelText = true
+                    defer { isApplyingModelText = false }
+                    textView.selectedRange = range
+                }
+            }
         }
 
         private func publishSelection(from textView: UITextView) {
-            guard !isApplyingModelText, let selection = parent.selection else { return }
+            guard !isApplyingModelText else { return }
             let value = textView.markedTextRange == nil ? textView.selectedRange : nil
-            if selection.wrappedValue != value {
+            if let selection = parent.selection, selection.wrappedValue != value {
                 selection.wrappedValue = value
+            }
+            if let onUpdate = parent.onSelectionOrTextUpdated {
+                onUpdate(textView.text ?? "", value)
             }
         }
     }
 }
 
 struct NativeAssistedComposer: View {
-    enum Draft {
-        case composer(HubComposerState)
-        case binding(Binding<String>)
-
-        @MainActor var text: Binding<String> {
-            switch self {
-            case .composer(let model):
-                Bindable(model).text
-            case .binding(let text):
-                text
-            }
-        }
+    private final class LiveSelectionBox {
+        var current: NSRange?
     }
 
     let coordinator: AppCoordinator
@@ -2490,17 +3114,22 @@ struct NativeAssistedComposer: View {
     let isRunning: Bool
     var insertOnly = false
     let placeholder: String
-    let draft: Draft
+    @Binding var text: String
     @Binding var isFocused: Bool
     var minHeight: CGFloat = 38
     var maxHeight: CGFloat = 148
     var focusRequestToken = 0
+    var canAcceptImagePaste: (() -> Bool)? = nil
+    var onImagePasteRejected: (() -> Void)? = nil
     let canSubmit: () -> Bool
     let onSubmit: () -> Void
     var onTextChanged: ((String) -> Void)? = nil
     let onSlashAction: (HubSlashCommand) -> Bool
 
-    @State private var selection: NSRange?
+    @State private var liveSelectionBox = LiveSelectionBox()
+    @State private var programmaticSelection: NSRange?
+    @State private var programmaticSelectionRevision: Int = 0
+    @State private var activeTrigger: HubComposerTrigger?
     @State private var loadedRequest: Request?
     @State private var options: [Option] = []
 
@@ -2531,11 +3160,6 @@ struct NativeAssistedComposer: View {
         }
     }
 
-    private func trigger(in text: String) -> HubComposerTrigger? {
-        guard isFocused, let selection else { return nil }
-        return HubComposerTrigger.detect(in: text, selection: selection)
-    }
-
     private func request(for trigger: HubComposerTrigger?) -> Request? {
         guard let trigger else { return nil }
         return Request(harness: harness, cwd: cwd, isChat: isChat, isRunning: isRunning,
@@ -2554,9 +3178,19 @@ struct NativeAssistedComposer: View {
         }.prefix(5))
     }
 
+    private func updateTrigger(text: String, selection: NSRange?) {
+        guard isFocused, let selection else {
+            if activeTrigger != nil { activeTrigger = nil }
+            return
+        }
+        let next = HubComposerTrigger.detect(in: text, selection: selection)
+        if next != activeTrigger {
+            activeTrigger = next
+        }
+    }
+
     var body: some View {
-        let text = draft.text
-        let currentTrigger = trigger(in: text.wrappedValue)
+        let currentTrigger = isFocused ? activeTrigger : nil
         let currentRequest = request(for: currentTrigger)
         let choices = visibleOptions(for: currentTrigger, request: currentRequest)
         VStack(alignment: .leading, spacing: 0) {
@@ -2588,7 +3222,7 @@ struct NativeAssistedComposer: View {
 
             NativeComposerTextView(
                 placeholder: placeholder,
-                text: text,
+                text: $text,
                 isFocused: $isFocused,
                 minHeight: minHeight,
                 maxHeight: maxHeight,
@@ -2602,8 +3236,28 @@ struct NativeAssistedComposer: View {
                     }
                 },
                 onTextChanged: onTextChanged,
-                selection: $selection
+                programmaticSelection: programmaticSelection,
+                programmaticSelectionRevision: programmaticSelectionRevision,
+                onSelectionOrTextUpdated: { updatedText, updatedSelection in
+                    liveSelectionBox.current = updatedSelection
+                    updateTrigger(text: updatedText, selection: updatedSelection)
+                },
+                onUserEditActivity: { hasMarkedText in
+                    coordinator.noteUserComposerEdit(hasMarkedText: hasMarkedText)
+                },
+                onMarkedTextEnded: {
+                    coordinator.clearMarkedTextComposition()
+                },
+                canAcceptImagePaste: canAcceptImagePaste,
+                onImagePasteRejected: onImagePasteRejected
             )
+        }
+        .onChange(of: isFocused) { _, focused in
+            if focused {
+                updateTrigger(text: text, selection: liveSelectionBox.current)
+            } else if activeTrigger != nil {
+                activeTrigger = nil
+            }
         }
         .task(id: currentRequest) {
             guard let currentRequest else { return }
@@ -2624,8 +3278,7 @@ struct NativeAssistedComposer: View {
     }
 
     private func choose(_ option: Option) {
-        let text = draft.text
-        guard let trigger = trigger(in: text.wrappedValue) else { return }
+        guard let trigger = activeTrigger else { return }
         let insertion: String
         switch option {
         case .command(let command):
@@ -2633,10 +3286,48 @@ struct NativeAssistedComposer: View {
         case .mention(let item):
             insertion = item.insertText
         }
-        guard let result = trigger.replacing(in: text.wrappedValue, with: insertion) else { return }
-        selection = result.selection
-        text.wrappedValue = result.text
-        onTextChanged?(result.text)
+        guard let result = trigger.replacing(in: text, with: insertion) else { return }
+        liveSelectionBox.current = result.selection
+        programmaticSelection = result.selection
+        programmaticSelectionRevision &+= 1
+        activeTrigger = nil
+        coordinator.noteUserComposerEdit(hasMarkedText: false)
+        text = result.text
+        onTextChanged?(text)
+    }
+}
+
+/// Observe draft characters inside the editor. The surrounding dock only observes whether
+/// there is anything to send, so committed keystrokes do not rebuild its controls.
+struct NativeObservedAssistedComposer: View {
+    let coordinator: AppCoordinator
+    let harness: String
+    let cwd: String
+    let isChat: Bool
+    let isRunning: Bool
+    var insertOnly = false
+    let placeholder: String
+    let composer: HubComposerState
+    @Binding var isFocused: Bool
+    var minHeight: CGFloat = 38
+    var maxHeight: CGFloat = 148
+    var focusRequestToken = 0
+    var canAcceptImagePaste: (() -> Bool)? = nil
+    var onImagePasteRejected: (() -> Void)? = nil
+    let canSubmit: () -> Bool
+    let onSubmit: () -> Void
+    var onTextChanged: ((String) -> Void)? = nil
+    let onSlashAction: (HubSlashCommand) -> Bool
+
+    var body: some View {
+        @Bindable var composer = composer
+        NativeAssistedComposer(
+            coordinator: coordinator, harness: harness, cwd: cwd, isChat: isChat, isRunning: isRunning,
+            insertOnly: insertOnly, placeholder: placeholder, text: $composer.text, isFocused: $isFocused,
+            minHeight: minHeight, maxHeight: maxHeight, focusRequestToken: focusRequestToken,
+            canAcceptImagePaste: canAcceptImagePaste, onImagePasteRejected: onImagePasteRejected,
+            canSubmit: canSubmit, onSubmit: onSubmit, onTextChanged: onTextChanged, onSlashAction: onSlashAction
+        )
     }
 }
 #endif

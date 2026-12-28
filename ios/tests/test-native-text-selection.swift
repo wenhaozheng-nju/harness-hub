@@ -161,7 +161,7 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
         // A long superseded message must never replace the transcript for the session selected afterward.
         let longLine = String(repeating: "one two three four five ", count: 550)
         func rich(_ text: String, id: String) -> AnyView {
-            AnyView(RichMarkdownView(text: text, messageId: id, allowPartialQuote: true))
+            AnyView(RichMarkdownView(text: text, messageId: id, allowPartialQuote: true, forceInteractiveSelection: true))
         }
         controller.rootView = rich(longLine + "obsolete", id: "old")
         controller.view.layoutIfNeeded()
@@ -195,12 +195,35 @@ final class SelectionTestScene: UIResponder, UIWindowSceneDelegate {
         try expect(warm == cold && warm.runs.count > 1_000, "large cached Markdown retains inline styles and links")
         try expect(elapsed < .milliseconds(50), "eight redraws reuse styled long Markdown (\(elapsed))")
 
-        let selectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemBlue)
-        let cachedSelectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemBlue)
-        let recoloredSelectable = HubInlineMarkdown.nsAttributedString(cachedText, textColor: .label, linkColor: .systemRed)
-        let linkRange = (selectable.string as NSString).range(of: "link")
-        try expect(selectable === cachedSelectable, "unchanged UIKit text also reuses styled Markdown")
-        try expect(recoloredSelectable.attribute(.foregroundColor, at: linkRange.location, effectiveRange: nil) as? UIColor == .systemRed,
-                   "selectable Markdown cache separates link colors")
+        // Artifact & video file links (spaces, Chinese, inline code paths, angle paths, /api/media/artifact) must carry live .link attributes in BOTH UIKit and SwiftUI!
+        let artifactMarkdown = "已生成 [成片 1](/Volumes/media/studio/output/成片 1.mp4)、`/Users/demo/Documents/报表.pdf`、</Volumes/media/clip.mov> 与 [接口链接](/api/media/artifact?path=%2FVolumes%2Fmedia%2Fa.mp4)"
+        let nsArtifact = HubInlineMarkdown.nsAttributedString(artifactMarkdown, cacheable: false)
+        var nsFoundPaths: [String] = []
+        nsArtifact.enumerateAttribute(.link, in: NSRange(location: 0, length: nsArtifact.length)) { value, _, _ in
+            if let url = value as? URL, let parsed = HubArtifactReference.parsePreviewURL(url) {
+                nsFoundPaths.append(parsed.path)
+            }
+        }
+        try expect(nsFoundPaths == [
+            "/Volumes/media/studio/output/成片 1.mp4",
+            "/Users/demo/Documents/报表.pdf",
+            "/Volumes/media/clip.mov",
+            "/Volumes/media/a.mp4",
+        ], "HubInlineMarkdown.nsAttributedString preserves clickable harnesshub-artifact:// .link attributes for all 4 file forms (got \(nsFoundPaths))")
+
+        let swiftUIArtifact = HubInlineMarkdown.attributedString(artifactMarkdown, cacheable: false)
+        let swiftUIFoundPaths = swiftUIArtifact.runs.compactMap { $0.link.flatMap(HubArtifactReference.parsePreviewURL)?.path }
+        try expect(swiftUIFoundPaths == nsFoundPaths,
+                   "HubInlineMarkdown.attributedString preserves identical clickable harnesshub-artifact:// links")
+
+        // Unopenable scheme must NOT retain a dead blue underline or .link
+        let unsafeLinkNS = HubInlineMarkdown.nsAttributedString("[危险链接](javascript:alert(1))", cacheable: false)
+        var hasAnyNSLink = false
+        var hasUnderline = false
+        unsafeLinkNS.enumerateAttributes(in: NSRange(location: 0, length: unsafeLinkNS.length)) { attrs, _, _ in
+            if attrs[.link] != nil { hasAnyNSLink = true }
+            if attrs[.underlineStyle] != nil { hasUnderline = true }
+        }
+        try expect(!hasAnyNSLink && !hasUnderline, "unopenable schemes neither attach .link nor render dead blue underlines")
     }
 }

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
+import fsSync, { constants } from "node:fs";
 import fs from "node:fs/promises";
-import { constants } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +26,26 @@ const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MODEL_ID = /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i;
 const DEFAULT_DAEMON_DIR = path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+const DAEMON_DISCOVERY_TTL_MS = 3_000;
+
+const asyncDaemonCache = new Map();
+const syncHubCache = new Map();
+
+export function invalidateAntigravityDaemonCache(daemonDir) {
+  if (!daemonDir) {
+    asyncDaemonCache.clear();
+    syncHubCache.clear();
+    return;
+  }
+  const targetDir = expandUserPath(String(daemonDir)) || DEFAULT_DAEMON_DIR;
+  asyncDaemonCache.delete(targetDir);
+  syncHubCache.delete(targetDir);
+}
+
+export function resetAntigravityDaemonCacheForTests() {
+  asyncDaemonCache.clear();
+  syncHubCache.clear();
+}
 
 function isPidAlive(pid) {
   try {
@@ -55,7 +75,7 @@ async function readDaemonDescriptor(file) {
     if (!Number.isInteger(pid) || pid < 1 || !isPidAlive(pid)) return null;
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
     if (typeof token !== "string" || !/^[\x21-\x7e]{1,512}$/.test(token)) return null;
-    return { port, token, mtime: stat.mtimeMs };
+    return { pid, port, token, file, mtime: stat.mtimeMs };
   } catch {
     return null;
   } finally {
@@ -88,9 +108,15 @@ async function readRpcResponse(response) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function callDesktopRpc(daemon, rpcPath, body, timeoutMs) {
+function callDesktopRpc(daemon, rpcPath, body, timeoutMs, { onConnectionError } = {}) {
   const payload = JSON.stringify(body);
   return new Promise((resolve, reject) => {
+    const fail = (err) => {
+      if (!err?.statusCode && typeof onConnectionError === "function") {
+        onConnectionError(err);
+      }
+      reject(err);
+    };
     const request = http.request({
       hostname: "127.0.0.1",
       port: daemon.port,
@@ -106,7 +132,7 @@ function callDesktopRpc(daemon, rpcPath, body, timeoutMs) {
       },
       signal: AbortSignal.timeout(timeoutMs),
     }, (response) => readRpcResponse(response).then(resolve, reject));
-    request.on("error", reject);
+    request.on("error", fail);
     request.end(payload);
   });
 }
@@ -186,19 +212,175 @@ async function discoverWindowsProcessDaemon() {
   return null;
 }
 
+export function discoverHub({ daemonDir = DEFAULT_DAEMON_DIR } = {}) {
+  const targetDir = expandUserPath(String(daemonDir || DEFAULT_DAEMON_DIR)) || DEFAULT_DAEMON_DIR;
+  try {
+    let dirStat = null;
+    try {
+      dirStat = fsSync.statSync(targetDir);
+    } catch {
+      syncHubCache.set(targetDir, {
+        dirMtimeMs: -1,
+        checkedAtMs: Date.now(),
+        file: "",
+        fileMtimeMs: 0,
+        result: { online: false, reason: "daemon_dir_missing" },
+      });
+      return { online: false, reason: "daemon_dir_missing" };
+    }
+    if (!dirStat.isDirectory()) {
+      return { online: false, reason: "daemon_dir_missing" };
+    }
+    const now = Date.now();
+    const cached = syncHubCache.get(targetDir);
+    if (
+      cached &&
+      cached.dirMtimeMs === dirStat.mtimeMs &&
+      now - cached.checkedAtMs < DAEMON_DISCOVERY_TTL_MS
+    ) {
+      if (!cached.result.online) return { ...cached.result };
+      let fileMatches = true;
+      if (cached.file) {
+        try {
+          const fst = fsSync.lstatSync(cached.file);
+          fileMatches = fst.isFile() && !fst.isSymbolicLink() && fst.mtimeMs === cached.fileMtimeMs;
+        } catch {
+          fileMatches = false;
+        }
+      }
+      if (fileMatches && isPidAlive(cached.result.pid)) {
+        return { ...cached.result };
+      }
+    }
+
+    const entries = fsSync
+      .readdirSync(targetDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && DAEMON_FILE.test(entry.name))
+      .map((entry) => {
+        const full = path.join(targetDir, entry.name);
+        try {
+          const lst = fsSync.lstatSync(full);
+          if (!lst.isFile() || lst.isSymbolicLink() || lst.size > MAX_DESCRIPTOR_BYTES) return null;
+          if (typeof process.getuid === "function" && lst.uid !== process.getuid()) return null;
+          return { full, mtimeMs: lst.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (const item of entries) {
+      try {
+        const data = JSON.parse(fsSync.readFileSync(item.full, "utf8"));
+        const pid = Number(data?.pid);
+        const httpPort = Number(data?.httpPort || data?.port);
+        const token = data?.csrfToken;
+        if (
+          Number.isInteger(pid) &&
+          pid > 0 &&
+          isPidAlive(pid) &&
+          Number.isInteger(httpPort) &&
+          httpPort > 0 &&
+          httpPort <= 65535 &&
+          typeof token === "string" &&
+          /^[\x21-\x7e]{1,512}$/.test(token)
+        ) {
+          const result = {
+            online: true,
+            pid,
+            httpPort,
+            httpsPort: Number(data?.httpsPort || 0),
+            lsVersion: String(data?.lsVersion || ""),
+            csrfToken: token,
+            address: "127.0.0.1:" + httpPort,
+          };
+          syncHubCache.set(targetDir, {
+            dirMtimeMs: dirStat.mtimeMs,
+            checkedAtMs: Date.now(),
+            file: item.full,
+            fileMtimeMs: item.mtimeMs,
+            result,
+          });
+          return { ...result };
+        }
+      } catch {}
+    }
+
+    const offline = { online: false, reason: "no_live_hub" };
+    syncHubCache.set(targetDir, {
+      dirMtimeMs: dirStat.mtimeMs,
+      checkedAtMs: Date.now(),
+      file: "",
+      fileMtimeMs: 0,
+      result: offline,
+    });
+    return { ...offline };
+  } catch (err) {
+    return { online: false, reason: err.message };
+  }
+}
+
 async function resolveDaemon(daemonDir = DEFAULT_DAEMON_DIR) {
   const targetDir = expandUserPath(String(daemonDir || DEFAULT_DAEMON_DIR)) || DEFAULT_DAEMON_DIR;
-  let daemon = await discoverDaemon(targetDir);
-  if (!daemon && process.platform === "win32" && samePath(targetDir, DEFAULT_DAEMON_DIR)) {
-    daemon = await discoverWindowsProcessDaemon();
+  const dirStat = await fs.stat(targetDir).catch(() => null);
+  const dirMtimeMs = dirStat?.isDirectory() ? dirStat.mtimeMs : -1;
+  const now = Date.now();
+  const cached = asyncDaemonCache.get(targetDir);
+
+  if (cached && cached.dirMtimeMs === dirMtimeMs) {
+    if (cached.inFlight) return cached.inFlight;
+    if (cached.daemon !== undefined && now - cached.checkedAtMs < DAEMON_DISCOVERY_TTL_MS) {
+      if (!cached.daemon) return null;
+      const pidOk = !cached.daemon.pid || isPidAlive(cached.daemon.pid);
+      let fileOk = true;
+      if (cached.daemon.file) {
+        const fst = await fs.lstat(cached.daemon.file).catch(() => null);
+        fileOk = Boolean(fst && fst.isFile() && !fst.isSymbolicLink() && fst.mtimeMs === cached.daemon.mtime);
+      }
+      if (pidOk && fileOk) return cached.daemon;
+    }
   }
-  return daemon;
+
+  const inFlight = (async () => {
+    let daemon = dirMtimeMs >= 0 ? await discoverDaemon(targetDir) : null;
+    if (!daemon && process.platform === "win32" && samePath(targetDir, DEFAULT_DAEMON_DIR)) {
+      daemon = await discoverWindowsProcessDaemon();
+    }
+    asyncDaemonCache.set(targetDir, {
+      dirMtimeMs,
+      checkedAtMs: Date.now(),
+      daemon: daemon || null,
+      inFlight: null,
+    });
+    return daemon || null;
+  })();
+
+  asyncDaemonCache.set(targetDir, {
+    dirMtimeMs,
+    checkedAtMs: now,
+    daemon: cached?.daemon,
+    inFlight,
+  });
+
+  try {
+    return await inFlight;
+  } catch (err) {
+    if (asyncDaemonCache.get(targetDir)?.inFlight === inFlight) {
+      asyncDaemonCache.delete(targetDir);
+    }
+    throw err;
+  }
 }
 
 export async function connectAntigravityDesktop(daemonDir = DEFAULT_DAEMON_DIR) {
-  const daemon = await resolveDaemon(daemonDir);
+  const targetDir = expandUserPath(String(daemonDir || DEFAULT_DAEMON_DIR)) || DEFAULT_DAEMON_DIR;
+  const daemon = await resolveDaemon(targetDir);
   if (!daemon) return null;
-  return (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
+  return (rpcPath, body, timeoutMs = 3000) =>
+    callDesktopRpc(daemon, rpcPath, body, timeoutMs, {
+      onConnectionError: () => invalidateAntigravityDaemonCache(targetDir),
+    });
 }
 
 export async function readAntigravityModelCatalog(callRpc) {
@@ -239,10 +421,14 @@ export function createAntigravityDesktopCatalog({
   includeQuota = true,
 } = {}) {
   let inFlight;
+  const targetDir = expandUserPath(String(daemonDir || DEFAULT_DAEMON_DIR)) || DEFAULT_DAEMON_DIR;
   async function collect() {
-    const daemon = await resolveDaemon(daemonDir);
+    const daemon = await resolveDaemon(targetDir);
     if (!daemon) return [];
-    const callRpc = (rpcPath, body, timeoutMs = 3000) => callDesktopRpc(daemon, rpcPath, body, timeoutMs);
+    const callRpc = (rpcPath, body, timeoutMs = 3000) =>
+      callDesktopRpc(daemon, rpcPath, body, timeoutMs, {
+        onConnectionError: () => invalidateAntigravityDaemonCache(targetDir),
+      });
     const empty = { quotas: new Map(), modelDetails: new Map(), groups: [], hasDailyWindow: false, windows: [] };
     const [status, quotaDetails] = await Promise.all([
       daemon.prefetchedStatus

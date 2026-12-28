@@ -103,7 +103,6 @@ private struct TranscriptFixtureView: View {
                 spacing: 12,
                 bottomPadding: 18,
                 scrollActivity: fixture.activity,
-                measuresInitialRows: true,
                 onProximityChange: { isNear in
                     fixture.nearBottom = isNear
                     if !isNear && !fixture.activity.isUserScrolling && fixture.followBottomIntent {
@@ -148,7 +147,6 @@ private struct TranscriptFixtureView: View {
                     spacing: 12,
                     bottomPadding: 18,
                     scrollActivity: fixture.pushedActivity,
-                    measuresInitialRows: true,
                     onProximityChange: { isNear in
                         fixture.pushedNearBottom = isNear
                         if !isNear && !fixture.pushedActivity.isUserScrolling && fixture.followBottomIntent {

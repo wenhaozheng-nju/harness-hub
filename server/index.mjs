@@ -79,6 +79,7 @@ const MAX_REPLAY_BYTES = 256 * 1024;
 const MAX_REPLAY_EVENT_BYTES = 32 * 1024;
 const MAX_EVENT_BUFFER_BYTES = 1024 * 1024;
 const MAX_SSE_CLIENT_BYTES = 2 * 1024 * 1024;
+const SSE_RUNAWAY_BACKPRESSURE_BYTES = 8 * 1024 * 1024;
 const SSE_TRANSCRIPT_MAX_BYTES = 256 * 1024;
 const SSE_TRANSCRIPT_LIMIT = 80;
 const MAX_RUN_RECEIPTS = 200;
@@ -517,7 +518,22 @@ export async function createHubServer(opts = {}) {
   const subscriptionsCollector = createSubscriptionsCollector({ config });
 
   async function getSubscriptions(models, fresh = false, { nonBlocking = false } = {}) {
-    if (opts.getSubscriptions) return opts.getSubscriptions({ models, fresh });
+    if (opts.getSubscriptions) {
+      const p = Promise.resolve().then(() =>
+        opts.getSubscriptions({ models, fresh, nonBlocking, probe: !nonBlocking })
+      );
+      if (!nonBlocking || fresh) return p;
+      let timer = null;
+      return Promise.race([
+        p,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), 50);
+          timer.unref?.();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    }
     if (config.demo || config.mode === "node") {
       const available = (models.antigravity || []).filter((m) =>
         Number.isFinite(m.quotaPct) && m.quotaPct >= 0 && m.quotaPct <= 100);
@@ -536,13 +552,15 @@ export async function createHubServer(opts = {}) {
         harnessBadges: { antigravity: { pct, text, tone } },
       };
     }
+    const allowWarmup = !closed && !opts.adapters;
     return subscriptionsCollector.getCachedSnapshot({
       config,
       discovery,
       adapters,
       models,
       fresh,
-      background: Boolean(nonBlocking && !closed && !opts.adapters),
+      background: Boolean(nonBlocking && allowWarmup),
+      ...(nonBlocking ? { triggerWarmup: allowWarmup } : {}),
       ...getTelemetryHomes(),
     });
   }
@@ -558,15 +576,21 @@ export async function createHubServer(opts = {}) {
 
   const BOOTSTRAP_AUX_TTL_MS = 15_000;
   const BOOTSTRAP_FAST_TTL_MS = 2_500;
+  const CAPABILITIES_SWR_MAX_MS = 180_000;
   let bootstrapAuxCache = null;
   let bootstrapAuxPromise = null;
   let bootstrapFastCache = null;
   let bootstrapFastPromise = null;
+  let bootstrapPayloadPromise = null;
+  let allCapabilitiesCache = null;
+  let allCapabilitiesPromise = null;
   let kbMentionCache = null;
 
   function invalidateBootstrapAux() {
     bootstrapAuxCache = null;
     bootstrapFastCache = null;
+    bootstrapPayloadPromise = null;
+    allCapabilitiesCache = null;
     kbMentionCache = null;
   }
 
@@ -616,39 +640,70 @@ export async function createHubServer(opts = {}) {
   function invalidateBootstrapFast() {
     bootstrapFastCache = null;
     bootstrapFastPromise = null;
+    bootstrapPayloadPromise = null;
     sessionDirectoryRequests.clear();
   }
 
-  async function getBootstrapFast() {
+  async function getBootstrapFast({ fresh = false } = {}) {
     const now = Date.now();
-    if (bootstrapFastCache && now - bootstrapFastCache.at < BOOTSTRAP_FAST_TTL_MS) {
+    if (!fresh && bootstrapFastCache && now - bootstrapFastCache.at < BOOTSTRAP_FAST_TTL_MS) {
       return bootstrapFastCache.value;
     }
-    if (bootstrapFastPromise) return bootstrapFastPromise;
+    if (!fresh && bootstrapFastPromise) return bootstrapFastPromise;
     const request = Promise.all([
       adapters.listModels(),
-      listSessionDirectory({ limit: 120 }),
+      listSessionDirectory({ limit: 120, fresh }),
     ])
       .then(([models, rawSessions]) => {
         const value = { models, rawSessions };
-        if (bootstrapFastPromise === request) bootstrapFastCache = { at: Date.now(), value };
+        if (bootstrapFastPromise === request || fresh) bootstrapFastCache = { at: Date.now(), value };
         return value;
       })
       .finally(() => {
         if (bootstrapFastPromise === request) bootstrapFastPromise = null;
       });
-    bootstrapFastPromise = request;
+    if (!fresh) bootstrapFastPromise = request;
     return request;
   }
 
-  async function getBootstrapAux() {
+  async function getAllCapabilities({ fresh = false } = {}) {
     const now = Date.now();
-    if (bootstrapAuxCache && now - bootstrapAuxCache.at < BOOTSTRAP_AUX_TTL_MS) {
+    if (!fresh && allCapabilitiesCache) {
+      const age = now - allCapabilitiesCache.at;
+      if (age < BOOTSTRAP_AUX_TTL_MS) return allCapabilitiesCache.value;
+      if (age < CAPABILITIES_SWR_MAX_MS) {
+        if (!allCapabilitiesPromise) {
+          void getAllCapabilities({ fresh: true }).catch(() => {});
+        }
+        return allCapabilitiesCache.value;
+      }
+    }
+    if (!fresh && allCapabilitiesPromise) return allCapabilitiesPromise;
+    const request = Promise.all([
+      discovery.discoverAll({ fresh }),
+      adapters.listModels(),
+    ])
+      .then(([discSnap, models]) => {
+        const adaptersList = adapters.listAdapters();
+        const value = { discSnap, models, adaptersList };
+        allCapabilitiesCache = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        if (allCapabilitiesPromise === request) allCapabilitiesPromise = null;
+      });
+    allCapabilitiesPromise = request;
+    return request;
+  }
+
+  async function getBootstrapAux({ fresh = false } = {}) {
+    const now = Date.now();
+    if (!fresh && bootstrapAuxCache && now - bootstrapAuxCache.at < BOOTSTRAP_AUX_TTL_MS) {
       return bootstrapAuxCache.value;
     }
-    if (bootstrapAuxPromise) return bootstrapAuxPromise;
+    if (!fresh && bootstrapAuxPromise) return bootstrapAuxPromise;
     const telemetryHomes = getTelemetryHomes();
-    bootstrapAuxPromise = Promise.all([
+    const request = Promise.all([
       memory.getOverview().catch(() => ({
         memoryDir: config.memoryDir,
         stats: { totalEntries: 0, problems: 0, guardrails: 0, unresolved: 0 },
@@ -679,9 +734,10 @@ export async function createHubServer(opts = {}) {
         return value;
       })
       .finally(() => {
-        bootstrapAuxPromise = null;
+        if (bootstrapAuxPromise === request) bootstrapAuxPromise = null;
       });
-    return bootstrapAuxPromise;
+    if (!fresh) bootstrapAuxPromise = request;
+    return request;
   }
 
   function sanitizeMessagesForResponse(messages) {
@@ -714,13 +770,30 @@ export async function createHubServer(opts = {}) {
   const eventBuffer = [];
   const sseClients = new Map(); // clientId -> { res, nodeScope, focus, heartbeat }
   const activeRuns = new Map(); // runId -> { runId, harness, sessionId, turnId, status, startedAtMs }
-  const countActiveRuns = () => [...activeRuns.values()].filter((run) => run.status === "running").length;
+  const countActiveRuns = () => {
+    const now = Date.now();
+    let count = 0;
+    for (const run of activeRuns.values()) {
+      if (!run || run.status !== "running") continue;
+      if (
+        typeof adapters?.hasActiveRun === "function" &&
+        !adapters.hasActiveRun(run.runId) &&
+        now - Number(run.startedAtMs || 0) > 20_000
+      ) {
+        continue;
+      }
+      count += 1;
+    }
+    return count;
+  };
   const openSockets = new Set();
   const runJournalFile = path.join(config.dataDir, "turn-receipts.json");
   const runReceipts = new Map();
   const recoveryRuns = new Map();
   const titleUpdates = new Map();
   let recoveryTimer;
+  let runReceiptsSaveTimer = null;
+  let runReceiptsSaveDirty = false;
   let stopping;
 
   try {
@@ -755,7 +828,13 @@ export async function createHubServer(opts = {}) {
     // The journal is optional on first run or when no valid receipts are available.
   }
 
-  function saveRunReceipts() {
+  function flushRunReceiptsSave() {
+    if (runReceiptsSaveTimer) {
+      clearTimeout(runReceiptsSaveTimer);
+      runReceiptsSaveTimer = null;
+    }
+    if (!runReceiptsSaveDirty) return;
+    runReceiptsSaveDirty = false;
     try {
       writeFileAtomicSync(runJournalFile, JSON.stringify([...runReceipts.values()]), { mode: 0o600 });
     } catch {
@@ -763,7 +842,22 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  function persistRunReceipt(run) {
+  function saveRunReceipts({ immediate = true } = {}) {
+    runReceiptsSaveDirty = true;
+    if (immediate || closed) {
+      flushRunReceiptsSave();
+      return;
+    }
+    if (!runReceiptsSaveTimer) {
+      runReceiptsSaveTimer = setTimeout(() => {
+        runReceiptsSaveTimer = null;
+        flushRunReceiptsSave();
+      }, 250);
+      runReceiptsSaveTimer.unref?.();
+    }
+  }
+
+  function persistRunReceipt(run, { immediate = true } = {}) {
     if (!run.sessionId) return;
     const receipt = {
       runId: run.runId,
@@ -781,7 +875,7 @@ export async function createHubServer(opts = {}) {
       const oldestTerminal = [...runReceipts.values()].find((record) => record.status !== "running");
       runReceipts.delete(oldestTerminal?.runId || runReceipts.keys().next().value);
     }
-    saveRunReceipts();
+    saveRunReceipts({ immediate });
   }
 
   async function withDeadline(work, timeoutMs) {
@@ -901,16 +995,28 @@ export async function createHubServer(opts = {}) {
 
   function writeSseFrame(clientId, frame, bytes = Buffer.byteLength(frame)) {
     const client = sseClients.get(clientId);
-    if (!client || client.res.writableEnded || client.res.destroyed) {
+    const res = client?.res;
+    if (!client || !res || res.writableEnded || res.destroyed || res.writableFinished || res.socket?.destroyed) {
       cleanupSseClient(clientId);
       return;
     }
-    if (client.res.writableLength + bytes > MAX_SSE_CLIENT_BYTES) {
+    const preBuf = res.writableLength || 0;
+    if (
+      (res.writableNeedDrain && preBuf > SSE_RUNAWAY_BACKPRESSURE_BYTES) ||
+      preBuf > SSE_RUNAWAY_BACKPRESSURE_BYTES ||
+      preBuf + bytes > MAX_SSE_CLIENT_BYTES
+    ) {
       cleanupSseClient(clientId, { destroy: true });
       return;
     }
     try {
-      client.res.write(frame);
+      const ok = res.write(frame);
+      if (!ok) {
+        const postBuf = res.writableLength || 0;
+        if ((res.writableNeedDrain && postBuf > SSE_RUNAWAY_BACKPRESSURE_BYTES) || postBuf > SSE_RUNAWAY_BACKPRESSURE_BYTES) {
+          cleanupSseClient(clientId, { destroy: true });
+        }
+      }
     } catch {
       cleanupSseClient(clientId, { destroy: true });
     }
@@ -948,6 +1054,7 @@ export async function createHubServer(opts = {}) {
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
     });
+    res.flushHeaders?.();
 
     const replayFrames = [];
     let replayReset = afterSeq > 0 && (afterSeq < replayFloor || afterSeq > eventSeq);
@@ -992,7 +1099,10 @@ export async function createHubServer(opts = {}) {
     const heartbeat = setInterval(() => writeSseFrame(clientId, keepAlive), SSE_HEARTBEAT_MS);
     heartbeat.unref?.();
     sseClients.set(clientId, { res, nodeScope, consoleFormat, focus: null, heartbeat });
-    res.once("close", () => cleanupSseClient(clientId));
+    const detach = () => cleanupSseClient(clientId);
+    res.once("close", detach);
+    res.once("error", () => cleanupSseClient(clientId, { destroy: true }));
+    req.once("close", detach);
 
     writeSseFrame(clientId, "event: message\nid: " + helloSeq + "\ndata: " + JSON.stringify(helloPayload) + "\n\n");
     if (!replayReset) {
@@ -1011,10 +1121,64 @@ export async function createHubServer(opts = {}) {
     return [...activeRuns.values()].map(consoleRun).filter(Boolean);
   }
 
+  let staleReconcileInFlight = null;
+
+  async function reconcileStaleActiveRuns() {
+    if (closed) return;
+    if (staleReconcileInFlight) return staleReconcileInFlight;
+    staleReconcileInFlight = (async () => {
+      const now = Date.now();
+      const candidates = [...activeRuns.values()].filter((r) => r && r.status === "running" && r.sessionId);
+      await Promise.allSettled(
+        candidates.map(async (run) => {
+          if (run.status !== "running" || !run.sessionId) return;
+          if (interactions.list({ harness: run.harness, sessionId: run.sessionId }).length > 0) return;
+          const owns = typeof adapters?.hasActiveRun === "function" ? adapters.hasActiveRun(run.runId) : null;
+          const minAgeMs = owns === false ? 5_000 : 20_000;
+          if (now - Number(run.startedAtMs || 0) < minAgeMs) return;
+          const idle = await withDeadline(
+            () => Promise.resolve(adapters?.isSessionIdle?.(run.harness, run.sessionId)),
+            1500
+          ).catch(() => null);
+          if (idle !== true || run.status !== "running") return;
+          run.terminalEmitted = true;
+          run.status = "completed";
+          run.completedAtMs = Date.now();
+          persistRunReceipt(run, { immediate: true });
+          clearRunInteractions(run.runId, "completed", {
+            harness: run.harness,
+            sessionId: run.sessionId,
+            turnId: run.turnId,
+          });
+          broadcastEvent({
+            type: "turn.completed",
+            runId: run.runId,
+            harness: run.harness,
+            sessionId: run.sessionId,
+            turnId: run.turnId || null,
+            ...(run.reply ? { reply: run.reply } : {}),
+            healed: true,
+          });
+        })
+      );
+    })().finally(() => {
+      staleReconcileInFlight = null;
+    });
+    return staleReconcileInFlight;
+  }
+
   async function readSession(harness, sid, limit) {
     const detail = await adapters.getSessionDetail(harness, sid, { limit });
     repairPromptDerivedTitle(harness, sid, detail);
     const resolvedSid = detail.session?.id || sid;
+    if (
+      detail.session?.status === "idle" &&
+      [...activeRuns.values()].some(
+        (r) => r && r.status === "running" && r.harness === harness && (r.sessionId === sid || r.sessionId === resolvedSid)
+      )
+    ) {
+      await withDeadline(() => reconcileStaleActiveRuns(), 2000).catch(() => {});
+    }
     const state = getSessionRunState(harness, sid, detail);
     const run = activeRuns.get(state.activeRunId);
     return {
@@ -1632,7 +1796,7 @@ export async function createHubServer(opts = {}) {
         runRecord.assistantMessageId = String(evt.message.id);
       }
       if (evtType === "turn.started" || evt.message?.role === "assistant" || terminalStatus) {
-        persistRunReceipt(runRecord);
+        persistRunReceipt(runRecord, { immediate: evtType === "turn.started" || Boolean(terminalStatus) });
       }
 
       if (
@@ -1829,22 +1993,68 @@ export async function createHubServer(opts = {}) {
     sendJson(res, 200, { ok: true });
   }
 
+  let localUsageRollupsCache = null;
+  let localUsageRollupsPromise = null;
+  let overviewCache = null;
+  let overviewPromise = null;
+  const OVERVIEW_TTL_MS = 8_000;
+
+  function getCachedLocalUsageRollups({ fresh = false } = {}) {
+    const now = Date.now();
+    if (!fresh && localUsageRollupsCache && now - localUsageRollupsCache.at < BOOTSTRAP_AUX_TTL_MS) {
+      return Promise.resolve(localUsageRollupsCache.value);
+    }
+    if (!fresh && localUsageRollupsPromise) return localUsageRollupsPromise;
+    const telemetryHomes = getTelemetryHomes();
+    const run = readLocalSqliteUsageRollups(telemetryHomes)
+      .then((value) => {
+        localUsageRollupsCache = { at: Date.now(), value };
+        return value;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (localUsageRollupsPromise === run) localUsageRollupsPromise = null;
+      });
+    if (!fresh) localUsageRollupsPromise = run;
+    return run;
+  }
+
   const { promise: startupReady, resolve: markStartupReady } = Promise.withResolvers();
   const unifiedAssistant = createUnifiedAssistantManager({
     stateFile: config.assistantFile,
     recoverableRunIds: new Set(recoveryRuns.keys()),
     startupReady,
     assistantConfig: config.assistant || {},
-    getRuntimeContext: async () => {
-      const telemetryHomes = getTelemetryHomes();
-      const [discSnap, models, rawSessions, resources, localUsageRollups] = await Promise.all([
-        discovery.discoverAll({ fresh: false }).catch(() => ({ localHarnesses: [], lanPeers: [] })),
-        adapters.listModels().catch(() => ({})),
-        listSessionDirectory({ limit: 80 }).catch(() => []),
-        collectHostResources().catch(() => null),
-        readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
+    getRuntimeContext: async ({ probe = true, fresh = false } = {}) => {
+      const wantFresh = Boolean(fresh);
+      const nonBlocking = probe === false && !wantFresh;
+      const [capBundle, fast, aux, localUsageRollups] = await Promise.all([
+        getAllCapabilities({ fresh: wantFresh }).catch(() => ({
+          discSnap: { localHarnesses: [], lanPeers: [] },
+          models: {},
+          adaptersList: adapters.listAdapters(),
+        })),
+        getBootstrapFast({ fresh: wantFresh }).catch(() => ({ models: {}, rawSessions: [] })),
+        nonBlocking
+          ? Promise.resolve(bootstrapAuxCache ? bootstrapAuxCache.value : { resources: null })
+          : getBootstrapAux({ fresh: wantFresh }).catch(() => ({ resources: null })),
+        nonBlocking
+          ? Promise.resolve(localUsageRollupsCache ? localUsageRollupsCache.value : null)
+          : getCachedLocalUsageRollups({ fresh: wantFresh }),
       ]);
-      const adaptersList = adapters.listAdapters();
+      if (nonBlocking) {
+        if (!bootstrapAuxCache && !closed && !opts.adapters) {
+          void getBootstrapAux({ fresh: false }).catch(() => {});
+        }
+        if (!localUsageRollupsCache && !closed && !opts.adapters) {
+          void getCachedLocalUsageRollups({ fresh: false }).catch(() => {});
+        }
+      }
+      const discSnap = capBundle.discSnap || { localHarnesses: [], lanPeers: [] };
+      const adaptersList = capBundle.adaptersList || adapters.listAdapters();
+      const models = fast.models || capBundle.models || {};
+      const rawSessions = fast.rawSessions || [];
+      const resources = aux?.resources ?? null;
       const usageSummary = buildUsageSummary({
         rawSessions,
         localHarnesses: discSnap.localHarnesses,
@@ -1854,7 +2064,7 @@ export async function createHubServer(opts = {}) {
       return {
         adapters: adaptersList,
         models,
-        subscriptions: await getSubscriptions(models),
+        subscriptions: await getSubscriptions(models, wantFresh, { nonBlocking }).catch(() => null),
         workspaces: config.workspaces,
         usageSummary,
         localUsageRollups,
@@ -2369,68 +2579,86 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "GET" && pathname === "/api/bootstrap") {
-        const [discSnap, fast, aux] = await Promise.all([
-          discovery.discoverAll({ fresh: false }),
-          getBootstrapFast(),
-          getBootstrapAux(),
-        ]);
-        const { models, rawSessions } = fast;
-        const { memorySummary, resources, cron, harnessConfigs, skillsSummary } = aux;
-        const adaptersList = adapters.listAdapters();
-        const openClawAgents = !config.demo && adaptersList.some((adapter) => adapter.id === "openclaw" && adapter.available)
-          ? aux.openClawAgents || []
-          : [];
-        const usageSummary = buildUsageSummary({
-          rawSessions,
-          localHarnesses: discSnap.localHarnesses,
-          lanPeers: discSnap.lanPeers,
-          adapters: adaptersList,
-        });
-        const subscriptions = await getSubscriptions(models, false, { nonBlocking: true });
-        sendJson(res, 200, {
-          subscriptions,
-          overview: consoleOverview({ adapters: adaptersList, models, resources, cron, subscriptions, activeRuns: activeConsoleRuns() }),
-          host: {
-            ...(discSnap.host || {}),
-            lang: config.lang,
-          },
-          ok: true,
-          ...consoleCatalog({ adapters: adaptersList, models, workspaces: config.workspaces, openclawAgents: openClawAgents }),
-          skillsSummary,
-          activeRuns: activeConsoleRuns(),
-          groupColors: GROUP_COLORS,
-          defaultLang: config.explicitLang || config.lang,
-          explicitLang: config.explicitLang,
-          discovery: { ...discSnap, museSyncEnabled },
-          adapters: adaptersList,
-          models,
-          modelScores: summarizeModelScores(models, config.assistant?.modelScoring),
-          modelHealth: unifiedAssistant.getModelHealthSnapshot(),
-          openClawAgents: openClawAgents.filter((agent) => agent.interactive).map(({ id, name, model, thinkingDefault }) => ({
-            id, name, model, thinkingDefault,
-          })),
-          sessions: decorateSessionList(rawSessions),
-          groups: sessionMeta.listGroups(),
-          quickCommands: quickCommands.list(),
-          pendingInteractions: interactions.list(),
-          pendingInteractionsSeq: eventSeq,
-          memorySummary,
-          usageSummary,
-          resources,
-          cron,
-          harnessConfigs,
-          workspaces: config.workspaces,
-          config: {
-            version: config.version,
-            mode: config.mode,
-            demo: config.demo,
-            lanMode: config.lan,
-            authRequired: config.authRequired,
-            instanceName: config.instanceName,
-            lang: config.lang,
+        const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
+        const computeBootstrap = async () => {
+          const [capBundle, fast, aux] = await Promise.all([
+            getAllCapabilities({ fresh }),
+            getBootstrapFast({ fresh }),
+            getBootstrapAux({ fresh }),
+          ]);
+          const { discSnap, adaptersList } = capBundle;
+          const { models, rawSessions } = fast;
+          const { memorySummary, resources, cron, harnessConfigs, skillsSummary } = aux;
+          const openClawAgents = !config.demo && adaptersList.some((adapter) => adapter.id === "openclaw" && adapter.available)
+            ? aux.openClawAgents || []
+            : [];
+          const usageSummary = buildUsageSummary({
+            rawSessions,
+            localHarnesses: discSnap.localHarnesses,
+            lanPeers: discSnap.lanPeers,
+            adapters: adaptersList,
+          });
+          const subscriptions = await getSubscriptions(models, false, { nonBlocking: true });
+          return {
+            subscriptions,
+            overview: consoleOverview({ adapters: adaptersList, models, resources, cron, subscriptions, activeRuns: activeConsoleRuns() }),
+            host: {
+              ...(discSnap.host || {}),
+              lang: config.lang,
+            },
+            ok: true,
+            ...consoleCatalog({ adapters: adaptersList, models, workspaces: config.workspaces, openclawAgents: openClawAgents }),
+            skillsSummary,
+            activeRuns: activeConsoleRuns(),
+            groupColors: GROUP_COLORS,
+            defaultLang: config.explicitLang || config.lang,
             explicitLang: config.explicitLang,
-          },
-        });
+            discovery: { ...discSnap, museSyncEnabled },
+            adapters: adaptersList,
+            models,
+            modelScores: summarizeModelScores(models, config.assistant?.modelScoring),
+            modelHealth: unifiedAssistant.getModelHealthSnapshot(),
+            openClawAgents: openClawAgents.filter((agent) => agent.interactive).map(({ id, name, model, thinkingDefault }) => ({
+              id, name, model, thinkingDefault,
+            })),
+            sessions: decorateSessionList(rawSessions),
+            groups: sessionMeta.listGroups(),
+            quickCommands: quickCommands.list(),
+            pendingInteractions: interactions.list(),
+            pendingInteractionsSeq: eventSeq,
+            memorySummary,
+            usageSummary,
+            resources,
+            cron,
+            harnessConfigs,
+            workspaces: config.workspaces,
+            config: {
+              version: config.version,
+              mode: config.mode,
+              demo: config.demo,
+              lanMode: config.lan,
+              authRequired: config.authRequired,
+              instanceName: config.instanceName,
+              lang: config.lang,
+              explicitLang: config.explicitLang,
+            },
+          };
+        };
+        let payload;
+        if (!fresh) {
+          if (!bootstrapPayloadPromise) {
+            const pending = computeBootstrap().finally(() => {
+              if (bootstrapPayloadPromise === pending) {
+                bootstrapPayloadPromise = null;
+              }
+            });
+            bootstrapPayloadPromise = pending;
+          }
+          payload = await bootstrapPayloadPromise;
+        } else {
+          payload = await computeBootstrap();
+        }
+        sendJson(res, 200, payload);
         return;
       }
 
@@ -2443,27 +2671,63 @@ export async function createHubServer(opts = {}) {
       // Runtime Telemetry & Diagnostics routes
       if (method === "GET" && pathname === "/api/overview") {
         const fresh = url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
-        const telemetryHomes = getTelemetryHomes();
-        const [discSnap, resources, cron, localUsageRollups, harnessConfigs, models] = await Promise.all([
-          discovery.discoverAll({ fresh }),
-          collectHostResources().catch(() => null),
-          readOpenClawCronJobs(telemetryHomes).catch(() => null),
-          readLocalSqliteUsageRollups(telemetryHomes).catch(() => null),
-          readHarnessConfigSummaries(telemetryHomes).catch(() => null),
-          adapters.listModels?.() || {},
-        ]);
+        if (!fresh && overviewCache && Date.now() - overviewCache.at < OVERVIEW_TTL_MS) {
+          sendJson(res, 200, {
+            ...overviewCache.value,
+            health: getHubHealthMetrics({
+              startedAtMs,
+              sseClients: sseClients.size,
+              activeRuns: countActiveRuns(),
+            }),
+          });
+          return;
+        }
+        const computeOverview = async () => {
+          const telemetryHomes = getTelemetryHomes();
+          const [discSnap, resources, cron, localUsageRollups, harnessConfigs, models] = await Promise.all([
+            discovery.discoverAll({ fresh }),
+            collectHostResources().catch(() => null),
+            readOpenClawCronJobs(telemetryHomes).catch(() => null),
+            getCachedLocalUsageRollups({ fresh }),
+            readHarnessConfigSummaries(telemetryHomes).catch(() => null),
+            adapters.listModels?.() || {},
+          ]);
+          const subscriptions = await getSubscriptions(models, fresh, { nonBlocking: !fresh });
+          const baseValue = {
+            ok: true,
+            ...consoleOverview({
+              adapters: adapters.listAdapters?.() || [],
+              models,
+              resources,
+              cron,
+              subscriptions,
+              activeRuns: activeConsoleRuns(),
+            }),
+            host: {
+              ...(discSnap.host || {}),
+              lang: config.lang,
+            },
+            resources,
+            cron,
+            localUsageRollups,
+            harnessConfigs,
+          };
+          overviewCache = { at: Date.now(), value: baseValue };
+          return baseValue;
+        };
+        let basePayload;
+        if (!fresh) {
+          if (!overviewPromise) {
+            overviewPromise = computeOverview().finally(() => {
+              overviewPromise = null;
+            });
+          }
+          basePayload = await overviewPromise;
+        } else {
+          basePayload = await computeOverview();
+        }
         sendJson(res, 200, {
-          ok: true,
-          ...consoleOverview({ adapters: adapters.listAdapters?.() || [], models, resources, cron,
-            subscriptions: await getSubscriptions(models, fresh), activeRuns: activeConsoleRuns() }),
-          host: {
-            ...(discSnap.host || {}),
-            lang: config.lang,
-          },
-          resources,
-          cron,
-          localUsageRollups,
-          harnessConfigs,
+          ...basePayload,
           health: getHubHealthMetrics({
             startedAtMs,
             sseClients: sseClients.size,
@@ -3003,7 +3267,9 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/assistant/state") {
         const threadId = url.searchParams.get("threadId") || "";
         const probe = url.searchParams.get("probe") !== "0";
-        const snap = await unifiedAssistant.getStateSnapshot({ threadId, probe });
+        const fresh =
+          url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
+        const snap = await unifiedAssistant.getStateSnapshot({ threadId, probe, fresh });
         sendJson(res, 200, { ok: true, ...snap });
         return;
       }
@@ -3770,6 +4036,7 @@ export async function createHubServer(opts = {}) {
     if (stopping) return stopping;
     closed = true;
     clearTimeout(recoveryTimer);
+    flushRunReceiptsSave();
     stopping = (async () => {
       try { unsubscribeInteractions?.(); } catch {}
       try { adapters?.stopObservers?.(); } catch {}

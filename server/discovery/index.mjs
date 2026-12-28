@@ -101,7 +101,7 @@ export function createDiscoveryService(config = {}) {
     inFlightScan = (async () => {
       try {
         const [nextHarnesses, nextApps] = await Promise.all([
-          demo ? Promise.resolve([{ id: "demo", name: "Demo Playground", available: true, running: true, models: ["demo-balanced"], source: "local" }]) : discoverLocalHarnesses(config),
+          demo ? Promise.resolve([{ id: "demo", name: "Demo Playground", available: true, running: true, models: ["demo-balanced"], source: "local" }]) : discoverLocalHarnesses(config, { fresh }),
           demo ? Promise.resolve([]) : discoverApps(config, customApps),
           localOnly ? Promise.resolve() : lan.refreshNodesHealth()
         ]);

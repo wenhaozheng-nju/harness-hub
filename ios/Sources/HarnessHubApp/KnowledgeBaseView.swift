@@ -82,10 +82,10 @@ private let kbDocSpecs: [KBDocSpec] = [
     KBDocSpec(id: "index", title: "INDEX", subtitle: "速查目录"),
     KBDocSpec(id: "sim", title: "SIM", subtitle: "演化问题库"),
     KBDocSpec(id: "robust", title: "ROBUST", subtitle: "防复发闭环规范"),
-    KBDocSpec(id: "transfer", title: "TRANSFER", subtitle: "跨端迁移协议"),
+    KBDocSpec(id: "transfer", title: "TRANSFER", subtitle: "五端迁移协议"),
     KBDocSpec(id: "stale", title: "STALE", subtitle: "过期封禁口径"),
     KBDocSpec(id: "skills", title: "SKILLS", subtitle: "全量技能目录"),
-    KBDocSpec(id: "cloud", title: "CLOUD", subtitle: "云端安全共享策略"),
+    KBDocSpec(id: "cloud", title: "CLOUD", subtitle: "云端可共享指引"),
 ]
 
 private let kbHarnessFilterOptions: [(id: String, label: String)] = [
@@ -95,7 +95,6 @@ private let kbHarnessFilterOptions: [(id: String, label: String)] = [
     ("copilot", "Copilot"),
     ("antigravity", "反重力"),
     ("claude-code", "Claude"),
-    ("gemini", "Gemini"),
     ("muse", "Muse"),
 ]
 
@@ -450,8 +449,8 @@ public struct KnowledgeBaseView: View {
                     }
                     .buttonStyle(.plain)
                     HubPillTag(
-                        (snap.macMcpOk || snap.winMcpOk) ? "跨端 MCP ✓" : "MCP 按需",
-                        color: (snap.macMcpOk || snap.winMcpOk) ? HubTheme.ok : HubTheme.textSecondary,
+                        "MCP: Mac \(snap.macMcpOk ? "✓" : "—") / Win \(snap.winMcpOk ? "✓" : "—")",
+                        color: (snap.macMcpOk && snap.winMcpOk) ? HubTheme.ok : HubTheme.textSecondary,
                         icon: "cable.connector"
                     )
                 }
@@ -564,7 +563,26 @@ public struct KnowledgeBaseView: View {
     }
 
     private func matchesHarnessFilter(_ entry: HubKBEntry, filter: String) -> Bool {
-        entry.matchesHarnessFilter(filter)
+        guard !filter.isEmpty else { return true }
+        let normScope = normalizeHarnessKey(entry.scope)
+        if normScope == "shared" || normScope == "cross-harness" {
+            return true
+        }
+        let target = normalizeHarnessKey(filter)
+        let pool = entry.verifiedHarnesses + entry.partialHarnesses + entry.regressedHarnesses
+            + entry.attempts.flatMap(\.harnesses)
+            + [entry.scope]
+        return pool.contains { normalizeHarnessKey($0) == target }
+    }
+
+    private func normalizeHarnessKey(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude", "claude-code", "claude_code": return "claude-code"
+        case "agy", "antigravity": return "antigravity"
+        case "claw", "openclaw": return "openclaw"
+        case "github-copilot", "copilot": return "copilot"
+        default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
     }
 
     private func filteredProblems(from snap: HubKBSnapshot) -> [HubKBEntry] {
@@ -604,7 +622,6 @@ public struct KnowledgeBaseView: View {
                     entry.problem,
                     entry.domain,
                     entry.scope,
-                    entry.parentId,
                     entry.latestSummary,
                     entry.latestRationale,
                     entry.latestArtifactRef,
@@ -729,7 +746,7 @@ public struct KnowledgeBaseView: View {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 13.5))
                     .foregroundStyle(HubTheme.accent)
-                TextField("按文件路径反查历史约束 (如 server/index.mjs)…", text: $fileFilterQuery)
+                TextField("按文件路径反查历史约束 (如 server/adapters/codex.mjs)…", text: $fileFilterQuery)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(HubTheme.textPrimary)
                     .textInputAutocapitalization(.never)
@@ -1542,7 +1559,7 @@ public struct KnowledgeBaseView: View {
                 .background(cardBackground())
             }
         }
-        .task(id: selectedDocKey) {
+        .task(id: "\(coordinator.authenticated)|\(coordinator.activeEndpoint.id)|\(selectedDocKey)") {
             if docStates[selectedDocKey] == nil && coordinator.authenticated {
                 await loadDoc(name: selectedDocKey, append: false)
             }
@@ -1881,9 +1898,9 @@ private struct AppendKBAttemptSheet: View {
     private let actions = ["add", "retain", "revise", "replace", "remove"]
     private let artifactKinds = ["rule", "skill", "memory", "script", "paper", "catalog"]
     private let statuses = ["unmeasured", "confirmed", "partial", "regressed", "paper-only"]
-    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "gemini", "muse"]
+    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
     private let transferModes = ["", "direct", "recalibrate", "extend", "setting-specific"]
-    private let installStates = ["", "proposed", "active", "superseded", "reverted", "reference"]
+    private let installStates = ["", "active", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {
@@ -2130,8 +2147,8 @@ private struct VerifyKBAttemptSheet: View {
     @State private var validationError: String? = nil
 
     private let statuses = ["confirmed", "partial", "regressed", "unmeasured", "paper-only"]
-    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "gemini", "muse"]
-    private let installStates = ["", "proposed", "active", "superseded", "reverted", "reference"]
+    private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
+    private let installStates = ["", "active", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {
@@ -2235,7 +2252,7 @@ private struct VerifyKBAttemptSheet: View {
                 fixedTargetsText = target.attempt.fixedTargets.joined(separator: ", ")
                 let prefilledMissed = target.attempt.missedTargets.joined(separator: ", ")
                 missedTargetsText = prefilledMissed
-                initialMissedTargetsText = prefilledMissed
+                initialMissedTargetsText = prefilledMissed.trimmingCharacters(in: .whitespacesAndNewlines)
                 evidence = target.attempt.evidence
                 model = target.attempt.model
             }
@@ -2260,19 +2277,27 @@ private struct VerifyKBAttemptSheet: View {
         isSubmitting = true
         defer { isSubmitting = false }
 
-        let resolvedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
-            currentText: missedTargetsText,
-            initialText: initialMissedTargetsText,
-            explicitClear: clearMissed
-        )
+        let trimmedMissed = missedTargetsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveClearMissed: Bool
+        let missedList: [String]?
+        if clearMissed || (trimmedMissed.isEmpty && !initialMissedTargetsText.isEmpty) {
+            effectiveClearMissed = true
+            missedList = nil
+        } else if trimmedMissed == initialMissedTargetsText {
+            effectiveClearMissed = false
+            missedList = nil
+        } else {
+            effectiveClearMissed = false
+            missedList = parseCSV(trimmedMissed)
+        }
 
         let payload = HubKBAttemptVerifyInput(
             observedStatus: observedStatus,
             observed: cleanObserved,
             harness: harness,
             fixedTargets: parseCSV(fixedTargetsText),
-            missedTargets: resolvedMissed.missedTargets,
-            clearMissed: resolvedMissed.clearMissed,
+            missedTargets: missedList,
+            clearMissed: effectiveClearMissed,
             evidence: evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : evidence.trimmingCharacters(in: .whitespacesAndNewlines),
             installState: installState.isEmpty ? nil : installState,
             model: model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : model.trimmingCharacters(in: .whitespacesAndNewlines),

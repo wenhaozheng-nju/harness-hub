@@ -141,12 +141,57 @@ public typealias NetworkInterfaceDetector = TailscaleDetector
 /// Recreate-safe network path watcher with light debouncing so repeated start/stop cycles
 /// and rapid Wi-Fi / Tailscale transitions never reuse a cancelled nw_path_monitor_t.
 public final class NetworkPathWatcher: @unchecked Sendable {
+    public struct InterfacePathFlags: Equatable, Sendable {
+        public var usesWifi: Bool
+        public var usesCellular: Bool
+        public var usesWired: Bool
+        public var usesOther: Bool
+
+        public init(
+            usesWifi: Bool = false,
+            usesCellular: Bool = false,
+            usesWired: Bool = false,
+            usesOther: Bool = false
+        ) {
+            self.usesWifi = usesWifi
+            self.usesCellular = usesCellular
+            self.usesWired = usesWired
+            self.usesOther = usesOther
+        }
+
+        public var signaturePart: String {
+            var parts: [String] = []
+            if usesWifi { parts.append("wifi") }
+            if usesCellular { parts.append("cellular") }
+            if usesWired { parts.append("wired") }
+            if usesOther { parts.append("other") }
+            return parts.isEmpty ? "none" : parts.joined(separator: ",")
+        }
+    }
+
+    public static func pathSignature(
+        isSatisfied: Bool,
+        interfaces: InterfacePathFlags,
+        snapshot: TailscaleStatusSnapshot
+    ) -> String {
+        [
+            isSatisfied ? "1" : "0",
+            interfaces.signaturePart,
+            snapshot.isTunnelActive ? "1" : "0",
+            snapshot.tunnelInterface ?? "",
+            snapshot.tailscaleIPv4 ?? "",
+            snapshot.localLANIPv4 ?? "",
+        ].joined(separator: "|")
+    }
+
     private let queue = DispatchQueue(label: "io.harnesshub.ios.network-monitor")
     private let lock = NSLock()
     private let debounceInterval: TimeInterval
     private var monitor: nw_path_monitor_t?
     private var pendingWork: DispatchWorkItem?
     private var onUpdate: (@Sendable (Bool, TailscaleStatusSnapshot) -> Void)?
+    private var lastSignature: String?
+    private var suppressNextEmission: Bool = false
 
     public init(debounceInterval: TimeInterval = 0.25) {
         self.debounceInterval = max(0, debounceInterval)
@@ -156,19 +201,30 @@ public final class NetworkPathWatcher: @unchecked Sendable {
         stop()
     }
 
-    public func start(onUpdate: @escaping @Sendable (Bool, TailscaleStatusSnapshot) -> Void) {
+    public func start(
+        emitInitial: Bool = true,
+        onUpdate: @escaping @Sendable (Bool, TailscaleStatusSnapshot) -> Void
+    ) {
         stop()
         let freshMonitor = nw_path_monitor_create()
         lock.lock()
         self.onUpdate = onUpdate
         self.monitor = freshMonitor
+        self.lastSignature = nil
+        self.suppressNextEmission = !emitInitial
         lock.unlock()
 
         nw_path_monitor_set_queue(freshMonitor, queue)
         nw_path_monitor_set_update_handler(freshMonitor) { [weak self] path in
             guard let self else { return }
             let isSatisfied = (nw_path_get_status(path) == nw_path_status_satisfied)
-            self.scheduleEmission(isSatisfied: isSatisfied)
+            let interfaces = InterfacePathFlags(
+                usesWifi: nw_path_uses_interface_type(path, nw_interface_type_wifi),
+                usesCellular: nw_path_uses_interface_type(path, nw_interface_type_cellular),
+                usesWired: nw_path_uses_interface_type(path, nw_interface_type_wired),
+                usesOther: nw_path_uses_interface_type(path, nw_interface_type_other)
+            )
+            self.scheduleEmission(isSatisfied: isSatisfied, interfaces: interfaces)
         }
         nw_path_monitor_start(freshMonitor)
     }
@@ -180,6 +236,8 @@ public final class NetworkPathWatcher: @unchecked Sendable {
         monitor = nil
         pendingWork = nil
         onUpdate = nil
+        lastSignature = nil
+        suppressNextEmission = false
         lock.unlock()
 
         work?.cancel()
@@ -188,27 +246,35 @@ public final class NetworkPathWatcher: @unchecked Sendable {
         }
     }
 
-    private func scheduleEmission(isSatisfied: Bool) {
+    private func scheduleEmission(isSatisfied: Bool, interfaces: InterfacePathFlags) {
         lock.lock()
         pendingWork?.cancel()
-        let callback = onUpdate
         if debounceInterval <= 0 {
             pendingWork = nil
             lock.unlock()
-            let ts = TailscaleDetector.inspectCurrentInterfaces()
-            callback?(isSatisfied, ts)
+            emitIfChanged(isSatisfied: isSatisfied, interfaces: interfaces)
             return
         }
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            let latestCallback = self.onUpdate
-            self.lock.unlock()
-            let ts = TailscaleDetector.inspectCurrentInterfaces()
-            latestCallback?(isSatisfied, ts)
+            self.emitIfChanged(isSatisfied: isSatisfied, interfaces: interfaces)
         }
         pendingWork = item
         lock.unlock()
         queue.asyncAfter(deadline: .now() + debounceInterval, execute: item)
+    }
+
+    private func emitIfChanged(isSatisfied: Bool, interfaces: InterfacePathFlags) {
+        let ts = TailscaleDetector.inspectCurrentInterfaces()
+        let signature = Self.pathSignature(isSatisfied: isSatisfied, interfaces: interfaces, snapshot: ts)
+        lock.lock()
+        let latestCallback = self.onUpdate
+        let shouldSuppress = self.suppressNextEmission
+        self.suppressNextEmission = false
+        let unchanged = (self.lastSignature == signature)
+        self.lastSignature = signature
+        lock.unlock()
+        guard !shouldSuppress, !unchanged else { return }
+        latestCallback?(isSatisfied, ts)
     }
 }

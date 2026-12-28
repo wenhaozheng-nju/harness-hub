@@ -1,7 +1,12 @@
 #if os(iOS)
+import AVFoundation
+import AVKit
+import Combine
 #if canImport(HarnessHubCore)
 import HarnessHubCore
 #endif
+import PDFKit
+import QuickLook
 import SwiftUI
 import UIKit
 
@@ -1075,7 +1080,7 @@ public struct CrossHarnessSheetView: View {
             return desc.efforts
         }
         switch harness {
-        case "codex", "copilot", "antigravity", "claude":
+        case "codex", "copilot", "antigravity", "claude", "claude-mac":
             return ["low", "medium", "high", "max"]
         default:
             return []
@@ -2354,8 +2359,7 @@ public struct JumpPaletteSheet: View {
                 keywords: "git diff 差异 批注 代码",
                 isEnabled: !activeCwd.isEmpty,
                 perform: {
-                    dismiss()
-                    coordinator.showDiffSheet = true
+                    coordinator.requestSheetAfterJumpPalette(.diff)
                 }
             ),
             JumpQuickAction(
@@ -2367,9 +2371,7 @@ public struct JumpPaletteSheet: View {
                 keywords: "handoff 交接 跨端 切换引擎",
                 isEnabled: true,
                 perform: {
-                    dismiss()
-                    coordinator.crossHarnessInitialTab = 0
-                    coordinator.showCrossHarnessSheet = true
+                    coordinator.requestSheetAfterJumpPalette(.crossHarness(initialTab: 0))
                 }
             ),
             JumpQuickAction(
@@ -2381,9 +2383,7 @@ public struct JumpPaletteSheet: View {
                 keywords: "relay 跨端提问 带回 协助",
                 isEnabled: true,
                 perform: {
-                    dismiss()
-                    coordinator.crossHarnessInitialTab = 1
-                    coordinator.showCrossHarnessSheet = true
+                    coordinator.requestSheetAfterJumpPalette(.crossHarness(initialTab: 1))
                 }
             ),
             JumpQuickAction(
@@ -2395,8 +2395,7 @@ public struct JumpPaletteSheet: View {
                 keywords: "new launchpad 新建 新开 会话 启动台",
                 isEnabled: true,
                 perform: {
-                    dismiss()
-                    coordinator.showLaunchpadSheet = true
+                    coordinator.requestSheetAfterJumpPalette(.launchpad)
                 }
             ),
             JumpQuickAction(
@@ -2807,6 +2806,1015 @@ public struct ActivityInboxSheet: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 5. Native Artifact / Video / Document Preview Sheet
+
+private struct HubArtifactPreviewModalHostModifier: ViewModifier {
+    @ObservedObject var coordinator: AppCoordinator
+    let preferredCwd: String
+
+    @State private var presenterId = UUID()
+    @State private var localArtifactPreview: HubArtifactPreviewRequest? = nil
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.hubOpenArtifact) { req in
+                localArtifactPreview = coordinator.resolveArtifactPreviewCwd(req, preferredCwd: preferredCwd)
+                coordinator.triggerHaptic(.light)
+            }
+            .environment(\.openURL, OpenURLAction { url in
+                let fallback = preferredCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? coordinator.currentArtifactFallbackCwd
+                    : preferredCwd
+                if let req = HubArtifactReference.extractFromOpenURL(
+                    url,
+                    activeBaseURL: coordinator.activeEndpoint.baseURL,
+                    fallbackCwd: fallback
+                ) {
+                    localArtifactPreview = coordinator.resolveArtifactPreviewCwd(req, preferredCwd: fallback)
+                    coordinator.triggerHaptic(.light)
+                    return .handled
+                }
+                return .systemAction
+            })
+            .onAppear {
+                coordinator.registerModalArtifactPresenter(id: presenterId) { req in
+                    localArtifactPreview = coordinator.resolveArtifactPreviewCwd(req, preferredCwd: preferredCwd)
+                }
+            }
+            .onDisappear {
+                coordinator.unregisterModalArtifactPresenter(id: presenterId)
+            }
+            .sheet(item: $localArtifactPreview) { req in
+                ArtifactPreviewSheet(coordinator: coordinator, request: req)
+            }
+    }
+}
+
+public extension View {
+    func hubArtifactPreviewHost(coordinator: AppCoordinator, preferredCwd: String = "") -> some View {
+        modifier(HubArtifactPreviewModalHostModifier(coordinator: coordinator, preferredCwd: preferredCwd))
+    }
+}
+
+private enum ArtifactPreviewRenderMode: Equatable {
+    case loading
+    case error(title: String, detail: String)
+    case streamingMedia(isAudioOnly: Bool)
+    case pdf(URL)
+    case image(UIImage)
+    case text(content: String, truncated: Bool, isMarkdown: Bool, isEmpty: Bool)
+    case html(fileURL: URL?, sourceText: String, truncated: Bool)
+    case embeddedQuickLook(URL)
+    case downloadCard(subtitle: String)
+}
+
+private enum RichPreviewSubmode: String, CaseIterable, Identifiable {
+    case rendered = "预览"
+    case source = "源码"
+    var id: String { rawValue }
+}
+
+public struct ArtifactPreviewSheet: View {
+    @ObservedObject var coordinator: AppCoordinator
+    public let request: HubArtifactPreviewRequest
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var resolvedRequest: HubArtifactPreviewRequest
+    @State private var displayFilename: String
+    @State private var contentType: String = ""
+    @State private var contentLength: Int64 = 0
+    @State private var mode: ArtifactPreviewRenderMode = .loading
+    @State private var submode: RichPreviewSubmode = .rendered
+
+    @State private var player: AVPlayer? = nil
+    @State private var playerStatusCancellable: AnyCancellable? = nil
+    @State private var downloadedFileURL: URL? = nil
+    @State private var isDownloadingFile: Bool = false
+    @State private var showFullQuickLook: Bool = false
+    @State private var reloadToken: Int = 0
+
+    public init(coordinator: AppCoordinator, request: HubArtifactPreviewRequest) {
+        self.coordinator = coordinator
+        self.request = request
+        let resolved = coordinator.resolveArtifactPreviewCwd(request)
+        _resolvedRequest = State(initialValue: resolved)
+        _displayFilename = State(initialValue: resolved.filename)
+    }
+
+    private var fileExtension: String {
+        HubArtifactReference.fileExtension(for: displayFilename.isEmpty ? resolvedRequest.path : displayFilename)
+    }
+
+    private var formattedSize: String {
+        guard contentLength > 0 else { return "" }
+        let fmt = ByteCountFormatter()
+        fmt.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        fmt.countStyle = .file
+        return fmt.string(fromByteCount: contentLength)
+    }
+
+    private var canShowToolbarActions: Bool {
+        if case .loading = mode { return false }
+        if case .error = mode { return false }
+        return true
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                metadataHeaderBar
+                Divider().overlay(HubTheme.border)
+                contentBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(HubTheme.canvas.ignoresSafeArea())
+            .navigationTitle(displayFilename)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") {
+                        tearDownPlayer()
+                        dismiss()
+                    }
+                }
+                if canShowToolbarActions {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            Task { await openSystemQuickLook() }
+                        } label: {
+                            if isDownloadingFile {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "doc.viewfinder")
+                            }
+                        }
+                        .accessibilityLabel("系统预览")
+                        .disabled(isDownloadingFile)
+
+                        Button {
+                            Task { await shareOrSaveFile() }
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        .accessibilityLabel("系统预览与分享")
+                        .disabled(isDownloadingFile)
+                    }
+                }
+            }
+            .task(id: "\(request.id)|\(reloadToken)") {
+                await loadPreview()
+            }
+            .onDisappear {
+                tearDownPlayer()
+                cleanupDownloadedTempFile()
+            }
+            .sheet(isPresented: $showFullQuickLook) {
+                if let fileURL = downloadedFileURL {
+                    ArtifactFullQuickLookModal(fileURL: fileURL, title: displayFilename)
+                }
+            }
+        }
+        .hubArtifactPreviewHost(coordinator: coordinator, preferredCwd: resolvedRequest.cwd)
+    }
+
+    private var metadataHeaderBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: iconNameForArtifact)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HubTheme.accent)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(resolvedRequest.path)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                HStack(spacing: 6) {
+                    if !formattedSize.isEmpty {
+                        Text(formattedSize)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                    if !contentType.isEmpty {
+                        Text(contentType)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                UIPasteboard.general.string = resolvedRequest.path
+                coordinator.triggerHaptic(.light)
+                coordinator.showToast("已复制文件路径")
+            } label: {
+                Label("复制路径", systemImage: "doc.on.doc")
+                    .labelStyle(.iconOnly)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .padding(6)
+                    .background(Circle().fill(HubTheme.surfaceElevated))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(HubTheme.surface)
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        switch mode {
+        case .loading:
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("正在准备预览…")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(HubTheme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        case let .error(title, detail):
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 34))
+                    .foregroundStyle(HubTheme.warn)
+                Text(title)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .multilineTextAlignment(.center)
+                Text(detail)
+                    .font(.system(size: 13))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                HStack(spacing: 10) {
+                    Button {
+                        reloadToken &+= 1
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(HubTheme.accent)
+
+                    Button {
+                        UIPasteboard.general.string = resolvedRequest.path
+                        coordinator.showToast("已复制文件路径")
+                    } label: {
+                        Label("复制路径", systemImage: "doc.on.doc")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        case let .streamingMedia(isAudioOnly):
+            VStack(spacing: 0) {
+                if let activePlayer = player {
+                    ZStack {
+                        Color.black
+                        ArtifactAVPlayerView(player: activePlayer)
+                        if isAudioOnly {
+                            VStack(spacing: 10) {
+                                Image(systemName: "waveform.circle.fill")
+                                    .font(.system(size: 52))
+                                    .foregroundStyle(HubTheme.accent)
+                                Text(displayFilename)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView("正在连接媒体流…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        Task { await openSystemQuickLook() }
+                    } label: {
+                        Label("系统预览", systemImage: "play.rectangle")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isDownloadingFile)
+
+                    Spacer()
+
+                    Button {
+                        Task { await shareOrSaveFile() }
+                    } label: {
+                        Label(isDownloadingFile ? "正在下载…" : "存储到“文件” / 分享", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(HubTheme.accent)
+                    .disabled(isDownloadingFile)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(HubTheme.surface)
+            }
+
+        case let .pdf(fileURL):
+            ArtifactPDFKitView(fileURL: fileURL)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        case let .image(uiImage):
+            ArtifactZoomableImageView(image: uiImage)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black.opacity(0.92))
+
+        case let .text(content, truncated, isMarkdown, isEmpty):
+            if isEmpty {
+                ContentUnavailableView("文件为空", systemImage: "doc", description: Text("文件大小为 0 字节。"))
+            } else {
+                VStack(spacing: 0) {
+                    textActionToolbar(textToCopy: content, truncated: truncated, showSubmodeToggle: isMarkdown)
+                    Divider().overlay(HubTheme.border)
+                    if isMarkdown && submode == .rendered {
+                        ScrollView {
+                            RichMarkdownView(
+                                text: content,
+                                sourceLabel: displayFilename,
+                                messageId: "artifact-md-\(resolvedRequest.id)",
+                                allowPartialQuote: false,
+                                loadImage: { path in await coordinator.loadAuthenticatedMediaData(path: path) }
+                            )
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else {
+                        monospacedCodeScrollView(content)
+                    }
+                }
+            }
+
+        case let .html(fileURL, sourceText, truncated):
+            VStack(spacing: 0) {
+                textActionToolbar(
+                    textToCopy: sourceText,
+                    truncated: truncated,
+                    showSubmodeToggle: fileURL != nil
+                )
+                Divider().overlay(HubTheme.border)
+                if submode == .rendered, let fileURL {
+                    ArtifactEmbeddedQuickLookView(fileURL: fileURL)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    monospacedCodeScrollView(sourceText)
+                }
+            }
+
+        case let .embeddedQuickLook(fileURL):
+            VStack(spacing: 0) {
+                ArtifactEmbeddedQuickLookView(fileURL: fileURL)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider().overlay(HubTheme.border)
+                HStack(spacing: 12) {
+                    Button {
+                        showFullQuickLook = true
+                    } label: {
+                        Label("全屏预览", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button {
+                        Task { await shareOrSaveFile() }
+                    } label: {
+                        Label("存储到“文件” / 分享", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(HubTheme.accent)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(HubTheme.surface)
+            }
+
+        case let .downloadCard(subtitle):
+            VStack(spacing: 16) {
+                Image(systemName: iconNameForArtifact)
+                    .font(.system(size: 46, weight: .medium))
+                    .foregroundStyle(HubTheme.accent)
+
+                Text(displayFilename)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+
+                if !formattedSize.isEmpty {
+                    HubPillTag(formattedSize, color: HubTheme.textSecondary, icon: "internaldrive")
+                }
+
+                Text(subtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+
+                VStack(spacing: 10) {
+                    Button {
+                        Task { await openSystemQuickLook() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isDownloadingFile {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "doc.viewfinder")
+                            }
+                            Text(isDownloadingFile ? "正在下载文件…" : "系统预览 (QuickLook)")
+                        }
+                        .font(.system(size: 14, weight: .bold))
+                        .frame(maxWidth: 260)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(HubTheme.accent)
+                    .disabled(isDownloadingFile)
+
+                    Button {
+                        Task { await shareOrSaveFile() }
+                    } label: {
+                        Label("存储到“文件” / 用其他应用打开", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .frame(maxWidth: 260)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isDownloadingFile)
+                }
+                .padding(.top, 4)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func textActionToolbar(textToCopy: String, truncated: Bool, showSubmodeToggle: Bool) -> some View {
+        HStack(spacing: 10) {
+            if showSubmodeToggle {
+                Picker("视图", selection: $submode) {
+                    ForEach(RichPreviewSubmode.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 150)
+            }
+
+            if truncated {
+                Text("仅显示前 256 KiB")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HubTheme.warn)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                UIPasteboard.general.string = textToCopy
+                coordinator.triggerHaptic(.light)
+                coordinator.showToast("已复制文件内容")
+            } label: {
+                Label("复制内容", systemImage: "doc.on.doc")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(HubTheme.surfaceSubtle)
+    }
+
+    private func monospacedCodeScrollView(_ text: String) -> some View {
+        ScrollView(.vertical) {
+            SelectableQuoteTextView(
+                text: text,
+                sourceLabel: displayFilename,
+                messageId: "artifact-src-\(resolvedRequest.id)",
+                isMonospace: true,
+                renderInlineMarkdown: false,
+                fontSize: 12.5,
+                textColor: UIColor(HubTheme.textPrimary),
+                lineSpacing: 3,
+                preserveHorizontalScrollWidth: false,
+                enableQuoteAction: false
+            )
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var iconNameForArtifact: String {
+        let ext = fileExtension
+        if contentType.hasPrefix("video/") || ["mp4", "m4v", "mov", "webm", "ogv", "mkv", "avi"].contains(ext) {
+            return "film.fill"
+        }
+        if contentType.hasPrefix("audio/") || ["mp3", "m4a", "wav", "ogg", "opus", "flac"].contains(ext) {
+            return "waveform"
+        }
+        if contentType == "application/pdf" || ext == "pdf" {
+            return "doc.richtext.fill"
+        }
+        if contentType.hasPrefix("image/") || HubArtifactReference.imageExtensions.contains(ext) {
+            return "photo.fill"
+        }
+        if ["xls", "xlsx", "ods", "csv", "tsv"].contains(ext) {
+            return "tablecells.fill"
+        }
+        if ["doc", "docx", "odt", "rtf"].contains(ext) {
+            return "doc.text.fill"
+        }
+        if ["ppt", "pptx", "odp"].contains(ext) {
+            return "rectangle.on.rectangle.angled"
+        }
+        if ["zip", "gz", "tar", "7z"].contains(ext) {
+            return "archivebox.fill"
+        }
+        if contentType == "text/html" || ext == "html" || ext == "htm" {
+            return "globe"
+        }
+        return "doc.fill"
+    }
+
+    // MARK: Loading & Streaming Pipeline
+
+    private func loadPreview() async {
+        tearDownPlayer()
+        mode = .loading
+        let effective = coordinator.resolveArtifactPreviewCwd(request)
+        resolvedRequest = effective
+        displayFilename = effective.filename
+
+        do {
+            let head = try await coordinator.apiClient.headArtifact(
+                endpoint: coordinator.activeEndpoint,
+                path: effective.path,
+                cwd: effective.cwd
+            )
+            if head.statusCode == 401 {
+                mode = .error(
+                    title: "登录状态已失效",
+                    detail: "请打开控制中心重新登录后再预览此文件。"
+                )
+                return
+            }
+            if !(200..<300).contains(head.statusCode) {
+                mode = Self.errorMode(forStatus: head.statusCode)
+                return
+            }
+
+            contentType = head.contentType
+            contentLength = head.contentLength
+            if !head.filename.isEmpty {
+                displayFilename = head.filename
+            }
+
+            let ext = fileExtension
+            let mime = head.contentType
+
+            // 1. Video / Audio
+            let avStreamingExts: Set<String> = ["mp4", "m4v", "mov", "mp3", "m4a", "wav", "flac"]
+            let isAVStreamingMime = mime == "video/mp4"
+                || mime == "video/quicktime"
+                || mime == "audio/mpeg"
+                || mime == "audio/mp4"
+                || mime == "audio/wav"
+                || mime == "audio/flac"
+            if avStreamingExts.contains(ext) || isAVStreamingMime {
+                try await startAuthenticatedAVPlayer(
+                    for: effective,
+                    isAudioOnly: mime.hasPrefix("audio/") || ["mp3", "m4a", "wav", "flac"].contains(ext)
+                )
+                return
+            }
+
+            if mime.hasPrefix("video/") || mime.hasPrefix("audio/") || ["webm", "ogv", "ogg", "opus", "mkv", "avi"].contains(ext) {
+                mode = .downloadCard(subtitle: "当前音视频封装格式需要调用系统预览或第三方播放器打开。")
+                return
+            }
+
+            // 2. PDF
+            if mime == "application/pdf" || ext == "pdf" {
+                let localURL = try await ensureDownloadedFile()
+                mode = .pdf(localURL)
+                return
+            }
+
+            // 3. Images
+            if mime.hasPrefix("image/") || HubArtifactReference.imageExtensions.contains(ext) {
+                let localURL = try await ensureDownloadedFile()
+                if let uiImage = UIImage(contentsOfFile: localURL.path) {
+                    mode = .image(uiImage)
+                } else {
+                    mode = .embeddedQuickLook(localURL)
+                }
+                return
+            }
+
+            // 4. HTML (Sandboxed QuickLook + Source view)
+            if mime == "text/html" || ext == "html" || ext == "htm" {
+                let rangeResult = try await coordinator.apiClient.fetchArtifactRange(
+                    endpoint: coordinator.activeEndpoint,
+                    path: effective.path,
+                    cwd: effective.cwd,
+                    maxBytes: 262_144
+                )
+                let htmlSource = String(decoding: rangeResult.data, as: UTF8.self)
+                let localURL = try? await ensureDownloadedFile()
+                submode = localURL != nil ? .rendered : .source
+                mode = .html(
+                    fileURL: localURL,
+                    sourceText: htmlSource,
+                    truncated: rangeResult.truncated || head.contentLength > 262_144
+                )
+                return
+            }
+
+            // 5. Text / Code / Markdown / CSV / JSON / Logs
+            if mime.hasPrefix("text/") {
+                if head.contentLength == 0 {
+                    mode = .text(content: "", truncated: false, isMarkdown: false, isEmpty: true)
+                    return
+                }
+                let rangeResult = try await coordinator.apiClient.fetchArtifactRange(
+                    endpoint: coordinator.activeEndpoint,
+                    path: effective.path,
+                    cwd: effective.cwd,
+                    maxBytes: 262_144
+                )
+                let text = String(decoding: rangeResult.data, as: UTF8.self)
+                let isMD = ext == "md" || ext == "markdown"
+                submode = .rendered
+                mode = .text(
+                    content: text,
+                    truncated: rangeResult.truncated || head.contentLength > 262_144,
+                    isMarkdown: isMD,
+                    isEmpty: text.isEmpty && head.contentLength == 0
+                )
+                return
+            }
+
+            // 6. Native QuickLook Office Documents (Word / Excel / PowerPoint / RTF)
+            let quickLookOfficeExts: Set<String> = ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf"]
+            if quickLookOfficeExts.contains(ext) && (head.contentLength <= 80 * 1024 * 1024) {
+                let localURL = try await ensureDownloadedFile()
+                mode = .embeddedQuickLook(localURL)
+                return
+            }
+
+            // 7. Archives / Large Office / Other Binary Files
+            mode = .downloadCard(subtitle: "点击下方按钮可使用 iOS 系统 QuickLook 预览，或存储到“文件”及分享到其他应用。")
+        } catch HubAPIError.unauthorized {
+            mode = .error(
+                title: "登录状态已失效",
+                detail: "请打开控制中心重新登录后再预览此文件。"
+            )
+        } catch let HubAPIError.httpStatus(code, serverMessage) {
+            let fallback = Self.errorMode(forStatus: code)
+            if !serverMessage.isEmpty, case let .error(title, _) = fallback {
+                mode = .error(title: title, detail: serverMessage)
+            } else {
+                mode = fallback
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            mode = .error(
+                title: "无法加载文件预览",
+                detail: error.localizedDescription
+            )
+        }
+    }
+
+    private func startAuthenticatedAVPlayer(for req: HubArtifactPreviewRequest, isAudioOnly: Bool) async throws {
+        let streamURL = try coordinator.apiClient.buildArtifactURL(
+            endpoint: coordinator.activeEndpoint,
+            path: req.path,
+            cwd: req.cwd,
+            download: false
+        )
+        let cookies = await coordinator.apiClient.cookies(for: streamURL)
+        var assetOptions: [String: Any] = [:]
+        if !cookies.isEmpty {
+            assetOptions[AVURLAssetHTTPCookiesKey] = cookies
+            let headerFields = HTTPCookie.requestHeaderFields(with: cookies)
+            if !headerFields.isEmpty {
+                assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = headerFields
+            }
+        }
+
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+        try? AVAudioSession.sharedInstance().setActive(true, options: [])
+
+        let asset = AVURLAsset(url: streamURL, options: assetOptions.isEmpty ? nil : assetOptions)
+        let item = AVPlayerItem(asset: asset)
+        let avPlayer = AVPlayer(playerItem: item)
+        self.player = avPlayer
+        self.mode = .streamingMedia(isAudioOnly: isAudioOnly)
+
+        playerStatusCancellable = item.publisher(for: \.status)
+            .receive(on: RunLoop.main)
+            .sink { status in
+                if status == .failed {
+                    tearDownPlayer()
+                    mode = .downloadCard(subtitle: "当前视频编码无法直接流式解码，可点击下方使用系统预览或存储/分享到第三方播放器打开。")
+                }
+            }
+        avPlayer.play()
+    }
+
+    private func tearDownPlayer() {
+        playerStatusCancellable?.cancel()
+        playerStatusCancellable = nil
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+    }
+
+    private func ensureDownloadedFile() async throws -> URL {
+        if let existing = downloadedFileURL, FileManager.default.fileExists(atPath: existing.path) {
+            return existing
+        }
+        isDownloadingFile = true
+        defer { isDownloadingFile = false }
+        let fileURL = try await coordinator.apiClient.downloadArtifactToTempFile(
+            endpoint: coordinator.activeEndpoint,
+            path: resolvedRequest.path,
+            cwd: resolvedRequest.cwd,
+            suggestedFilename: displayFilename
+        )
+        downloadedFileURL = fileURL
+        return fileURL
+    }
+
+    private func cleanupDownloadedTempFile() {
+        guard let url = downloadedFileURL else { return }
+        downloadedFileURL = nil
+        let parentDir = url.deletingLastPathComponent()
+        if parentDir.lastPathComponent.count == 36,
+           parentDir.deletingLastPathComponent().lastPathComponent == "HarnessHubArtifacts" {
+            try? FileManager.default.removeItem(at: parentDir)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func openSystemQuickLook() async {
+        do {
+            _ = try await ensureDownloadedFile()
+            player?.pause()
+            showFullQuickLook = true
+        } catch {
+            coordinator.showToast("下载预览文件失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func shareOrSaveFile() async {
+        do {
+            let fileURL = try await ensureDownloadedFile()
+            player?.pause()
+            presentSystemShareSheet(fileURL: fileURL)
+        } catch {
+            coordinator.showToast("下载文件失败：\(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func presentSystemShareSheet(fileURL: URL) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let rootVC = scene.keyWindow?.rootViewController else {
+            return
+        }
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = topVC.view
+            popover.sourceRect = CGRect(x: max(16, topVC.view.bounds.maxX - 44), y: 56, width: 1, height: 1)
+            popover.permittedArrowDirections = [.up, .any]
+        }
+        topVC.present(activityVC, animated: true)
+    }
+
+    private static func errorMode(forStatus status: Int) -> ArtifactPreviewRenderMode {
+        switch status {
+        case 400:
+            return .error(title: "文件路径无效", detail: "文件路径无效，或缺少会话工作目录。")
+        case 401:
+            return .error(title: "登录已失效", detail: "请重新登录后再试。")
+        case 403:
+            return .error(title: "无权预览此文件", detail: "当前文件不在允许预览的目录内，或没有读取权限。")
+        case 404:
+            return .error(title: "找不到这个文件", detail: "文件可能已移动，或仍在生成任务所在的设备上。")
+        case 415:
+            return .error(title: "不支持的文件格式", detail: "此文件格式暂不受支持。")
+        default:
+            return .error(title: "读取文件失败", detail: "服务器返回 HTTP \(status)。")
+        }
+    }
+}
+
+// MARK: - Native AVKit / PDFKit / Zoomable Image / QuickLook Wrappers
+
+private struct ArtifactAVPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.showsPlaybackControls = true
+        controller.allowsPictureInPicturePlayback = true
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if uiViewController.player !== player {
+            uiViewController.player = player
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: ()) {
+        uiViewController.player?.pause()
+        uiViewController.player = nil
+    }
+}
+
+private struct ArtifactPDFKitView: UIViewRepresentable {
+    let fileURL: URL
+
+    func makeUIView(context: Context) -> PDFView {
+        let pdfView = PDFView()
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        pdfView.backgroundColor = .secondarySystemBackground
+        pdfView.document = PDFDocument(url: fileURL)
+        return pdfView
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document?.documentURL != fileURL {
+            uiView.document = PDFDocument(url: fileURL)
+            uiView.autoScales = true
+        }
+    }
+}
+
+private struct ArtifactZoomableImageView: UIViewRepresentable {
+    let image: UIImage
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scrollView = UIScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 5.0
+        scrollView.bouncesZoom = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.backgroundColor = .clear
+
+        let imageView = UIImageView(image: image)
+        imageView.contentMode = .scaleAspectFit
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(imageView)
+        context.coordinator.imageView = imageView
+
+        NSLayoutConstraint.activate([
+            imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
+            imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+        ])
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+        return scrollView
+    }
+
+    func updateUIView(_ uiView: UIScrollView, context: Context) {
+        if context.coordinator.imageView?.image !== image {
+            uiView.zoomScale = 1.0
+            context.coordinator.imageView?.image = image
+        }
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        weak var imageView: UIImageView?
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let scrollView = gesture.view as? UIScrollView else { return }
+            if scrollView.zoomScale > 1.05 {
+                scrollView.setZoomScale(1.0, animated: true)
+            } else {
+                let point = gesture.location(in: imageView)
+                let zoomRect = CGRect(
+                    x: point.x - scrollView.bounds.width / 5.0,
+                    y: point.y - scrollView.bounds.height / 5.0,
+                    width: scrollView.bounds.width / 2.5,
+                    height: scrollView.bounds.height / 2.5
+                )
+                scrollView.zoom(to: zoomRect, animated: true)
+            }
+        }
+    }
+}
+
+private struct ArtifactEmbeddedQuickLookView: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(fileURL: fileURL)
+    }
+
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: QLPreviewController, context: Context) {
+        if context.coordinator.fileURL != fileURL {
+            context.coordinator.fileURL = fileURL
+            uiViewController.reloadData()
+        }
+    }
+
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        var fileURL: URL
+
+        init(fileURL: URL) {
+            self.fileURL = fileURL
+        }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            1
+        }
+
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            fileURL as NSURL
+        }
+    }
+}
+
+private struct ArtifactFullQuickLookModal: View {
+    let fileURL: URL
+    let title: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ArtifactEmbeddedQuickLookView(fileURL: fileURL)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+        }
     }
 }
 #endif

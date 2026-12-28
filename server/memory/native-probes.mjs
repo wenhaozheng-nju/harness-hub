@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expandUserPath, normalizePathKey, samePath } from "../lib/platform.mjs";
+import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { readJsonIfExistsSync, readTextIfExistsSync, scrubSecrets } from "./lock-io.mjs";
 
 const WORKSPACE_INSTRUCTION_CANDIDATES = [
@@ -53,14 +54,7 @@ function countMatchingFilesBounded(rootDir, ext, { maxDepth = 3, maxFiles = 2000
 }
 
 async function openReadOnlySqlite(dbPath) {
-  if (!dbPath || !fs.existsSync(dbPath)) return null;
-  try {
-    const mod = await import("node:sqlite");
-    if (!mod?.DatabaseSync) return null;
-    return new mod.DatabaseSync(dbPath, { readOnly: true });
-  } catch {
-    return null;
-  }
+  return openReadOnlyDb(dbPath, { timeout: 400 });
 }
 
 function resolveVscodeCodeUserDir(homeDir = os.homedir(), platform = process.platform, env = process.env) {

@@ -173,7 +173,67 @@ async function readCodexConfigModel(codexHome) {
   }
 }
 
-async function probeCodex(config = {}) {
+const LOCAL_PROBE_FRESH_TTL_MS = 20_000;
+const LOCAL_PROBE_SWR_MAX_MS = 180_000;
+const localProbeResetters = [];
+
+function createSwrProbe({ getKey, compute }) {
+  let cache = { key: "", at: 0, data: null };
+  const inFlight = new Map();
+
+  const runDeduplicated = (cacheKey, config) => {
+    let pending = inFlight.get(cacheKey);
+    if (!pending) {
+      pending = compute(config)
+        .then((res) => {
+          cache = { key: cacheKey, at: Date.now(), data: res };
+          return res;
+        })
+        .finally(() => {
+          if (inFlight.get(cacheKey) === pending) {
+            inFlight.delete(cacheKey);
+          }
+        });
+      inFlight.set(cacheKey, pending);
+    }
+    return pending;
+  };
+
+  const reset = () => {
+    cache = { key: "", at: 0, data: null };
+    inFlight.clear();
+  };
+  localProbeResetters.push(reset);
+
+  const probe = async (configOrOpts = {}, maybeOpts = {}) => {
+    const config = configOrOpts && typeof configOrOpts === "object" ? configOrOpts : {};
+    const force = Boolean(config.force || config.fresh || maybeOpts?.force || maybeOpts?.fresh);
+    const cacheKey = getKey(config);
+    const age = Date.now() - cache.at;
+    if (!force && cache.key === cacheKey && cache.data && age < LOCAL_PROBE_SWR_MAX_MS) {
+      if (age >= LOCAL_PROBE_FRESH_TTL_MS) {
+        void runDeduplicated(cacheKey, config).catch(() => {});
+      }
+      return cache.data;
+    }
+    if (force) {
+      const freshRes = await compute(config);
+      cache = { key: cacheKey, at: Date.now(), data: freshRes };
+      return freshRes;
+    }
+    return runDeduplicated(cacheKey, config);
+  };
+  probe.reset = reset;
+  return probe;
+}
+
+export function resetLocalProbeCachesForTests() {
+  for (const reset of localProbeResetters) reset();
+  VERSION_CACHE.clear();
+  resetGeminiProbeCacheForTests();
+}
+
+async function computeCodexProbe(config = {}) {
   const home = os.homedir();
   const codexHome = config.codexHome || process.env.CODEX_HOME || path.join(home, ".codex");
   const extraDirs = [path.join(home, ".local", "bin")];
@@ -242,7 +302,19 @@ async function probeCodex(config = {}) {
   };
 }
 
-async function probeClaude(config = {}) {
+export const probeCodex = createSwrProbe({
+  getKey: (config = {}) =>
+    [
+      String(config.codexBin || process.env.HARNESS_HUB_CODEX_BIN || "codex"),
+      String(config.codexHome || process.env.CODEX_HOME || ""),
+      String(config.codexAppServerUrl || process.env.CODEX_APP_SERVER_WS_URL || ""),
+      String(process.env.PATH || ""),
+      String(process.env.HOME || process.env.USERPROFILE || ""),
+    ].join("\x00"),
+  compute: computeCodexProbe,
+});
+
+async function computeClaudeProbe(config = {}) {
   const home = os.homedir();
   const claudeHome = config.claudeHome || process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
   const extraDirs = [path.join(home, ".local", "bin"), path.join(home, ".claude", "local")];
@@ -283,7 +355,18 @@ async function probeClaude(config = {}) {
   };
 }
 
-async function probeCopilot(config = {}) {
+export const probeClaude = createSwrProbe({
+  getKey: (config = {}) =>
+    [
+      String(config.claudeBin || process.env.HARNESS_HUB_CLAUDE_BIN || "claude"),
+      String(config.claudeHome || process.env.CLAUDE_CONFIG_DIR || ""),
+      String(process.env.PATH || ""),
+      String(process.env.HOME || process.env.USERPROFILE || ""),
+    ].join("\x00"),
+  compute: computeClaudeProbe,
+});
+
+async function computeCopilotProbe(config = {}) {
   const home = os.homedir();
   const extraDirs = [path.join(home, ".local", "bin")];
   const binPath = await findBinaryOnPath(
@@ -318,7 +401,40 @@ async function probeCopilot(config = {}) {
   };
 }
 
-async function probeGemini(config = {}) {
+export const probeCopilot = createSwrProbe({
+  getKey: (config = {}) =>
+    [
+      String(config.copilotBin || process.env.HARNESS_HUB_COPILOT_BIN || "copilot"),
+      String(config.copilotHome || process.env.COPILOT_HOME || ""),
+      String(process.env.PATH || ""),
+      String(process.env.HOME || process.env.USERPROFILE || ""),
+    ].join("\x00"),
+  compute: computeCopilotProbe,
+});
+
+const GEMINI_PROBE_FRESH_TTL_MS = 20_000;
+const GEMINI_PROBE_SWR_MAX_MS = 180_000;
+let geminiProbeCache = { key: "", at: 0, data: null };
+const geminiProbeInFlight = new Map();
+
+function getGeminiProbeCacheKey(config = {}) {
+  return [
+    String(config.geminiBin || process.env.HARNESS_HUB_GEMINI_BIN || "gemini"),
+    config.geminiApiKey || process.env.GEMINI_API_KEY ? "1" : "0",
+    String(process.env.BROWSEROS_MCP_URL || ""),
+    String(process.env.HARNESS_HUB_BROWSEROS_RUNTIME_FILE || ""),
+    String(process.env.PATH || ""),
+    String(process.env.HOME || process.env.USERPROFILE || ""),
+  ].join("\x00");
+}
+
+export function resetGeminiProbeCacheForTests() {
+  geminiProbeCache = { key: "", at: 0, data: null };
+  geminiProbeInFlight.clear();
+}
+
+async function computeGeminiProbe(cacheKey, config = {}) {
+  const t0 = Date.now();
   const home = os.homedir();
   const extraDirs = [path.join(home, ".local", "bin")];
   const binPath = await findBinaryOnPath(
@@ -348,11 +464,15 @@ async function probeGemini(config = {}) {
             zh: "安装 gemini CLI 或设置 GEMINI_API_KEY 后即可启用"
           };
 
-  return {
+  const checkedAtMs = Date.now();
+  const available = Boolean(binPath || hasApiKey);
+  const result = {
     id: "gemini",
     name: "Gemini CLI & API",
     category: hasApiKey && !binPath ? "api" : "cli",
-    available: Boolean(binPath || hasApiKey),
+    available,
+    ok: available,
+    online: hasApiKey,
     running: hasApiKey,
     version,
     command: binPath ? path.basename(binPath) : undefined,
@@ -361,11 +481,46 @@ async function probeGemini(config = {}) {
     safeDefaultMode: "sandbox",
     models: ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
     note: noteI18n.en,
-    noteI18n
+    noteI18n,
+    latencyMs: Math.max(0, checkedAtMs - t0),
+    checkedAtMs
   };
+  geminiProbeCache = { key: cacheKey, at: checkedAtMs, data: result };
+  return result;
 }
 
-async function probeOpenClaw(config = {}) {
+function runDeduplicatedGeminiProbe(cacheKey, config = {}) {
+  let inflight = geminiProbeInFlight.get(cacheKey);
+  if (!inflight) {
+    inflight = computeGeminiProbe(cacheKey, config).finally(() => {
+      if (geminiProbeInFlight.get(cacheKey) === inflight) {
+        geminiProbeInFlight.delete(cacheKey);
+      }
+    });
+    geminiProbeInFlight.set(cacheKey, inflight);
+  }
+  return inflight;
+}
+
+export async function probeGemini(configOrOpts = {}, maybeOpts = {}) {
+  const config = configOrOpts && typeof configOrOpts === "object" ? configOrOpts : {};
+  const force = Boolean(config.force || maybeOpts?.force);
+  const cacheKey = getGeminiProbeCacheKey(config);
+  const now = Date.now();
+  const age = now - geminiProbeCache.at;
+  if (!force && geminiProbeCache.key === cacheKey && geminiProbeCache.data && age < GEMINI_PROBE_SWR_MAX_MS) {
+    if (age >= GEMINI_PROBE_FRESH_TTL_MS) {
+      void runDeduplicatedGeminiProbe(cacheKey, config).catch(() => {});
+    }
+    return geminiProbeCache.data;
+  }
+  if (force) {
+    return computeGeminiProbe(cacheKey, config);
+  }
+  return runDeduplicatedGeminiProbe(cacheKey, config);
+}
+
+async function computeOpenClawProbe(config = {}) {
   const home = os.homedir();
   const openclawHome = config.openclawHome || process.env.OPENCLAW_HOME || path.join(home, ".openclaw");
   const gatewayPort = Number.parseInt(
@@ -416,7 +571,19 @@ async function probeOpenClaw(config = {}) {
   };
 }
 
-async function probeOllama(config = {}) {
+export const probeOpenClaw = createSwrProbe({
+  getKey: (config = {}) =>
+    [
+      String(config.openclawBin || process.env.HARNESS_HUB_OPENCLAW_BIN || "openclaw"),
+      String(config.openclawHome || process.env.OPENCLAW_HOME || ""),
+      String(config.openclawGatewayPort || process.env.OPENCLAW_GATEWAY_PORT || "18789"),
+      String(process.env.PATH || ""),
+      String(process.env.HOME || process.env.USERPROFILE || ""),
+    ].join("\x00"),
+  compute: computeOpenClawProbe,
+});
+
+async function computeOllamaProbe(config = {}) {
   const home = os.homedir();
   const configuredUrl = String(config.ollamaUrl || process.env.OLLAMA_HOST || "").trim();
   let ollamaUrl = "http://127.0.0.1:11434";
@@ -504,6 +671,19 @@ async function probeOllama(config = {}) {
   };
 }
 
+export const probeOllama = createSwrProbe({
+  getKey: (config = {}) =>
+    [
+      String(config.ollamaBin || "ollama"),
+      String(config.ollamaUrl || process.env.OLLAMA_HOST || ""),
+      String(config.openaiBaseUrl || process.env.OPENAI_BASE_URL || ""),
+      config.openaiApiKey || process.env.OPENAI_API_KEY ? "1" : "0",
+      String(process.env.PATH || ""),
+      String(process.env.HOME || process.env.USERPROFILE || ""),
+    ].join("\x00"),
+  compute: computeOllamaProbe,
+});
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -556,14 +736,15 @@ async function probeOptionalAntigravityDaemon() {
   return null;
 }
 
-export async function discoverLocalHarnesses(config = {}) {
+export async function discoverLocalHarnesses(config = {}, { fresh = false } = {}) {
+  const probeOpts = fresh || config?.force ? { force: true } : {};
   const [codex, claude, copilot, gemini, openclaw, ollama, antigravity] = await Promise.all([
-    probeCodex(config),
-    probeClaude(config),
-    probeCopilot(config),
-    probeGemini(config),
-    probeOpenClaw(config),
-    probeOllama(config),
+    probeCodex(config, probeOpts),
+    probeClaude(config, probeOpts),
+    probeCopilot(config, probeOpts),
+    probeGemini(config, probeOpts),
+    probeOpenClaw(config, probeOpts),
+    probeOllama(config, probeOpts),
     probeOptionalAntigravityDaemon()
   ]);
 

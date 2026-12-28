@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ import {
   writeFileAtomic
 } from "../lib/platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import {
   assertPathUnderRoots,
@@ -27,8 +29,10 @@ const SAFE_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high",
 const SAFE_AGENT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
 const URL_LIKE_RE = /(?:https?|wss?|socks5?):\/\//i;
+const STALE_RUNNING_NODE_MS = 10 * 60_000;
 
 let sqliteModulePromise = null;
+let sqliteDatabaseSyncClass = null;
 
 async function hasShebang(filePath) {
   let handle;
@@ -47,7 +51,10 @@ async function hasShebang(filePath) {
 async function loadDatabaseSync() {
   if (!sqliteModulePromise) {
     sqliteModulePromise = import("node:sqlite")
-      .then((mod) => mod?.DatabaseSync || null)
+      .then((mod) => {
+        sqliteDatabaseSyncClass = mod?.DatabaseSync || null;
+        return sqliteDatabaseSyncClass;
+      })
       .catch(() => null);
   }
   return sqliteModulePromise;
@@ -315,8 +322,8 @@ function resolveStandaloneOpenClawSessionId(agentId, sessionKey, rec, openclawHo
     if (openclawHome) {
       try {
         const dbPath = path.join(openclawHome, "agents", aid, "state.db");
-        if (fsSync.existsSync(dbPath)) {
-          const db = new DatabaseSync(dbPath, { readOnly: true });
+        const db = openReadOnlyDb(dbPath, { timeout: 400 });
+        if (db) {
           try {
             const row = db
               .prepare("SELECT current_session_id FROM session_nodes WHERE session_key = ? LIMIT 1")
@@ -723,9 +730,8 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     try {
       const confinedStateDb = assertPathUnderRoots(openclawStateDbPath, openclawAllowedRoots);
       await fs.access(confinedStateDb);
-      const DatabaseSync = await loadDatabaseSync();
-      if (DatabaseSync) {
-        const db = new DatabaseSync(confinedStateDb, { readOnly: true, timeout: 400 });
+      const db = openReadOnlyDb(confinedStateDb, { timeout: 400 });
+      if (db) {
         try {
           const colsRaw = db.prepare("PRAGMA table_info(agent_databases)").all();
           if (Array.isArray(colsRaw) && colsRaw.length > 0) {
@@ -903,7 +909,8 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       const meta = agentMeta.get(aid) || { id: aid, name: aid, model: "default" };
       let db = null;
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
+        db = openReadOnlyDb(dbPath, { timeout: 400 });
+        if (!db) continue;
         const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
         if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
         const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -1036,7 +1043,16 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             cwd: openclawHome,
             model: canonicalModel,
             ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
-            status: n.status === "running" ? "running" : n.archived_at ? "archived" : n.status === "failed" ? "error" : "idle",
+            status:
+              n.status === "running" &&
+              (Boolean(findActive([compositeId, String(n.current_session_id)], String(n.session_key))) ||
+                (updatedAtMs > 0 && Date.now() - updatedAtMs < STALE_RUNNING_NODE_MS))
+                ? "running"
+                : n.archived_at
+                ? "archived"
+                : n.status === "failed"
+                ? "error"
+                : "idle",
             updatedAtMs,
             createdAtMs,
             ...(n.pinned_at ? { pinned: true } : {}),
@@ -1084,7 +1100,8 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
 
       let db = null;
       try {
-        db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
+        db = openReadOnlyDb(dbPath, { timeout: 400 });
+        if (!db) continue;
         const nodeColsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
         if (!Array.isArray(nodeColsRaw) || nodeColsRaw.length === 0) continue;
         const nodeCols = new Set(nodeColsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -1216,7 +1233,16 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             cwd: openclawHome,
             model: canonicalModel,
             ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
-            status: node.status === "running" ? "running" : node.archived_at ? "archived" : node.status === "failed" ? "error" : "idle",
+            status:
+              node.status === "running" &&
+              (Boolean(findActive([returnedId, String(node.current_session_id)], String(node.session_key))) ||
+                (updatedAtMs > 0 && Date.now() - updatedAtMs < STALE_RUNNING_NODE_MS))
+                ? "running"
+                : node.archived_at
+                ? "archived"
+                : node.status === "failed"
+                ? "error"
+                : "idle",
             updatedAtMs,
             createdAtMs,
             ...(node.pinned_at ? { pinned: true } : {}),
@@ -1461,8 +1487,14 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     const sessionKey = await supportsSessionKey(binPath)
       ? knownKey || (!inputId ? `agent:${resolvedAgentId}:dashboard:${generatedId}` : "")
       : "";
-    if (findActive([inputId, sid], knownKey || sessionKey)) {
-      throw Object.assign(new Error("OpenClaw session already has an active Hub turn"), { statusCode: 409 });
+    const freshExternalDbRun =
+      nativeDetail?.session?.status === "running" &&
+      Date.now() - Number(nativeDetail.session.updatedAtMs || 0) < STALE_RUNNING_NODE_MS;
+    if (findActive([inputId, sid], knownKey || sessionKey) || freshExternalDbRun) {
+      throw Object.assign(new Error("OpenClaw session already has an active Hub turn"), {
+        statusCode: 409,
+        code: "OPENCLAW_SESSION_BUSY",
+      });
     }
     const sourceSession = nativeDetail?.session || record?.session;
     const resolvedCwd = cwd
@@ -2077,6 +2109,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
   return {
     id: "openclaw",
     getDescriptor,
+    hasActiveRun: (runId) => Boolean(runId && activeProcs.has(runId)),
     listModels,
     listAgents,
     listSessions,

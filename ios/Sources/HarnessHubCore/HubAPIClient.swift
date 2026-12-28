@@ -25,6 +25,9 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
     public var reasoningEffort: String
     public var permission: String
     public var canDelete: Bool
+    public var deleteMode: String
+    public var contextPreset: String
+    public var networkAccess: Bool?
     public var nativeDesktopConnected: Bool?
     public var nativeDesktopDelivery: String?
 
@@ -50,6 +53,7 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         case "antigravity": return "反重力"
         case "muse": return "Muse"
         case "claude": return "Claude Win"
+        case "claude-mac": return "Claude Mac"
         case "gemini": return "Gemini"
         default: return harness
         }
@@ -77,7 +81,10 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         activeRunId: String? = nil,
         reasoningEffort: String = "",
         permission: String = "",
-        canDelete: Bool = true,
+        canDelete: Bool = false,
+        deleteMode: String = "",
+        contextPreset: String = "",
+        networkAccess: Bool? = nil,
         nativeDesktopConnected: Bool? = nil,
         nativeDesktopDelivery: String? = nil
     ) {
@@ -103,6 +110,9 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         self.reasoningEffort = reasoningEffort
         self.permission = permission
         self.canDelete = canDelete
+        self.deleteMode = deleteMode
+        self.contextPreset = contextPreset
+        self.networkAccess = networkAccess
         self.nativeDesktopConnected = nativeDesktopConnected
         self.nativeDesktopDelivery = nativeDesktopDelivery
     }
@@ -110,8 +120,8 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
     private enum CodingKeys: String, CodingKey {
         case harness, sessionId, title, preview, cwd, model, status, updatedAtMs, pinned
         case sessionKey, agentId, groupId, groupName, groupColor, groupIcon, origin
-        case progressText, waitingPrompt, activeRunId, reasoningEffort, permission, canDelete
-        case nativeDesktopConnected, nativeDesktopDelivery
+        case progressText, waitingPrompt, activeRunId, reasoningEffort, permission
+        case canDelete, deleteMode, contextPreset, networkAccess, nativeDesktopConnected, nativeDesktopDelivery
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,7 +147,10 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         self.activeRunId = try? c.decodeIfPresent(String.self, forKey: .activeRunId)
         self.reasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .reasoningEffort)) ?? ""
         self.permission = (try? c.decodeIfPresent(String.self, forKey: .permission)) ?? ""
-        self.canDelete = (try? c.decodeIfPresent(Bool.self, forKey: .canDelete)) ?? true
+        self.canDelete = (try? c.decodeIfPresent(Bool.self, forKey: .canDelete)) ?? false
+        self.deleteMode = (try? c.decodeIfPresent(String.self, forKey: .deleteMode)) ?? ""
+        self.contextPreset = (try? c.decodeIfPresent(String.self, forKey: .contextPreset)) ?? ""
+        self.networkAccess = try? c.decodeIfPresent(Bool.self, forKey: .networkAccess)
         self.nativeDesktopConnected = try? c.decodeIfPresent(Bool.self, forKey: .nativeDesktopConnected)
         self.nativeDesktopDelivery = try? c.decodeIfPresent(String.self, forKey: .nativeDesktopDelivery)
     }
@@ -149,6 +162,20 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
         let title = HubJSON.trimmedStr(dict, "title", "explicitName", default: sid)
         let permission = HubJSON.trimmedStr(dict, "permission", "sandbox", "claudeMode", "agyPermission", "permissionMode")
         let effort = HubJSON.trimmedStr(dict, "reasoningEffort", "thinking")
+        let origin = HubJSON.trimmedStr(dict, "origin")
+        let deleteMode = HubJSON.trimmedStr(dict, "deleteMode")
+        let lowerDeleteMode = deleteMode.lowercased()
+        let explicitCanDelete = HubJSON.optBool(dict, "canDelete")
+        let resolvedCanDelete: Bool
+        if let explicitCanDelete {
+            resolvedCanDelete = explicitCanDelete && lowerDeleteMode != "none" && lowerDeleteMode != "disabled"
+        } else if !lowerDeleteMode.isEmpty {
+            resolvedCanDelete = lowerDeleteMode != "none" && lowerDeleteMode != "disabled"
+        } else {
+            let lowerOrigin = origin.lowercased()
+            let lowerHarness = harness.lowercased()
+            resolvedCanDelete = lowerOrigin == "hub" || lowerHarness == "muse" || lowerHarness == "gemini"
+        }
         return HubSessionSummary(
             harness: harness,
             sessionId: sid,
@@ -165,13 +192,16 @@ public struct HubSessionSummary: Identifiable, Codable, Equatable, Hashable, Sen
             groupName: HubJSON.trimmedStr(dict, "groupName"),
             groupColor: HubJSON.trimmedStr(dict, "groupColor"),
             groupIcon: HubJSON.trimmedStr(dict, "groupIcon"),
-            origin: HubJSON.trimmedStr(dict, "origin"),
+            origin: origin,
             progressText: HubJSON.trimmedStr(dict, "progressText"),
             waitingPrompt: HubJSON.trimmedStr(dict, "waitingPrompt", "errorText"),
             activeRunId: HubJSON.optStr(dict, "activeRunId"),
             reasoningEffort: effort,
             permission: permission,
-            canDelete: HubJSON.bool(dict, "canDelete", default: true),
+            canDelete: resolvedCanDelete,
+            deleteMode: deleteMode,
+            contextPreset: HubJSON.trimmedStr(dict, "contextPreset"),
+            networkAccess: HubJSON.optBool(dict, "networkAccess"),
             nativeDesktopConnected: HubJSON.optBool(dict, "nativeDesktopConnected"),
             nativeDesktopDelivery: HubJSON.optStr(dict, "nativeDesktopDelivery")
         )
@@ -375,6 +405,29 @@ public struct HubPendingInteraction: Identifiable, Codable, Equatable, Hashable,
     public var createdAtMs: Double
 
     public var id: String { requestId }
+
+    private static let nonApprovingActionIds: Set<String> = [
+        "decline", "deny", "reject", "cancel", "dismiss",
+    ]
+
+    /// Selects the primary non-danger approving action ID for quick-approve controls.
+    /// Avoids picking decline/deny actions when backends list them first (e.g. Copilot).
+    public var preferredApproveActionId: String {
+        let approving = actions.filter { action in
+            let style = action.style.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let id = action.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return style != "danger" && !Self.nonApprovingActionIds.contains(id)
+        }
+        if let primary = approving.first(where: {
+            $0.style.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "primary"
+        }) {
+            return primary.id
+        }
+        if let firstApproving = approving.first {
+            return firstApproving.id
+        }
+        return kind == "exit_plan_mode" ? "approve" : "accept"
+    }
 
     public func belongs(to session: HubSessionSummary) -> Bool {
         guard harness.caseInsensitiveCompare(session.harness) == .orderedSame else { return false }
@@ -658,6 +711,8 @@ public struct HubBootstrapPayload: Sendable {
 public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
     public var session: HubSessionSummary
     public var messages: [HubMessageItem]
+    public var totalMessageCount: Int
+    public var hasMoreMessages: Bool
     public var artifacts: [HubSessionArtifact]
     public var links: [HubSessionLink]
     public var incomingLinks: [HubSessionLink]
@@ -679,6 +734,8 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
     public init(
         session: HubSessionSummary,
         messages: [HubMessageItem],
+        totalMessageCount: Int = 0,
+        hasMoreMessages: Bool = false,
         artifacts: [HubSessionArtifact] = [],
         links: [HubSessionLink] = [],
         incomingLinks: [HubSessionLink] = [],
@@ -699,6 +756,8 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
     ) {
         self.session = session
         self.messages = messages
+        self.totalMessageCount = max(totalMessageCount, messages.count)
+        self.hasMoreMessages = hasMoreMessages
         self.artifacts = artifacts
         self.links = links
         self.incomingLinks = incomingLinks
@@ -719,7 +778,8 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case session, messages, artifacts, links, incomingLinks, outgoingLinks
+        case session, messages, totalMessageCount, hasMoreMessages
+        case artifacts, links, incomingLinks, outgoingLinks
         case canReply, canInterrupt, canSteer, activeTurnId, activeRunId, terminalTurnId
         case liveRunActive, liveAssistantText, liveReasoningText
         case desktopSyncText, externalUrl, copilotAppUrl, pendingInteractions
@@ -727,8 +787,13 @@ public struct HubSessionDetailPayload: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.session = try c.decode(HubSessionSummary.self, forKey: .session)
-        self.messages = (try? c.decodeIfPresent([HubMessageItem].self, forKey: .messages)) ?? []
+        let decodedSession = try c.decode(HubSessionSummary.self, forKey: .session)
+        let decodedMessages = (try? c.decodeIfPresent([HubMessageItem].self, forKey: .messages)) ?? []
+        self.session = decodedSession
+        self.messages = decodedMessages
+        let decodedTotal = (try? c.decodeIfPresent(Int.self, forKey: .totalMessageCount)) ?? 0
+        self.totalMessageCount = max(decodedTotal, decodedMessages.count)
+        self.hasMoreMessages = (try? c.decodeIfPresent(Bool.self, forKey: .hasMoreMessages)) ?? false
         self.artifacts = (try? c.decodeIfPresent([HubSessionArtifact].self, forKey: .artifacts)) ?? []
         self.links = (try? c.decodeIfPresent([HubSessionLink].self, forKey: .links)) ?? []
         self.incomingLinks = (try? c.decodeIfPresent([HubSessionLink].self, forKey: .incomingLinks)) ?? []
@@ -783,9 +848,10 @@ public struct HubSendTurnRequest: Equatable, Sendable {
     public var collaborationMode: String?
     public var museMode: String?
     public var contextPreset: String?
+    public var deliverChannel: String?
     public var networkAccess: Bool?
     public var expectedTurnId: String?
-    public var steer: Bool?
+    public var steer: Bool
     public var images: [HubImageUploadItem]
     public var prompt: String
 
@@ -809,9 +875,10 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         collaborationMode: String? = nil,
         museMode: String? = nil,
         contextPreset: String? = nil,
+        deliverChannel: String? = nil,
         networkAccess: Bool? = nil,
         expectedTurnId: String? = nil,
-        steer: Bool? = nil,
+        steer: Bool = false,
         images: [HubImageUploadItem] = [],
         prompt: String
     ) {
@@ -834,6 +901,7 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         self.collaborationMode = collaborationMode
         self.museMode = museMode
         self.contextPreset = contextPreset
+        self.deliverChannel = deliverChannel
         self.networkAccess = networkAccess
         self.expectedTurnId = expectedTurnId
         self.steer = steer
@@ -862,9 +930,10 @@ public struct HubSendTurnRequest: Equatable, Sendable {
         if let v = collaborationMode, !v.isEmpty { body["collaborationMode"] = v }
         if let v = museMode, !v.isEmpty { body["museMode"] = v }
         if let v = contextPreset, !v.isEmpty { body["contextPreset"] = v }
+        if let v = deliverChannel, !v.isEmpty { body["deliverChannel"] = v }
         if let v = networkAccess { body["networkAccess"] = v }
         if let v = expectedTurnId, !v.isEmpty { body["expectedTurnId"] = v }
-        if steer == true { body["steer"] = true }
+        if steer { body["steer"] = true }
         if !images.isEmpty {
             body["images"] = images.map { $0.toRequestJSON() }
         }
@@ -879,11 +948,12 @@ public struct HubSendTurnResponse: Equatable, Sendable {
     public var turnId: String?
     public var status: String
     public var steered: Bool
+    public var queued: Bool
     public var delivery: String?
     public var canSteer: Bool?
     public var externalUrl: String?
     public var artifactUrl: String?
-    public var steeringConfirmed: Bool { steered && delivery != "held" && delivery != "pending" && delivery != "queued" }
+    public var steeringConfirmed: Bool { steered && !queued && delivery != "held" && delivery != "pending" && delivery != "queued" }
 
     public init(
         sessionId: String,
@@ -892,6 +962,7 @@ public struct HubSendTurnResponse: Equatable, Sendable {
         turnId: String? = nil,
         status: String = "running",
         steered: Bool = false,
+        queued: Bool = false,
         delivery: String? = nil,
         canSteer: Bool? = nil,
         externalUrl: String? = nil,
@@ -903,6 +974,7 @@ public struct HubSendTurnResponse: Equatable, Sendable {
         self.turnId = turnId
         self.status = status
         self.steered = steered
+        self.queued = queued
         self.delivery = delivery
         self.canSteer = canSteer
         self.externalUrl = externalUrl
@@ -1090,31 +1162,6 @@ public struct HubKBAttemptVerifyInput: Codable, Equatable, Sendable {
         self.source = source
     }
 
-    public static func resolveMissedTargets(
-        currentText: String,
-        initialText: String,
-        explicitClear: Bool
-    ) -> (missedTargets: [String]?, clearMissed: Bool) {
-        if explicitClear {
-            return (nil, true)
-        }
-        let parseCSV: (String) -> [String] = { raw in
-            raw.replacingOccurrences(of: "，", with: ",")
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-        }
-        let currentList = parseCSV(currentText)
-        let initialList = parseCSV(initialText)
-        if currentList == initialList {
-            return (nil, false)
-        }
-        if currentList.isEmpty && !initialList.isEmpty {
-            return (nil, true)
-        }
-        return (currentList.isEmpty ? nil : currentList, false)
-    }
-
     public func toJSON() -> [String: Any] {
         var body: [String: Any] = [
             "observedStatus": observedStatus,
@@ -1130,6 +1177,27 @@ public struct HubKBAttemptVerifyInput: Codable, Equatable, Sendable {
         if let v = decision, !v.isEmpty { body["decision"] = v }
         if let v = source, !v.isEmpty { body["source"] = v }
         return body
+    }
+
+    public static func resolveVerifyMissedTargets(
+        clearMissed: Bool,
+        missedTargetsText: String,
+        initialMissedTargetsText: String
+    ) -> (clearMissed: Bool, missedTargets: [String]?) {
+        let trimmedMissed = missedTargetsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedInitial = initialMissedTargetsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clearMissed || (trimmedMissed.isEmpty && !trimmedInitial.isEmpty) {
+            return (true, nil)
+        }
+        if trimmedMissed == trimmedInitial {
+            return (false, nil)
+        }
+        let parsed = trimmedMissed
+            .replacingOccurrences(of: "，", with: ",")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return (false, parsed)
     }
 }
 
@@ -1175,6 +1243,7 @@ public actor HubAPIClient {
             cfg.httpCookieAcceptPolicy = .always
             cfg.httpShouldSetCookies = true
             cfg.httpCookieStorage = .shared
+            cfg.httpMaximumConnectionsPerHost = 12
             cfg.timeoutIntervalForRequest = 20
             cfg.timeoutIntervalForResource = 120
             self.session = URLSession(configuration: cfg)
@@ -1188,6 +1257,7 @@ public actor HubAPIClient {
             sseCfg.httpCookieAcceptPolicy = .always
             sseCfg.httpShouldSetCookies = true
             sseCfg.httpCookieStorage = .shared
+            sseCfg.httpMaximumConnectionsPerHost = 6
             sseCfg.timeoutIntervalForRequest = 60
             sseCfg.timeoutIntervalForResource = 0
             self.sseSession = URLSession(configuration: sseCfg)
@@ -1384,10 +1454,17 @@ public actor HubAPIClient {
         }
         let linksBundle = HubSessionLinksBundle.fromJSON(obj)
         let liveRunObj = HubJSON.dict(obj, "liveRun")
+        let liveRunStatus = liveRunObj.flatMap { HubJSON.optStr($0, "status") }?.lowercased() ?? ""
+        let liveRunIsRunning =
+            liveRunStatus == "running"
+            || liveRunStatus == "waiting_input"
+            || (liveRunObj != nil && liveRunStatus.isEmpty && (summary.isRunning || summary.isWaitingInput))
         let activeRunId = HubJSON.optStr(obj, "activeRunId")
-            ?? liveRunObj.flatMap { HubJSON.optStr($0, "runId", "id") }
+            ?? (liveRunIsRunning ? liveRunObj.flatMap { HubJSON.optStr($0, "runId", "id") } : nil)
             ?? summary.activeRunId
-        let liveRunActive = liveRunObj != nil || summary.isRunning
+        let liveRunActive = liveRunIsRunning || summary.isRunning || summary.isWaitingInput
+        let liveAssistantText = liveRunIsRunning ? (liveRunObj.map { HubJSON.str($0, "assistantText", "text") } ?? "") : ""
+        let liveReasoningText = liveRunIsRunning ? (liveRunObj.map { HubJSON.str($0, "reasoningText", "reasoning") } ?? "") : ""
         let desktopSyncText: String
         if let ds = HubJSON.dict(obj, "desktopSync") ?? HubJSON.dict(sessionDict, "desktopSync") {
             desktopSyncText = HubJSON.trimmedStr(ds, "summary", "message", "status")
@@ -1399,23 +1476,40 @@ public actor HubAPIClient {
         let copilotAppUrl = HubJSON.trimmedStr(obj, "copilotAppUrl",
                                                default: HubJSON.trimmedStr(sessionDict, "copilotAppUrl"))
         let pendingInteractions = HubJSON.dictArray(obj, "pendingInteractions").compactMap(HubPendingInteraction.fromJSON)
+        let canReply = HubJSON.bool(obj, "canReply", default: true)
+        let activeTurnId = HubJSON.optStr(obj, "activeTurnId")
+            ?? (liveRunIsRunning ? liveRunObj.flatMap { HubJSON.optStr($0, "turnId") } : nil)
+        let resolvedCanSteer = HubJSON.bool(obj, "canSteer")
+        let parsedTotalCount = max(
+            HubJSON.int(obj, "totalMessageCount"),
+            HubJSON.int(sessionDict, "totalMessageCount"),
+            HubJSON.int(sessionDict, "stepCount"),
+            messages.count
+        )
+        let isFiniteWindow: Bool = {
+            guard let limit else { return false }
+            return limit > 0
+        }()
+        let parsedHasMore = HubJSON.bool(obj, "hasMoreMessages", default: isFiniteWindow && parsedTotalCount > messages.count)
 
         return HubSessionDetailPayload(
             session: summary,
             messages: messages,
+            totalMessageCount: parsedTotalCount,
+            hasMoreMessages: parsedHasMore,
             artifacts: artifacts,
             links: linksBundle.allSessionLinks,
             incomingLinks: linksBundle.incoming,
             outgoingLinks: linksBundle.outgoing,
-            canReply: HubJSON.bool(obj, "canReply", default: true),
+            canReply: canReply,
             canInterrupt: HubJSON.bool(obj, "canInterrupt", default: summary.isRunning),
-            canSteer: HubJSON.bool(obj, "canSteer"),
-            activeTurnId: HubJSON.optStr(obj, "activeTurnId") ?? liveRunObj.flatMap { HubJSON.optStr($0, "turnId") },
+            canSteer: resolvedCanSteer,
+            activeTurnId: activeTurnId,
             activeRunId: activeRunId,
             terminalTurnId: HubJSON.optStr(obj, "terminalTurnId"),
             liveRunActive: liveRunActive,
-            liveAssistantText: liveRunObj.map { HubJSON.str($0, "assistantText", "text") } ?? "",
-            liveReasoningText: liveRunObj.map { HubJSON.str($0, "reasoningText", "reasoning") } ?? "",
+            liveAssistantText: liveAssistantText,
+            liveReasoningText: liveReasoningText,
             desktopSyncText: desktopSyncText,
             externalUrl: externalUrl,
             copilotAppUrl: copilotAppUrl,
@@ -1437,14 +1531,17 @@ public actor HubAPIClient {
             timeout: 45
         )
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let delivery = HubJSON.optStr(obj, "delivery")
+        let status = HubJSON.trimmedStr(obj, "status", default: "running")
         return HubSendTurnResponse(
             sessionId: HubJSON.trimmedStr(obj, "sessionId", default: request.sessionId ?? ""),
             sessionKey: HubJSON.optStr(obj, "sessionKey") ?? request.sessionKey,
             runId: HubJSON.optStr(obj, "runId"),
             turnId: HubJSON.optStr(obj, "turnId"),
-            status: HubJSON.trimmedStr(obj, "status", default: "running"),
-            steered: HubJSON.bool(obj, "steered") || HubJSON.bool(obj, "accepted"),
-            delivery: HubJSON.optStr(obj, "delivery"),
+            status: status,
+            steered: HubJSON.bool(obj, "steered") || (harness.lowercased() != "claude-mac" && HubJSON.bool(obj, "accepted")),
+            queued: HubJSON.bool(obj, "queued") || delivery == "queued" || status == "queued",
+            delivery: delivery,
             canSteer: HubJSON.optBool(obj, "canSteer"),
             externalUrl: HubJSON.optStr(obj, "externalUrl", "museUrl"),
             artifactUrl: HubJSON.optStr(obj, "artifactUrl")
@@ -1778,7 +1875,202 @@ public actor HubAPIClient {
         return HubJSON.dictArray(obj, "items").enumerated().compactMap { HubMentionItem.fromJSON($1, index: $0) }
     }
 
-    // MARK: Authenticated Media
+    // MARK: Authenticated Media & Artifact Preview
+
+    public nonisolated func buildArtifactURL(
+        endpoint: HubEndpoint,
+        path: String,
+        cwd: String = "",
+        download: Bool = false
+    ) throws -> URL {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { throw HubAPIError.invalidEndpoint }
+        var items = [URLQueryItem(name: "path", value: trimmedPath)]
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCwd.isEmpty && !trimmedCwd.hasPrefix("__") {
+            items.append(URLQueryItem(name: "cwd", value: trimmedCwd))
+        }
+        if download {
+            items.append(URLQueryItem(name: "download", value: "1"))
+        }
+        return try buildURL(endpoint: endpoint, path: "/api/media/artifact", queryItems: items)
+    }
+
+    public nonisolated func buildMediaFileURL(
+        endpoint: HubEndpoint,
+        path: String,
+        cwd: String = ""
+    ) throws -> URL {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { throw HubAPIError.invalidEndpoint }
+        var items = [URLQueryItem(name: "path", value: trimmedPath)]
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCwd.isEmpty && !trimmedCwd.hasPrefix("__") {
+            items.append(URLQueryItem(name: "cwd", value: trimmedCwd))
+        }
+        return try buildURL(endpoint: endpoint, path: "/api/media/file", queryItems: items)
+    }
+
+    public func cookies(for url: URL) -> [HTTPCookie] {
+        var byKey: [String: HTTPCookie] = [:]
+        for cookie in (session.configuration.httpCookieStorage?.cookies(for: url) ?? []) {
+            byKey["\(cookie.domain)|\(cookie.path)|\(cookie.name)"] = cookie
+        }
+        for cookie in (HTTPCookieStorage.shared.cookies(for: url) ?? []) {
+            byKey["\(cookie.domain)|\(cookie.path)|\(cookie.name)"] = cookie
+        }
+        return Array(byKey.values)
+    }
+
+    public func headArtifact(
+        endpoint: HubEndpoint,
+        path: String,
+        cwd: String = ""
+    ) async throws -> (statusCode: Int, contentType: String, contentLength: Int64, filename: String) {
+        let url = try buildArtifactURL(endpoint: endpoint, path: path, cwd: cwd, download: false)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "HEAD"
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw HubAPIError.httpStatus(0, "非 HTTP 响应")
+        }
+        let rawContentType = http.value(forHTTPHeaderField: "Content-Type") ?? ""
+        let baseContentType = rawContentType
+            .split(separator: ";", maxSplits: 1)
+            .first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        let headerLength = http.value(forHTTPHeaderField: "Content-Length")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap(Int64.init)
+        let contentLength = headerLength ?? max(0, http.expectedContentLength)
+        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        let filename = Self.parseContentDispositionFilename(disposition) ?? HubArtifactReference.filename(for: path)
+        return (http.statusCode, baseContentType, contentLength, filename)
+    }
+
+    public func fetchArtifactRange(
+        endpoint: HubEndpoint,
+        path: String,
+        cwd: String = "",
+        maxBytes: Int = 262_144
+    ) async throws -> (data: Data, truncated: Bool) {
+        let cappedMax = max(1, maxBytes)
+        let url = try buildArtifactURL(endpoint: endpoint, path: path, cwd: cwd, download: false)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        req.httpMethod = "GET"
+        req.setValue("bytes=0-\(cappedMax - 1)", forHTTPHeaderField: "Range")
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw HubAPIError.httpStatus(0, "非 HTTP 响应")
+        }
+        if http.statusCode == 416 {
+            return (Data(), false)
+        }
+        if http.statusCode == 401 {
+            throw HubAPIError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            throw HubAPIError.httpStatus(http.statusCode, HubJSON.trimmedStr(errObj, "error"))
+        }
+        var totalSize: Int64? = nil
+        if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
+           let slash = contentRange.lastIndex(of: "/") {
+            let totalPart = contentRange[contentRange.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            totalSize = Int64(totalPart)
+        }
+        if data.count > cappedMax {
+            return (Data(data.prefix(cappedMax)), true)
+        }
+        let isTruncated = (totalSize.map { $0 > Int64(data.count) } ?? false)
+        return (data, isTruncated)
+    }
+
+    public func downloadArtifactToTempFile(
+        endpoint: HubEndpoint,
+        path: String,
+        cwd: String = "",
+        suggestedFilename: String = ""
+    ) async throws -> URL {
+        let url = try buildArtifactURL(endpoint: endpoint, path: path, cwd: cwd, download: true)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 300)
+        req.httpMethod = "GET"
+        let (tempLocation, response) = try await session.download(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempLocation)
+            throw HubAPIError.httpStatus(0, "非 HTTP 响应")
+        }
+        if http.statusCode == 401 {
+            try? FileManager.default.removeItem(at: tempLocation)
+            throw HubAPIError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let errData = (try? Data(contentsOf: tempLocation)) ?? Data()
+            try? FileManager.default.removeItem(at: tempLocation)
+            let errObj = (try? JSONSerialization.jsonObject(with: errData)) as? [String: Any] ?? [:]
+            throw HubAPIError.httpStatus(http.statusCode, HubJSON.trimmedStr(errObj, "error"))
+        }
+
+        let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? ""
+        let rawName = !suggestedFilename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? suggestedFilename
+            : (Self.parseContentDispositionFilename(disposition) ?? HubArtifactReference.filename(for: path))
+        let safeFilename = Self.sanitizeDownloadFilename(rawName, fallbackPath: path)
+
+        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? tempLocation.deletingLastPathComponent()
+        let bucketDir = cachesBase
+            .appendingPathComponent("HarnessHubArtifacts", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: bucketDir, withIntermediateDirectories: true)
+        let destURL = bucketDir.appendingPathComponent(safeFilename, isDirectory: false)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            try? FileManager.default.removeItem(at: destURL)
+        }
+        try FileManager.default.moveItem(at: tempLocation, to: destURL)
+        return destURL
+    }
+
+    private static func parseContentDispositionFilename(_ header: String) -> String? {
+        guard !header.isEmpty else { return nil }
+        for part in header.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("filename*=") {
+                var val = String(trimmed.dropFirst("filename*=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                if let quoteRange = val.range(of: "''") {
+                    val = String(val[quoteRange.upperBound...])
+                }
+                if let decoded = val.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
+                }
+                if !val.isEmpty { return val }
+            }
+        }
+        for part in header.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("filename=") {
+                let val = String(trimmed.dropFirst("filename=".count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                if !val.isEmpty { return val }
+            }
+        }
+        return nil
+    }
+
+    private static func sanitizeDownloadFilename(_ raw: String, fallbackPath: String) -> String {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = candidate
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\u{0000}", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if !cleaned.isEmpty {
+            return cleaned
+        }
+        let ext = HubArtifactReference.fileExtension(for: fallbackPath)
+        return ext.isEmpty ? "artifact" : "artifact.\(ext)"
+    }
 
     public func fetchMediaData(endpoint: HubEndpoint, relativeOrFullPath: String) async throws -> Data {
         let trimmed = relativeOrFullPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2056,7 +2348,7 @@ public actor HubAPIClient {
             method: "POST",
             path: "/api/assistant/threads/\(encTh)/turns/\(encTu)/\(encAct)",
             body: body,
-            timeout: 30
+            timeout: action == "reverify" ? 120 : 30
         )
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         return HubJSON.dict(obj, "thread").flatMap(AssistantThreadDetail.fromJSON)
@@ -2287,7 +2579,6 @@ public actor HubAPIClient {
     public func fetchKB(
         endpoint: HubEndpoint,
         search: String = "",
-        file: String = "",
         domain: String = "",
         kind: String = "all",
         harness: String = "",
@@ -2301,7 +2592,6 @@ public actor HubAPIClient {
             URLQueryItem(name: "includeNative", value: includeNative ? "1" : "0"),
         ]
         if !search.isEmpty { items.append(URLQueryItem(name: "search", value: search)) }
-        if !file.isEmpty { items.append(URLQueryItem(name: "file", value: file)) }
         if !domain.isEmpty { items.append(URLQueryItem(name: "domain", value: domain)) }
         if !harness.isEmpty { items.append(URLQueryItem(name: "harness", value: harness)) }
         if unresolvedOnly { items.append(URLQueryItem(name: "unresolvedOnly", value: "1")) }
@@ -2381,7 +2671,7 @@ public actor HubAPIClient {
         return encoded
     }
 
-    private func buildURL(
+    private nonisolated func buildURL(
         endpoint: HubEndpoint,
         path: String,
         queryItems: [URLQueryItem] = []
@@ -2440,7 +2730,7 @@ public actor HubAPIClient {
             let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             let code = HubJSON.trimmedStr(errObj, "code")
             let msg = HubJSON.trimmedStr(errObj, "error")
-            if code == "COPILOT_SESSION_BUSY" {
+            if code.hasSuffix("_SESSION_BUSY") {
                 throw HubAPIError.busy(
                     activeTurnId: HubJSON.optStr(errObj, "activeTurnId"),
                     message: msg

@@ -1,5 +1,185 @@
 import Foundation
 
+// MARK: - Thread-Safe Bounded Cache & Precompiled Regex Helpers
+
+private final class BoundedLockedCache<Key: Hashable & Sendable, Value: Sendable>: @unchecked Sendable {
+    private final class Entry {
+        let key: Key
+        var value: Value
+        var prev: Entry?
+        var next: Entry?
+
+        init(key: Key, value: Value) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    private let lock = NSLock()
+    private let capacity: Int
+    private var storage: [Key: Entry] = [:]
+    private var head: Entry?
+    private var tail: Entry?
+
+    init(capacity: Int) {
+        self.capacity = max(16, capacity)
+        self.storage.reserveCapacity(self.capacity)
+    }
+
+    deinit {
+        var cur = head
+        while let node = cur {
+            let next = node.next
+            node.prev = nil
+            node.next = nil
+            cur = next
+        }
+    }
+
+    func get(_ key: Key) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = storage[key] else { return nil }
+        moveToFront(entry)
+        return entry.value
+    }
+
+    func set(_ key: Key, value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = storage[key] {
+            existing.value = value
+            moveToFront(existing)
+            return
+        }
+        if storage.count >= capacity, let evicted = tail {
+            removeNode(evicted)
+            storage.removeValue(forKey: evicted.key)
+        }
+        let entry = Entry(key: key, value: value)
+        insertAtFront(entry)
+        storage[key] = entry
+    }
+
+    private func moveToFront(_ entry: Entry) {
+        guard head !== entry else { return }
+        removeNode(entry)
+        insertAtFront(entry)
+    }
+
+    private func insertAtFront(_ entry: Entry) {
+        entry.prev = nil
+        entry.next = head
+        head?.prev = entry
+        head = entry
+        if tail == nil {
+            tail = entry
+        }
+    }
+
+    private func removeNode(_ entry: Entry) {
+        let prev = entry.prev
+        let next = entry.next
+        if let prev {
+            prev.next = next
+        } else {
+            head = next
+        }
+        if let next {
+            next.prev = prev
+        } else {
+            tail = prev
+        }
+        entry.prev = nil
+        entry.next = nil
+    }
+}
+
+private struct UserQuoteParseResult: Sendable {
+    let quotes: [ParsedUserQuote]
+    let body: String
+}
+
+private struct OptionalPlanCacheBox: Sendable {
+    let summary: HubPlanSummary?
+}
+
+private final class PrecompiledMarkdownRegexes: @unchecked Sendable {
+    static let shared = PrecompiledMarkdownRegexes()
+
+    let inlineCode: NSRegularExpression?
+    let protectedCodeSlot: NSRegularExpression?
+    let sidecarLink: NSRegularExpression?
+    let responseAnnotations: NSRegularExpression?
+    let pairedTags: [(regex: NSRegularExpression, tagCheck: String)]
+    let danglingTags: NSRegularExpression?
+    let promptData: NSRegularExpression?
+    let userRequest: NSRegularExpression?
+    let shellId: NSRegularExpression?
+    let codeComment: NSRegularExpression?
+    let writingBlock: NSRegularExpression?
+    let codexAppsAgent: NSRegularExpression?
+    let excessNewlines: NSRegularExpression?
+
+    let planFence: NSRegularExpression?
+    let planJsonKey: NSRegularExpression?
+    let planChecklist: NSRegularExpression?
+    let planBold: NSRegularExpression?
+    let planInlineCode: NSRegularExpression?
+
+    private init() {
+        inlineCode = try? NSRegularExpression(pattern: #"`[^`\n]+`"#)
+        protectedCodeSlot = try? NSRegularExpression(pattern: #"\x00HH_(INLINE|FENCE)_([0-9]+)\x00"#)
+        sidecarLink = try? NSRegularExpression(
+            pattern: #"\[([^\[\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)"#,
+            options: [.caseInsensitive]
+        )
+        responseAnnotations = try? NSRegularExpression(
+            pattern: #"(?:^[ \t]*#[ \t]*Response annotations:[ \t]*\n)?<response-annotations(?:\s[^>]*)?>[\s\S]*?<\/response-annotations\s*>(?:\s*##[ \t]*My request:[ \t]*\n?)?"#,
+            options: [.caseInsensitive, .anchorsMatchLines]
+        )
+        pairedTags = MarkdownBlockParser.pairedNoiseTagList.compactMap { tag in
+            let escaped = NSRegularExpression.escapedPattern(for: tag)
+            guard let re = try? NSRegularExpression(
+                pattern: "<\(escaped)(?:\\s[^>]*)?>[\\s\\S]*?<\\/\(escaped)\\s*>",
+                options: [.caseInsensitive]
+            ) else {
+                return nil
+            }
+            return (re, "<" + tag.lowercased())
+        }
+        let danglingUnion = MarkdownBlockParser.danglingNoiseTagList
+            .map { NSRegularExpression.escapedPattern(for: $0) }
+            .joined(separator: "|")
+        danglingTags = try? NSRegularExpression(
+            pattern: #"^[ \t]*<(?:\#(danglingUnion))(?:\s[^>]*)?>[\s\S]*$"#,
+            options: [.caseInsensitive, .anchorsMatchLines]
+        )
+        promptData = try? NSRegularExpression(pattern: #"<\/?prompt-data>"#, options: [.caseInsensitive])
+        userRequest = try? NSRegularExpression(
+            pattern: #"<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>"#,
+            options: [.caseInsensitive]
+        )
+        shellId = try? NSRegularExpression(pattern: #"<shellId:\s*\d+[^>]*>"#, options: [.caseInsensitive])
+        codeComment = try? NSRegularExpression(pattern: #"::code-comment\{[^\n]*\}"#)
+        writingBlock = try? NSRegularExpression(pattern: #":::writing\{[^\n]*\}\n([\s\S]*?)\n:::"#)
+        codexAppsAgent = try? NSRegularExpression(
+            pattern: #"^[ \t]*\[agent\.codex_apps_[^\n]*\n?"#,
+            options: [.anchorsMatchLines]
+        )
+        excessNewlines = try? NSRegularExpression(pattern: #"\n{3,}"#)
+
+        planFence = try? NSRegularExpression(
+            pattern: #"```(?:json|plan)?[ \t]*\n([\s\S]*?)```"#,
+            options: [.caseInsensitive]
+        )
+        planJsonKey = try? NSRegularExpression(pattern: #""(?:plan|todos|steps)"\s*:\s*\["#)
+        planChecklist = try? NSRegularExpression(pattern: #"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX✓✔\-~])\]\s+(.+)$"#)
+        planBold = try? NSRegularExpression(pattern: #"\*\*(.+?)\*\*"#)
+        planInlineCode = try? NSRegularExpression(pattern: #"`([^`]+)`"#)
+    }
+}
+
 // MARK: - Structured Native Markdown AST & Parser
 
 public struct MarkdownListItem: Identifiable, Sendable, Equatable {
@@ -7,12 +187,14 @@ public struct MarkdownListItem: Identifiable, Sendable, Equatable {
     public let indent: Int
     public let text: String
     public let checked: Bool?
+    public let hasInlineFormula: Bool
 
-    public init(id: String, indent: Int = 0, text: String, checked: Bool? = nil) {
+    public init(id: String, indent: Int = 0, text: String, checked: Bool? = nil, hasInlineFormula: Bool = false) {
         self.id = id
         self.indent = indent
         self.text = text
         self.checked = checked
+        self.hasInlineFormula = hasInlineFormula
     }
 }
 
@@ -20,11 +202,13 @@ public struct MarkdownOrderedItem: Identifiable, Sendable, Equatable {
     public let id: String
     public let number: Int
     public let text: String
+    public let hasInlineFormula: Bool
 
-    public init(id: String, number: Int, text: String) {
+    public init(id: String, number: Int, text: String, hasInlineFormula: Bool = false) {
         self.id = id
         self.number = number
         self.text = text
+        self.hasInlineFormula = hasInlineFormula
     }
 }
 
@@ -76,11 +260,13 @@ public struct MarkdownBlock: Identifiable, Sendable, Equatable {
     public let id: String
     public let kind: MarkdownBlockKind
     public var rawText: String
+    public let hasInlineFormula: Bool
 
-    public init(id: String, kind: MarkdownBlockKind, rawText: String) {
+    public init(id: String, kind: MarkdownBlockKind, rawText: String, hasInlineFormula: Bool = false) {
         self.id = id
         self.kind = kind
         self.rawText = rawText
+        self.hasInlineFormula = hasInlineFormula
     }
 
     public static func groupingAdjacentParagraphs(_ blocks: [Self]) -> [Self] {
@@ -95,7 +281,8 @@ public struct MarkdownBlock: Identifiable, Sendable, Equatable {
                     if case .paragraph(let value) = block.kind { return value }
                     return nil
                 }.joined(separator: "\n\n")
-                result.append(Self(id: first.id, kind: .paragraph(text: text), rawText: text))
+                let anyFormula = paragraphs.contains(where: \.hasInlineFormula)
+                result.append(Self(id: first.id, kind: .paragraph(text: text), rawText: text, hasInlineFormula: anyFormula))
             }
             paragraphs.removeAll(keepingCapacity: true)
         }
@@ -125,9 +312,12 @@ public struct ParsedUserQuote: Identifiable, Sendable, Equatable {
 }
 
 public enum MarkdownBlockParser {
-    private static let protectedCodeSlot = try! NSRegularExpression(pattern: #"\x00HH_(INLINE|FENCE)_([0-9]+)\x00"#)
+    private static let maxCacheableUTF16Count = 65_536
+    private static let strippedNoiseCache = BoundedLockedCache<String, String>(capacity: 512)
+    private static let parsedBlocksCache = BoundedLockedCache<String, [MarkdownBlock]>(capacity: 512)
+    private static let parsedUserQuoteCache = BoundedLockedCache<String, UserQuoteParseResult>(capacity: 256)
 
-    private static let pairedNoiseTags: [String] = [
+    fileprivate static let pairedNoiseTagList: [String] = [
         "oai-mem-citation",
         "citation_entries",
         "rollout_ids",
@@ -159,7 +349,7 @@ public enum MarkdownBlockParser {
         "antml:function_calls",
     ]
 
-    private static let danglingNoiseTags: [String] = [
+    fileprivate static let danglingNoiseTagList: [String] = [
         "response-annotations",
         "oai-mem-citation",
         "command_sessions",
@@ -187,78 +377,91 @@ public enum MarkdownBlockParser {
 
     /// Strips internal protocol/system XML noise tags while preserving fenced code blocks
     /// (including unclosed streaming fences) and inline code spans verbatim.
-    public static func stripProtocolNoise(_ raw: String) -> String {
+    public static func stripProtocolNoise(_ raw: String, cacheable: Bool = true) -> String {
+        if raw.isEmpty { return "" }
+        let withinCacheLimit = raw.utf16.count <= maxCacheableUTF16Count
+        if cacheable, withinCacheLimit, let cached = strippedNoiseCache.get(raw) {
+            return cached
+        }
+
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         if normalized.isEmpty { return "" }
 
+        if !normalized.contains("<")
+            && !normalized.contains("::")
+            && !normalized.contains("sidecar://")
+            && !normalized.contains("SIDECAR://")
+            && !normalized.contains("[agent.codex_apps_")
+            && !normalized.contains("\n\n\n") {
+            let fastCleaned = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cacheable, withinCacheLimit {
+                strippedNoiseCache.set(raw, value: fastCleaned)
+            }
+            return fastCleaned
+        }
+
+        let re = PrecompiledMarkdownRegexes.shared
         var fencedSlots: [String] = []
         var working = stashFencedCodeBlocks(normalized, slots: &fencedSlots)
 
         var inlineSlots: [String] = []
         working = stashInlineCodeSpans(working, slots: &inlineSlots)
 
-        // Strip Codex response-annotations wrapper cleanly.
-        working = regexReplace(
-            working,
-            pattern: #"(?:^[ \t]*#[ \t]*Response annotations:[ \t]*\n)?<response-annotations(?:\s[^>]*)?>[\s\S]*?<\/response-annotations\s*>(?:\s*##[ \t]*My request:[ \t]*\n?)?"#,
-            template: "",
-            options: [.caseInsensitive, .anchorsMatchLines]
-        )
-
-        for tag in pairedNoiseTags {
-            let escaped = NSRegularExpression.escapedPattern(for: tag)
-            working = regexReplace(
-                working,
-                pattern: "<\(escaped)(?:\\s[^>]*)?>[\\s\\S]*?<\\/\(escaped)\\s*>",
-                template: "",
-                options: [.caseInsensitive]
-            )
+        if working.contains("<") {
+            let loweredWorking = working.lowercased()
+            if loweredWorking.contains("response-annotations") {
+                working = applyRegex(working, regex: re.responseAnnotations, template: "")
+            }
+            for entry in re.pairedTags where loweredWorking.contains(entry.tagCheck) {
+                working = applyRegex(working, regex: entry.regex, template: "")
+            }
+            if working.contains("<") {
+                working = applyRegex(working, regex: re.danglingTags, template: "")
+                working = applyRegex(working, regex: re.promptData, template: "")
+                working = applyRegex(working, regex: re.userRequest, template: "$1")
+                working = applyRegex(working, regex: re.shellId, template: "")
+            }
+        }
+        working = replaceSidecarLinks(working)
+        if working.contains("::") {
+            working = applyRegex(working, regex: re.codeComment, template: "")
+            working = applyRegex(working, regex: re.writingBlock, template: "$1")
+        }
+        if working.contains("[agent.codex_apps_") {
+            working = applyRegex(working, regex: re.codexAppsAgent, template: "")
+        }
+        if working.contains("\n\n\n") {
+            working = applyRegex(working, regex: re.excessNewlines, template: "\n\n")
         }
 
-        // Strip line-start dangling/truncated system blocks outside code blocks.
-        let danglingUnion = danglingNoiseTags
-            .map { NSRegularExpression.escapedPattern(for: $0) }
-            .joined(separator: "|")
-        working = regexReplace(
-            working,
-            pattern: #"^[ \t]*<(?:\#(danglingUnion))(?:\s[^>]*)?>[\s\S]*$"#,
-            template: "",
-            options: [.caseInsensitive, .anchorsMatchLines]
-        )
-
-        working = regexReplace(working, pattern: #"<\/?prompt-data>"#, template: "", options: [.caseInsensitive])
-        working = regexReplace(
-            working,
-            pattern: #"<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>"#,
-            template: "$1",
-            options: [.caseInsensitive]
-        )
-        working = regexReplace(working, pattern: #"<shellId:\s*\d+[^>]*>"#, template: "", options: [.caseInsensitive])
-        working = replaceSidecarLinks(working)
-        working = regexReplace(working, pattern: #"::code-comment\{[^\n]*\}"#, template: "")
-        working = regexReplace(working, pattern: #":::writing\{[^\n]*\}\n([\s\S]*?)\n:::"#, template: "$1")
-        working = regexReplace(
-            working,
-            pattern: #"^[ \t]*\[agent\.codex_apps_[^\n]*\n?"#,
-            template: "",
-            options: [.anchorsMatchLines]
-        )
-        working = regexReplace(working, pattern: #"\n{3,}"#, template: "\n\n")
-
         working = restoreProtectedCode(working, inlineSlots: inlineSlots, fencedSlots: fencedSlots)
-        return working.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let finalCleaned = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cacheable, withinCacheLimit {
+            strippedNoiseCache.set(raw, value: finalCleaned)
+        }
+        return finalCleaned
     }
 
     /// Extracts leading quoted blocks (> 引用（...）：, > 引用：, > **[引用自 ...]**, or plain leading > )
     /// from a user message while returning the remaining body text cleanly.
     public static func parseUserQuotedPrefixDetailed(_ text: String) -> (quotes: [ParsedUserQuote], body: String) {
+        if text.isEmpty { return ([], "") }
+        let withinCacheLimit = text.utf16.count <= maxCacheableUTF16Count
+        if withinCacheLimit, let cached = parsedUserQuoteCache.get(text) {
+            return (cached.quotes, cached.body)
+        }
+
         let cleaned = stripProtocolNoise(text)
         guard !cleaned.isEmpty else { return ([], "") }
 
         let lines = cleaned.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         guard let firstLine = lines.first, parseBlockquoteLine(firstLine) != nil else {
+            if withinCacheLimit {
+                parsedUserQuoteCache.set(text, value: UserQuoteParseResult(quotes: [], body: cleaned))
+            }
             return ([], cleaned)
         }
 
@@ -310,7 +513,13 @@ public enum MarkdownBlockParser {
 
         let body = lines[i...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         if quotes.isEmpty || (!hasExplicitHeader && body.isEmpty) {
+            if withinCacheLimit {
+                parsedUserQuoteCache.set(text, value: UserQuoteParseResult(quotes: [], body: cleaned))
+            }
             return ([], cleaned)
+        }
+        if withinCacheLimit {
+            parsedUserQuoteCache.set(text, value: UserQuoteParseResult(quotes: quotes, body: body))
         }
         return (quotes, body)
     }
@@ -327,9 +536,18 @@ public enum MarkdownBlockParser {
     }
 
     /// Parses Markdown into structured native AST blocks for SwiftUI rendering.
-    public static func parse(_ text: String, messageId: String = "m") -> [MarkdownBlock] {
-        let cleaned = stripProtocolNoise(text)
-        guard !cleaned.isEmpty else { return [] }
+    public static func parse(_ text: String, messageId: String = "m", cacheable: Bool = true) -> [MarkdownBlock] {
+        if text.isEmpty { return [] }
+        let cacheKey = (cacheable && text.utf16.count <= maxCacheableUTF16Count) ? "\(messageId)\u{0000}\(text)" : nil
+        if let cacheKey, let cached = parsedBlocksCache.get(cacheKey) {
+            return cached
+        }
+
+        let cleaned = stripProtocolNoise(text, cacheable: cacheable)
+        guard !cleaned.isEmpty else {
+            if let cacheKey { parsedBlocksCache.set(cacheKey, value: []) }
+            return []
+        }
 
         let lines = cleaned.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [MarkdownBlock] = []
@@ -392,7 +610,8 @@ public enum MarkdownBlockParser {
                     MarkdownBlock(
                         id: nextId("h\(heading.level)"),
                         kind: .heading(level: heading.level, text: heading.text),
-                        rawText: line
+                        rawText: line,
+                        hasInlineFormula: !MarkdownFormula.inlineMatches(in: heading.text).isEmpty
                     )
                 )
                 i += 1
@@ -427,7 +646,7 @@ public enum MarkdownBlockParser {
 
             // 5. GFM Pipe Table
             if i + 1 < lines.count, isTableHeaderAndSeparator(headerLine: line, sepLine: lines[i + 1]) {
-                let headers = splitTableRow(line)
+                var headers = splitTableRow(line).map(normalizeTableCell)
                 var rawLines = [line, lines[i + 1]]
                 var rows: [[String]] = []
                 i += 2
@@ -444,7 +663,7 @@ public enum MarkdownBlockParser {
                         break
                     }
                     rawLines.append(rowLine)
-                    var cells = splitTableRow(rowLine)
+                    var cells = splitTableRow(rowLine).map(normalizeTableCell)
                     if cells.count < headers.count {
                         cells.append(contentsOf: Array(repeating: "", count: headers.count - cells.count))
                     } else if cells.count > headers.count {
@@ -455,11 +674,23 @@ public enum MarkdownBlockParser {
                     rows.append(cells)
                     i += 1
                 }
+                let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
+                if headers.count < columnCount {
+                    headers.append(contentsOf: Array(repeating: "", count: columnCount - headers.count))
+                }
+                rows = rows.map { row in
+                    row.count < columnCount
+                        ? row + Array(repeating: "", count: columnCount - row.count)
+                        : row
+                }
+                let tableHasFormula = headers.contains(where: { !MarkdownFormula.inlineMatches(in: $0).isEmpty })
+                    || rows.contains(where: { row in row.contains(where: { !MarkdownFormula.inlineMatches(in: $0).isEmpty }) })
                 blocks.append(
                     MarkdownBlock(
                         id: nextId("tbl"),
                         kind: .table(headers: headers, rows: rows),
-                        rawText: rawLines.joined(separator: "\n")
+                        rawText: rawLines.joined(separator: "\n"),
+                        hasInlineFormula: tableHasFormula
                     )
                 )
                 continue
@@ -474,11 +705,13 @@ public enum MarkdownBlockParser {
                     quoteLines.append(inner)
                     i += 1
                 }
+                let quoteJoined = quoteLines.joined(separator: "\n")
                 blocks.append(
                     MarkdownBlock(
                         id: nextId("bq"),
                         kind: .blockquote(lines: quoteLines),
-                        rawText: rawLines.joined(separator: "\n")
+                        rawText: rawLines.joined(separator: "\n"),
+                        hasInlineFormula: !MarkdownFormula.inlineMatches(in: quoteJoined).isEmpty
                     )
                 )
                 continue
@@ -512,7 +745,8 @@ public enum MarkdownBlockParser {
                                 id: "\(currentBlockId)-i\(items.count)",
                                 indent: parsed.indent,
                                 text: parsed.text,
-                                checked: parsed.checked
+                                checked: parsed.checked,
+                                hasInlineFormula: !MarkdownFormula.inlineMatches(in: parsed.text).isEmpty
                             )
                         )
                         i += 1
@@ -526,7 +760,8 @@ public enum MarkdownBlockParser {
                                 id: last.id,
                                 indent: last.indent,
                                 text: merged,
-                                checked: last.checked
+                                checked: last.checked,
+                                hasInlineFormula: !MarkdownFormula.inlineMatches(in: merged).isEmpty
                             )
                         )
                         i += 1
@@ -539,7 +774,8 @@ public enum MarkdownBlockParser {
                     MarkdownBlock(
                         id: currentBlockId,
                         kind: .bulletList(items: items),
-                        rawText: rawLines.joined(separator: "\n")
+                        rawText: rawLines.joined(separator: "\n"),
+                        hasInlineFormula: items.contains(where: \.hasInlineFormula)
                     )
                 )
                 continue
@@ -571,7 +807,8 @@ public enum MarkdownBlockParser {
                             MarkdownOrderedItem(
                                 id: "\(currentBlockId)-i\(items.count)",
                                 number: parsed.number,
-                                text: parsed.text
+                                text: parsed.text,
+                                hasInlineFormula: !MarkdownFormula.inlineMatches(in: parsed.text).isEmpty
                             )
                         )
                         i += 1
@@ -584,7 +821,8 @@ public enum MarkdownBlockParser {
                             MarkdownOrderedItem(
                                 id: last.id,
                                 number: last.number,
-                                text: merged
+                                text: merged,
+                                hasInlineFormula: !MarkdownFormula.inlineMatches(in: merged).isEmpty
                             )
                         )
                         i += 1
@@ -597,7 +835,8 @@ public enum MarkdownBlockParser {
                     MarkdownBlock(
                         id: currentBlockId,
                         kind: .orderedList(items: items),
-                        rawText: rawLines.joined(separator: "\n")
+                        rawText: rawLines.joined(separator: "\n"),
+                        hasInlineFormula: items.contains(where: \.hasInlineFormula)
                     )
                 )
                 continue
@@ -623,12 +862,16 @@ public enum MarkdownBlockParser {
                     MarkdownBlock(
                         id: nextId("p"),
                         kind: .paragraph(text: paraText),
-                        rawText: paraText
+                        rawText: paraText,
+                        hasInlineFormula: !MarkdownFormula.inlineMatches(in: paraText).isEmpty
                     )
                 )
             }
         }
 
+        if let cacheKey {
+            parsedBlocksCache.set(cacheKey, value: blocks)
+        }
         return blocks
     }
 
@@ -739,7 +982,7 @@ public enum MarkdownBlockParser {
 
     private static func stashInlineCodeSpans(_ input: String, slots: inout [String]) -> String {
         guard input.contains("`") else { return input }
-        guard let regex = try? NSRegularExpression(pattern: #"`[^`\n]+`"#) else {
+        guard let regex = PrecompiledMarkdownRegexes.shared.inlineCode else {
             return input
         }
         let ns = input as NSString
@@ -766,10 +1009,7 @@ public enum MarkdownBlockParser {
 
     private static func replaceSidecarLinks(_ input: String) -> String {
         guard input.localizedCaseInsensitiveContains("sidecar://") else { return input }
-        guard let regex = try? NSRegularExpression(
-            pattern: #"\[([^\[\]]*)\]\(\s*sidecar:\/\/[^)\s]+(?:\s+"[^"]*")?\s*\)"#,
-            options: [.caseInsensitive]
-        ) else {
+        guard let regex = PrecompiledMarkdownRegexes.shared.sidecarLink else {
             return input
         }
         let ns = input as NSString
@@ -795,9 +1035,10 @@ public enum MarkdownBlockParser {
     }
 
     private static func restoreProtectedCode(_ input: String, inlineSlots: [String], fencedSlots: [String]) -> String {
-        guard !inlineSlots.isEmpty || !fencedSlots.isEmpty else { return input }
+        guard !inlineSlots.isEmpty || !fencedSlots.isEmpty,
+              let regex = PrecompiledMarkdownRegexes.shared.protectedCodeSlot else { return input }
         let text = input as NSString
-        let matches = protectedCodeSlot.matches(in: input, range: NSRange(location: 0, length: text.length))
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: text.length))
         var result = ""
         var cursor = 0
         for match in matches {
@@ -812,15 +1053,12 @@ public enum MarkdownBlockParser {
         return result
     }
 
-    private static func regexReplace(
+    private static func applyRegex(
         _ input: String,
-        pattern: String,
-        template: String,
-        options: NSRegularExpression.Options = []
+        regex: NSRegularExpression?,
+        template: String
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
-            return input
-        }
+        guard let regex else { return input }
         let range = NSRange(location: 0, length: (input as NSString).length)
         return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
     }
@@ -1158,6 +1396,16 @@ public enum MarkdownBlockParser {
         cells.append(current.trimmingCharacters(in: .whitespaces))
         return cells
     }
+
+    private static func normalizeTableCell(_ cell: String) -> String {
+        let trimmed = cell.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("<") else { return trimmed }
+        return trimmed.replacingOccurrences(
+            of: "<br\\s*/?>",
+            with: "\n",
+            options: [.regularExpression, .caseInsensitive]
+        )
+    }
 }
 
 // MARK: - Plan Progress Extractor (Mirrors Web orca-ux.js extractActivePlanItems)
@@ -1219,6 +1467,7 @@ public enum PlanChecklistExtractor {
     public static let maxPlanItems = 12
     private static let maxItemCharacters = 140
     private static let maxJSONCandidateChars = 24_000
+    private static let planCache = BoundedLockedCache<String, OptionalPlanCacheBox>(capacity: 128)
 
     /// Scans the last 25 non-user message texts (most recent first) for JSON plan/todos/steps
     /// arrays or Markdown checklists (- [x], - [ ], - [~]), deduplicating up to 12 items.
@@ -1226,9 +1475,25 @@ public enum PlanChecklistExtractor {
     public static func extract(fromTexts texts: [String]) -> HubPlanSummary? {
         guard !texts.isEmpty else { return nil }
         let startIdx = max(0, texts.count - maxScanMessages)
+        var sigParts: [String] = ["\(texts.count):\(startIdx)"]
+        sigParts.reserveCapacity(texts.count - startIdx + 1)
+        for idx in startIdx..<texts.count {
+            let item = texts[idx]
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in item.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x100000001b3
+            }
+            let midIdx = item.index(item.startIndex, offsetBy: item.count / 2)
+            let midEnd = item.index(midIdx, offsetBy: min(16, item.distance(from: midIdx, to: item.endIndex)))
+            sigParts.append("\(item.count):\(String(hash, radix: 16)):\(item.prefix(16)):\(item[midIdx..<midEnd]):\(item.suffix(16))")
+        }
+        let cacheKey = sigParts.joined(separator: "|")
+        if let cached = planCache.get(cacheKey) {
+            return cached.summary
+        }
 
         for idx in stride(from: texts.count - 1, through: startIdx, by: -1) {
-            guard !Task.isCancelled else { return nil }
             let raw = texts[idx]
             let rawItems = extractItemsFromText(raw)
             guard !rawItems.isEmpty else { continue }
@@ -1250,9 +1515,12 @@ public enum PlanChecklistExtractor {
             }
 
             if deduped.count >= 2 {
-                return HubPlanSummary(items: deduped)
+                let summary = HubPlanSummary(items: deduped)
+                planCache.set(cacheKey, value: OptionalPlanCacheBox(summary: summary))
+                return summary
             }
         }
+        planCache.set(cacheKey, value: OptionalPlanCacheBox(summary: nil))
         return nil
     }
 
@@ -1262,6 +1530,7 @@ public enum PlanChecklistExtractor {
             .replacingOccurrences(of: "\r", with: "\n")
         let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        let re = PrecompiledMarkdownRegexes.shared
 
         // 1. JSON candidates (plan / todos / steps / items)
         var jsonCandidates: [String] = []
@@ -1270,10 +1539,7 @@ public enum PlanChecklistExtractor {
                 jsonCandidates.append(trimmed)
             }
         }
-        if let fenceRegex = try? NSRegularExpression(
-            pattern: #"```(?:json|plan)?[ \t]*\n([\s\S]*?)```"#,
-            options: [.caseInsensitive]
-        ) {
+        if src.contains("```"), let fenceRegex = re.planFence {
             let ns = src as NSString
             let matches = fenceRegex.matches(in: src, range: NSRange(location: 0, length: ns.length))
             for m in matches {
@@ -1284,7 +1550,8 @@ public enum PlanChecklistExtractor {
             }
         }
         if jsonCandidates.isEmpty,
-           let keyRegex = try? NSRegularExpression(pattern: #""(?:plan|todos|steps)"\s*:\s*\["#),
+           src.contains("["),
+           let keyRegex = re.planJsonKey,
            keyRegex.firstMatch(in: src, range: NSRange(location: 0, length: (src as NSString).length)) != nil,
            let start = src.firstIndex(of: "{"),
            let end = src.lastIndex(of: "}"),
@@ -1336,12 +1603,11 @@ public enum PlanChecklistExtractor {
         }
 
         // 2. Markdown checklists outside code fences (- [x], - [ ], - [~], 1. [x])
+        guard src.contains("[") && src.contains("]") else { return [] }
         let lines = src.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var inFence = false
         var out: [(text: String, status: String)] = []
-        guard let checklistRegex = try? NSRegularExpression(
-            pattern: #"^\s*(?:[-*+]|\d+[.)])\s+\[([ xX✓✔\-~])\]\s+(.+)$"#
-        ) else {
+        guard let checklistRegex = re.planChecklist else {
             return []
         }
 
@@ -1419,10 +1685,11 @@ public enum PlanChecklistExtractor {
 
     private static func cleanChecklistItemText(_ raw: String) -> String {
         var s = raw
-        if let boldRe = try? NSRegularExpression(pattern: #"\*\*(.+?)\*\*"#) {
+        let re = PrecompiledMarkdownRegexes.shared
+        if s.contains("**"), let boldRe = re.planBold {
             s = boldRe.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
         }
-        if let codeRe = try? NSRegularExpression(pattern: #"`([^`]+)`"#) {
+        if s.contains("`"), let codeRe = re.planInlineCode {
             s = codeRe.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "$1")
         }
         return normalizeWhitespace(s, limit: maxItemCharacters)
@@ -2071,4 +2338,728 @@ public enum DiffAnnotationFormatter {
             .map(String.init)
             .joined(separator: replacement)
     }
+}
+
+// MARK: - 5. Native Artifact Reference & Markdown Link Preprocessor
+
+public struct HubArtifactPreviewRequest: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String { "\(path)\u{0000}\(cwd)" }
+    public var path: String
+    public var cwd: String
+
+    public init(path: String, cwd: String = "") {
+        self.path = path
+        self.cwd = cwd
+    }
+
+    public var filename: String {
+        HubArtifactReference.filename(for: path)
+    }
+}
+
+public enum HubArtifactReference {
+    public static let scheme = "harnesshub-artifact"
+    public static let previewHost = "preview"
+
+    public static let supportedExtensions: Set<String> = [
+        "pdf", "mp4", "m4v", "mov", "webm", "ogv", "mp3", "m4a", "wav", "ogg", "opus", "flac",
+        "html", "htm", "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "yaml", "yml",
+        "xml", "log", "rtf", "vtt", "srt", "toml", "py", "js", "mjs", "ts", "tsx", "jsx",
+        "css", "sh", "sql", "swift", "go", "rs", "java", "cpp", "c", "h",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+        "zip", "gz", "tar", "7z", "epub", "mkv", "avi", "heic", "parquet",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico",
+    ]
+
+    public static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico", "heic",
+    ]
+
+    private static let queryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+    public static func filename(for reference: String) -> String {
+        let clean = stripLineAnchor(from: reference.trimmingCharacters(in: .whitespacesAndNewlines))
+        let last = clean.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? clean
+        if let decoded = last.removingPercentEncoding, !decoded.isEmpty {
+            return decoded
+        }
+        return last.isEmpty ? reference : last
+    }
+
+    public static func fileExtension(for reference: String) -> String {
+        let name = filename(for: reference)
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return "" }
+        return String(name[name.index(after: dot)...]).lowercased()
+    }
+
+    public static func hasSupportedExtension(_ candidate: String) -> Bool {
+        let ext = fileExtension(for: candidate)
+        return !ext.isEmpty && supportedExtensions.contains(ext)
+    }
+
+    public static func artifactReference(raw: String, cwd: String = "", bareName: Bool = true) -> String? {
+        resolve(raw: raw, cwd: cwd, bareName: bareName, allowDeferredBareRelative: false)?.path
+    }
+
+    public static func resolve(
+        raw: String,
+        cwd: String = "",
+        bareName: Bool = true,
+        allowDeferredBareRelative: Bool = false
+    ) -> HubArtifactPreviewRequest? {
+        var ref = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ref.hasPrefix("<") && ref.hasSuffix(">") && ref.count >= 2 {
+            ref = String(ref.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !ref.isEmpty, ref.count <= 4096, !ref.hasPrefix("//"), !containsControlCharacters(ref) else {
+            return nil
+        }
+
+        let cleanCwd = sanitizeCwd(cwd)
+
+        // 1. Custom internal preview scheme: harnesshub-artifact://preview?path=...&cwd=...
+        if ref.lowercased().hasPrefix("\(scheme)://"), let url = URL(string: ref),
+           let parsed = parsePreviewURL(url) {
+            return HubArtifactPreviewRequest(
+                path: parsed.path,
+                cwd: parsed.cwd.isEmpty ? cleanCwd : parsed.cwd
+            )
+        }
+
+        // 2. Hub media API URLs (/api/media/artifact?path=... or /api/media/file?path=... or full http(s) URL)
+        if let extracted = extractMediaQueryReference(from: ref) {
+            let effectiveCwd = extracted.cwd.isEmpty ? cleanCwd : extracted.cwd
+            return resolve(
+                raw: extracted.path,
+                cwd: effectiveCwd,
+                bareName: true,
+                allowDeferredBareRelative: true
+            )
+        }
+
+        // Reject other server API routes
+        if isHubReservedRoute(ref) {
+            return nil
+        }
+
+        // 3. file:// URLs (both percent-encoded and raw spaces/Unicode)
+        if ref.lowercased().hasPrefix("file://") {
+            guard let localPath = extractLocalPathFromFileURI(ref),
+                  !containsDotDotSegment(localPath),
+                  hasSupportedExtension(localPath) else {
+                return nil
+            }
+            return HubArtifactPreviewRequest(path: localPath, cwd: cleanCwd)
+        }
+
+        // 4. sandbox:/mnt/data/...
+        if ref.lowercased().hasPrefix("sandbox:/mnt/data/") {
+            let stripped = stripLineAnchor(from: ref)
+            let suffix = String(stripped.dropFirst("sandbox:".count))
+            guard !containsDotDotSegment(suffix), hasSupportedExtension(suffix) else { return nil }
+            return HubArtifactPreviewRequest(path: stripped, cwd: cleanCwd)
+        }
+
+        // 5. Absolute POSIX, ~/..., or Windows drive C:\...
+        let isWindowsAbs = isWindowsDrivePath(ref)
+        let isPosixOrTilde = ref.hasPrefix("/") || ref.hasPrefix("~/")
+        if isWindowsAbs || isPosixOrTilde {
+            let cleaned = stripLineAnchor(from: ref)
+            guard !cleaned.hasPrefix("//"),
+                  !containsDotDotSegment(cleaned),
+                  hasSupportedExtension(cleaned) else {
+                return nil
+            }
+            if !isWindowsAbs && cleaned.contains(":") {
+                // Decode percent-encoding check or reject unexpected colons
+                return nil
+            }
+            return HubArtifactPreviewRequest(path: cleaned, cwd: cleanCwd)
+        }
+
+        // Reject any other URI scheme (https:, http:, mailto:, javascript:, data:, sidecar:, etc.) or fragment
+        if ref.hasPrefix("#") || hasURIScheme(ref) || ref.contains(" :") {
+            return nil
+        }
+
+        // 6. Relative path (e.g. output/demo.mp4, ./report.pdf, or bare filename when cwd / link context allows)
+        let cleanedRel = stripLineAnchor(from: ref)
+        guard !cleanedRel.isEmpty,
+              !cleanedRel.contains(":"),
+              !containsDotDotSegment(cleanedRel),
+              hasSupportedExtension(cleanedRel) else {
+            return nil
+        }
+
+        let normalizedForSlash = cleanedRel.hasPrefix("./") ? String(cleanedRel.dropFirst(2)) : cleanedRel
+        let hasSubdirSlash = normalizedForSlash.contains("/") || normalizedForSlash.contains("\\") || cleanedRel.hasPrefix("./")
+        if !bareName && !hasSubdirSlash {
+            return nil
+        }
+        if !hasSubdirSlash && cleanCwd.isEmpty && !allowDeferredBareRelative {
+            return nil
+        }
+        return HubArtifactPreviewRequest(path: cleanedRel, cwd: cleanCwd)
+    }
+
+    public static func buildPreviewURL(_ request: HubArtifactPreviewRequest) -> URL? {
+        buildPreviewURL(path: request.path, cwd: request.cwd)
+    }
+
+    public static func buildPreviewURL(path: String, cwd: String = "") -> URL? {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty,
+              let encPath = trimmedPath.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) else {
+            return nil
+        }
+        var urlString = "\(scheme)://\(previewHost)?path=\(encPath)"
+        let cleanCwd = sanitizeCwd(cwd)
+        if !cleanCwd.isEmpty,
+           let encCwd = cleanCwd.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) {
+            urlString += "&cwd=\(encCwd)"
+        }
+        return URL(string: urlString)
+    }
+
+    public static func parsePreviewURL(_ url: URL) -> HubArtifactPreviewRequest? {
+        guard url.scheme?.lowercased() == scheme else { return nil }
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let items = comps.queryItems else {
+            return nil
+        }
+        let path = items.first(where: { $0.name == "path" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !path.isEmpty else { return nil }
+        let cwd = sanitizeCwd(items.first(where: { $0.name == "cwd" })?.value ?? "")
+        return HubArtifactPreviewRequest(path: path, cwd: cwd)
+    }
+
+    public static func extractFromOpenURL(
+        _ url: URL,
+        activeBaseURL: URL? = nil,
+        fallbackCwd: String = ""
+    ) -> HubArtifactPreviewRequest? {
+        if let direct = parsePreviewURL(url) {
+            return HubArtifactPreviewRequest(
+                path: direct.path,
+                cwd: direct.cwd.isEmpty ? sanitizeCwd(fallbackCwd) : direct.cwd
+            )
+        }
+
+        let lowerScheme = url.scheme?.lowercased()
+        if lowerScheme == "http" || lowerScheme == "https" {
+            let pathLower = url.path.lowercased()
+            guard pathLower == "/api/media/artifact" || pathLower == "/api/media/file" else {
+                return nil
+            }
+            if let activeBaseURL,
+               let activeHost = activeBaseURL.host?.lowercased(),
+               let targetHost = url.host?.lowercased(),
+               activeHost != targetHost {
+                return nil
+            }
+            return resolve(
+                raw: url.absoluteString,
+                cwd: fallbackCwd,
+                bareName: true,
+                allowDeferredBareRelative: true
+            )
+        }
+
+        if lowerScheme == "file" || lowerScheme == "sandbox" || lowerScheme == nil || lowerScheme?.isEmpty == true {
+            return resolve(
+                raw: url.absoluteString,
+                cwd: fallbackCwd,
+                bareName: true,
+                allowDeferredBareRelative: true
+            )
+        }
+        return nil
+    }
+
+    /// Rewrites Markdown file/video links (including unencoded spaces, Chinese characters, and balanced parentheses),
+    /// angle-bracket paths (`</Volumes/...>`), and artifact inline code spans (`` `/Volumes/.../out.mp4` ``)
+    /// into `harnesshub-artifact://preview?...` links before Foundation `AttributedString(markdown:)` runs.
+    public static func preprocessInlineMarkdown(_ raw: String, cwd: String = "") -> String {
+        guard !raw.isEmpty, raw.contains(".") else { return raw }
+        guard raw.contains("(") || raw.contains("`") || raw.contains("<") else { return raw }
+
+        var slots: [String] = []
+        var markerPrefix = "\u{0002}HHART"
+        while raw.contains(markerPrefix) { markerPrefix += "X" }
+
+        func stash(_ fragment: String) -> String {
+            let idx = slots.count
+            slots.append(fragment)
+            return "\(markerPrefix)\(idx)\u{0002}"
+        }
+
+        // Pass 1: Protect inline code spans (`...` / ``...``). Convert standalone/inline artifact paths (`bareName: false`)
+        // unless the code span itself is the label of an outer `[`code`](target)` Markdown link.
+        let afterCode = rewriteInlineCodeSpans(raw, cwd: cwd, stash: stash)
+
+        // Pass 2: Rewrite Markdown links `[label](target)` (excluding images `![alt](target)`).
+        let afterLinks = rewriteMarkdownLinks(afterCode, cwd: cwd, stash: stash)
+
+        // Pass 3: Rewrite angle-bracket local paths `</Users/...>`, `</Volumes/...>`, `<~/...>`, `<file:///...>`.
+        let afterAngles = rewriteAngleBracketPaths(afterLinks, cwd: cwd, stash: stash)
+
+        guard !slots.isEmpty else { return afterAngles }
+        return restoreSlots(afterAngles, markerPrefix: markerPrefix, slots: slots)
+    }
+
+    // MARK: Private Helpers
+
+    private static func sanitizeCwd(_ cwd: String) -> String {
+        let trimmed = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.hasPrefix("__") { return "" }
+        return trimmed
+    }
+
+    private static func containsControlCharacters(_ s: String) -> Bool {
+        for scalar in s.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsDotDotSegment(_ path: String) -> Bool {
+        let candidates = [path, path.removingPercentEncoding].compactMap { $0 }
+        for item in candidates {
+            let parts = item.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            if parts.contains("..") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isHubReservedRoute(_ ref: String) -> Bool {
+        let lower = ref.lowercased()
+        for prefix in ["/api/", "/openclaw-native/"] {
+            if lower.hasPrefix(prefix) { return true }
+        }
+        return lower == "/api" || lower == "/openclaw-native"
+    }
+
+    private static func extractMediaQueryReference(from ref: String) -> (path: String, cwd: String)? {
+        let lower = ref.lowercased()
+        let isRelativeMedia = lower.hasPrefix("/api/media/artifact?") || lower.hasPrefix("/api/media/file?")
+        let isHTTPMedia = (lower.hasPrefix("http://") || lower.hasPrefix("https://"))
+            && (lower.contains("/api/media/artifact?") || lower.contains("/api/media/file?"))
+        guard isRelativeMedia || isHTTPMedia else { return nil }
+
+        let parseCandidate = isRelativeMedia ? "https://hub.local\(ref)" : ref
+        let comps = URLComponents(string: parseCandidate)
+            ?? parseCandidate.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URLComponents.init(string:))
+        guard let comps else { return nil }
+        let pathLower = comps.path.lowercased()
+        guard pathLower == "/api/media/artifact" || pathLower == "/api/media/file",
+              let items = comps.queryItems,
+              let targetPath = items.first(where: { $0.name == "path" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetPath.isEmpty else {
+            return nil
+        }
+        let targetCwd = items.first(where: { $0.name == "cwd" })?.value ?? ""
+        return (targetPath, sanitizeCwd(targetCwd))
+    }
+
+    private static func extractLocalPathFromFileURI(_ ref: String) -> String? {
+        let rawAfterScheme = String(ref.dropFirst("file://".count))
+        guard !rawAfterScheme.isEmpty else { return nil }
+        var body = rawAfterScheme
+        if body.lowercased().hasPrefix("localhost/") {
+            body = "/" + String(body.dropFirst("localhost/".count))
+        } else if !body.hasPrefix("/") && !isWindowsDrivePath(body) {
+            // Reject non-localhost remote file://host/share
+            return nil
+        }
+        body = stripLineAnchor(from: body)
+        if let qIdx = body.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            body = String(body[..<qIdx])
+        }
+        if body.count >= 3, body.first == "/" {
+            let dropSlash = String(body.dropFirst())
+            if isWindowsDrivePath(dropSlash) {
+                body = dropSlash
+            }
+        }
+        if let decoded = body.removingPercentEncoding, !decoded.isEmpty {
+            return decoded
+        }
+        return body
+    }
+
+    private static func isWindowsDrivePath(_ s: String) -> Bool {
+        let scalars = Array(s.unicodeScalars.prefix(3))
+        guard scalars.count == 3 else { return false }
+        let first = scalars[0].value
+        let isAlpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        return isAlpha && scalars[1] == ":" && (scalars[2] == "/" || scalars[2] == "\\")
+    }
+
+    private static func hasURIScheme(_ s: String) -> Bool {
+        guard let colon = s.firstIndex(of: ":"), colon > s.startIndex else { return false }
+        let prefix = s[..<colon]
+        guard let first = prefix.unicodeScalars.first else { return false }
+        let firstVal = first.value
+        guard (firstVal >= 65 && firstVal <= 90) || (firstVal >= 97 && firstVal <= 122) else { return false }
+        for scalar in prefix.unicodeScalars.dropFirst() {
+            let v = scalar.value
+            let ok = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57)
+                || scalar == "+" || scalar == "-" || scalar == "."
+            if !ok { return false }
+        }
+        return true
+    }
+
+    /// Strips `#L42`, `#L42-L50`, or `:42` / `:42:10` line-number suffixes from file references.
+    public static func stripLineAnchor(from raw: String) -> String {
+        var clean = raw
+        if let hashIdx = clean.lastIndex(of: "#") {
+            let suffix = clean[clean.index(after: hashIdx)...]
+            if suffix.first == "L" || suffix.first == "l" {
+                let rest = suffix.dropFirst()
+                if !rest.isEmpty && rest.allSatisfy({ $0.isNumber || $0 == "-" || $0 == "L" || $0 == "l" }) {
+                    clean = String(clean[..<hashIdx])
+                }
+            }
+        }
+        // Check trailing :line or :line:col (without stripping Windows drive C:\...)
+        let searchStart = isWindowsDrivePath(clean) ? clean.index(clean.startIndex, offsetBy: 2) : clean.startIndex
+        if searchStart < clean.endIndex, let firstColon = clean[searchStart...].firstIndex(of: ":") {
+            let tail = clean[clean.index(after: firstColon)...]
+            if !tail.isEmpty && tail.allSatisfy({ $0.isNumber || $0 == ":" }) {
+                let candidate = String(clean[..<firstColon])
+                if candidate.contains(".") {
+                    clean = candidate
+                }
+            }
+        }
+        return clean
+    }
+
+    private static func rewriteInlineCodeSpans(
+        _ input: String,
+        cwd: String,
+        stash: (String) -> String
+    ) -> String {
+        guard input.contains("`") else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            if input[i] != "`" {
+                out.append(input[i])
+                i = input.index(after: i)
+                continue
+            }
+            let tickStart = i
+            var tickCount = 0
+            while i < input.endIndex && input[i] == "`" {
+                tickCount += 1
+                i = input.index(after: i)
+            }
+            // Only rewrite single or double backtick inline spans; leave 3+ fences untouched
+            guard tickCount <= 2 else {
+                out.append(contentsOf: input[tickStart..<i])
+                continue
+            }
+            let delimiter = String(repeating: "`", count: tickCount)
+            var search = i
+            var closeStart: String.Index? = nil
+            while search < input.endIndex {
+                if input[search] == "\n" { break }
+                if input[search...].hasPrefix(delimiter) {
+                    let afterTicks = input.index(search, offsetBy: tickCount)
+                    if afterTicks == input.endIndex || input[afterTicks] != "`" {
+                        closeStart = search
+                        break
+                    }
+                    // Skip longer run of backticks
+                    while search < input.endIndex && input[search] == "`" {
+                        search = input.index(after: search)
+                    }
+                    continue
+                }
+                search = input.index(after: search)
+            }
+            guard let foundClose = closeStart else {
+                out.append(contentsOf: input[tickStart..<i])
+                continue
+            }
+            let closeEnd = input.index(foundClose, offsetBy: tickCount)
+            let fullSpan = String(input[tickStart..<closeEnd])
+            var inner = String(input[i..<foundClose])
+            if inner.count >= 2 && inner.first == " " && inner.last == " " {
+                inner = String(inner.dropFirst().dropLast())
+            }
+
+            // Do not wrap if this code span is already inside `[`code`](...)`
+            let precededByBracket = tickStart > input.startIndex && input[input.index(before: tickStart)] == "["
+            let followedByLinkClose = closeEnd < input.endIndex && input[closeEnd...].hasPrefix("](")
+            if !precededByBracket && !followedByLinkClose,
+               let req = resolve(raw: inner, cwd: cwd, bareName: false, allowDeferredBareRelative: false),
+               let previewURL = buildPreviewURL(req) {
+                out += stash("[\(fullSpan)](\(previewURL.absoluteString))")
+            } else {
+                out += stash(fullSpan)
+            }
+            i = closeEnd
+        }
+        return out
+    }
+
+    private static func rewriteMarkdownLinks(
+        _ input: String,
+        cwd: String,
+        stash: (String) -> String
+    ) -> String {
+        guard input.contains("[") && input.contains("](") else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            if input[i] == "\\" {
+                let next = input.index(after: i)
+                if next < input.endIndex {
+                    out.append(input[i])
+                    out.append(input[next])
+                    i = input.index(after: next)
+                    continue
+                }
+            }
+            if input[i] == "!",
+               input.index(after: i) < input.endIndex,
+               input[input.index(after: i)] == "[" {
+                out.append("![")
+                i = input.index(i, offsetBy: 2)
+                continue
+            }
+            guard input[i] == "[" else {
+                out.append(input[i])
+                i = input.index(after: i)
+                continue
+            }
+
+            // Scan `[label]` on the same line
+            let labelStart = input.index(after: i)
+            var cursor = labelStart
+            var bracketDepth = 1
+            var closeBracket: String.Index? = nil
+            while cursor < input.endIndex && input[cursor] != "\n" {
+                let ch = input[cursor]
+                if ch == "\\" {
+                    let next = input.index(after: cursor)
+                    cursor = next < input.endIndex ? input.index(after: next) : next
+                    continue
+                }
+                if ch == "[" {
+                    bracketDepth += 1
+                } else if ch == "]" {
+                    bracketDepth -= 1
+                    if bracketDepth == 0 {
+                        closeBracket = cursor
+                        break
+                    }
+                }
+                cursor = input.index(after: cursor)
+            }
+
+            guard let labelEnd = closeBracket,
+                  labelEnd > labelStart,
+                  input.index(after: labelEnd) < input.endIndex,
+                  input[input.index(after: labelEnd)] == "(" else {
+                out.append(input[i])
+                i = input.index(after: i)
+                continue
+            }
+
+            let openParen = input.index(after: labelEnd)
+            let destScanStart = input.index(after: openParen)
+            if let parsedDest = scanLinkDestination(in: input, from: destScanStart) {
+                let label = String(input[labelStart..<labelEnd])
+                if let req = resolve(
+                    raw: parsedDest.target,
+                    cwd: cwd,
+                    bareName: true,
+                    allowDeferredBareRelative: true
+                ), let previewURL = buildPreviewURL(req) {
+                    out += stash("[\(label)](\(previewURL.absoluteString))")
+                    i = parsedDest.afterCloseParen
+                    continue
+                }
+            }
+
+            out.append(input[i])
+            i = input.index(after: i)
+        }
+        return out
+    }
+
+    private static func scanLinkDestination(
+        in input: String,
+        from start: String.Index
+    ) -> (target: String, afterCloseParen: String.Index)? {
+        var idx = start
+        while idx < input.endIndex && (input[idx] == " " || input[idx] == "\t") {
+            idx = input.index(after: idx)
+        }
+        guard idx < input.endIndex, input[idx] != "\n" else { return nil }
+
+        // Angle-bracket form: [label](</Volumes/tmp/a b.mp4> "optional title")
+        if input[idx] == "<" {
+            let innerStart = input.index(after: idx)
+            var scan = innerStart
+            while scan < input.endIndex && input[scan] != ">" && input[scan] != "\n" {
+                scan = input.index(after: scan)
+            }
+            guard scan < input.endIndex, input[scan] == ">" else { return nil }
+            let target = String(input[innerStart..<scan])
+            var rest = input.index(after: scan)
+            while rest < input.endIndex && input[rest] != ")" && input[rest] != "\n" {
+                rest = input.index(after: rest)
+            }
+            guard rest < input.endIndex, input[rest] == ")" else { return nil }
+            return (target, input.index(after: rest))
+        }
+
+        // Standard / raw path form (supports spaces, CJK, and balanced parentheses inside filenames)
+        var scan = idx
+        var parenDepth = 1
+        var closeParen: String.Index? = nil
+        var inQuotes: Character? = nil
+        while scan < input.endIndex && input[scan] != "\n" {
+            let ch = input[scan]
+            if ch == "\\" {
+                let next = input.index(after: scan)
+                scan = next < input.endIndex ? input.index(after: next) : next
+                continue
+            }
+            if let q = inQuotes {
+                if ch == q { inQuotes = nil }
+                scan = input.index(after: scan)
+                continue
+            }
+            if (ch == "\"" || ch == "'"),
+               scan > idx,
+               input[input.index(before: scan)].isWhitespace {
+                inQuotes = ch
+                scan = input.index(after: scan)
+                continue
+            }
+            if ch == "(" {
+                parenDepth += 1
+            } else if ch == ")" {
+                parenDepth -= 1
+                if parenDepth == 0 {
+                    closeParen = scan
+                    break
+                }
+            }
+            scan = input.index(after: scan)
+        }
+
+        guard let endParen = closeParen else { return nil }
+        var rawInside = String(input[idx..<endParen]).trimmingCharacters(in: .whitespaces)
+        // Strip optional trailing Markdown link title: `path "title"` or `path 'title'`
+        if rawInside.count >= 3, (rawInside.last == "\"" || rawInside.last == "'") {
+            let quoteChar = rawInside.last!
+            let withoutClosing = rawInside.dropLast()
+            if let openQuote = withoutClosing.lastIndex(of: quoteChar),
+               openQuote > withoutClosing.startIndex,
+               withoutClosing[withoutClosing.index(before: openQuote)].isWhitespace {
+                rawInside = String(withoutClosing[..<openQuote]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        guard !rawInside.isEmpty else { return nil }
+        return (rawInside, input.index(after: endParen))
+    }
+
+    private static func rewriteAngleBracketPaths(
+        _ input: String,
+        cwd: String,
+        stash: (String) -> String
+    ) -> String {
+        guard input.contains("<") && input.contains(">") else { return input }
+        var out = ""
+        var i = input.startIndex
+        while i < input.endIndex {
+            guard input[i] == "<" else {
+                out.append(input[i])
+                i = input.index(after: i)
+                continue
+            }
+            let innerStart = input.index(after: i)
+            var scan = innerStart
+            while scan < input.endIndex && input[scan] != ">" && input[scan] != "<" && input[scan] != "\n" {
+                scan = input.index(after: scan)
+            }
+            guard scan < input.endIndex, input[scan] == ">" else {
+                out.append(input[i])
+                i = input.index(after: i)
+                continue
+            }
+            let inner = String(input[innerStart..<scan]).trimmingCharacters(in: .whitespaces)
+            let looksLikeLocalAnglePath = inner.hasPrefix("/")
+                || inner.hasPrefix("~/")
+                || inner.lowercased().hasPrefix("file://")
+                || inner.lowercased().hasPrefix("sandbox:/mnt/data/")
+                || isWindowsDrivePath(inner)
+            if looksLikeLocalAnglePath,
+               let req = resolve(raw: inner, cwd: cwd, bareName: false, allowDeferredBareRelative: false),
+               let previewURL = buildPreviewURL(req) {
+                let escapedLabel = inner
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "[", with: "\\[")
+                    .replacingOccurrences(of: "]", with: "\\]")
+                out += stash("[\(escapedLabel)](\(previewURL.absoluteString))")
+                i = input.index(after: scan)
+                continue
+            }
+            out.append(input[i])
+            i = input.index(after: i)
+        }
+        return out
+    }
+
+    private static func restoreSlots(_ text: String, markerPrefix: String, slots: [String]) -> String {
+        var current = text
+        for pass in 0..<4 {
+            guard current.contains(markerPrefix) else { break }
+            var rebuilt = ""
+            var idx = current.startIndex
+            var replacedAny = false
+            while idx < current.endIndex {
+                guard let found = current[idx...].range(of: markerPrefix) else {
+                    rebuilt.append(contentsOf: current[idx...])
+                    break
+                }
+                rebuilt.append(contentsOf: current[idx..<found.lowerBound])
+                var digitsEnd = found.upperBound
+                while digitsEnd < current.endIndex && current[digitsEnd].isNumber {
+                    digitsEnd = current.index(after: digitsEnd)
+                }
+                if digitsEnd > found.upperBound,
+                   digitsEnd < current.endIndex,
+                   current[digitsEnd] == "\u{0002}",
+                   let slotIdx = Int(current[found.upperBound..<digitsEnd]),
+                   slots.indices.contains(slotIdx) {
+                    rebuilt += slots[slotIdx]
+                    idx = current.index(after: digitsEnd)
+                    replacedAny = true
+                } else {
+                    rebuilt.append(contentsOf: current[found.lowerBound..<digitsEnd])
+                    idx = digitsEnd
+                }
+            }
+            current = rebuilt
+            if !replacedAny || pass == 3 { break }
+        }
+        return current
+    }
+}
+
+@MainActor
+public enum HubArtifactLinkDispatcher {
+    public static var openHandler: (@MainActor (HubArtifactPreviewRequest) -> Bool)? = nil
 }

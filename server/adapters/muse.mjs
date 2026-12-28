@@ -336,7 +336,18 @@ export const MUSE_CONTEXT_PRESETS = Object.freeze([
 const MAX_README_BYTES = 4096;
 const SESSION_CACHE_MAX_ENTRIES = 500;
 const PROBE_TIMEOUT_MS = 1500;
-const PROBE_CACHE_TTL_MS = 10_000;
+const MUSE_PROBE_FRESH_TTL_MS = 20_000;
+const MUSE_PROBE_SWR_MAX_MS = 180_000;
+
+let sharedMuseProbeCache = { key: "", at: 0, data: null };
+const sharedMuseProbeInFlight = new Map();
+
+export function resetMuseProbeCacheForTests() {
+  sharedMuseProbeCache = { key: "", at: 0, data: null };
+  sharedMuseProbeInFlight.clear();
+}
+
+export const resetMuseCachesForTests = resetMuseProbeCacheForTests;
 const EXCLUDED_WORKSPACE_ENTRIES = new Set([
   "node_modules",
   ".git",
@@ -814,11 +825,17 @@ export function createMuseAdapter({
     return out;
   };
 
-  const probe = async ({ force = false } = {}) => {
-    const now = Date.now();
-    if (!force && probeState.checked && now - probeState.at < PROBE_CACHE_TTL_MS) {
-      return { ...probeState };
-    }
+  const getProbeCacheKey = () =>
+    [
+      runtimeFile,
+      sessionsDir,
+      process.env.HARNESS_HUB_MUSE_BASE_URL || "",
+      process.env.BROWSEROS_MCP_URL || "",
+      process.env.HARNESS_HUB_BROWSEROS_RUNTIME_FILE || "",
+      process.env.HOME || "",
+    ].join("|");
+
+  const computeProbe = async (cacheKey) => {
     const t0 = Date.now();
     const knownArtifactsCount = countStoredSessions();
 
@@ -841,11 +858,15 @@ export function createMuseAdapter({
         knownArtifactsCount,
       };
       probeState = res;
-      return { ...res };
+      sharedMuseProbeCache = { key: cacheKey, at: res.at, data: res };
+      return res;
     }
 
     try {
-      const runtime = JSON.parse(await readFileImpl(runtimeFile, "utf8"));
+      const envRuntimeUrl = String(process.env.BROWSEROS_MCP_URL || "").trim();
+      const runtime = envRuntimeUrl
+        ? { url: envRuntimeUrl }
+        : JSON.parse(await readFileImpl(runtimeFile, "utf8"));
       const endpoint = endpointFromRuntime(runtime?.url);
       const callTool = await connect(endpoint, fetchImpl, AbortSignal.timeout(PROBE_TIMEOUT_MS));
       const list = await callTool("tabs", { action: "list" });
@@ -890,7 +911,8 @@ export function createMuseAdapter({
         knownArtifactsCount,
       };
       probeState = res;
-      return { ...res };
+      sharedMuseProbeCache = { key: cacheKey, at: res.at, data: res };
+      return res;
     } catch {
       const configuredOnDisk = hasValidRuntimeEndpointSync();
       const res = {
@@ -913,8 +935,50 @@ export function createMuseAdapter({
         knownArtifactsCount,
       };
       probeState = res;
-      return { ...res };
+      sharedMuseProbeCache = { key: cacheKey, at: res.at, data: res };
+      return res;
     }
+  };
+
+  const runDeduplicatedProbe = (cacheKey) => {
+    const inflight = sharedMuseProbeInFlight.get(cacheKey);
+    if (inflight) {
+      return inflight.then((res) => {
+        probeState = res;
+        return res;
+      });
+    }
+    const task = computeProbe(cacheKey).finally(() => {
+      if (sharedMuseProbeInFlight.get(cacheKey) === task) {
+        sharedMuseProbeInFlight.delete(cacheKey);
+      }
+    });
+    sharedMuseProbeInFlight.set(cacheKey, task);
+    return task;
+  };
+
+  const probe = async ({ force = false } = {}) => {
+    const cacheKey = getProbeCacheKey();
+    const now = Date.now();
+    if (!force && sharedMuseProbeCache.data && sharedMuseProbeCache.key === cacheKey) {
+      const age = now - sharedMuseProbeCache.at;
+      if (age < MUSE_PROBE_FRESH_TTL_MS) {
+        probeState = sharedMuseProbeCache.data;
+        return sharedMuseProbeCache.data;
+      }
+      if (age < MUSE_PROBE_SWR_MAX_MS) {
+        probeState = sharedMuseProbeCache.data;
+        void runDeduplicatedProbe(cacheKey).catch(() => {});
+        return sharedMuseProbeCache.data;
+      }
+    }
+    if (!force && probeState.checked && now - probeState.at < MUSE_PROBE_FRESH_TTL_MS) {
+      return { ...probeState };
+    }
+    if (force) {
+      return computeProbe(cacheKey);
+    }
+    return runDeduplicatedProbe(cacheKey);
   };
 
   const getDescriptor = () => {
@@ -1693,12 +1757,14 @@ export function createMuseAdapter({
   };
 
   const isSessionIdle = async (sessionId) => !activeRunBySessionId.has(safeSessionId(sessionId));
+  const hasActiveRun = (runId) => Boolean(runId && activeRunsByRunId.has(runId));
 
   return {
     id: "muse",
     getDescriptor,
     getCapabilities,
     probe,
+    hasActiveRun,
     listModels,
     listSessions,
     getSessionDetail,
@@ -1710,5 +1776,9 @@ export function createMuseAdapter({
     watchSession,
     isSessionIdle,
   };
+}
+
+export async function probeMuse({ force = false, config = {}, fetchImpl = globalThis.fetch, readFileImpl = readFile } = {}) {
+  return createMuseAdapter({ config, fetchImpl, readFileImpl }).probe({ force });
 }
 

@@ -13,7 +13,7 @@
 # on Harness Hub when running behind this proxy.
 
 upstream harness_hub_backend {
-    server ${HARNESS_HUB_UPSTREAM};
+    server ${HARNESS_HUB_UPSTREAM} max_fails=0;
     keepalive 32;
 }
 

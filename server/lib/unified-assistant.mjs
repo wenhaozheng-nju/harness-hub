@@ -1976,6 +1976,7 @@ export async function discoverMasterProviders({
   assistantConfig = {},
   fetchImpl = fetch,
   timeoutMs = 3000,
+  probe = true,
 } = {}) {
   const models = [];
   const seen = new Set();
@@ -2025,39 +2026,41 @@ export async function discoverMasterProviders({
       badgeZh: "已配置主调度端点",
     });
 
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    try {
-      const headers = {};
-      if (assistantConfig.apiKey) headers.Authorization = "Bearer " + assistantConfig.apiKey;
-      const modelsUrl = masterEndpoint(primaryBase, "models");
-      const res = await fetchImpl(modelsUrl, { method: "GET", headers, signal: ctrl.signal });
-      clearTimeout(timer);
-      health.customEndpoint.ok = res.ok;
-      if (!res.ok) health.customEndpoint.error = "HTTP " + res.status;
-      else {
-        const data = await res.json().catch(() => null);
-        const list = Array.isArray(data?.data) ? data.data : [];
-        for (const item of list.slice(0, 6)) {
-          if (item?.id && item.id !== primaryModel) {
-            addModel({
-              id: "openai-compat:" + item.id,
-              provider: "openai-compat",
-              baseUrl: primaryBase,
-              wireApi: normalizeMasterWire(assistantConfig.wireApi, primaryBase),
-              apiKey: String(assistantConfig.apiKey || ""),
-              model: String(item.id),
-              label: "OpenAI-Compatible · " + item.id,
-              badgeEn: "Discovered from endpoint",
-              badgeZh: "端点自动发现",
-            });
+    if (probe) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const headers = {};
+        if (assistantConfig.apiKey) headers.Authorization = "Bearer " + assistantConfig.apiKey;
+        const modelsUrl = masterEndpoint(primaryBase, "models");
+        const res = await fetchImpl(modelsUrl, { method: "GET", headers, signal: ctrl.signal });
+        clearTimeout(timer);
+        health.customEndpoint.ok = res.ok;
+        if (!res.ok) health.customEndpoint.error = "HTTP " + res.status;
+        else {
+          const data = await res.json().catch(() => null);
+          const list = Array.isArray(data?.data) ? data.data : [];
+          for (const item of list.slice(0, 6)) {
+            if (item?.id && item.id !== primaryModel) {
+              addModel({
+                id: "openai-compat:" + item.id,
+                provider: "openai-compat",
+                baseUrl: primaryBase,
+                wireApi: normalizeMasterWire(assistantConfig.wireApi, primaryBase),
+                apiKey: String(assistantConfig.apiKey || ""),
+                model: String(item.id),
+                label: "OpenAI-Compatible · " + item.id,
+                badgeEn: "Discovered from endpoint",
+                badgeZh: "端点自动发现",
+              });
+            }
           }
         }
+      } catch (err) {
+        clearTimeout(timer);
+        health.customEndpoint.ok = false;
+        health.customEndpoint.error = err?.message || String(err);
       }
-    } catch (err) {
-      clearTimeout(timer);
-      health.customEndpoint.ok = false;
-      health.customEndpoint.error = err?.message || String(err);
     }
   }
 
@@ -2065,7 +2068,7 @@ export async function discoverMasterProviders({
     /\/+$/,
     ""
   );
-  if (ollamaHost) {
+  if (ollamaHost && probe) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 1800));
     try {
@@ -2284,7 +2287,11 @@ export function createUnifiedAssistantManager({
     }
   }
 
+  let lastSavedStoreJson = "";
+  let storeMutationSeq = 0;
+
   function saveStore({ requirePersistence = false } = {}) {
+    storeMutationSeq += 1;
     if (!stateFile) return;
     const threadsSorted = [...store.threads].sort(
       (a, b) => Number(b.updatedAtMs || 0) - Number(a.updatedAtMs || 0)
@@ -2304,17 +2311,30 @@ export function createUnifiedAssistantManager({
         trimmedTurns.set(th, turns.slice(-MAX_TURNS_PER_THREAD));
       }
     }
+    const nextPayload = {
+      ...store,
+      pendingImageDeletes: [...pendingImageDeletes].map(([threadId, turnIds]) => ({
+        threadId,
+        turnIds,
+      })),
+      threads: threadsSorted.map((th) =>
+        trimmedTurns.has(th) ? { ...th, turns: trimmedTurns.get(th) } : th
+      ),
+    };
+    const serialized = JSON.stringify(nextPayload, null, 2) + "\n";
+    if (
+      !requirePersistence &&
+      !pruned.length &&
+      !retiredThreads.length &&
+      !trimmedTurns.size &&
+      serialized === lastSavedStoreJson
+    ) {
+      store.threads = threadsSorted;
+      return;
+    }
     try {
-      writeJsonAtomic(stateFile, {
-        ...store,
-        pendingImageDeletes: [...pendingImageDeletes].map(([threadId, turnIds]) => ({
-          threadId,
-          turnIds,
-        })),
-        threads: threadsSorted.map((th) =>
-          trimmedTurns.has(th) ? { ...th, turns: trimmedTurns.get(th) } : th
-        ),
-      });
+      writeFileAtomicSync(stateFile, serialized, { mode: 0o600, dirMode: 0o700 });
+      lastSavedStoreJson = serialized;
     } catch (error) {
       if (requirePersistence) {
         throw Object.assign(
@@ -2340,14 +2360,17 @@ export function createUnifiedAssistantManager({
     }
     if (addedPendingDeletes) {
       try {
-        writeJsonAtomic(stateFile, {
+        const postDeletePayload = {
           ...store,
           pendingImageDeletes: [...pendingImageDeletes].map(([threadId, turnIds]) => ({
             threadId,
             turnIds,
           })),
           threads: store.threads,
-        });
+        };
+        const postSerialized = JSON.stringify(postDeletePayload, null, 2) + "\n";
+        writeFileAtomicSync(stateFile, postSerialized, { mode: 0o600, dirMode: 0o700 });
+        lastSavedStoreJson = postSerialized;
       } catch {}
     }
   }
@@ -2469,14 +2492,46 @@ export function createUnifiedAssistantManager({
     }
   }
 
-  async function ensureProviders({ force = false } = {}) {
+  let providersInFlight = null;
+
+  async function ensureProviders({ force = false, probe = true } = {}) {
     const now = nowMs();
-    if (!force && cachedProviders && now - cachedProvidersAt < 15_000) {
+    if (!force && cachedProviders && (now - cachedProvidersAt < 15_000 || !probe)) {
       return cachedProviders;
     }
-    cachedProviders = await discoverProviders({ assistantConfig });
-    cachedProvidersAt = nowMs();
-    return cachedProviders;
+    if (!force && !probe && discoverProviders === discoverMasterProviders) {
+      return discoverMasterProviders({ assistantConfig, probe: false });
+    }
+    if (!force && providersInFlight) {
+      return providersInFlight;
+    }
+    const run = Promise.resolve()
+      .then(() => discoverProviders({ assistantConfig, probe }))
+      .then((res) => {
+        cachedProviders = res;
+        cachedProvidersAt = nowMs();
+        return res;
+      })
+      .finally(() => {
+        if (providersInFlight === run) providersInFlight = null;
+      });
+    providersInFlight = run;
+    if (!force && !probe) {
+      let timer = null;
+      return Promise.race([
+        run,
+        new Promise((resolve) => {
+          timer = setTimeout(
+            () => resolve(discoverMasterProviders({ assistantConfig, probe: false })),
+            50
+          );
+          timer.unref?.();
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+    }
+    return run;
   }
 
   function resolveEffectiveMasterSpec(requestedId, providers) {
@@ -2671,20 +2726,57 @@ export function createUnifiedAssistantManager({
     return snapshot;
   }
 
-  async function getStateSnapshot({ threadId = "", probe = true } = {}) {
-    const [ctx, providers] = await Promise.all([
-      Promise.resolve()
-        .then(() => getRuntimeContext())
-        .catch(() => ({
-          adapters: [],
-          models: {},
-          workspaces: [],
-          usageSummary: null,
-          localUsageRollups: null,
-          resources: null,
-        })),
-      ensureProviders({ force: probe }),
-    ]);
+  const stateSnapshotBaseInFlight = new Map();
+  const stateSnapshotInFlight = new Map();
+  const EMPTY_RUNTIME_CONTEXT = Object.freeze({
+    adapters: [],
+    models: {},
+    workspaces: [],
+    usageSummary: null,
+    localUsageRollups: null,
+    resources: null,
+    subscriptions: null,
+  });
+
+  function resolveRuntimeContextForSnapshot({ probe = true, fresh = false } = {}) {
+    const p = Promise.resolve()
+      .then(() => getRuntimeContext({ probe, fresh }))
+      .catch(() => EMPTY_RUNTIME_CONTEXT);
+    if (probe !== false || fresh) return p;
+    let timer = null;
+    return Promise.race([
+      p,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(EMPTY_RUNTIME_CONTEXT), 50);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  function fetchStateSnapshotBase({ probe = true, fresh = false } = {}) {
+    const baseKey = probe ? "probe" : "noprobe";
+    if (!fresh) {
+      const existing = stateSnapshotBaseInFlight.get(baseKey);
+      if (existing) return existing;
+    }
+    const task = Promise.all([
+      resolveRuntimeContextForSnapshot({ probe, fresh }),
+      ensureProviders({ force: Boolean(probe || fresh), probe: Boolean(probe || fresh) }),
+    ]).finally(() => {
+      if (stateSnapshotBaseInFlight.get(baseKey) === task) {
+        stateSnapshotBaseInFlight.delete(baseKey);
+      }
+    });
+    if (!fresh) {
+      stateSnapshotBaseInFlight.set(baseKey, task);
+    }
+    return task;
+  }
+
+  async function buildStateSnapshot({ threadId = "", probe = true, fresh = false } = {}) {
+    const [ctx, providers] = await fetchStateSnapshotBase({ probe, fresh });
     const telemetry = extractTelemetrySnapshot(ctx);
     const rawActive = threadId ? getThread(threadId) : store.threads[0] || null;
     const activeThread = rawActive ? overlayLiveSessionStates(rawActive) : null;
@@ -2706,6 +2798,26 @@ export function createUnifiedAssistantManager({
       threads: listThreads(),
       activeThread,
     };
+  }
+
+  function getStateSnapshot({ threadId = "", probe = true, fresh = false } = {}) {
+    const cleanThreadId = String(threadId || "");
+    const cleanProbe = Boolean(probe);
+    const cleanFresh = Boolean(fresh);
+    if (cleanFresh) {
+      return buildStateSnapshot({ threadId: cleanThreadId, probe: cleanProbe, fresh: true });
+    }
+    const inflightKey = `${cleanProbe ? 1 : 0}\0${cleanThreadId}\0${storeMutationSeq}`;
+    let pending = stateSnapshotInFlight.get(inflightKey);
+    if (!pending) {
+      pending = buildStateSnapshot({ threadId: cleanThreadId, probe: cleanProbe, fresh: false }).finally(() => {
+        if (stateSnapshotInFlight.get(inflightKey) === pending) {
+          stateSnapshotInFlight.delete(inflightKey);
+        }
+      });
+      stateSnapshotInFlight.set(inflightKey, pending);
+    }
+    return pending;
   }
 
   function rememberLinkedSession(th, { harness, sessionId, title, projectName, cwd, model, effort }) {
@@ -3149,10 +3261,23 @@ export function createUnifiedAssistantManager({
 
   async function loadDispatchDetail(dispatch) {
     if (dispatch.requiresNativeReview || !dispatch.sessionId || typeof getSessionDetail !== "function") return null;
-    return getSessionDetail(dispatch.harness, dispatch.sessionId, {
+    const bounded = await getSessionDetail(dispatch.harness, dispatch.sessionId, {
+      limit: 80, includeNativeMessages: true, nativeTurnId: dispatch.nativeTurnId,
+    }).catch(() => null);
+    if (!bounded?.hasMoreMessages) return bounded;
+    const sliced = getDispatchTranscript(bounded, dispatch);
+    if (
+      Array.isArray(sliced) &&
+      sliced.length > 0 &&
+      (!dispatch.nativeTurnId ||
+        (bounded.nativeMessages || bounded.messages || []).some((m) => m?.turnId === dispatch.nativeTurnId))
+    ) {
+      return bounded;
+    }
+    const full = await getSessionDetail(dispatch.harness, dispatch.sessionId, {
       limit: Infinity, includeNativeMessages: true, nativeTurnId: dispatch.nativeTurnId,
-    })
-      .catch(() => null);
+    }).catch(() => null);
+    return full || bounded;
   }
 
   function reconcileNativeDispatchError(detail, dispatch) {
@@ -3769,23 +3894,37 @@ export function createUnifiedAssistantManager({
       }
     }
     if (type === "message.delta" && typeof evt.text === "string") {
+      const prevPreview = dispatch.replyPreview;
+      const prevProgress = dispatch.progressText;
       updateReplyPreview(dispatch, evt.text, lang);
       dispatch.progressText = toPlainPreview(evt.text, 110);
-      changed = true;
-    } else if (type === "message.created" || type === "message.completed") {
-      if (evt.message?.role === "tool") {
-        dispatch.progressText = toPlainPreview(evt.message.title || evt.message.text || "tool", 90);
-        changed = true;
-      } else if (evt.message?.role === "assistant" && evt.message.text) {
-        updateReplyPreview(dispatch, String(evt.message.text), lang);
-        dispatch.progressText = toPlainPreview(evt.message.text, 110);
+      if (dispatch.replyPreview !== prevPreview || dispatch.progressText !== prevProgress) {
         changed = true;
       }
+    } else if (type === "message.created" || type === "message.completed") {
+      if (evt.message?.role === "tool") {
+        const nextProgress = toPlainPreview(evt.message.title || evt.message.text || "tool", 90);
+        if (dispatch.progressText !== nextProgress) {
+          dispatch.progressText = nextProgress;
+          changed = true;
+        }
+      } else if (evt.message?.role === "assistant" && evt.message.text) {
+        const prevPreview = dispatch.replyPreview;
+        const prevProgress = dispatch.progressText;
+        updateReplyPreview(dispatch, String(evt.message.text), lang);
+        dispatch.progressText = toPlainPreview(evt.message.text, 110);
+        if (dispatch.replyPreview !== prevPreview || dispatch.progressText !== prevProgress) {
+          changed = true;
+        }
+      }
     } else if (type === "interaction.created" || type === "interaction.request") {
-      dispatch.status = "waiting_input";
-      dispatch.progressText = L(lang, "Waiting for user input or approval", "子会话等待你的确认或回复");
-      changed = true;
-      urgent = true;
+      const nextProgress = L(lang, "Waiting for user input or approval", "子会话等待你的确认或回复");
+      if (dispatch.status !== "waiting_input" || dispatch.progressText !== nextProgress) {
+        dispatch.status = "waiting_input";
+        dispatch.progressText = nextProgress;
+        changed = true;
+        urgent = true;
+      }
     } else if (type === "interaction.resolved") {
       if (dispatch.status === "waiting_input") {
         dispatch.status = "running";

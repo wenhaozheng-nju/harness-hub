@@ -53,6 +53,45 @@ public struct EndpointRaceReport: Equatable, Codable, Sendable {
     }
 }
 
+/// Selects the active endpoint without flapping across equally-usable private routes
+/// (for example NAS LAN vs Mac LAN that proxy the same Hub backend).
+public enum EndpointSelectionPolicy {
+    public static func selectWinner(
+        from report: EndpointRaceReport,
+        currentEndpoint: HubEndpoint?,
+        pinnedEndpointId: String?,
+        forceIgnorePin: Bool,
+        hasActiveConnection: Bool
+    ) -> HubEndpoint? {
+        if !forceIgnorePin,
+           let pinnedId = pinnedEndpointId,
+           let pinned = report.results.first(where: { $0.endpoint.id == pinnedId && $0.reachable }) {
+            return pinned.endpoint
+        }
+
+        if !forceIgnorePin,
+           hasActiveConnection,
+           let current = currentEndpoint,
+           current.enabled,
+           let currentResult = report.results.first(where: {
+               $0.endpoint.id == current.id
+                   && $0.endpoint.baseURLString == current.baseURLString
+                   && $0.reachable
+           }) {
+            // Upgrade from public HTTPS relay when a direct LAN/Tailscale private route becomes reachable.
+            if current.kind == .publicHttps,
+               let privateBest = report.results
+                   .filter({ $0.reachable && ($0.endpoint.kind == .lanNas || $0.endpoint.kind == .tailscaleNas || $0.endpoint.kind == .lanMac) })
+                   .min(by: { $0.effectiveScoreMs < $1.effectiveScoreMs }) {
+                return privateBest.endpoint
+            }
+            return currentResult.endpoint
+        }
+
+        return report.winner?.endpoint ?? report.results.first(where: { $0.reachable })?.endpoint
+    }
+}
+
 public actor EndpointRacer {
     private let session: URLSession
     private let timeoutInterval: TimeInterval

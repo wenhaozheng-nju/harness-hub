@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { openReadOnlyDb } from "./db-utils.mjs";
 import { assertPathUnderRoots, sanitizeChildEnv, scrubSecrets } from "./security.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -11,8 +12,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
 const SAFE_AGENT_DIR_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const URL_LIKE_RE = /(?:https?|wss?|socks5?):\/\//i;
-
-let sqliteModulePromise = null;
 
 function readCpuTimesSnapshot(cpus = os.cpus()) {
   let idle = 0;
@@ -52,15 +51,6 @@ function sampleWindowsCpuUsedPct(cpus) {
     prevWinCpuSample = current;
   }
   return lastWinCpuUsedPct;
-}
-
-async function loadDatabaseSync() {
-  if (!sqliteModulePromise) {
-    sqliteModulePromise = import("node:sqlite")
-      .then((mod) => mod?.DatabaseSync || null)
-      .catch(() => null);
-  }
-  return sqliteModulePromise;
 }
 
 function roundNum(value, decimals = 1) {
@@ -473,12 +463,10 @@ async function readOpenClawCronFromSqlite(openclawHome) {
     return null;
   }
 
-  const DatabaseSync = await loadDatabaseSync();
-  if (!DatabaseSync) return null;
-
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
+    db = openReadOnlyDb(confinedDbPath, { timeout: 400 });
+    if (!db) return null;
     const jobColsRaw = db.prepare("PRAGMA table_info(cron_jobs)").all();
     if (!Array.isArray(jobColsRaw) || jobColsRaw.length === 0) {
       return null;
@@ -647,12 +635,10 @@ async function readCodexUsageRollup(codexHome, nowMs) {
     return null;
   }
 
-  const DatabaseSync = await loadDatabaseSync();
-  if (!DatabaseSync) return null;
-
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
+    db = openReadOnlyDb(confinedDbPath, { timeout: 400 });
+    if (!db) return null;
     const colsRaw = db.prepare("PRAGMA table_info(threads)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -733,12 +719,10 @@ async function readCopilotUsageRollup(copilotHome, nowMs) {
     return null;
   }
 
-  const DatabaseSync = await loadDatabaseSync();
-  if (!DatabaseSync) return null;
-
   let db = null;
   try {
-    db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
+    db = openReadOnlyDb(confinedDbPath, { timeout: 400 });
+    if (!db) return null;
     const colsRaw = db.prepare("PRAGMA table_info(assistant_usage_events)").all();
     if (!Array.isArray(colsRaw) || colsRaw.length === 0) return null;
     const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));
@@ -853,9 +837,6 @@ async function readOpenClawUsageRollup(openclawHome, nowMs) {
     return null;
   }
 
-  const DatabaseSync = await loadDatabaseSync();
-  if (!DatabaseSync) return null;
-
   const cutoff24h = nowMs - DAY_MS;
   const cutoff7d = nowMs - WEEK_MS;
   let dbsScanned = 0;
@@ -877,7 +858,8 @@ async function readOpenClawUsageRollup(openclawHome, nowMs) {
 
     let db = null;
     try {
-      db = new DatabaseSync(confinedDbPath, { readOnly: true, timeout: 400 });
+      db = openReadOnlyDb(confinedDbPath, { timeout: 400 });
+      if (!db) continue;
       const colsRaw = db.prepare("PRAGMA table_info(session_nodes)").all();
       if (!Array.isArray(colsRaw) || colsRaw.length === 0) continue;
       const cols = new Set(colsRaw.map((c) => String(c?.name || "").toLowerCase()));

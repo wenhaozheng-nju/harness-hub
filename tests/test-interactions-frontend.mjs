@@ -67,6 +67,10 @@ function setup(followupQueue = null) {
       close() {}
     },
     lastWakeProbeAt: 0,
+    sseConnectStartedAt: 0,
+    lastActiveSessionEventAt: 0,
+    activeTranscriptSeq: 0,
+    activeSessionStateSeq: 0,
     attentionTracker: null,
     followupImages: null,
     followupQueue,

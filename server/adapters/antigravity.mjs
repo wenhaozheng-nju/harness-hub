@@ -11,17 +11,27 @@ import {
   buildCascadeUserInteractionPayload,
   connectAntigravityDesktop,
   createAntigravityDesktopCatalog,
+  discoverHub,
   extractStepInteraction,
+  invalidateAntigravityDaemonCache,
   isWaitingTrajectoryStep,
   readAntigravityModelCatalog,
   readCascadeTrajectorySteps,
+  resetAntigravityDaemonCacheForTests,
 } from "../lib/antigravity-desktop.mjs";
 import { activeAntigravityWorkerIds, isAntigravityNativeIdle } from "../lib/antigravity-swarm-status.mjs";
 import { expandUserPath, samePath, stripWinVerbatimPrefix } from "../lib/platform.mjs";
+import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertPathUnderRoots, canUseFullAccess, safeSessionId, scrubSecrets } from "../lib/security.mjs";
 
-export { buildCascadeUserInteractionPayload, extractStepInteraction };
+export {
+  buildCascadeUserInteractionPayload,
+  discoverHub,
+  extractStepInteraction,
+  invalidateAntigravityDaemonCache,
+  resetAntigravityDaemonCacheForTests,
+};
 
 const CONVERSATION = "/product.v1.ConversationService/";
 const LANGUAGE_SERVER = "/exa.language_server_pb.LanguageServerService/";
@@ -207,6 +217,8 @@ export function createAntigravityAdapter({
     for (const [index, step] of nativeSteps.entries()) {
       if (step.userInput && step.status === "CORTEX_STEP_STATUS_DONE") {
         cache.set(offset + index, step.metadata?.isInterruptingStep === true);
+      } else if (step && step.status === "CORTEX_STEP_STATUS_DONE" && !cache.has(offset + index)) {
+        cache.set(offset + index, false);
       }
     }
     if (cache.size) {
@@ -296,10 +308,41 @@ export function createAntigravityAdapter({
     return sContent.length > pContent.length ? secondary : primary;
   }
 
+  const agyTranscriptParseCache = new Map();
+  const AGY_TRANSCRIPT_CACHE_MAX = 24;
+  const agyRpcStepOverrideCache = new Map();
+  const AGY_RPC_OVERRIDE_CACHE_MAX = 32;
+
+  async function getAgyTranscriptStatSignature(logsDir) {
+    const statPart = async (fp) => {
+      try {
+        const st = await fs.stat(fp);
+        return st.isFile() ? `${st.ino}:${st.size}:${st.mtimeMs}` : "0";
+      } catch {
+        return "0";
+      }
+    };
+    const [shortSig, fullSig] = await Promise.all([
+      statPart(path.join(logsDir, "transcript.jsonl")),
+      statPart(path.join(logsDir, "transcript_full.jsonl")),
+    ]);
+    if (shortSig === "0" && fullSig === "0") return "";
+    return `${logsDir}|${shortSig}|${fullSig}`;
+  }
+
   async function readTranscript(id) {
     const brain = path.join(home, "brain");
     const sysGen = path.join(brain, id, ".system_generated");
     const logsDir = path.join(sysGen, "logs");
+    const statSig = await getAgyTranscriptStatSignature(logsDir);
+    if (statSig) {
+      const cached = agyTranscriptParseCache.get(statSig);
+      if (cached) {
+        agyTranscriptParseCache.delete(statSig);
+        agyTranscriptParseCache.set(statSig, cached);
+        return structuredClone(cached);
+      }
+    }
     const [fullText, shortText] = await Promise.all([
       readFileTail(path.join(logsDir, "transcript_full.jsonl"), brain, MAX_TRANSCRIPT_BYTES, true),
       readFileTail(path.join(logsDir, "transcript.jsonl"), brain, MAX_TRANSCRIPT_BYTES, true),
@@ -329,6 +372,13 @@ export function createAntigravityAdapter({
         if (fullToolOut.trim()) step.content = fullToolOut;
       })
     );
+    if (statSig) {
+      if (agyTranscriptParseCache.size >= AGY_TRANSCRIPT_CACHE_MAX) {
+        const oldest = agyTranscriptParseCache.keys().next().value;
+        if (oldest !== undefined) agyTranscriptParseCache.delete(oldest);
+      }
+      agyTranscriptParseCache.set(statSig, structuredClone(ordered));
+    }
     return ordered;
   }
 
@@ -353,8 +403,7 @@ export function createAntigravityAdapter({
       const confined = assertPathUnderRoots(file, [home]);
       const stat = await fs.lstat(confined);
       if (!stat.isFile() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) return null;
-      const { DatabaseSync } = await import("node:sqlite");
-      return new DatabaseSync(confined, { readOnly: true });
+      return openReadOnlyDb(confined, { timeout: 400 });
     } catch {
       return null;
     }
@@ -669,7 +718,11 @@ export function createAntigravityAdapter({
       }
 
       const targets = [
-        ...active.map(([cid, info]) => [cid, info, 0]),
+        ...active.map(([cid, info]) => [
+          cid,
+          info,
+          hasOutstandingCascadeInteraction(cid) ? 0 : Math.max(0, (Number(info?.stepCount) || 0) - 32),
+        ]),
         ...idleProbes.map(([cid, info]) => [
           cid,
           info,
@@ -726,6 +779,68 @@ export function createAntigravityAdapter({
       hasPendingNativeWork(id),
     ]);
     if (!native && !steps.length && !sessions.has(id)) throw httpError("Antigravity conversation not found", 404);
+    let rpcCheckedAllTruncated = false;
+    if (native && steps.length) {
+      const liveTrajId = String(native?.trajectoryId || native?.metadata?.trajectoryId || "");
+      let rpcCache = agyRpcStepOverrideCache.get(id);
+      if (!rpcCache || (liveTrajId && rpcCache.trajectoryId && rpcCache.trajectoryId !== liveTrajId)) {
+        rpcCache = { trajectoryId: liveTrajId, checkedStepIndices: new Set(), contentByStepIndex: new Map() };
+        if (agyRpcStepOverrideCache.size >= AGY_RPC_OVERRIDE_CACHE_MAX && !agyRpcStepOverrideCache.has(id)) {
+          const oldest = agyRpcStepOverrideCache.keys().next().value;
+          if (oldest !== undefined) agyRpcStepOverrideCache.delete(oldest);
+        }
+        agyRpcStepOverrideCache.set(id, rpcCache);
+      } else if (liveTrajId && !rpcCache.trajectoryId) {
+        rpcCache.trajectoryId = liveTrajId;
+      }
+      if (rpcCache.contentByStepIndex.size > 0) {
+        for (const step of steps) {
+          const cachedContent = rpcCache.contentByStepIndex.get(step.step_index);
+          if (cachedContent && (hasRawStepTruncation(step.content) || cachedContent.length > String(step.content || "").length)) {
+            step.content = cachedContent;
+          }
+        }
+      }
+      let firstUncheckedTruncatedIdx = null;
+      for (const step of steps) {
+        if ((step.type === "USER_INPUT" || step.type === "PLANNER_RESPONSE") && hasRawStepTruncation(step.content)) {
+          if (!rpcCache.checkedStepIndices.has(step.step_index)) {
+            if (firstUncheckedTruncatedIdx === null || step.step_index < firstUncheckedTruncatedIdx) {
+              firstUncheckedTruncatedIdx = step.step_index;
+            }
+          }
+        }
+      }
+      if (firstUncheckedTruncatedIdx !== null) {
+        const rpcOffset = Math.max(0, firstUncheckedTruncatedIdx);
+        const rpcSteps = await getConnection()
+          .then((callRpc) => readCascadeTrajectorySteps(callRpc, id, rpcOffset, 3000))
+          .catch(() => []);
+        if (rpcSteps.length > 0) {
+          const byIdx = new Map(steps.map((s) => [s.step_index, s]));
+          for (let i = 0; i < rpcSteps.length; i++) {
+            const idx = rpcOffset + i;
+            rpcCache.checkedStepIndices.add(idx);
+            const rpcStep = rpcSteps[i];
+            const target = byIdx.get(idx);
+            if (!target || !hasRawStepTruncation(target.content)) continue;
+            const rpcText = target.type === "USER_INPUT"
+              ? String(rpcStep?.userInput?.items?.map((it) => it?.text || "").join("\n") || rpcStep?.userInput?.text || "").trim()
+              : String(rpcStep?.plannerResponse?.modifiedResponse || rpcStep?.plannerResponse?.response || "").trim();
+            if (rpcText && !hasRawStepTruncation(rpcText)) {
+              target.content = rpcText;
+              rpcCache.contentByStepIndex.set(idx, rpcText);
+            }
+          }
+        }
+      }
+      rpcCheckedAllTruncated = !steps.some(
+        (step) =>
+          (step.type === "USER_INPUT" || step.type === "PLANNER_RESPONSE") &&
+          hasRawStepTruncation(step.content) &&
+          !rpcCache.checkedStepIndices.has(step.step_index)
+      );
+    }
     const summary = buildSummary(id, {
       status: swarm?.size || pending ? "RUN_STATE_RUNNING" : native?.state?.runState,
       summary: native?.state?.summary,
@@ -753,6 +868,7 @@ export function createAntigravityAdapter({
       canSteer: canSteerConversation(id, native, swarm, pending, active),
       supportsSteer: true,
       activeTurnId: active?.turnId || null,
+      ...(rpcCheckedAllTruncated ? { rpcCheckedAllTruncated: true } : {}),
     };
   }
 
@@ -1366,6 +1482,7 @@ export function createAntigravityAdapter({
   return {
     id: "antigravity",
     getDescriptor,
+    hasActiveRun: (runId) => Boolean(runId && watchers.has(runId)),
     listModels: listDesktopModels,
     listSessions,
     getSessionDetail,

@@ -289,6 +289,18 @@ public struct RootShellView: View {
         }
         .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: coordinator.toastMessage)
+        .environment(\.hubOpenArtifact) { req in
+            coordinator.presentArtifactPreview(req)
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            if coordinator.handleIncomingArtifactURL(url) {
+                return .handled
+            }
+            return .systemAction
+        })
+        .sheet(item: $coordinator.activeArtifactPreview) { req in
+            ArtifactPreviewSheet(coordinator: coordinator, request: req)
+        }
         .sheet(isPresented: $coordinator.showLaunchpadSheet) {
             LaunchpadSheetView(coordinator: coordinator)
         }
@@ -297,8 +309,11 @@ public struct RootShellView: View {
         }
         .sheet(isPresented: $coordinator.showOfflineSheet) {
             OfflineSnapshotSheet(coordinator: coordinator)
+                .hubArtifactPreviewHost(coordinator: coordinator)
         }
-        .sheet(isPresented: $coordinator.showJumpPalette) {
+        .sheet(isPresented: $coordinator.showJumpPalette, onDismiss: {
+            coordinator.presentPendingJumpSheetIfNeeded()
+        }) {
             JumpPaletteSheet(coordinator: coordinator)
         }
         .sheet(isPresented: $coordinator.showActivityInbox) {
@@ -321,6 +336,7 @@ public struct RootShellView: View {
         }
         .sheet(isPresented: $coordinator.showCrossHarnessSheet) {
             CrossHarnessSheetView(coordinator: coordinator)
+                .hubArtifactPreviewHost(coordinator: coordinator)
         }
     }
 }

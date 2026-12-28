@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { openReadOnlyDb } from "./db-utils.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -290,7 +291,7 @@ export function syncSessionToDesktopDb({
 
   let db;
   try {
-    db = new DatabaseSync(desktopDbPath, { timeout: 2500 });
+    db = new DatabaseSync(desktopDbPath, { timeout: 600 });
     const sessionCols = readTableColumns(db, "sessions");
     // Require full Copilot Desktop schema (`session_type`) so minimal test stubs are untouched.
     if (!sessionCols || !sessionCols.has("id") || !sessionCols.has("session_type")) {
@@ -537,7 +538,8 @@ export function backfillRecentSessionsToDesktopDb({
   let rows = [];
   let sdb;
   try {
-    sdb = new DatabaseSync(sessionDbPath, { readOnly: true });
+    sdb = openReadOnlyDb(sessionDbPath, { timeout: 400 });
+    if (!sdb) return { syncedCount: 0, repairedCount: 0, refreshHints: [] };
     rows = sdb
       .prepare(
         [
@@ -562,7 +564,7 @@ export function backfillRecentSessionsToDesktopDb({
   const refreshHints = [];
   let ddb;
   try {
-    ddb = new DatabaseSync(desktopDbPath, { timeout: 2500 });
+    ddb = new DatabaseSync(desktopDbPath, { timeout: 600 });
     const sessionCols = readTableColumns(ddb, "sessions");
     if (!sessionCols || !sessionCols.has("session_type")) {
       return { syncedCount: 0, repairedCount: 0, refreshHints };
@@ -1205,7 +1207,8 @@ export function createCopilotDesktopSyncBridge({
     if (!fs.existsSync(desktopDbPath)) return hints;
     let db;
     try {
-      db = new DatabaseSync(desktopDbPath, { readOnly: true });
+      db = openReadOnlyDb(desktopDbPath, { timeout: 400 });
+      if (!db) return hints;
       const projectCols = readTableColumns(db, "projects");
       if (projectCols?.has("main_repo_path")) {
         const orderClause = projectCols.has("last_opened_at") ? "ORDER BY last_opened_at DESC" : "";

@@ -112,9 +112,14 @@ public final class KeychainAuthStore: Sendable {
         deleteCredentials()
     }
 
-    public func authenticateBiometricsIfNeeded(reason: String = "解锁 Harness Hub 控制台") async -> Bool {
-        guard let creds = loadCredentials(), creds.biometricLockEnabled else {
-            return true
+    public func authenticateBiometricsIfNeeded(
+        reason: String = "解锁 Harness Hub 控制台",
+        force: Bool = false
+    ) async -> Bool {
+        if !force {
+            guard let creds = loadCredentials(), creds.biometricLockEnabled else {
+                return true
+            }
         }
         let context = LAContext()
         var error: NSError?

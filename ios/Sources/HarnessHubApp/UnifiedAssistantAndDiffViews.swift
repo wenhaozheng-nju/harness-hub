@@ -104,7 +104,7 @@ private enum AssistantImageEncoder {
 
 private enum AssistantDisplayMeta {
     static let orderedHarnesses: [String] = [
-        "codex", "antigravity", "copilot", "openclaw", "claude", "gemini", "muse"
+        "codex", "antigravity", "copilot", "openclaw", "claude", "claude-mac", "gemini", "muse"
     ]
 
     struct StarterItem: Identifiable {
@@ -327,9 +327,11 @@ private enum AssistantDisplayMeta {
 
 public struct NativeUnifiedAssistantView: View {
     @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var composerFocused = false
+    @State private var composerFocusRequestToken: Int = 0
     @State private var showThreadsSheet: Bool = false
+    @State private var showIPadSidebar: Bool = true
     @State private var showModelScoresSheet: Bool = false
     @State private var showPreferencesSheet: Bool = false
     @State private var showQuotaStrip: Bool = true
@@ -337,9 +339,15 @@ public struct NativeUnifiedAssistantView: View {
     @State private var showPhotoPicker: Bool = false
     @State private var isEncodingImages: Bool = false
 
+    private static let initialVisibleTurnWindow = 16
+    private static let expandTurnWindowStep = 20
+
     @State private var isNearBottom: Bool = true
+    @State private var followBottomIntent: Bool = true
+    @State private var assistantScrollActivity = NativeTranscriptScrollActivity()
     @State private var shouldScrollAfterSend: Bool = false
     @State private var selectedTranscriptMessageId: String?
+    @State private var visibleTurnWindow: Int = Self.initialVisibleTurnWindow
 
     private let bottomAnchorId = "assistant-stream-bottom-anchor"
 
@@ -363,10 +371,33 @@ public struct NativeUnifiedAssistantView: View {
         }
     }
 
-    private var hasComposerContent: Bool {
+    private func hasComposerContentSnapshot() -> Bool {
         coordinator.assistantComposer.hasText
             || !coordinator.assistantQuotes.isEmpty
             || !coordinator.assistantImages.isEmpty
+    }
+
+    private func requestComposerFocus() {
+        composerFocusRequestToken &+= 1
+    }
+
+    private var isRegularIPadWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var assistantMainStageColumn: some View {
+        VStack(spacing: 0) {
+            if !coordinator.authenticated {
+                unauthenticatedBanner
+            }
+
+            masterHealthAndQuotaHeader
+
+            turnsStreamArea
+
+            assistantComposerDock
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     public var body: some View {
@@ -374,16 +405,17 @@ public struct NativeUnifiedAssistantView: View {
             ZStack {
                 HubTheme.canvas.ignoresSafeArea()
 
-                VStack(spacing: 0) {
-                    if !coordinator.authenticated {
-                        unauthenticatedBanner
+                if isRegularIPadWidth {
+                    HStack(spacing: 0) {
+                        if showIPadSidebar {
+                            AssistantThreadsSidebarPanel(coordinator: coordinator)
+                                .frame(width: 300)
+                            Divider().overlay(HubTheme.border)
+                        }
+                        assistantMainStageColumn
                     }
-
-                    masterHealthAndQuotaHeader
-
-                    turnsStreamArea
-
-                    assistantComposerDock
+                } else {
+                    assistantMainStageColumn
                 }
             }
             .navigationTitle(activeThreadTitle)
@@ -392,7 +424,13 @@ public struct NativeUnifiedAssistantView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         coordinator.triggerHaptic(.light)
-                        showThreadsSheet = true
+                        if isRegularIPadWidth {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showIPadSidebar.toggle()
+                            }
+                        } else {
+                            showThreadsSheet = true
+                        }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "sidebar.left")
@@ -783,6 +821,13 @@ public struct NativeUnifiedAssistantView: View {
         let activeThread = coordinator.assistantState.activeThread
         let turns = activeThread?.turns ?? []
         let lastTurnId = turns.last.map { "\(activeThread?.id ?? ""):\($0.id)" }
+        let lastTurnProgressSig: String = {
+            guard let t = turns.last else { return "" }
+            let dispatchSig = t.dispatches.map { d in
+                "\(d.attempt):\(d.status):\(d.replyPreview.utf16.count):\(d.acceptance?.verdict ?? "")"
+            }.joined(separator: ",")
+            return "\(t.id)|\(t.status)|\(t.assistantReply.utf16.count)|\(dispatchSig)"
+        }()
 
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
@@ -792,30 +837,78 @@ public struct NativeUnifiedAssistantView: View {
                     bottomID: bottomAnchorId,
                     spacing: 14,
                     bottomPadding: 12,
-                    onProximityChange: { isNearBottom = $0 }
+                    maxContentWidth: isRegularIPadWidth ? 960 : .infinity,
+                    scrollActivity: assistantScrollActivity,
+                    onProximityChange: { isNear in
+                        if isNear {
+                            assistantScrollActivity.markNearBottom()
+                            if !isNearBottom { isNearBottom = true }
+                            if !followBottomIntent { followBottomIntent = true }
+                        } else if assistantScrollActivity.isUserScrolling {
+                            if isNearBottom { isNearBottom = false }
+                            if followBottomIntent { followBottomIntent = false }
+                            assistantScrollActivity.cancelFollow()
+                        } else if !followBottomIntent {
+                            if isNearBottom { isNearBottom = false }
+                        } else if selectedTranscriptMessageId == nil {
+                            if assistantScrollActivity.canAutoFollowFromNonNear {
+                                assistantScrollActivity.requestFollow(fromNonNearProximity: true) {
+                                    scrollToBottom(proxy, animated: false, preserveSelection: true)
+                                }
+                            } else {
+                                if isNearBottom { isNearBottom = false }
+                            }
+                        } else {
+                            if isNearBottom { isNearBottom = false }
+                        }
+                    }
                 ) {
                     assistantTurnsStackContent(activeThread: activeThread)
                 }
-                .onDisappear { selectedTranscriptMessageId = nil }
+                .onDisappear {
+                    selectedTranscriptMessageId = nil
+                    assistantScrollActivity.cancelFollow()
+                }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.refreshAssistantState(probe: false, fresh: true, quiet: false)
                 }
+                .onChange(of: activeThread?.id) { _, _ in
+                    visibleTurnWindow = Self.initialVisibleTurnWindow
+                }
                 .onChange(of: lastTurnId) { previous, latest in
                     guard let latest, let threadId = activeThread?.id else { return }
+                    assistantScrollActivity.resetFollowBackoff()
                     if previous?.hasPrefix("\(threadId):") != true {
                         // The new populated viewport handles its own initial position.
                         shouldScrollAfterSend = false
+                        isNearBottom = true
+                        followBottomIntent = true
                     } else if previous != latest,
-                              shouldScrollAfterSend || (isNearBottom && selectedTranscriptMessageId == nil) {
+                              shouldScrollAfterSend || ((isNearBottom || followBottomIntent) && selectedTranscriptMessageId == nil && !assistantScrollActivity.isUserScrolling) {
                         shouldScrollAfterSend = false
-                        scrollToBottom(proxy, animated: true, preserveSelection: true)
+                        assistantScrollActivity.requestFollow {
+                            scrollToBottom(proxy, animated: false, preserveSelection: true)
+                        }
+                    }
+                }
+                .onChange(of: lastTurnProgressSig) { previous, latest in
+                    guard !previous.isEmpty, previous != latest,
+                          (isNearBottom || followBottomIntent),
+                          selectedTranscriptMessageId == nil,
+                          !assistantScrollActivity.isUserScrolling else { return }
+                    assistantScrollActivity.resetFollowBackoff()
+                    assistantScrollActivity.requestFollow {
+                        scrollToBottom(proxy, animated: false, preserveSelection: true)
                     }
                 }
 
                 if !turns.isEmpty && !isNearBottom && selectedTranscriptMessageId == nil {
                     Button {
+                        assistantScrollActivity.cancelFollow()
                         coordinator.triggerHaptic(.light)
+                        followBottomIntent = true
+                        isNearBottom = true
                         scrollToBottom(proxy, animated: true)
                     } label: {
                         HStack(spacing: 4) {
@@ -847,14 +940,68 @@ public struct NativeUnifiedAssistantView: View {
     private func assistantTurnsStackContent(activeThread: AssistantThreadDetail?) -> some View {
         let turns = activeThread?.turns ?? []
         if let thread = activeThread, !turns.isEmpty {
-            ForEach(Array(turns.enumerated()), id: \.element.id) { index, turn in
+            let windowLimit = max(Self.initialVisibleTurnWindow, visibleTurnWindow)
+            let visibleTurns = turns.count > windowLimit ? Array(turns.suffix(windowLimit)) : turns
+            let hiddenEarlierCount = max(0, turns.count - visibleTurns.count)
+            let masterModels = coordinator.assistantState.masterModels
+            let isSendingAssistant = coordinator.isSendingAssistant
+            let latestLiveSession: HubSessionSummary? = {
+                guard let lastTurn = visibleTurns.last,
+                      let lastDispatch = lastTurn.dispatches.last,
+                      !lastDispatch.sessionId.isEmpty else { return nil }
+                return coordinator.sessions.first {
+                    $0.harness == lastDispatch.harness && $0.sessionId == lastDispatch.sessionId
+                }
+            }()
+
+            if hiddenEarlierCount > 0 {
+                HStack(spacing: 8) {
+                    Button {
+                        visibleTurnWindow += Self.expandTurnWindowStep
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.circle")
+                                .font(.system(size: 12))
+                            Text("加载更早对话（剩余 \(hiddenEarlierCount) 轮）")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(HubTheme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(HubTheme.accent.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+
+                    if hiddenEarlierCount > Self.expandTurnWindowStep {
+                        Button {
+                            visibleTurnWindow = turns.count
+                        } label: {
+                            Text("全部展开")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(HubTheme.surfaceElevated))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 2)
+            }
+
+            ForEach(Array(visibleTurns.enumerated()), id: \.element.id) { index, turn in
+                let isLatest = index == visibleTurns.count - 1
                 AssistantTurnCardView(
                     coordinator: coordinator,
                     threadId: thread.id,
                     turn: turn,
-                    isLatestTurn: index == turns.count - 1,
+                    isLatestTurn: isLatest,
+                    masterModels: masterModels,
+                    isSendingAssistant: isLatest ? isSendingAssistant : false,
+                    latestLiveSession: isLatest ? latestLiveSession : nil,
                     onFocusComposer: {
-                        composerFocused = true
+                        requestComposerFocus()
                     },
                     onSelectionChange: updateTranscriptSelection
                 )
@@ -1083,95 +1230,18 @@ public struct NativeUnifiedAssistantView: View {
             .padding(.horizontal, 12)
 
             // Main input row
-            HStack(alignment: .bottom, spacing: 8) {
-                let remainingSlots = max(0, AssistantImageEncoder.maxImages - coordinator.assistantImages.count)
-                let imageHarnessAvailable = hasOnlineImageHarness
-                Button {
-                    coordinator.triggerHaptic(.light)
-                    showPhotoPicker = true
-                } label: {
-                    Image(systemName: "photo.badge.plus")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(
-                            remainingSlots == 0 || !imageHarnessAvailable
-                                ? HubTheme.textTertiary
-                                : HubTheme.textSecondary
-                        )
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(HubTheme.surfaceSubtle))
-                }
-                .buttonStyle(.plain)
-                .disabled(remainingSlots == 0 || isEncodingImages || coordinator.isSendingAssistant)
-                .accessibilityLabel("添加图片")
-
-                NativeAssistedComposer(
-                    coordinator: coordinator,
-                    harness: "codex",
-                    cwd: "",
-                    isChat: false,
-                    isRunning: false,
-                    insertOnly: true,
-                    placeholder: "描述要解决的问题（/ 技能和模板，@ 引用）…",
-                    draft: .composer(coordinator.assistantComposer),
-                    isFocused: $composerFocused,
-                    maxHeight: 140,
-                    canSubmit: { !coordinator.isSendingAssistant && !isEncodingImages && hasComposerContent },
-                    onSubmit: {
-                        composerFocused = false
-                        shouldScrollAfterSend = true
-                        Task { await coordinator.sendAssistantMessage() }
-                    },
-                    onTextChanged: { _ in coordinator.persistAssistantDraftDebounced() },
-                    onSlashAction: { _ in false }
-                )
-                .padding(.horizontal, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(HubTheme.surfaceElevated)
-                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(HubTheme.border, lineWidth: 1))
-                )
-
-                if composerFocused {
-                    Button {
-                        composerFocused = false
-                    } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 16))
-                            .foregroundStyle(HubTheme.textSecondary)
-                            .frame(width: 30, height: 34)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起键盘")
-                }
-
-                Button {
-                    composerFocused = false
-                    shouldScrollAfterSend = true
-                    Task {
-                        await coordinator.sendAssistantMessage()
-                    }
-                } label: {
-                    Group {
-                        if coordinator.isSendingAssistant {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(width: 34, height: 34)
-                                .background(Circle().fill(HubTheme.accent.opacity(0.16)))
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(
-                                    hasComposerContent ? HubTheme.accent : HubTheme.textTertiary.opacity(0.5)
-                                )
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(coordinator.isSendingAssistant || isEncodingImages || !hasComposerContent)
-                .accessibilityLabel("发送消息")
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            AssistantComposerInputRowView(
+                coordinator: coordinator,
+                composer: coordinator.assistantComposer,
+                quotesCount: coordinator.assistantQuotes.count,
+                imagesCount: coordinator.assistantImages.count,
+                isSendingAssistant: coordinator.isSendingAssistant,
+                hasOnlineImageHarness: hasOnlineImageHarness,
+                isEncodingImages: isEncodingImages,
+                focusRequestToken: composerFocusRequestToken,
+                onOpenPhotoPicker: { showPhotoPicker = true },
+                onWillSend: { shouldScrollAfterSend = true }
+            )
         }
         .padding(.top, 7)
         .background(HubTheme.surface)
@@ -1269,9 +1339,9 @@ public struct NativeUnifiedAssistantView: View {
 
     private func handleNewThreadTap() {
         coordinator.triggerHaptic(.light)
-        if coordinator.assistantState.activeThread == nil && hasComposerContent {
+        if coordinator.assistantState.activeThread == nil && hasComposerContentSnapshot() {
             coordinator.showToast("当前草稿尚未发送，发送后会创建助手对话")
-            composerFocused = true
+            requestComposerFocus()
             return
         }
         Task {
@@ -1280,9 +1350,9 @@ public struct NativeUnifiedAssistantView: View {
     }
 
     private func handleStarterTap(_ starter: AssistantDisplayMeta.StarterItem) {
-        if hasComposerContent {
+        if hasComposerContentSnapshot() {
             coordinator.showToast("输入框已有待发送内容，请先发送或清空草稿")
-            composerFocused = true
+            requestComposerFocus()
             return
         }
         coordinator.triggerHaptic(.light)
@@ -1329,16 +1399,140 @@ public struct NativeUnifiedAssistantView: View {
     }
 }
 
+// MARK: - Isolated Assistant Composer Row (IME-Safe)
+
+private struct AssistantComposerInputRowView: View {
+    let coordinator: AppCoordinator
+    let composer: HubComposerState
+    let quotesCount: Int
+    let imagesCount: Int
+    let isSendingAssistant: Bool
+    let hasOnlineImageHarness: Bool
+    let isEncodingImages: Bool
+    let focusRequestToken: Int
+    let onOpenPhotoPicker: () -> Void
+    let onWillSend: () -> Void
+
+    @State private var composerFocused: Bool = false
+
+    private var hasComposerContent: Bool {
+        composer.hasText
+            || quotesCount > 0
+            || imagesCount > 0
+    }
+
+    private func submitMessage() {
+        NativeComposerTextView.flushActiveMarkedText()
+        let liveHasContent = composer.hasText || !coordinator.assistantQuotes.isEmpty || !coordinator.assistantImages.isEmpty
+        guard !coordinator.isSendingAssistant, !isEncodingImages, liveHasContent else { return }
+        composerFocused = false
+        onWillSend()
+        Task {
+            await coordinator.sendAssistantMessage()
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            let remainingSlots = max(0, AssistantImageEncoder.maxImages - imagesCount)
+            Button {
+                coordinator.triggerHaptic(.light)
+                onOpenPhotoPicker()
+            } label: {
+                Image(systemName: "photo.badge.plus")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(
+                        remainingSlots == 0 || !hasOnlineImageHarness
+                            ? HubTheme.textTertiary
+                            : HubTheme.textSecondary
+                    )
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(HubTheme.surfaceSubtle))
+            }
+            .buttonStyle(.plain)
+            .disabled(remainingSlots == 0 || isEncodingImages || isSendingAssistant)
+            .accessibilityLabel("添加图片")
+
+            NativeObservedAssistedComposer(
+                coordinator: coordinator,
+                harness: "codex",
+                cwd: "",
+                isChat: false,
+                isRunning: false,
+                insertOnly: true,
+                placeholder: "描述问题（/ 技能和模板，@ 引用）…",
+                composer: composer,
+                isFocused: $composerFocused,
+                minHeight: 38,
+                maxHeight: 140,
+                focusRequestToken: focusRequestToken,
+                canSubmit: {
+                    let liveHasContent = composer.hasText || !coordinator.assistantQuotes.isEmpty || !coordinator.assistantImages.isEmpty
+                    return !coordinator.isSendingAssistant && !isEncodingImages && liveHasContent
+                },
+                onSubmit: {
+                    submitMessage()
+                },
+                onTextChanged: { _ in
+                    coordinator.persistAssistantDraftDebounced()
+                },
+                onSlashAction: { _ in false }
+            )
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(HubTheme.surfaceElevated)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(composerFocused ? HubTheme.accent.opacity(0.65) : HubTheme.border, lineWidth: 1)
+                    )
+            )
+
+            if composerFocused {
+                Button {
+                    composerFocused = false
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 16))
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .frame(width: 30, height: 34)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起键盘")
+            }
+
+            Button {
+                submitMessage()
+            } label: {
+                Group {
+                    if isSendingAssistant {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(HubTheme.accent.opacity(0.16)))
+                    } else {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(
+                                hasComposerContent ? HubTheme.accent : HubTheme.textTertiary.opacity(0.5)
+                            )
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(isSendingAssistant || isEncodingImages || !hasComposerContent)
+            .accessibilityLabel("发送消息")
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+    }
+}
+
 // MARK: - Pending Upload Image Thumbnail
 
 private struct AssistantUploadThumbnailView: View {
     let item: HubImageUploadItem
     let onRemove: () -> Void
-
-    private var decodedImage: UIImage? {
-        guard let data = Data(base64Encoded: item.base64Data) else { return nil }
-        return UIImage(data: data)
-    }
 
     private var formattedSize: String {
         let kb = Double(item.byteCount) / 1024.0
@@ -1351,7 +1545,7 @@ private struct AssistantUploadThumbnailView: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             ZStack(alignment: .bottomLeading) {
-                if let uiImage = decodedImage {
+                if let uiImage = HubUploadThumbnailCache.shared.thumbnail(for: item) {
                     Image(uiImage: uiImage)
                         .resizable()
                         .scaledToFill()
@@ -1396,10 +1590,13 @@ private struct AssistantUploadThumbnailView: View {
 // MARK: - Rich Turn Card
 
 private struct AssistantTurnCardView: View {
-    @ObservedObject var coordinator: AppCoordinator
+    let coordinator: AppCoordinator
     let threadId: String
     let turn: AssistantTurnItem
     let isLatestTurn: Bool
+    let masterModels: [AssistantMasterModel]
+    let isSendingAssistant: Bool
+    let latestLiveSession: HubSessionSummary?
     let onFocusComposer: () -> Void
     let onSelectionChange: (String, QuoteReplyItem?) -> Void
 
@@ -1413,6 +1610,9 @@ private struct AssistantTurnCardView: View {
         threadId: String,
         turn: AssistantTurnItem,
         isLatestTurn: Bool,
+        masterModels: [AssistantMasterModel],
+        isSendingAssistant: Bool,
+        latestLiveSession: HubSessionSummary?,
         onFocusComposer: @escaping () -> Void,
         onSelectionChange: @escaping (String, QuoteReplyItem?) -> Void
     ) {
@@ -1420,6 +1620,9 @@ private struct AssistantTurnCardView: View {
         self.threadId = threadId
         self.turn = turn
         self.isLatestTurn = isLatestTurn
+        self.masterModels = masterModels
+        self.isSendingAssistant = isSendingAssistant
+        self.latestLiveSession = latestLiveSession
         self.onFocusComposer = onFocusComposer
         self.onSelectionChange = onSelectionChange
         self._routeDetailsExpanded = State(initialValue: turn.isAwaitingConfirm)
@@ -1429,7 +1632,7 @@ private struct AssistantTurnCardView: View {
         let modelId = turn.masterModelUsed.isEmpty ? turn.masterModelRequested : turn.masterModelUsed
         return AssistantDisplayMeta.fullMasterModelLabel(
             id: modelId,
-            masterModels: coordinator.assistantState.masterModels
+            masterModels: masterModels
         )
     }
 
@@ -1447,10 +1650,32 @@ private struct AssistantTurnCardView: View {
 
     // MARK: User Prompt Bubble
 
+    private static func containsMoreThanTenNewlines(_ text: String) -> Bool {
+        var newlines = 0
+        for byte in text.utf8 where byte == UInt8(ascii: "\n") {
+            newlines += 1
+            if newlines > 10 { return true }
+        }
+        return false
+    }
+
+    private static func collapsedPromptPreview(_ text: String) -> String {
+        var newlines = 0
+        var endIndex = text.endIndex
+        for idx in text.indices where text[idx] == "\n" {
+            newlines += 1
+            if newlines == 8 {
+                endIndex = idx
+                break
+            }
+        }
+        return String(text[..<endIndex].prefix(420)) + "…"
+    }
+
     private var userPromptBubble: some View {
         let parsed = MarkdownBlockParser.parseUserQuotedPrefixDetailed(turn.userPrompt)
         let displayBody = parsed.body.isEmpty && parsed.quotes.isEmpty ? turn.userPrompt : parsed.body
-        let isLongPrompt = displayBody.count > 420 || displayBody.components(separatedBy: "\n").count > 10
+        let isLongPrompt = displayBody.utf16.count > 420 || Self.containsMoreThanTenNewlines(displayBody)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
@@ -1483,22 +1708,15 @@ private struct AssistantTurnCardView: View {
             }
 
             if !displayBody.isEmpty {
-                let messageId = "ast-user:\(turn.id)"
                 let collapsed = isLongPrompt && !userPromptExpanded
-                let selectionText = collapsed ? String(displayBody.split(separator: "\n", omittingEmptySubsequences: false)
-                    .prefix(8).joined(separator: "\n").prefix(420)) + "…" : displayBody
-                SelectableQuoteTextView(
-                    text: selectionText,
-                    sourceLabel: "你的指令",
-                    messageId: messageId,
-                    renderInlineMarkdown: false,
-                    fontSize: 14.5,
-                    textColor: UIColor(HubTheme.textPrimary),
-                    enableQuoteAction: false,
-                    onSelectionDraftChange: { onSelectionChange(messageId, $0) }
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onDisappear { onSelectionChange(messageId, nil) }
+                let selectionText = collapsed ? Self.collapsedPromptPreview(displayBody) : displayBody
+                Text(verbatim: selectionText)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(HubTheme.textPrimary)
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if isLongPrompt {
                     Button {
@@ -1606,7 +1824,7 @@ private struct AssistantTurnCardView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(HubTheme.accent)
                         .controlSize(.small)
-                        .disabled(coordinator.isSendingAssistant)
+                        .disabled(isSendingAssistant)
                     }
                 }
                 .padding(10)
@@ -1696,8 +1914,22 @@ private struct AssistantTurnCardView: View {
 
     // MARK: Assistant Reply Card
 
+    private var resolvedTurnCwd: String {
+        if let dispCwd = turn.dispatches.reversed()
+            .map({ $0.cwd.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty && !$0.hasPrefix("__") }) {
+            return dispCwd
+        }
+        if let routeCwd = turn.routing?.projectCwd.trimmingCharacters(in: .whitespacesAndNewlines),
+           !routeCwd.isEmpty && !routeCwd.hasPrefix("__") {
+            return routeCwd
+        }
+        return ""
+    }
+
     private var assistantReplyCard: some View {
         let messageId = "ast-reply:\(turn.id)"
+        let turnCwd = resolvedTurnCwd
         return VStack(alignment: .leading, spacing: 8) {
             RichMarkdownView(
                 text: turn.assistantReply,
@@ -1713,6 +1945,12 @@ private struct AssistantTurnCardView: View {
                 },
                 onSelectionDraftChange: { onSelectionChange(messageId, $0) }
             )
+            .environment(\.hubOpenArtifact) { req in
+                coordinator.presentArtifactPreview(req, preferredCwd: turnCwd)
+            }
+            .environment(\.openURL, OpenURLAction { url in
+                coordinator.handleIncomingArtifactURL(url, preferredCwd: turnCwd) ? .handled : .systemAction
+            })
             .onDisappear { onSelectionChange(messageId, nil) }
 
             HStack(spacing: 8) {
@@ -1720,13 +1958,23 @@ private struct AssistantTurnCardView: View {
                     HubPillTag(
                         AssistantDisplayMeta.shortMasterModelLabel(
                             id: turn.masterModelUsed,
-                            masterModels: coordinator.assistantState.masterModels
+                            masterModels: masterModels
                         ),
                         color: turn.masterFallbackUsed ? HubTheme.warn : HubTheme.textSecondary,
                         icon: turn.masterFallbackUsed ? "arrow.triangle.branch" : "cpu"
                     )
                 }
                 Spacer()
+                Button {
+                    coordinator.appendAssistantQuote(roleLabel: "统一助手", text: turn.assistantReply)
+                    onFocusComposer()
+                } label: {
+                    Label("引用", systemImage: "quote.bubble")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+
                 Button {
                     UIPasteboard.general.string = turn.assistantReply
                     coordinator.triggerHaptic(.light)
@@ -1993,9 +2241,9 @@ private struct AssistantTurnCardView: View {
         _ dispatch: AssistantDispatchSummary,
         isLastDispatch: Bool
     ) -> some View {
-        let liveSession = coordinator.sessions.first {
-            $0.harness == dispatch.harness && $0.sessionId == dispatch.sessionId
-        }
+        let liveSession: HubSessionSummary? = (isLastDispatch && isLatestTurn)
+            ? (latestLiveSession?.harness == dispatch.harness && latestLiveSession?.sessionId == dispatch.sessionId ? latestLiveSession : nil)
+            : nil
         let effectiveRunning = dispatch.isRunning
             || (isLastDispatch && isLatestTurn && (dispatch.liveSessionStatus == "running" || liveSession?.isRunning == true))
         let effectiveWaiting = dispatch.status == "waiting_input"
@@ -2148,6 +2396,7 @@ private struct AssistantTurnCardView: View {
                     coordinator: coordinator,
                     turnId: turn.id,
                     dispatch: dispatch,
+                    isStreaming: effectiveRunning,
                     defaultExpanded: isLastDispatch,
                     onFocusComposer: onFocusComposer,
                     onSelectionChange: onSelectionChange
@@ -2203,7 +2452,7 @@ private struct AssistantTurnCardView: View {
                 HubPillTag(verdict.label, color: verdict.color, icon: verdict.icon)
                 if !acc.verifierModel.isEmpty {
                     HubPillTag(
-                        "验收：\(AssistantDisplayMeta.shortMasterModelLabel(id: acc.verifierModel, masterModels: coordinator.assistantState.masterModels))",
+                        "验收：\(AssistantDisplayMeta.shortMasterModelLabel(id: acc.verifierModel, masterModels: masterModels))",
                         color: HubTheme.textSecondary
                     )
                 }
@@ -2429,8 +2678,17 @@ private struct AssistantTurnCardView: View {
                         )
                     }
                 } label: {
-                    Label("重新验收", systemImage: "checkmark.arrow.trianglehead.counterclockwise")
-                        .font(.system(size: 12, weight: .medium))
+                    if isSubmittingAction {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("验收中…")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    } else {
+                        Label("重新验收", systemImage: "checkmark.arrow.trianglehead.counterclockwise")
+                            .font(.system(size: 12, weight: .medium))
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -2476,9 +2734,10 @@ private struct AssistantTurnCardView: View {
 // MARK: - Expandable Dispatch Output Preview
 
 private struct AssistantDispatchReplyDisclosure: View {
-    @ObservedObject var coordinator: AppCoordinator
+    let coordinator: AppCoordinator
     let turnId: String
     let dispatch: AssistantDispatchSummary
+    let isStreaming: Bool
     let onFocusComposer: () -> Void
     let onSelectionChange: (String, QuoteReplyItem?) -> Void
 
@@ -2488,6 +2747,7 @@ private struct AssistantDispatchReplyDisclosure: View {
         coordinator: AppCoordinator,
         turnId: String,
         dispatch: AssistantDispatchSummary,
+        isStreaming: Bool,
         defaultExpanded: Bool,
         onFocusComposer: @escaping () -> Void,
         onSelectionChange: @escaping (String, QuoteReplyItem?) -> Void
@@ -2495,6 +2755,7 @@ private struct AssistantDispatchReplyDisclosure: View {
         self.coordinator = coordinator
         self.turnId = turnId
         self.dispatch = dispatch
+        self.isStreaming = isStreaming
         self.onFocusComposer = onFocusComposer
         self.onSelectionChange = onSelectionChange
         self._isExpanded = State(initialValue: defaultExpanded)
@@ -2503,66 +2764,80 @@ private struct AssistantDispatchReplyDisclosure: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) { isExpanded.toggle() }
+                isExpanded.toggle()
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
                     Text("子会话输出预览")
                         .font(.system(size: 12, weight: .semibold))
-                    Spacer(minLength: 0)
+                        .foregroundStyle(HubTheme.textSecondary)
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
                 }
-                .foregroundStyle(HubTheme.textSecondary)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if isExpanded {
                 let messageId = "ast-dispatch:\(turnId):\(dispatch.attempt)"
-                expandedBody(messageId: messageId)
+                let dispatchCwd = dispatch.cwd
+                VStack(alignment: .leading, spacing: 8) {
+                    RichMarkdownView(
+                        text: dispatch.replyPreview,
+                        sourceLabel: "子会话 #\(dispatch.attempt)",
+                        messageId: messageId,
+                        allowPartialQuote: true,
+                        isStreaming: isStreaming,
+                        loadImage: { path in
+                            await coordinator.loadAuthenticatedMediaData(path: path)
+                        },
+                        onQuoteReply: { item in
+                            coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                            onFocusComposer()
+                        },
+                        onSelectionDraftChange: { onSelectionChange(messageId, $0) }
+                    )
+                    .environment(\.hubOpenArtifact) { req in
+                        coordinator.presentArtifactPreview(req, preferredCwd: dispatchCwd)
+                    }
+                    .environment(\.openURL, OpenURLAction { url in
+                        coordinator.handleIncomingArtifactURL(url, preferredCwd: dispatchCwd) ? .handled : .systemAction
+                    })
                     .onDisappear { onSelectionChange(messageId, nil) }
-            }
-        }
-    }
 
-    private func expandedBody(messageId: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            RichMarkdownView(
-                text: dispatch.replyPreview,
-                sourceLabel: "子会话 #\(dispatch.attempt)",
-                messageId: messageId,
-                allowPartialQuote: true,
-                loadImage: { path in
-                    await coordinator.loadAuthenticatedMediaData(path: path)
-                },
-                onQuoteReply: { item in
-                    coordinator.appendAssistantQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                    onFocusComposer()
-                },
-                onSelectionDraftChange: { onSelectionChange(messageId, $0) }
-            )
+                    HStack(spacing: 10) {
+                        Spacer()
+                        Button {
+                            coordinator.appendAssistantQuote(roleLabel: "子会话 #\(dispatch.attempt)", text: dispatch.replyPreview)
+                            onFocusComposer()
+                        } label: {
+                            Label("引用", systemImage: "quote.bubble")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
 
-            HStack {
-                Spacer()
-                Button {
-                    UIPasteboard.general.string = dispatch.replyPreview
-                    coordinator.triggerHaptic(.light)
-                    coordinator.showToast("已复制子会话输出")
-                } label: {
-                    Label("复制输出", systemImage: "doc.on.doc")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(HubTheme.textSecondary)
+                        Button {
+                            UIPasteboard.general.string = dispatch.replyPreview
+                            coordinator.triggerHaptic(.light)
+                            coordinator.showToast("已复制子会话输出")
+                        } label: {
+                            Label("复制输出", systemImage: "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HubTheme.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(HubTheme.surface)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
+                )
             }
         }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(HubTheme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(HubTheme.border, lineWidth: 1))
-        )
-        .padding(.top, 6)
     }
 }
 
@@ -2915,6 +3190,211 @@ private extension View {
     }
 }
 
+private struct AssistantThreadsSidebarPanel: View {
+    @ObservedObject var coordinator: AppCoordinator
+
+    @State private var searchText: String = ""
+    @State private var renamingThread: AssistantThreadSummary? = nil
+    @State private var deletingThread: AssistantThreadSummary? = nil
+    @State private var renameDraft: String = ""
+
+    private var filteredThreads: [AssistantThreadSummary] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return coordinator.assistantState.threads }
+        return coordinator.assistantState.threads.filter {
+            $0.title.lowercased().contains(q) || $0.preview.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Label("助手对话", systemImage: "sparkles")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                    Text("\(coordinator.assistantState.threads.count)")
+                        .font(.system(size: 11.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(HubTheme.surfaceSubtle))
+                    Spacer(minLength: 4)
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        Task { await coordinator.createAssistantThread() }
+                    } label: {
+                        Label("新建", systemImage: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(HubTheme.accent))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("新建助手对话")
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HubTheme.textTertiary)
+                    TextField("搜索对话标题或摘要…", text: $searchText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(HubTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(HubTheme.surfaceElevated)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(HubTheme.border, lineWidth: 1)
+                        )
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(HubTheme.surface)
+
+            Divider().overlay(HubTheme.border)
+
+            List {
+                ForEach(filteredThreads) { thread in
+                    sidebarRow(thread)
+                        .listRowBackground(
+                            coordinator.assistantState.activeThread?.id == thread.id
+                                ? HubTheme.accent.opacity(0.12)
+                                : HubTheme.surface
+                        )
+                        .listRowSeparatorTint(HubTheme.border)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button {
+                                deletingThread = thread
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .tint(HubTheme.danger)
+                            Button {
+                                renamingThread = thread
+                                renameDraft = thread.title
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            .tint(HubTheme.accent)
+                        }
+                        .contextMenu {
+                            Button {
+                                renamingThread = thread
+                                renameDraft = thread.title
+                            } label: {
+                                Label("重命名", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                deletingThread = thread
+                            } label: {
+                                Label("删除对话", systemImage: "trash")
+                            }
+                        }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(HubTheme.surface)
+            .refreshable {
+                await coordinator.refreshAssistantState(probe: false, fresh: false, quiet: false)
+            }
+            .overlay {
+                if coordinator.assistantState.threads.isEmpty {
+                    ContentUnavailableView {
+                        Label("还没有助手对话", systemImage: "sparkles")
+                            .font(.system(size: 15, weight: .semibold))
+                    } description: {
+                        Text("点击「新建」，或在右侧直接发送任务。")
+                            .font(.system(size: 12.5))
+                    }
+                }
+            }
+        }
+        .background(HubTheme.surface)
+        .alert("重命名助手对话", isPresented: Binding(
+            get: { renamingThread != nil },
+            set: { if !$0 { renamingThread = nil } }
+        )) {
+            TextField("输入新标题", text: $renameDraft)
+            Button("取消", role: .cancel) { renamingThread = nil }
+            Button("保存") {
+                if let target = renamingThread {
+                    let nextTitle = renameDraft
+                    renamingThread = nil
+                    Task { await coordinator.renameAssistantThread(threadId: target.id, title: nextTitle) }
+                }
+            }
+        } message: {
+            Text("修改当前统一助手对话的显示标题。")
+        }
+        .assistantThreadDeletionAlert($deletingThread, coordinator: coordinator)
+    }
+
+    private func sidebarRow(_ thread: AssistantThreadSummary) -> some View {
+        let isActive = coordinator.assistantState.activeThread?.id == thread.id
+        let badge = AssistantDisplayMeta.threadStatusBadge(thread.status)
+        return Button {
+            coordinator.triggerHaptic(.light)
+            Task { await coordinator.selectAssistantThread(thread.id) }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(thread.title.isEmpty ? "新助手对话" : thread.title)
+                        .font(.system(size: 13.5, weight: isActive ? .bold : .semibold))
+                        .foregroundStyle(isActive ? HubTheme.accent : HubTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if thread.updatedAtMs > 0 {
+                        Text(HubTheme.relativeTime(fromMs: thread.updatedAtMs))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                }
+                if !thread.preview.isEmpty {
+                    Text(thread.preview)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HubTheme.textSecondary)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    HubPillTag(badge.label, color: badge.color)
+                    Text("\(thread.turnCount) 轮")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(HubTheme.textTertiary)
+                    if thread.linkedSessionCount > 0 {
+                        Text("· \(thread.linkedSessionCount) 会话")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 public struct AssistantThreadsSheet: View {
     @ObservedObject var coordinator: AppCoordinator
     @Environment(\.dismiss) private var dismiss
@@ -3230,9 +3710,8 @@ public struct AssistantPreferencesSheet: View {
                         Task {
                             isProbing = true
                             defer { isProbing = false }
-                            if await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false) {
-                                coordinator.showToast("已完成主控健康探测")
-                            }
+                            await coordinator.refreshAssistantState(probe: true, fresh: true, quiet: false)
+                            coordinator.showToast("已完成主控健康探测")
                         }
                     } label: {
                         HStack(spacing: 8) {

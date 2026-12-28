@@ -124,6 +124,7 @@ public struct HubSSEFrame: Equatable, Sendable {
     public var stillRunning: Bool
     public var retired: Bool
     public var steered: Bool
+    public var replayed: Bool
     public var itemId: String?
     public var progressText: String?
     public var heartbeatState: String?
@@ -161,6 +162,7 @@ public struct HubSSEFrame: Equatable, Sendable {
         stillRunning: Bool = false,
         retired: Bool = false,
         steered: Bool = false,
+        replayed: Bool = false,
         itemId: String? = nil,
         progressText: String? = nil,
         heartbeatState: String? = nil
@@ -191,6 +193,7 @@ public struct HubSSEFrame: Equatable, Sendable {
         self.stillRunning = stillRunning
         self.retired = retired
         self.steered = steered
+        self.replayed = replayed
         self.itemId = itemId
         self.progressText = progressText
         self.heartbeatState = heartbeatState
@@ -276,6 +279,7 @@ public enum HubSSEFrameParser {
         let stillRunning = (obj["stillRunning"] as? Bool) ?? false
         let retired = (obj["retired"] as? Bool) ?? false
         let steered = (obj["steered"] as? Bool) ?? false
+        let replayed = (obj["replayed"] as? Bool) ?? false
         let itemId = stringifyID(obj["itemId"]) ?? stringifyID(obj["messageId"])
 
         return HubSSEFrame(
@@ -305,6 +309,7 @@ public enum HubSSEFrameParser {
             stillRunning: stillRunning,
             retired: retired,
             steered: steered,
+            replayed: replayed,
             itemId: itemId,
             progressText: progressText,
             heartbeatState: heartbeatState
@@ -352,6 +357,58 @@ public enum HubSSEFrameParser {
         }
         let desc = String(describing: value)
         return desc.isEmpty ? nil : desc
+    }
+}
+
+/// Byte-stream SSE line decoder that preserves empty lines (`""`) so blank-line event boundaries
+/// (`\n\n` / `\r\n\r\n`) are never skipped (unlike Foundation's `AsyncBytes.lines`).
+public struct HubSSEByteLineDecoder: Sendable {
+    private var buffer: [UInt8] = []
+
+    public init() {}
+
+    public mutating func reset() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    /// Feeds a single byte and returns a decoded UTF-8 line (with trailing `\r` stripped)
+    /// whenever `\n` (0x0A) is encountered, including `""` for empty lines.
+    public mutating func feedByte(_ byte: UInt8) -> String? {
+        if byte == 0x0A {
+            if buffer.last == 0x0D {
+                buffer.removeLast()
+            }
+            let line = String(decoding: buffer, as: UTF8.self)
+            buffer.removeAll(keepingCapacity: true)
+            return line
+        }
+        buffer.append(byte)
+        return nil
+    }
+
+    public mutating func feedBytes<S: Sequence>(_ bytes: S) -> [String] where S.Element == UInt8 {
+        var lines: [String] = []
+        for byte in bytes {
+            if let line = feedByte(byte) {
+                lines.append(line)
+            }
+        }
+        return lines
+    }
+
+    public mutating func feedData(_ data: Data) -> [String] {
+        feedBytes(data)
+    }
+
+    /// Flushes any trailing unterminated bytes at EOF.
+    public mutating func finish() -> String? {
+        guard !buffer.isEmpty else { return nil }
+        if buffer.last == 0x0D {
+            buffer.removeLast()
+        }
+        let line = String(decoding: buffer, as: UTF8.self)
+        buffer.removeAll(keepingCapacity: true)
+        return line
     }
 }
 
@@ -427,6 +484,7 @@ public struct LiveRunStreamState: Equatable, Sendable {
     public var isStreaming: Bool = false
     public var activeRunId: String?
     public var activeTurnId: String?
+    public var canSteer: Bool? = nil
 
     public var heartbeatState: String?
     public var lastActivityAt: Date?
@@ -444,13 +502,15 @@ public struct LiveRunStreamState: Equatable, Sendable {
         targetSessionId: String? = nil,
         activeRunId: String? = nil,
         activeTurnId: String? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        canSteer: Bool? = nil
     ) {
         self.targetHarness = targetHarness?.isEmpty == true ? nil : targetHarness
         self.targetSessionId = targetSessionId?.isEmpty == true ? nil : targetSessionId
         self.activeRunId = activeRunId
         self.activeTurnId = activeTurnId
         self.isStreaming = isStreaming
+        self.canSteer = canSteer
     }
 
     // Backwards-compatible computed aliases
@@ -492,6 +552,7 @@ public struct LiveRunStreamState: Equatable, Sendable {
         isStreaming = false
         activeRunId = nil
         activeTurnId = nil
+        canSteer = nil
         heartbeatState = nil
         lastActivityAt = nil
         isInterrupted = false
@@ -500,23 +561,79 @@ public struct LiveRunStreamState: Equatable, Sendable {
         lastCompletedRunId = nil
     }
 
+    /// Returns whether the live stream card should remain visible given the persisted session messages.
+    /// Prevents duplicate rendering once the completed assistant reply is already in `persistedMessages`.
+    public func shouldDisplayCard(persistedMessages: [HubMessageItem]) -> Bool {
+        if isStreaming { return true }
+        if let err = errorText, !err.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        let trimmedLive = liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedLive.isEmpty {
+            return false
+        }
+        if let lastAssistant = persistedMessages.last(where: { $0.role == "assistant" }) {
+            let persistedClean = MarkdownBlockParser.stripProtocolNoise(lastAssistant.text)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let liveClean = MarkdownBlockParser.stripProtocolNoise(trimmedLive)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !persistedClean.isEmpty && (persistedClean == liveClean || persistedClean.hasSuffix(liveClean)) {
+                return false
+            }
+        }
+        return true
+    }
+
     public mutating func apply(_ frame: HubSSEFrame) {
         guard frame.type.hasPrefix("run.") else { return }
         guard !frame.retired else { return }
         guard matchesTarget(frame) else { return }
 
+        // Ignore historical replay frames for non-streaming runs so opening/reconnecting never replays finished turns.
+        if frame.replayed {
+            if frame.type == "run.started"
+                || frame.type == "run.tool"
+                || frame.type == "run.progress"
+                || frame.type == "run.message"
+                || frame.type == "run.delta"
+                || frame.type == "run.commentary"
+                || frame.type == "run.reasoning"
+                || frame.type == "run.reasoning_done" {
+                return
+            }
+            if !isStreaming && (frame.type == "run.completed" || frame.type == "run.error") {
+                return
+            }
+        }
+
         // Ignore late events from an earlier run on the same session unless steering shares the active turnId.
         if frame.type != "run.started",
-           let curRun = activeRunId, !curRun.isEmpty,
-           let frRun = frame.runId, !frRun.isEmpty,
-           frRun != curRun {
-            let sharesTurn = activeTurnId != nil && !activeTurnId!.isEmpty && frame.turnId == activeTurnId
-            if !sharesTurn {
+           let frRun = frame.runId, !frRun.isEmpty {
+            if isStreaming,
+               let curRun = activeRunId, !curRun.isEmpty,
+               frRun != curRun {
+                let sharesTurn = activeTurnId != nil && !activeTurnId!.isEmpty && frame.turnId == activeTurnId
+                if !sharesTurn {
+                    return
+                }
+            } else if !isStreaming,
+                      let completed = lastCompletedRunId, !completed.isEmpty,
+                      frRun == completed {
                 return
             }
         }
 
         let now = Date()
+
+        // If a new run's live frames arrive after a prior run completed (e.g. without a preceding run.started),
+        // clear the previous run's stale turn buffers before applying the new run's frames.
+        if !isStreaming,
+           frame.type != "run.started",
+           let completed = lastCompletedRunId, !completed.isEmpty,
+           let frRun = frame.runId, !frRun.isEmpty,
+           frRun != completed {
+            clearTurnBuffersForNewRun(now: now)
+        }
 
         switch frame.type {
         case "run.started":
@@ -556,6 +673,11 @@ public struct LiveRunStreamState: Equatable, Sendable {
             }
             if let t = frame.turnId, !t.isEmpty {
                 activeTurnId = t
+            }
+            if let cs = frame.canSteer {
+                canSteer = cs
+            } else if targetHarness?.lowercased() == "codex" {
+                canSteer = true
             }
 
         case "run.commentary":
@@ -688,6 +810,7 @@ public struct LiveRunStreamState: Equatable, Sendable {
             }
             isInterrupted = frame.interrupted || frame.aborted || frame.status == "interrupted"
             isStreaming = false
+            canSteer = false
             activeToolTitle = nil
             progressText = nil
             heartbeatState = nil
@@ -695,6 +818,8 @@ public struct LiveRunStreamState: Equatable, Sendable {
             if let completedRun = frame.runId ?? activeRunId {
                 lastCompletedRunId = completedRun
             }
+            activeRunId = nil
+            activeTurnId = nil
 
         case "run.error":
             if !isStreaming,
@@ -709,9 +834,15 @@ public struct LiveRunStreamState: Equatable, Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             errorText = (err?.isEmpty == false) ? err! : "执行异常"
             if !frame.stillRunning {
+                if let failedRun = frame.runId ?? activeRunId {
+                    lastCompletedRunId = failedRun
+                }
                 isStreaming = false
+                canSteer = false
                 activeToolTitle = nil
                 heartbeatState = nil
+                activeRunId = nil
+                activeTurnId = nil
             }
 
         default:
@@ -737,6 +868,24 @@ public struct LiveRunStreamState: Equatable, Sendable {
             return true
         }
         return true
+    }
+
+    private mutating func clearTurnBuffersForNewRun(now: Date) {
+        startedAt = now
+        stepCount = 0
+        commentaries.removeAll()
+        liveCommentary = ""
+        reasoningText = ""
+        reasoningDone = false
+        recentTools.removeAll()
+        activeToolTitle = nil
+        progressText = nil
+        liveText = ""
+        errorText = nil
+        isInterrupted = false
+        lastDeltaSegmentId = nil
+        lastCommentarySegmentId = nil
+        lastCompletedRunId = nil
     }
 
     private mutating func touchActive(_ frame: HubSSEFrame, now: Date) {
@@ -769,41 +918,6 @@ public struct LiveRunStreamState: Equatable, Sendable {
     }
 }
 
-/// Bounds repeated automatic bottom-follow attempts when proximity remains non-near
-/// (e.g., when keyboard overlap or layout prevents the bottom anchor from becoming visible).
-public struct HubAutoFollowGate: Equatable, Sendable {
-    public let maxNonNearRetries: Int
-    public private(set) var consecutiveNonNearFollows: Int = 0
-
-    public init(maxNonNearRetries: Int = 3) {
-        self.maxNonNearRetries = max(1, maxNonNearRetries)
-    }
-
-    public var canFollowFromNonNear: Bool {
-        consecutiveNonNearFollows < maxNonNearRetries
-    }
-
-    public mutating func markNearBottom() {
-        consecutiveNonNearFollows = 0
-    }
-
-    public mutating func resetBackoff() {
-        consecutiveNonNearFollows = 0
-    }
-
-    public mutating func consumePermission(fromNonNearProximity: Bool) -> Bool {
-        if fromNonNearProximity {
-            guard consecutiveNonNearFollows < maxNonNearRetries else {
-                return false
-            }
-            consecutiveNonNearFollows += 1
-            return true
-        }
-        consecutiveNonNearFollows = 0
-        return true
-    }
-}
-
 /// Coalesces rapid `run.delta` / `run.reasoning` SSE chunks for the same target stream
 /// so fast streaming outputs do not trigger per-token MainActor SwiftUI diff storms.
 public struct HubSSEDeltaCoalescer: Sendable {
@@ -822,6 +936,7 @@ public struct HubSSEDeltaCoalescer: Sendable {
     }
 
     public static func isCoalescable(_ frame: HubSSEFrame) -> Bool {
+        guard !frame.replayed else { return false }
         guard frame.type == "run.delta" || frame.type == "run.reasoning" else { return false }
         guard let delta = frame.delta, !delta.isEmpty else { return false }
         return true
@@ -877,5 +992,107 @@ public struct HubSSEDeltaCoalescer: Sendable {
             bufferedCount = 0
         }
         return buffered
+    }
+}
+
+// MARK: - Foreground Watchdog Poll Policy
+
+public struct HubWatchdogPollDecision: Equatable, Sendable {
+    public var reconnectSSE: Bool
+    public var refreshBootstrap: Bool
+    public var refreshActiveDetail: Bool
+    public var refreshAssistant: Bool
+
+    public var hasAnyAction: Bool {
+        reconnectSSE || refreshBootstrap || refreshActiveDetail || refreshAssistant
+    }
+
+    public init(
+        reconnectSSE: Bool = false,
+        refreshBootstrap: Bool = false,
+        refreshActiveDetail: Bool = false,
+        refreshAssistant: Bool = false
+    ) {
+        self.reconnectSSE = reconnectSSE
+        self.refreshBootstrap = refreshBootstrap
+        self.refreshActiveDetail = refreshActiveDetail
+        self.refreshAssistant = refreshAssistant
+    }
+
+    public static let none = HubWatchdogPollDecision()
+}
+
+public enum HubWatchdogPolicy {
+    public static let sseFrameReconnectThresholdSec: TimeInterval = 26.0
+    public static let sseDataSilenceThresholdSec: TimeInterval = 12.0
+    public static let degradedDataSilenceThresholdSec: TimeInterval = 4.0
+    public static let sseBootstrapCooldownSec: TimeInterval = 20.0
+    public static let sseDetailCooldownSec: TimeInterval = 16.0
+    public static let sseAssistantCooldownSec: TimeInterval = 16.0
+    public static let sseComposingGraceSec: TimeInterval = 1.2
+    public static let degradedComposingGraceSec: TimeInterval = 0.9
+
+    public static func isComposingInput(
+        sseConnected: Bool,
+        hasMarkedText: Bool = false,
+        sinceLastComposerEditSec: TimeInterval
+    ) -> Bool {
+        if hasMarkedText { return true }
+        guard sinceLastComposerEditSec >= 0 else { return false }
+        let threshold = sseConnected ? sseComposingGraceSec : degradedComposingGraceSec
+        return sinceLastComposerEditSec < threshold
+    }
+
+    public static func evaluate(
+        sseConnected: Bool,
+        frameSilenceSec: TimeInterval,
+        dataSilenceSec: TimeInterval,
+        runningSessionCount: Int,
+        activeSessionRunning: Bool,
+        activeTurnRunning: Bool,
+        assistantAttentionCount: Int = 0,
+        assistantTabSelected: Bool = false,
+        hasAssistantThreads: Bool = false,
+        hasActiveDetail: Bool,
+        isComposingInput: Bool,
+        sinceLastBootstrapSec: TimeInterval,
+        sinceLastDetailSec: TimeInterval,
+        sinceLastAssistantSec: TimeInterval
+    ) -> HubWatchdogPollDecision {
+        // Static unread/awaiting_confirm/needs_escalation badges must never count as running work.
+        _ = assistantAttentionCount
+        if sseConnected {
+            if frameSilenceSec > sseFrameReconnectThresholdSec {
+                return HubWatchdogPollDecision(
+                    reconnectSSE: true,
+                    refreshBootstrap: true,
+                    refreshActiveDetail: hasActiveDetail,
+                    refreshAssistant: assistantTabSelected || hasAssistantThreads || activeTurnRunning
+                )
+            }
+            guard !isComposingInput, dataSilenceSec > sseDataSilenceThresholdSec else {
+                return .none
+            }
+            let hasRunningWork = runningSessionCount > 0 || activeSessionRunning || activeTurnRunning
+            guard hasRunningWork else {
+                return .none
+            }
+            return HubWatchdogPollDecision(
+                reconnectSSE: false,
+                refreshBootstrap: sinceLastBootstrapSec >= sseBootstrapCooldownSec,
+                refreshActiveDetail: hasActiveDetail && activeSessionRunning && sinceLastDetailSec >= sseDetailCooldownSec,
+                refreshAssistant: activeTurnRunning && sinceLastAssistantSec >= sseAssistantCooldownSec
+            )
+        } else {
+            guard !isComposingInput, dataSilenceSec > degradedDataSilenceThresholdSec else {
+                return .none
+            }
+            return HubWatchdogPollDecision(
+                reconnectSSE: false,
+                refreshBootstrap: true,
+                refreshActiveDetail: hasActiveDetail,
+                refreshAssistant: assistantTabSelected || activeTurnRunning
+            )
+        }
     }
 }

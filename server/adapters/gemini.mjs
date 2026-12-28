@@ -20,7 +20,9 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
-import { findBinaryOnPath } from "../discovery/local.mjs";
+import { findBinaryOnPath, probeGemini, resetGeminiProbeCacheForTests } from "../discovery/local.mjs";
+
+export { probeGemini, resetGeminiProbeCacheForTests };
 
 const SAFE_MODES = Object.freeze(["read-only", "sandbox"]);
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
@@ -552,9 +554,13 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
     }
   };
 
+  const hasActiveRun = (runId) => Boolean(runId && activeRuns.has(runId));
+
   return {
     id: "gemini",
     getDescriptor,
+    probe: ({ force = false } = {}) => probeGemini(config, { force }),
+    hasActiveRun,
     listModels,
     listSessions,
     getSessionDetail,

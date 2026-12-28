@@ -20,6 +20,7 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { mergeAssistantText, mergeHubAndNativeMessages, transcriptMessageLimit } from "./transcript.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
@@ -1227,8 +1228,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     try {
       const dbPath = assertPathUnderRoots(database, [copilotDbRoot]);
       if (!statSync(dbPath).isFile()) return null;
-      const DatabaseSync = await loadDatabaseSync();
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 400 });
+      db = openReadOnlyDb(dbPath, { timeout: 400 });
+      if (!db) return null;
       return reader(db);
     } catch {
       return null;

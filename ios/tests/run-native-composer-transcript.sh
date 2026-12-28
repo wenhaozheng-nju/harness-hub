@@ -29,7 +29,7 @@ mkdir -p "$app/Contents/MacOS"
 
 {
     printf 'import Foundation\n'
-    awk '/^enum HubJSON/ { copying=1; json=1 }
+    awk '/^(public )?enum HubJSON / { copying=1; json=1 }
          json && /^}/ { print; copying=0; json=0; foundJSON=1; next }
          /^public struct HubComposerTrigger/ { copying=1 }
          /^\/\/ MARK: - 6\. Unified Assistant/ { found=1; exit }

@@ -80,7 +80,7 @@ public enum HubTheme {
         case "copilot": return Color(red: 0.16, green: 0.78, blue: 0.56)
         case "antigravity", "agy": return Color(red: 0.66, green: 0.44, blue: 0.98)
         case "muse": return Color(red: 0.93, green: 0.38, blue: 0.68)
-        case "claude", "claude-code": return Color(red: 0.89, green: 0.47, blue: 0.34)
+        case "claude", "claude-code", "claude-mac": return Color(red: 0.89, green: 0.47, blue: 0.34)
         case "gemini": return Color(red: 0.20, green: 0.69, blue: 0.98)
         case "azure": return Color(red: 0.18, green: 0.52, blue: 0.96)
         default: return accent
@@ -95,6 +95,7 @@ public enum HubTheme {
         case "antigravity": return "反重力"
         case "muse": return "Muse"
         case "claude", "claude-code": return "Claude (Win)"
+        case "claude-mac": return "Claude (Mac)"
         case "gemini": return "Gemini 桌面"
         default: return harness
         }
@@ -108,6 +109,7 @@ public enum HubTheme {
         case "antigravity": return "反重力"
         case "muse": return "Muse"
         case "claude", "claude-code": return "Claude"
+        case "claude-mac": return "Claude Mac"
         case "gemini": return "Gemini"
         default: return harness
         }
@@ -121,6 +123,7 @@ public enum HubTheme {
         case "antigravity": return "sparkles.rectangle.stack.fill"
         case "muse": return "wand.and.stars"
         case "claude", "claude-code": return "desktopcomputer"
+        case "claude-mac": return "laptopcomputer"
         case "gemini": return "sparkle"
         default: return "bolt.fill"
         }
@@ -164,21 +167,28 @@ public enum HubTheme {
         if delta < 45 { return "刚刚" }
         if delta < 3600 { return "\(Int(delta / 60)) 分钟前" }
         if delta < 86400 { return "\(Int(delta / 3600)) 小时前" }
-        let cal = Calendar.current
+        let cal = Calendar.autoupdatingCurrent
         if cal.isDateInYesterday(date) { return "昨天" }
         if delta < 86400 * 7 { return "\(Int(delta / 86400)) 天前" }
-        let df = DateFormatter()
-        df.dateFormat = "MM-dd"
-        return df.string(from: date)
+        let comps = cal.dateComponents([.month, .day], from: date)
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%02d-%02d", month, day)
     }
 
     public static func clockTime(fromMs ms: Double?) -> String {
         guard let ms, ms > 0 else { return "" }
         let date = Date(timeIntervalSince1970: ms / 1000.0)
-        let cal = Calendar.current
-        let df = DateFormatter()
-        df.dateFormat = cal.isDateInToday(date) ? "HH:mm" : "MM-dd HH:mm"
-        return df.string(from: date)
+        let cal = Calendar.autoupdatingCurrent
+        let comps = cal.dateComponents([.month, .day, .hour, .minute], from: date)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        if cal.isDateInToday(date) {
+            return String(format: "%02d:%02d", hour, minute)
+        }
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        return String(format: "%02d-%02d %02d:%02d", month, day, hour, minute)
     }
 
     public static func formatDuration(seconds: Int) -> String {
@@ -279,6 +289,17 @@ public struct HubToastBanner: View {
                 .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
                 .shadow(color: Color.black.opacity(0.18), radius: 12, y: 4)
         )
+    }
+}
+
+private struct HubOpenArtifactEnvironmentKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (HubArtifactPreviewRequest) -> Void)? = nil
+}
+
+public extension EnvironmentValues {
+    var hubOpenArtifact: (@MainActor (HubArtifactPreviewRequest) -> Void)? {
+        get { self[HubOpenArtifactEnvironmentKey.self] }
+        set { self[HubOpenArtifactEnvironmentKey.self] = newValue }
     }
 }
 #endif

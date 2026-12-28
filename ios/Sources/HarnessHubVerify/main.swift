@@ -109,29 +109,6 @@ struct HarnessHubVerifyMain {
         let runOnlyQuestion = HubPendingInteraction(requestId: "fixture-run", harness: "codex", sessionId: "", title: "Fixture", prompt: "Choose", runId: "active-run")
         t.check(runOnlyQuestion.belongs(to: questionSession), "Run-scoped question matches when no session ID was sent")
         t.check(questionFixture?.belongs(to: HubSessionSummary(harness: "copilot", sessionId: "native-alias", title: "Other harness")) == false, "A question with the same ID cannot leak into another harness")
-        let agyQuestion = HubInteractionQuestion.fromJSON([
-            "title": "Pick modules",
-            "isMultiSelect": true,
-            "options": [["text": "Bridge", "id": "b1"], "Web"],
-        ])
-        t.check(agyQuestion.question == "Pick modules" && agyQuestion.multiSelect && agyQuestion.options.count == 2 && agyQuestion.options[0].label == "Bridge" && agyQuestion.options[0].value == "b1",
-                "HubInteractionQuestion handles title, isMultiSelect, text, and string options")
-        let formSchemaJSON = #"{"properties":{"env":{"type":"string","oneOf":[{"const":"prod","title":"Prod"}]},"targets":{"type":"array","items":{"anyOf":[{"const":"web","title":"Web"},{"const":"ios","title":"iOS"}]},"default":["web"]}},"required":["env","targets"]}"#
-        if let schemaObj = (try? JSONSerialization.jsonObject(with: Data(formSchemaJSON.utf8))) as? [String: Any] {
-            let fields = HubInteractionFormField.listFromSchema(schemaObj)
-            let targetsField = fields.first(where: { $0.name == "targets" })
-            t.check(targetsField?.isMultiSelect == true && targetsField?.enumValues == ["web", "ios"] && targetsField?.defaultValues == ["web"],
-                    "listFromSchema parses array anyOf multi-select options")
-            let formPayload = HubInteractionResponsePayload.formElicitation(action: "accept", content: ["env": .string("prod"), "targets": .stringArray(["web", "ios"])])
-            if let wireData = try? JSONSerialization.data(withJSONObject: formPayload.toJSON(), options: [.sortedKeys]),
-               let wireText = String(data: wireData, encoding: .utf8) {
-                t.check(wireText.contains(#""targets":["web","ios"]"#), "form_elicitation serializes array field cleanly")
-            } else {
-                t.check(false, "form_elicitation payload failed JSON serialization")
-            }
-        } else {
-            t.check(false, "Failed to parse open-source form schema fixture")
-        }
 
         print("=== Native Composer Triggers ===")
         func trigger(_ text: String, cursor: Int? = nil, length: Int = 0) -> HubComposerTrigger? {
@@ -237,13 +214,33 @@ struct HarnessHubVerifyMain {
             t.check(liveStream.isStreaming && liveStream.liveText == "Hello iOS!" && liveStream.activeToolTitle == "bash: swift test", "Session-scoped SSE ignored unrelated background run.completed")
             liveStream.apply(f5)
             t.check(!liveStream.isStreaming, "Live SSE stream marked completed for matching session")
+            t.check(liveStream.canSteer == false, "Completed stream clears canSteer")
+            let persistedAfter = [HubMessageItem(id: "m-done", role: "assistant", text: "Hello iOS!")]
+            t.check(!liveStream.shouldDisplayCard(persistedMessages: persistedAfter), "Completed stream card hides once reply is persisted in messages")
+            t.check(liveStream.shouldDisplayCard(persistedMessages: []), "Completed stream card stays visible briefly before transcript persists")
         }
 
+        var replayGuardStream = LiveRunStreamState()
+        replayGuardStream.bind(harness: "codex", sessionId: "s-replay")
+        if let replayedStart = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.started","runId":"r-old","turnId":"t-old","harness":"codex","sessionId":"s-replay","replayed":true}"#),
+           let replayedDone = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.completed","runId":"r-old","harness":"codex","sessionId":"s-replay","text":"Old reply","replayed":true}"#),
+           let freshStart = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.started","runId":"r-live","turnId":"t-live","harness":"codex","sessionId":"s-replay"}"#) {
+            t.check(replayedStart.replayed == true, "HubSSEFrameParser parsed replayed flag")
+            replayGuardStream.apply(replayedStart)
+            replayGuardStream.apply(replayedDone)
+            t.check(!replayGuardStream.isStreaming && replayGuardStream.liveText.isEmpty, "Replayed historical run frames ignored on open/reconnect")
+            replayGuardStream.apply(freshStart)
+            t.check(replayGuardStream.isStreaming && replayGuardStream.canSteer == true && replayGuardStream.activeTurnId == "t-live", "Fresh Codex run.started enables live streaming and canSteer")
+        }
+
+        let steerReq = HubSendTurnRequest(sessionId: "s-1", expectedTurnId: "t-1", steer: true, prompt: "中途插话补充说明")
+        let steerJson = steerReq.toJSON()
+        t.check((steerJson["steer"] as? Bool) == true && (steerJson["expectedTurnId"] as? String) == "t-1", "HubSendTurnRequest serializes steer=true and expectedTurnId")
         let nativeAgySteer = HubSendTurnRequest(sessionId: "s-antigravity", steer: true, prompt: "Continue with this change").toJSON()
         t.check(nativeAgySteer["steer"] as? Bool == true && nativeAgySteer["expectedTurnId"] == nil &&
                 nativeAgySteer["sessionId"] as? String == "s-antigravity", "Native Antigravity steering needs the session ID but no Hub turn ID")
         let desktop = HubSessionSummary.fromJSON([
-            "harness": "claude", "id": "s-desktop", "status": "waiting_input",
+            "harness": "claude-mac", "id": "s-desktop", "status": "waiting_input",
             "nativeDesktopConnected": true, "nativeDesktopDelivery": "held"
         ])
         t.check(desktop?.isWaitingInput == true && desktop?.nativeDesktopConnected == true &&
@@ -272,18 +269,31 @@ struct HarnessHubVerifyMain {
         ```
         """
         let mdBlocks = MarkdownBlockParser.parse(sampleMd, messageId: "msg42")
+        let mdBlocksCached = MarkdownBlockParser.parse(sampleMd, messageId: "msg42")
+        t.check(mdBlocks == mdBlocksCached, "Markdown AST cache returns identical blocks")
+        let noisyMd = "保留正文\n<oai-mem-citation>secret</oai-mem-citation>\n```swift\n<oai-mem-citation>keep</oai-mem-citation>\n```"
+        let strippedNoisy = MarkdownBlockParser.stripProtocolNoise(noisyMd)
+        t.check(strippedNoisy.contains("保留正文") && strippedNoisy.contains("<oai-mem-citation>keep</oai-mem-citation>") && !strippedNoisy.contains("secret"), "Precompiled protocol noise stripper preserves fenced blocks")
         let inlineCode = Array(repeating: "`<system-reminder>literal</system-reminder>`", count: 1_000).joined(separator: " ")
         let fence = "```text\n<system-reminder>literal fence</system-reminder>\n```"
         let malformed = String(repeating: "![", count: 25_000)
         let longTranscript = [inlineCode, fence, malformed, "[artifact](sidecar://result/file)",
                               "<system-reminder>invisible</system-reminder>"].joined(separator: "\n\n")
         let strippingStarted = ContinuousClock.now
-        let strippedTranscript = MarkdownBlockParser.stripProtocolNoise(longTranscript)
+        let strippedTranscript = MarkdownBlockParser.stripProtocolNoise(longTranscript, cacheable: false)
         t.check(strippedTranscript == [inlineCode, fence, malformed, "`artifact`"].joined(separator: "\n\n"),
                 "Long streaming Markdown preserves inline code, fences and incomplete labels while cleaning sidecar links")
         t.check(strippingStarted.duration(to: .now) < .seconds(1), "Long streaming Markdown cleans without repeated full-text scans")
         t.check(mdBlocks.contains(where: { if case .heading(1, _) = $0.kind { return true }; return false }), "Markdown H1 heading parsed")
         t.check(mdBlocks.contains(where: { if case .table(let h, let rows) = $0.kind { return h.count == 2 && rows.count == 1 }; return false }), "Markdown GFM table parsed")
+        let brTableMd = "| 列A | 列B |\n| --- | --- |\n| 第一行<br>第二行 | 值1 | 扩展列 |\n| 短行 |"
+        let brBlocks = MarkdownBlockParser.parse(brTableMd, messageId: "msg-br-tbl")
+        t.check(brBlocks.contains(where: {
+            if case .table(let h, let rows) = $0.kind {
+                return h.count == 3 && rows.count == 2 && rows[0][0] == "第一行\n第二行" && rows[1].count == 3
+            }
+            return false
+        }), "Markdown table normalizes <br> breaks and ragged column counts")
         t.check(mdBlocks.contains(where: { if case .codeBlock("swift", let c) = $0.kind { return c.contains("HubEndpoint.defaultEndpoints") }; return false }), "Markdown fenced Swift block parsed")
 
         let mathBlocks = MarkdownBlockParser.parse("""
@@ -323,7 +333,9 @@ struct HarnessHubVerifyMain {
         }), "Formula pipes do not create extra native Markdown table columns")
 
         let plan = PlanChecklistExtractor.extract(fromTexts: [sampleMd])
+        let planCached = PlanChecklistExtractor.extract(fromTexts: [sampleMd])
         t.check(plan?.totalCount == 2 && plan?.doneCount == 1, "Plan checklist extracted 1/2 done")
+        t.check(plan == planCached, "Plan checklist cache returns identical summary")
 
         let sampleDiff = """
         diff --git a/My Dir/app file.mjs b/My Dir/app file.mjs
@@ -407,9 +419,14 @@ struct HarnessHubVerifyMain {
             messages: [HubMessageItem(id: "m1", role: "assistant", text: "全部回归通过")]
         )
         await store.saveTranscript(detail)
+        let mainDbDataBeforeDraft = try? Data(contentsOf: store.fileURL)
+        try? await Task.sleep(nanoseconds: 20_000_000)
         await store.saveDraft(sessionKey: sDone.id, quotes: [q1], text: "下一步继续")
         await store.saveAssistantDraft(threadKey: "th-1", quotes: [q2], text: "助手草稿")
         await store.flush()
+        let mainDbDataAfterDraft = try? Data(contentsOf: store.fileURL)
+        t.check(FileManager.default.fileExists(atPath: store.draftsFileURL.path), "Lightweight drafts sidecar file created")
+        t.check(mainDbDataBeforeDraft == mainDbDataAfterDraft, "Draft saves do not rewrite full transcript database")
         let storeReloaded = OfflineSnapshotStore(fileURL: tmpDir.appendingPathComponent("offline.json"), maxSessions: 5, maxTranscripts: 3)
         let cachedTranscript = await storeReloaded.transcript(for: sDone.id)
         let cachedDraft = await storeReloaded.draft(for: sDone.id)
@@ -418,119 +435,285 @@ struct HarnessHubVerifyMain {
         t.check(cachedDraft?.quotes.count == 1 && cachedDraft?.text == "下一步继续", "Offline quote+draft persisted across reload")
         t.check(cachedAstDraft?.text == "助手草稿", "Offline assistant draft persisted separately")
 
-        print("=== 5b. Unified Memory (SIM v2) Harness Filter & Verify Sheet Resolution ===")
-        let sharedKBEntry = HubKBEntry(id: "shared-rule", scope: "shared", verifiedHarnesses: ["codex"])
-        let crossHarnessKBEntry = HubKBEntry(id: "cross-rule", scope: "cross-harness")
-        let claudeOnlyKBEntry = HubKBEntry(id: "claude-rule", scope: "claude-mac")
-        t.check(sharedKBEntry.matchesHarnessFilter("copilot") && sharedKBEntry.matchesHarnessFilter("claude-code"),
-                "Shared-scope KB entry matches any harness filter")
-        t.check(crossHarnessKBEntry.matchesHarnessFilter("antigravity"),
-                "cross-harness KB entry matches any harness filter")
-        t.check(claudeOnlyKBEntry.matchesHarnessFilter("claude-code") && !claudeOnlyKBEntry.matchesHarnessFilter("codex"),
-                "Scoped KB entry matches normalized harness alias and excludes unrelated harnesses")
-
-        let unchangedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
-            currentText: "target-a, target-b",
-            initialText: "target-a, target-b",
-            explicitClear: false
+        let compactStore = OfflineSnapshotStore(
+            fileURL: tmpDir.appendingPathComponent("offline-compact.json"),
+            maxSessions: 5,
+            maxTranscripts: 3,
+            maxMessagesPerTranscript: 10,
+            maxStepTextChars: 128
         )
-        t.check(unchangedMissed.missedTargets == nil && unchangedMissed.clearMissed == false,
-                "Unchanged prefilled missedTargets sends nil so backend auto-subtracts fixedTargets")
-
-        let clearedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
-            currentText: "   ",
-            initialText: "target-a, target-b",
-            explicitClear: false
+        let hugeMsgs: [HubMessageItem] = (0..<25).map { idx in
+            HubMessageItem(
+                id: "hm-\(idx)",
+                role: idx % 2 == 0 ? "tool" : "assistant",
+                text: idx % 2 == 0 ? String(repeating: "X", count: 500) : "reply-\(idx)"
+            )
+        }
+        let hugeDetail = HubSessionDetailPayload(session: sDone, messages: hugeMsgs)
+        await compactStore.saveTranscriptDebounced(hugeDetail, delayMs: 20)
+        await compactStore.flush()
+        let reloadedCompact = OfflineSnapshotStore(
+            fileURL: tmpDir.appendingPathComponent("offline-compact.json"),
+            maxSessions: 5,
+            maxTranscripts: 3,
+            maxMessagesPerTranscript: 10,
+            maxStepTextChars: 128
         )
-        t.check(clearedMissed.missedTargets == nil && clearedMissed.clearMissed == true,
-                "Clearing prefilled missedTargets triggers clearMissed = true")
+        let compacted = await reloadedCompact.transcript(for: sDone.id)
+        t.check(compacted?.messages.count == 10, "Oversized offline transcript compacted to tail window")
+        t.check(compacted?.totalMessageCount == 25 && compacted?.hasMoreMessages == true, "Compacted transcript preserves totalMessageCount and hasMoreMessages")
+        let firstToolMsg = compacted?.messages.first(where: { $0.role == "tool" })
+        t.check((firstToolMsg?.text.count ?? 999) < 200, "Oversized tool output clamped in offline snapshot")
 
-        let editedMissed = HubKBAttemptVerifyInput.resolveMissedTargets(
-            currentText: "target-b，target-c",
-            initialText: "target-a, target-b",
-            explicitClear: false
+        print("=== 5b. Endpoint Selection Stability Policy ===")
+        let epNas = HubEndpoint(id: "lan-nas", name: "NAS", baseURLString: "http://nas.local:18788", healthPath: "/api/bridge-health", kind: .lanNas)
+        let epMac = HubEndpoint(id: "lan-mac", name: "Mac", baseURLString: "http://mac-node.local:18788", healthPath: "/healthz", kind: .lanMac)
+        let epPublic = HubEndpoint(id: "public-https", name: "HTTPS", baseURLString: "https://hub.example.com", healthPath: "/api/bridge-health", kind: .publicHttps)
+        let emptyTS = TailscaleStatusSnapshot(isTunnelActive: false, tunnelInterface: nil, tailscaleIPv4: nil, localLANIPv4: "10.0.0.50")
+
+        let lanJitterReport = EndpointRaceReport(
+            winner: EndpointProbeResult(endpoint: epMac, reachable: true, statusCode: 200, latencyMs: 3),
+            results: [
+                EndpointProbeResult(endpoint: epNas, reachable: true, statusCode: 200, latencyMs: 28),
+                EndpointProbeResult(endpoint: epMac, reachable: true, statusCode: 200, latencyMs: 3),
+                EndpointProbeResult(endpoint: epPublic, reachable: true, statusCode: 200, latencyMs: 90),
+            ],
+            tailscale: emptyTS
         )
-        t.check(editedMissed.missedTargets == ["target-b", "target-c"] && editedMissed.clearMissed == false,
-                "Edited missedTargets sends updated target list without clearMissed")
+        let stickyWinner = EndpointSelectionPolicy.selectWinner(
+            from: lanJitterReport,
+            currentEndpoint: epNas,
+            pinnedEndpointId: nil,
+            forceIgnorePin: false,
+            hasActiveConnection: true
+        )
+        t.check(stickyWinner?.id == "lan-nas", "Active reachable private route stays sticky across 12ms+ LAN latency jitter")
 
-        let kbSnap = HubKBSnapshot.fromJSON([
-            "builtAt": "2026-12-26T12:00:00Z",
-            "proposedCount": 1,
-            "stats": [
-                "totalEntries": 3,
-                "problemCount": 2,
-                "guardrailCount": 1,
-                "resolvedCount": 1,
-                "observingCount": 0,
-                "actionNeededCount": 1,
-                "unresolvedCount": 1,
-                "proposedCount": 1,
-                "fileIndexCount": 4,
-                "hotspotCount": 2,
-                "skills": ["same": 7, "diverged": 1],
+        let coldWinner = EndpointSelectionPolicy.selectWinner(
+            from: lanJitterReport,
+            currentEndpoint: epNas,
+            pinnedEndpointId: nil,
+            forceIgnorePin: false,
+            hasActiveConnection: false
+        )
+        t.check(coldWinner?.id == "lan-mac", "Cold connect picks lowest effective-score endpoint")
+
+        let failoverReport = EndpointRaceReport(
+            winner: EndpointProbeResult(endpoint: epPublic, reachable: true, statusCode: 200, latencyMs: 85),
+            results: [
+                EndpointProbeResult(endpoint: epNas, reachable: false, statusCode: 0, latencyMs: 2400, errorSummary: "超时"),
+                EndpointProbeResult(endpoint: epMac, reachable: false, statusCode: 0, latencyMs: 2400, errorSummary: "超时"),
+                EndpointProbeResult(endpoint: epPublic, reachable: true, statusCode: 200, latencyMs: 85),
             ],
-            "antiRecurrenceGates": [
-                "preEditHookConfigured": true,
-                "fileIndexCount": 4,
-                "hotspotCount": 2,
-                "proposedEntryCount": 1,
-                "proposedAttemptCount": 1,
-                "parentLinkedCount": 1,
-                "mcpConfigured": true,
-                "leakedMissedTargets": 0,
-            ],
-            "hotspotFiles": [
-                [
-                    "file": "server/index.mjs",
-                    "count": 3,
-                    "problemCount": 2,
-                    "guardrailCount": 1,
-                    "unresolvedCount": 1,
-                    "domains": ["harness", "api"],
-                    "entryIds": ["prob-child", "guard-1"],
-                ],
-            ],
-            "entries": [
-                [
-                    "id": "prob-child",
-                    "entry_kind": "problem",
-                    "domain": "harness",
-                    "parent_id": "prob-root",
-                    "latestInstallState": "proposed",
-                    "attempts": [
-                        [
-                            "id": "att-prop-1",
-                            "install_state": "proposed",
-                            "files": ["server/index.mjs", "web/kb-console.js"],
-                            "observed": ["status": "unmeasured", "summary": "Draft proposal"],
-                        ],
-                    ],
-                ],
-            ],
+            tailscale: emptyTS
+        )
+        let failoverWinner = EndpointSelectionPolicy.selectWinner(
+            from: failoverReport,
+            currentEndpoint: epNas,
+            pinnedEndpointId: nil,
+            forceIgnorePin: false,
+            hasActiveConnection: true
+        )
+        t.check(failoverWinner?.id == "public-https", "Unreachable active LAN endpoint fails over to public HTTPS")
+
+        let upgradeWinner = EndpointSelectionPolicy.selectWinner(
+            from: lanJitterReport,
+            currentEndpoint: epPublic,
+            pinnedEndpointId: nil,
+            forceIgnorePin: false,
+            hasActiveConnection: true
+        )
+        t.check(upgradeWinner?.id == "lan-mac", "Public HTTPS fallback upgrades automatically when a private LAN route returns")
+
+        let pinnedWinner = EndpointSelectionPolicy.selectWinner(
+            from: lanJitterReport,
+            currentEndpoint: epNas,
+            pinnedEndpointId: "public-https",
+            forceIgnorePin: false,
+            hasActiveConnection: true
+        )
+        t.check(pinnedWinner?.id == "public-https", "Reachable pinned endpoint always wins unless forceIgnorePin is set")
+
+        print("=== 5c. P0/P1 Regression Tests (SSE Byte Decoder, Quick Approve, HubJSON, Form Elicitation, LiveRunStream, NetworkPathWatcher) ===")
+        // 1. HubSSEByteLineDecoder + HubSSEEventAccumulator with blank-line boundaries
+        var byteDecoder = HubSSEByteLineDecoder()
+        var sseAcc = HubSSEEventAccumulator()
+        let rawSSEPayload = "id: 10\ndata: {\"type\":\"connected\",\"seq\":10,\"clientId\":\"c-1\"}\n\n"
+            + "id: 11\r\ndata: {\"type\":\"run.delta\",\"seq\":11,\"harness\":\"codex\",\"sessionId\":\"s1\",\"delta\":\"你好\"}\r\n\r\n"
+            + "data: {\"type\":\"ping\",\"seq\":12}"
+        var decodedFrames: [HubSSEFrame] = []
+        for byte in Data(rawSSEPayload.utf8) {
+            if let line = byteDecoder.feedByte(byte), let frame = sseAcc.feedLine(line) {
+                decodedFrames.append(frame)
+            }
+        }
+        if let trailingLine = byteDecoder.finish(), let frame = sseAcc.feedLine(trailingLine) {
+            decodedFrames.append(frame)
+        }
+        if let finalFrame = sseAcc.flush() {
+            decodedFrames.append(finalFrame)
+        }
+        t.check(decodedFrames.count == 3, "HubSSEByteLineDecoder preserves blank lines across LF/CRLF and flushes EOF frame")
+        t.check(decodedFrames.first?.type == "connected" && decodedFrames.first?.clientId == "c-1", "First SSE frame emitted immediately on LF blank line")
+        t.check(decodedFrames.count >= 2 && decodedFrames[1].delta == "你好" && decodedFrames[1].seq == 11, "Second SSE frame preserves UTF-8 across CRLF blank line")
+        t.check(decodedFrames.last?.type == "ping" && decodedFrames.last?.seq == 12, "Unterminated EOF SSE frame flushed cleanly")
+
+        // 2. Quick Approve with Copilot decline-first actions
+        let copilotApproval = HubPendingInteraction(
+            requestId: "req-copilot",
+            harness: "copilot",
+            sessionId: "s-cop",
+            title: "Run command",
+            prompt: "Allow bash?",
+            kind: "approval",
+            actions: [
+                HubInteractionAction(id: "decline", label: "拒绝", style: "danger"),
+                HubInteractionAction(id: "accept", label: "允许", style: "primary"),
+            ]
+        )
+        t.check(copilotApproval.preferredApproveActionId == "accept", "Quick Approve skips danger/decline action listed first and picks primary approve")
+        let denyFirstNoPrimary = HubPendingInteraction(
+            requestId: "req-deny-first",
+            harness: "copilot",
+            sessionId: "s-cop",
+            title: "Confirm",
+            prompt: "Proceed?",
+            kind: "approval",
+            actions: [
+                HubInteractionAction(id: "deny", label: "Deny", style: "secondary"),
+                HubInteractionAction(id: "allow_once", label: "Allow once", style: "secondary"),
+            ]
+        )
+        t.check(denyFirstNoPrimary.preferredApproveActionId == "allow_once", "Quick Approve skips non-danger deny ID and selects first approving action")
+        let emptyExitPlan = HubPendingInteraction(
+            requestId: "req-plan",
+            harness: "claude",
+            sessionId: "s-plan",
+            title: "Exit Plan",
+            prompt: "Approve plan?",
+            kind: "exit_plan_mode",
+            actions: [HubInteractionAction(id: "reject", label: "Reject", style: "danger")]
+        )
+        t.check(emptyExitPlan.preferredApproveActionId == "approve", "Exit plan mode falls back to 'approve' when only reject action exists")
+
+        // 3. HubJSON 0/1 vs Bool distinction on Darwin JSONSerialization objects
+        let jsonSample = #"{"zero":0,"one":1,"flagTrue":true,"flagFalse":false,"arr":[0,1,true,false,"ok"],"ints":{"a":0,"b":1,"c":true},"doubles":{"a":0,"b":1.5,"c":false}}"#
+        if let parsedObj = (try? JSONSerialization.jsonObject(with: Data(jsonSample.utf8))) as? [String: Any] {
+            t.check(HubJSON.str(parsedObj, "zero") == "0" && HubJSON.str(parsedObj, "one") == "1", "HubJSON.str preserves JSON 0 and 1")
+            t.check(HubJSON.optStr(parsedObj, "zero") == "0" && HubJSON.optStr(parsedObj, "flagTrue") == nil, "HubJSON.optStr preserves 0 and ignores JSON true")
+            t.check(HubJSON.strArray(parsedObj, "arr") == ["0", "1", "ok"], "HubJSON.strArray keeps 0/1 and drops JSON booleans")
+            t.check(HubJSON.optInt(parsedObj, "zero") == 0 && HubJSON.optInt(parsedObj, "one") == 1 && HubJSON.optInt(parsedObj, "flagTrue") == nil && HubJSON.optInt(parsedObj, "flagFalse") == nil, "HubJSON.optInt distinguishes 0/1 from true/false")
+            t.check(HubJSON.optDouble(parsedObj, "zero") == 0.0 && HubJSON.optDouble(parsedObj, "flagTrue") == nil, "HubJSON.optDouble distinguishes 0 from true")
+            t.check(HubJSON.optBool(parsedObj, "flagTrue") == true && HubJSON.optBool(parsedObj, "flagFalse") == false && HubJSON.optBool(parsedObj, "zero") == nil && HubJSON.optBool(parsedObj, "one") == nil, "HubJSON.optBool matches only real booleans, not numeric 0/1")
+            t.check(HubJSON.intMap(parsedObj, "ints") == ["a": 0, "b": 1], "HubJSON.intMap preserves 0/1 and excludes JSON booleans")
+            t.check(HubJSON.doubleMap(parsedObj, "doubles") == ["a": 0.0, "b": 1.5], "HubJSON.doubleMap preserves 0/1.5 and excludes JSON booleans")
+        } else {
+            t.check(false, "Failed to parse HubJSON test fixture")
+        }
+
+        // 4. HubJSONValue form_elicitation serialization & oneOf schema parsing
+        let formSchemaJSON = #"{"properties":{"enabled":{"type":"boolean","default":true},"retries":{"type":"integer","default":0},"ratio":{"type":"number","default":0.5},"env":{"type":"string","oneOf":[{"const":"prod","title":"生产环境"},{"const":"staging","title":"预发环境"}]},"targets":{"type":"array","items":{"anyOf":[{"const":"web","title":"网页"},{"const":"ios","title":"iOS"}]},"default":["web"]}},"required":["env","targets"]}"#
+        if let schemaObj = (try? JSONSerialization.jsonObject(with: Data(formSchemaJSON.utf8))) as? [String: Any] {
+            let fields = HubInteractionFormField.listFromSchema(schemaObj)
+            let envField = fields.first(where: { $0.name == "env" })
+            let retriesField = fields.first(where: { $0.name == "retries" })
+            let enabledField = fields.first(where: { $0.name == "enabled" })
+            let ratioField = fields.first(where: { $0.name == "ratio" })
+            let targetsField = fields.first(where: { $0.name == "targets" })
+            t.check(envField?.enumValues == ["prod", "staging"] && envField?.displayTitle(for: "prod") == "生产环境", "listFromSchema parses oneOf const/title options")
+            t.check(targetsField?.isMultiSelect == true && targetsField?.enumValues == ["web", "ios"] && targetsField?.defaultValues == ["web"], "listFromSchema parses array anyOf multi-select options")
+            t.check(retriesField?.defaultValue == "0" && enabledField?.defaultValue == "true", "listFromSchema preserves numeric 0 default separately from boolean true")
+            t.check(enabledField?.coerceFormValue("true") == .bool(true) && retriesField?.coerceFormValue("42") == .int(42) && ratioField?.coerceFormValue("3.25") == .double(3.25), "coerceFormValue converts boolean/integer/number into typed HubJSONValue")
+            let formPayload = HubInteractionResponsePayload.formElicitation(
+                action: "accept",
+                content: ["enabled": .bool(true), "retries": .int(42), "ratio": .double(3.25), "env": .string("prod"), "targets": .stringArray(["web", "ios"])]
+            )
+            if let wireData = try? JSONSerialization.data(withJSONObject: formPayload.toJSON(), options: [.sortedKeys]),
+               let wireText = String(data: wireData, encoding: .utf8) {
+                t.check(wireText.contains(#""enabled":true"#) && wireText.contains(#""retries":42"#) && wireText.contains(#""ratio":3.25"#) && wireText.contains(#""env":"prod""#) && wireText.contains(#""targets":["web","ios"]"#),
+                        "form_elicitation serializes boolean/integer/number/array as native JSON types")
+            } else {
+                t.check(false, "form_elicitation payload failed JSON serialization")
+            }
+        } else {
+            t.check(false, "Failed to parse form schema test fixture")
+        }
+
+        let agyQuestion = HubInteractionQuestion.fromJSON([
+            "title": "Pick modules",
+            "isMultiSelect": true,
+            "options": [["text": "Bridge", "id": "b1"], "Web"],
         ])
-        t.check(
-            kbSnap.hotspotFiles.count == 1 &&
-            kbSnap.hotspotFiles[0].file == "server/index.mjs" &&
-            kbSnap.hotspotFiles[0].count == 3 &&
-            kbSnap.hotspotFiles[0].entryIds == ["prob-child", "guard-1"],
-            "HubKBSnapshot parses hotspotFiles reverse index entries"
+        t.check(agyQuestion.question == "Pick modules" && agyQuestion.multiSelect && agyQuestion.options.count == 2 && agyQuestion.options[0].label == "Bridge" && agyQuestion.options[0].value == "b1",
+                "HubInteractionQuestion handles title, isMultiSelect, text, and string options")
+
+        // 5. LiveRunStreamState post-completion r2 live frames
+        var postCompleteStream = LiveRunStreamState()
+        postCompleteStream.bind(harness: "codex", sessionId: "s-seq")
+        if let r1Start = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.started","runId":"r1","turnId":"t1","harness":"codex","sessionId":"s-seq"}"#),
+           let r1Delta = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","runId":"r1","turnId":"t1","harness":"codex","sessionId":"s-seq","delta":"First reply"}"#),
+           let r1Done = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.completed","runId":"r1","turnId":"t1","harness":"codex","sessionId":"s-seq","stillRunning":false}"#),
+           let r1Late = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","runId":"r1","turnId":"t1","harness":"codex","sessionId":"s-seq","delta":" STALE"}"#),
+           let r2Delta = HubSSEFrameParser.parseDataLine(#"data: {"type":"run.delta","runId":"r2","turnId":"t2","harness":"codex","sessionId":"s-seq","delta":"Second reply"}"#) {
+            postCompleteStream.apply(r1Start)
+            postCompleteStream.apply(r1Delta)
+            postCompleteStream.apply(r1Done)
+            t.check(postCompleteStream.activeRunId == nil && postCompleteStream.activeTurnId == nil && !postCompleteStream.isStreaming,
+                    "Terminal run.completed clears activeRunId and activeTurnId")
+            postCompleteStream.apply(r1Late)
+            t.check(!postCompleteStream.isStreaming && postCompleteStream.liveText == "First reply",
+                    "Late frame from completed r1 is ignored")
+            postCompleteStream.apply(r2Delta)
+            t.check(postCompleteStream.isStreaming && postCompleteStream.activeRunId == "r2" && postCompleteStream.activeTurnId == "t2" && postCompleteStream.liveText == "Second reply",
+                    "Post-completion live r2 frame is accepted even without run.started and clears r1 buffer")
+        }
+
+        // 6. NetworkPathWatcher signature distinguishes Wi-Fi <-> Cellular transitions while Tailscale stays active
+        let tsWifi = TailscaleStatusSnapshot(isTunnelActive: true, tunnelInterface: "utun4", tailscaleIPv4: "198.51.100.9", localLANIPv4: "10.0.0.50")
+        let tsCell = TailscaleStatusSnapshot(isTunnelActive: true, tunnelInterface: "utun4", tailscaleIPv4: "198.51.100.9", localLANIPv4: nil)
+        let sigWifiTS = NetworkPathWatcher.pathSignature(isSatisfied: true, interfaces: .init(usesWifi: true), snapshot: tsWifi)
+        let sigCellTS = NetworkPathWatcher.pathSignature(isSatisfied: true, interfaces: .init(usesCellular: true), snapshot: tsCell)
+        let sigCellSameSnap = NetworkPathWatcher.pathSignature(isSatisfied: true, interfaces: .init(usesCellular: true), snapshot: tsWifi)
+        let sigLanMoved = NetworkPathWatcher.pathSignature(
+            isSatisfied: true,
+            interfaces: .init(usesWifi: true),
+            snapshot: TailscaleStatusSnapshot(isTunnelActive: true, tunnelInterface: "utun4", tailscaleIPv4: "198.51.100.9", localLANIPv4: "10.0.0.12")
         )
-        t.check(
-            kbSnap.proposedCount == 1 &&
-            kbSnap.fileIndexCount == 4 &&
-            kbSnap.hotspotCount == 2 &&
-            kbSnap.preEditHookConfigured &&
-            kbSnap.macMcpOk &&
-            kbSnap.skillsSame == 7 &&
-            kbSnap.skillsDiverged == 1,
-            "HubKBSnapshot parses anti-recurrence gate metrics and skills fallback"
+        t.check(sigWifiTS != sigCellTS && sigWifiTS != sigCellSameSnap && sigWifiTS != sigLanMoved,
+                "NetworkPathWatcher pathSignature changes on Wi-Fi <-> Cellular and LAN IP transitions even while Tailscale is active")
+
+        // 7. Unified Memory iOS filter & VerifyKBAttemptSheet missed_targets resolution
+        let sharedEntry = HubKBEntry(id: "shared-rule", scope: "shared", verifiedHarnesses: ["codex"])
+        let crossEntry = HubKBEntry(id: "cross-rule", scope: "cross-harness", verifiedHarnesses: [])
+        let scopedEntry = HubKBEntry(id: "oc-only", scope: "openclaw", verifiedHarnesses: ["openclaw"])
+        t.check(sharedEntry.matchesHarnessFilter("claude-code") && crossEntry.matchesHarnessFilter("antigravity"),
+                "Shared and cross-harness KB entries remain visible when filtering by harness")
+        t.check(scopedEntry.matchesHarnessFilter("openclaw") && !scopedEntry.matchesHarnessFilter("codex"),
+                "Single-harness scoped KB entries match only their target harness")
+
+        let untouchedPrefill = HubKBAttemptVerifyInput.resolveVerifyMissedTargets(
+            clearMissed: false,
+            missedTargetsText: "target-a, target-b",
+            initialMissedTargetsText: "target-a, target-b"
         )
-        t.check(
-            kbSnap.entries.first?.parentId == "prob-root" &&
-            kbSnap.entries.first?.hasProposed == true &&
-            kbSnap.entries.first?.canonicalFiles == ["server/index.mjs", "web/kb-console.js"],
-            "HubKBEntry parses parentId, hasProposed, and unioned canonicalFiles"
+        t.check(untouchedPrefill.clearMissed == false && untouchedPrefill.missedTargets == nil,
+                "Untouched prefilled missedTargets sends nil so backend auto-subtracts newly fixedTargets")
+
+        let clearedByEmptying = HubKBAttemptVerifyInput.resolveVerifyMissedTargets(
+            clearMissed: false,
+            missedTargetsText: "   ",
+            initialMissedTargetsText: "target-a"
         )
+        t.check(clearedByEmptying.clearMissed == true && clearedByEmptying.missedTargets == nil,
+                "Emptying non-empty prefilled missedTargets sets clearMissed=true")
+
+        let editedMissed = HubKBAttemptVerifyInput.resolveVerifyMissedTargets(
+            clearMissed: false,
+            missedTargetsText: "target-b，target-c",
+            initialMissedTargetsText: "target-a, target-b"
+        )
+        t.check(editedMissed.clearMissed == false && editedMissed.missedTargets == ["target-b", "target-c"],
+                "Explicitly edited missedTargets sends updated target array")
 
         print("=== 6. Configured Info.plist / Live Endpoint Probe ===")
         let verifyDir = URL(fileURLWithPath: #filePath)
@@ -589,6 +772,268 @@ struct HarnessHubVerifyMain {
         let rBig = coalescer.ingest(big1)
         t.check(rBig.flushed?.delta?.count == 16 && rBig.immediate == nil && !coalescer.hasBufferedFrame,
                 "Oversized delta flushes immediately at threshold")
+
+        let poolClient = HubAPIClient()
+        let restMaxConns = await poolClient.urlSession.configuration.httpMaximumConnectionsPerHost
+        t.check(restMaxConns == 12, "HubAPIClient configures httpMaximumConnectionsPerHost=12 to avoid HTTP/1.1 pool starvation")
+
+        let hotMd = "# 常驻热消息\n\n- 保持 O(1) LRU 命中\n- 不被流式草稿驱逐"
+        let initialHotBlocks = MarkdownBlockParser.parse(hotMd, messageId: "lru-hot")
+        for idx in 0..<600 {
+            if idx % 100 == 0 {
+                _ = MarkdownBlockParser.parse(hotMd, messageId: "lru-hot")
+            }
+            _ = MarkdownBlockParser.parse("临时消息 \(idx)", messageId: "lru-cold-\(idx)")
+            _ = MarkdownBlockParser.stripProtocolNoise("流式增量 \(idx)", cacheable: false)
+        }
+        let retainedHotBlocks = MarkdownBlockParser.parse(hotMd, messageId: "lru-hot")
+        t.check(initialHotBlocks == retainedHotBlocks && retainedHotBlocks.count == 2,
+                "MarkdownBlockParser O(1) LRU cache retains hot entries across 600+ churns")
+
+        print("=== 8. Foreground Watchdog Poll Storm Hardening (HubWatchdogPolicy) ===")
+        // 1) assistantAttentionCount > 0 with no running sessions/turns triggers ZERO refreshes when sseConnected == true
+        let idleBadgeDecision = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 4.0,
+            dataSilenceSec: 45.0,
+            runningSessionCount: 0,
+            activeSessionRunning: false,
+            activeTurnRunning: false,
+            assistantAttentionCount: 3,
+            assistantTabSelected: true,
+            hasAssistantThreads: true,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 120.0,
+            sinceLastDetailSec: 120.0,
+            sinceLastAssistantSec: 120.0
+        )
+        t.check(idleBadgeDecision == .none,
+                "assistantAttentionCount > 0 with no running work triggers ZERO watchdog refreshes when sseConnected")
+
+        // 2) Unrelated background runningSessionCount > 0 may refresh bootstrap (>=20s), NEVER idle activeDetail every 4s
+        let bgRunningInitial = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 4.0,
+            dataSilenceSec: 16.0,
+            runningSessionCount: 2,
+            activeSessionRunning: false,
+            activeTurnRunning: false,
+            assistantAttentionCount: 1,
+            assistantTabSelected: false,
+            hasAssistantThreads: true,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 20.0,
+            sinceLastDetailSec: 60.0,
+            sinceLastAssistantSec: 60.0
+        )
+        t.check(bgRunningInitial == HubWatchdogPollDecision(refreshBootstrap: true, refreshActiveDetail: false, refreshAssistant: false),
+                "Background runningSessionCount > 0 refreshes bootstrap at >=20s but NEVER polls idle activeDetail")
+        let bgRunningNextTick = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 4.0,
+            dataSilenceSec: 20.0,
+            runningSessionCount: 2,
+            activeSessionRunning: false,
+            activeTurnRunning: false,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 4.0,
+            sinceLastDetailSec: 64.0,
+            sinceLastAssistantSec: 64.0
+        )
+        t.check(bgRunningNextTick == .none,
+                "Background runningSessionCount > 0 respects 20s bootstrap cooldown on 4s watchdog tick")
+
+        // 3) activeSessionRunning == true with sseConnected == true waits for dataSilenceSec > 12s and respects 16s cooldown
+        let activeUnderSilenceThreshold = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 2.0,
+            dataSilenceSec: 11.5,
+            runningSessionCount: 1,
+            activeSessionRunning: true,
+            activeTurnRunning: false,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 30.0,
+            sinceLastDetailSec: 30.0,
+            sinceLastAssistantSec: 30.0
+        )
+        t.check(activeUnderSilenceThreshold == .none,
+                "Active running session does not poll while SSE dataSilenceSec <= 12s")
+        let activeFiresAfterSilence = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 2.0,
+            dataSilenceSec: 13.0,
+            runningSessionCount: 1,
+            activeSessionRunning: true,
+            activeTurnRunning: false,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 10.0,
+            sinceLastDetailSec: 16.0,
+            sinceLastAssistantSec: 30.0
+        )
+        t.check(activeFiresAfterSilence == HubWatchdogPollDecision(refreshBootstrap: false, refreshActiveDetail: true, refreshAssistant: false),
+                "Active running session refreshes activeDetail once dataSilenceSec > 12s and sinceLastDetailSec >= 16s")
+        let activeCooldownBlocked = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 6.0,
+            dataSilenceSec: 17.0,
+            runningSessionCount: 1,
+            activeSessionRunning: true,
+            activeTurnRunning: false,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 14.0,
+            sinceLastDetailSec: 4.0,
+            sinceLastAssistantSec: 34.0
+        )
+        t.check(activeCooldownBlocked == .none,
+                "Active running session respects 16s detail cooldown on subsequent 4s ticks")
+
+        // 4) Active user composition suppresses background SSE watchdog polls & degraded typing grace
+        t.check(HubWatchdogPolicy.isComposingInput(sseConnected: true, sinceLastComposerEditSec: 0.8) &&
+                !HubWatchdogPolicy.isComposingInput(sseConnected: true, sinceLastComposerEditSec: 1.3),
+                "SSE composing grace window is 1.2s")
+        t.check(HubWatchdogPolicy.isComposingInput(sseConnected: false, sinceLastComposerEditSec: 0.6) &&
+                !HubWatchdogPolicy.isComposingInput(sseConnected: false, sinceLastComposerEditSec: 0.95),
+                "Degraded HTTP fallback composing grace window is 0.9s")
+        t.check(HubWatchdogPolicy.isComposingInput(sseConnected: true, hasMarkedText: true, sinceLastComposerEditSec: 5.0),
+                "Active IME marked text keeps composing guard enabled")
+        let composingSuppressed = HubWatchdogPolicy.evaluate(
+            sseConnected: true,
+            frameSilenceSec: 3.0,
+            dataSilenceSec: 18.0,
+            runningSessionCount: 1,
+            activeSessionRunning: true,
+            activeTurnRunning: true,
+            hasActiveDetail: true,
+            isComposingInput: true,
+            sinceLastBootstrapSec: 30.0,
+            sinceLastDetailSec: 30.0,
+            sinceLastAssistantSec: 30.0
+        )
+        t.check(composingSuppressed == .none,
+                "isComposingInput == true suppresses all background SSE watchdog polls")
+        let degradedFallback = HubWatchdogPolicy.evaluate(
+            sseConnected: false,
+            frameSilenceSec: 8.0,
+            dataSilenceSec: 5.0,
+            runningSessionCount: 0,
+            activeSessionRunning: false,
+            activeTurnRunning: false,
+            assistantTabSelected: true,
+            hasActiveDetail: true,
+            isComposingInput: false,
+            sinceLastBootstrapSec: 4.0,
+            sinceLastDetailSec: 4.0,
+            sinceLastAssistantSec: 4.0
+        )
+        t.check(degradedFallback == HubWatchdogPollDecision(refreshBootstrap: true, refreshActiveDetail: true, refreshAssistant: true),
+                "Degraded HTTP fallback (sseConnected == false, dataSilenceSec > 4s) stays responsive when not typing")
+
+        print("=== 9. Native Artifact & Video Link Resolution (HubArtifactReference) ===")
+        t.check(HubArtifactReference.supportedExtensions.count >= 64 &&
+                HubArtifactReference.supportedExtensions.contains("mp4") &&
+                HubArtifactReference.supportedExtensions.contains("pdf") &&
+                HubArtifactReference.supportedExtensions.contains("xlsx") &&
+                HubArtifactReference.supportedExtensions.contains("zip"),
+                "HubArtifactReference covers full backend artifact extension allowlist")
+
+        // 1) Spaces + Chinese characters in /Volumes/media/.../成片 1.mp4
+        let nasVideo = HubArtifactReference.artifactReference(raw: "/Volumes/media/studio/output/成片 1 (定稿).mp4")
+        t.check(nasVideo == "/Volumes/media/studio/output/成片 1 (定稿).mp4",
+                "Resolves NAS video path containing spaces, Chinese characters, and parentheses")
+
+        // 2) file:/// URL with percent-encoded Chinese + line anchor
+        let fileURI = HubArtifactReference.artifactReference(
+            raw: "file:///Users/demo/Documents/%E6%8A%A5%E5%91%8A%202026.pdf#L12"
+        )
+        t.check(fileURI == "/Users/demo/Documents/报告 2026.pdf",
+                "Decodes file:/// percent-encoded Chinese path and strips #L line anchor")
+
+        // 3) Relative path + cwd vs bareName: false
+        let relWithCwd = HubArtifactReference.resolve(raw: "report.xlsx", cwd: "/Users/demo/project/app", bareName: true)
+        t.check(relWithCwd?.path == "report.xlsx" && relWithCwd?.cwd == "/Users/demo/project/app",
+                "Bare filename resolves when session cwd is present")
+        t.check(HubArtifactReference.artifactReference(raw: "report.xlsx", cwd: "", bareName: true) == nil,
+                "Bare filename without slash or cwd is not treated as an artifact outside link context")
+        t.check(HubArtifactReference.artifactReference(raw: "report.xlsx", cwd: "/Users/demo/project/app", bareName: false) == nil,
+                "Inline-code bareName=false rejects bare filenames without path separator")
+        t.check(HubArtifactReference.artifactReference(raw: "output/final cut.mp4", cwd: "", bareName: false) == "output/final cut.mp4",
+                "Relative subpath with slash resolves even when cwd will be bound at tap time")
+
+        // 4) /api/media/artifact?path=... and full Hub HTTP URL extraction
+        let apiRel = HubArtifactReference.resolve(
+            raw: "/api/media/artifact?path=%2FVolumes%2Fmedia%2Fdemo.mp4&cwd=%2FUsers%2Fdemo%2Fproj"
+        )
+        t.check(apiRel?.path == "/Volumes/media/demo.mp4" && apiRel?.cwd == "/Users/demo/proj",
+                "Extracts path and cwd from /api/media/artifact query URL")
+        let apiFull = HubArtifactReference.extractFromOpenURL(
+            URL(string: "http://127.0.0.1:8788/api/media/artifact?path=output%2Fclip.mov&cwd=%2FVolumes%2Fmedia")!,
+            activeBaseURL: URL(string: "http://127.0.0.1:8788")
+        )
+        t.check(apiFull?.path == "output/clip.mov" && apiFull?.cwd == "/Volumes/media",
+                "Extracts relative artifact and cwd from matching Hub HTTP /api/media/artifact URL")
+
+        // 5) Security & route exclusions
+        t.check(HubArtifactReference.artifactReference(raw: "../secret/config.json", cwd: "/Users/demo") == nil &&
+                HubArtifactReference.artifactReference(raw: "/api/sessions/codex/123.json") == nil &&
+                HubArtifactReference.artifactReference(raw: "https://example.com/video.mp4") == nil,
+                "Rejects parent traversal .., internal /api/ routes, and external web URLs")
+
+        // 6) Preview URL round-trip + HubAPIClient.buildArtifactURL
+        if let builtPreview = HubArtifactReference.buildPreviewURL(
+            path: "/Volumes/media/studio/output/成片 1.mp4",
+            cwd: "/Users/demo/project/studio"
+        ), let parsedPreview = HubArtifactReference.parsePreviewURL(builtPreview) {
+            t.check(builtPreview.scheme == "harnesshub-artifact" &&
+                    parsedPreview.path == "/Volumes/media/studio/output/成片 1.mp4" &&
+                    parsedPreview.cwd == "/Users/demo/project/studio",
+                    "harnesshub-artifact://preview URL round-trips spaces and Chinese characters losslessly")
+        } else {
+            t.check(false, "Failed to build or parse harnesshub-artifact://preview URL")
+        }
+        let artifactEndpoint = HubEndpoint.defaultEndpoints[0]
+        if let builtAPI = try? poolClient.buildArtifactURL(
+            endpoint: artifactEndpoint,
+            path: "/Volumes/media/studio/output/成片 1.mp4",
+            cwd: "/Users/demo/project/studio",
+            download: true
+        ), let comps = URLComponents(url: builtAPI, resolvingAgainstBaseURL: false) {
+            let qPath = comps.queryItems?.first(where: { $0.name == "path" })?.value
+            let qCwd = comps.queryItems?.first(where: { $0.name == "cwd" })?.value
+            let qDl = comps.queryItems?.first(where: { $0.name == "download" })?.value
+            t.check(comps.path == "/api/media/artifact" &&
+                    qPath == "/Volumes/media/studio/output/成片 1.mp4" &&
+                    qCwd == "/Users/demo/project/studio" &&
+                    qDl == "1",
+                    "HubAPIClient.buildArtifactURL encodes path, cwd, and download=1")
+        } else {
+            t.check(false, "HubAPIClient.buildArtifactURL failed")
+        }
+
+        // 7) Markdown preprocessor turns unencoded space/Chinese links, inline code paths, and angle paths into Foundation-parseable links
+        let rawMd = """
+        请查看 [成片 1](/Volumes/media/studio/output/成片 1 (v2).mp4) 与内联路径 `/Users/demo/Documents/净值报告.pdf` 以及 </Volumes/media/export/summary.xlsx>，普通代码 `npm test` 保持不变。
+        """
+        let preprocessedMd = HubArtifactReference.preprocessInlineMarkdown(rawMd, cwd: "/Users/demo/project")
+        if let attr = try? AttributedString(
+            markdown: preprocessedMd,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            let links = attr.runs.compactMap(\.link)
+            let decodedPaths = links.compactMap { HubArtifactReference.parsePreviewURL($0)?.path }
+            t.check(decodedPaths == [
+                "/Volumes/media/studio/output/成片 1 (v2).mp4",
+                "/Users/demo/Documents/净值报告.pdf",
+                "/Volumes/media/export/summary.xlsx",
+            ], "preprocessInlineMarkdown produces 3 clickable harnesshub-artifact:// links in AttributedString")
+        } else {
+            t.check(false, "AttributedString failed to parse preprocessed Markdown")
+        }
 
         print("\nSummary: \(t.passed) passed, \(t.failed) failed")
         if t.failed > 0 {

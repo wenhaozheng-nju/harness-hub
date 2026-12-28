@@ -4,6 +4,7 @@ import HarnessHubCore
 #endif
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 public typealias NativeSessionConsoleView = SessionsTabRootView
 
@@ -15,7 +16,6 @@ struct NativeTranscriptViewport<Rows: View>: View {
     let bottomPadding: CGFloat
     var maxContentWidth: CGFloat = .infinity
     var scrollActivity: NativeTranscriptScrollActivity? = nil
-    var measuresInitialRows = false
     let onProximityChange: (Bool) -> Void
     @ViewBuilder var rows: () -> Rows
 
@@ -32,12 +32,15 @@ struct NativeTranscriptViewport<Rows: View>: View {
 
     var body: some View {
         ScrollView {
-            Group {
-                if measuresInitialRows {
-                    VStack(alignment: .leading, spacing: spacing, content: content)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: spacing, content: content)
-                }
+            // Measure the windowed transcript eagerly so bottom initial anchoring always uses
+            // exact row heights instead of LazyVStack's tall-row height estimates (which can
+            // overshoot contentSize and leave an unrealized blank initial viewport).
+            VStack(alignment: .leading, spacing: spacing) {
+                rows()
+                Color.clear.frame(height: 1)
+                    .padding(.bottom, bottomPadding)
+                    .id(bottomID)
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 12)
             .padding(.top, 12)
@@ -48,15 +51,17 @@ struct NativeTranscriptViewport<Rows: View>: View {
                     TranscriptScrollProbe(activity: scrollActivity)
                 }
             }
-            .onGeometryChange(for: ProximitySnapshot?.self) { [measuresInitialRows] geometry in
+            .onGeometryChange(for: ProximitySnapshot?.self) { geometry in
                 let space = NamedCoordinateSpace.scrollView(axis: .vertical)
                 guard let viewport = geometry.bounds(of: space),
                       viewport.height > 0, geometry.size.height > 0 else { return nil }
                 let isNear = geometry.size.height - viewport.maxY <= 70
+                // Quantize heights only when away from bottom so multi-pass content/width growth
+                // re-notifies bottom-following views without noisy updates while already at bottom.
                 return ProximitySnapshot(
                     isNearBottom: isNear,
-                    contentHeight: isNear || !measuresInitialRows ? 0 : Int((geometry.size.height / 4.0).rounded()),
-                    viewportHeight: isNear || !measuresInitialRows ? 0 : Int((viewport.height / 4.0).rounded())
+                    contentHeight: isNear ? 0 : Int((geometry.size.height / 4.0).rounded()),
+                    viewportHeight: isNear ? 0 : Int((viewport.height / 4.0).rounded())
                 )
             } action: { snapshot in
                 if let snapshot { onProximityChange(snapshot.isNearBottom) }
@@ -66,15 +71,6 @@ struct NativeTranscriptViewport<Rows: View>: View {
         // Loading/welcome UI can lay out before the first message. Give the populated
         // transcript its own initial layout so the platform applies the bottom anchor then.
         .id(Identity(transcriptID: transcriptID, hasRows: hasRows))
-    }
-
-    @ViewBuilder
-    private func content() -> some View {
-        rows()
-        Color.clear.frame(height: 1)
-            .padding(.bottom, bottomPadding)
-            .id(bottomID)
-            .accessibilityHidden(true)
     }
 }
 
@@ -185,12 +181,16 @@ internal enum HubSessionDisplayHelper {
     static let allHarnesses: [String] = HubHarnessDescriptor.allHarnessIds
 
     static func canDelete(_ session: HubSessionSummary) -> Bool {
-        let h = session.harness.lowercased()
+        let mode = session.deleteMode.lowercased()
+        if mode == "none" || mode == "disabled" { return false }
         return session.canDelete
-            || session.origin.lowercased() == "hub"
-            || h == "muse"
-            || h == "gemini"
     }
+
+    static let museContextPresets: [(id: String, label: String)] = [
+        ("none", "纯联网研究"),
+        ("portfolio_risk", "脱敏持仓风险摘要"),
+        ("workspace_readme", "本地工程概览"),
+    ]
 
     static func deriveProjectLabel(_ session: HubSessionSummary) -> String {
         let h = session.harness.lowercased()
@@ -246,7 +246,7 @@ internal enum HubSessionDisplayHelper {
                 ("default", "Default 沙箱"),
                 ("request_review", "Review 逐次审批"),
             ]
-        case "claude":
+        case "claude", "claude-mac":
             fallback = [
                 ("bypassPermissions", "Bypass 全自动"),
                 ("auto", "Auto 智能自动"),
@@ -346,16 +346,26 @@ internal enum HubSessionDisplayHelper {
     static func effortOptions(for harness: String, modelId: String, coordinator: AppCoordinator) -> [String] {
         let models = modelOptions(for: harness, coordinator: coordinator)
         let selected = models.first(where: { $0.id == modelId })
+        let isOpenClaw = harness.lowercased() == "openclaw"
+        let openClawExtras = ["max", "ultra", "persistent", "adaptive"]
+        func mergeOpenClaw(_ base: [String]) -> [String] {
+            var out = base
+            var seen = Set(base.map { $0.lowercased() })
+            for lvl in openClawExtras where seen.insert(lvl).inserted {
+                out.append(lvl)
+            }
+            return out
+        }
         if let modelEfforts = selected?.efforts, !modelEfforts.isEmpty {
-            return modelEfforts
+            return isOpenClaw ? mergeOpenClaw(modelEfforts) : modelEfforts
         }
         if let descEfforts = coordinator.capabilities[harness]?.efforts, !descEfforts.isEmpty {
-            return descEfforts
+            return isOpenClaw ? mergeOpenClaw(descEfforts) : descEfforts
         }
         switch harness.lowercased() {
         case "codex": return ["low", "medium", "high", "xhigh", "ultra"]
-        case "openclaw": return ["off", "low", "medium", "high"]
-        case "claude": return ["low", "medium", "high", "xhigh", "max"]
+        case "openclaw": return ["off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "adaptive"]
+        case "claude", "claude-mac": return ["low", "medium", "high", "xhigh", "max"]
         case "copilot", "antigravity": return ["low", "medium", "high"]
         default: return []
         }
@@ -373,6 +383,8 @@ internal enum HubSessionDisplayHelper {
         case "xhigh": return "XHigh"
         case "max": return "Max"
         case "ultra": return "Ultra"
+        case "persistent": return "Persistent"
+        case "adaptive": return "Adaptive"
         default: return raw
         }
     }
@@ -399,6 +411,7 @@ internal enum HubSessionDisplayHelper {
             case "antigravity": probeIds = ["antigravityHub"]
             case "muse": probeIds = ["museEngine"]
             case "claude": probeIds = ["claudeWin"]
+            case "claude-mac": probeIds = ["claudeMac"]
             case "gemini": probeIds = ["geminiDesktop"]
             default: probeIds = []
             }
@@ -557,13 +570,57 @@ private struct SessionDirectorySection: Identifiable {
     let items: [HubSessionSummary]
 }
 
+private struct DirectoryComputedSnapshot {
+    let waitingKeys: Set<String>
+    let hasAnyWaiting: Bool
+    let runningCount: Int
+    let harnessCounts: [String: Int]
+    let groupsById: [String: HubSessionGroup]
+    let filteredSessions: [HubSessionSummary]
+    let sections: [SessionDirectorySection]
+    let collapsibleSectionIds: [String]
+}
+
+private final class DirectorySnapshotCache {
+    struct Key: Equatable {
+        let sessionsRevision: UInt64
+        let interactionRevision: Int
+        let groups: [HubSessionGroup]
+        let selectedFilter: String
+        let debouncedSearchQuery: String
+        let sessionGroupMode: SessionGroupMode
+    }
+
+    var key: Key?
+    var snapshot: DirectoryComputedSnapshot?
+}
+
+private struct SessionRowPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.68 : 1.0)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(configuration.isPressed ? HubTheme.accent.opacity(0.08) : Color.clear)
+                    .padding(.horizontal, -6)
+                    .padding(.vertical, -4)
+            )
+    }
+}
+
 // MARK: - 1A. SessionsTabRootView
 
 public struct SessionsTabRootView: View {
     @ObservedObject var coordinator: AppCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedFilter: String = "all"
     @State private var searchQuery: String = ""
+    @State private var debouncedSearchQuery: String = ""
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
+    @State private var directoryCache = DirectorySnapshotCache()
+    @State private var showIPadRail: Bool = true
+    @State private var iPadSelectedSession: HubSessionSummary? = nil
 
     @State private var showGroupManagerSheet = false
     @State private var groupPickerSession: HubSessionSummary?
@@ -575,66 +632,160 @@ public struct SessionsTabRootView: View {
         self.coordinator = coordinator
     }
 
-    private var waitingInteractionSessionKeys: Set<String> {
-        Set(coordinator.pendingInteractions.map { "\($0.harness):\($0.sessionId)" })
-    }
+    private func computeDirectorySnapshot() -> DirectoryComputedSnapshot {
+        var waitingKeys = Set<String>()
+        waitingKeys.reserveCapacity(coordinator.pendingInteractions.count)
+        for item in coordinator.pendingInteractions {
+            waitingKeys.insert("\(item.harness):\(item.sessionId)")
+        }
 
-    private var hasAnyWaitingInteraction: Bool {
-        !coordinator.pendingInteractions.isEmpty || coordinator.sessions.contains(where: { $0.isWaitingInput })
-    }
+        var hasAnyWaiting = !waitingKeys.isEmpty
+        var runningCount = 0
+        var harnessCounts: [String: Int] = [:]
+        harnessCounts.reserveCapacity(8)
 
-    private func isAttentionRunning(_ session: HubSessionSummary) -> Bool {
-        session.isRunning || session.isWaitingInput || waitingInteractionSessionKeys.contains(session.id)
-    }
+        let trimmedQuery = debouncedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasQuery = !trimmedQuery.isEmpty
+        var filtered: [HubSessionSummary] = []
+        filtered.reserveCapacity(coordinator.sessions.count)
 
-    private var filteredSessions: [HubSessionSummary] {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return coordinator.sessions.filter { s in
+        for s in coordinator.sessions {
+            let hLower = s.harness.lowercased()
+            harnessCounts[hLower, default: 0] += 1
+            let isWaiting = s.isWaitingInput || waitingKeys.contains(s.id)
+            if isWaiting { hasAnyWaiting = true }
+            let isAttn = s.isRunning || isWaiting
+            if isAttn { runningCount += 1 }
+
             if selectedFilter == "running" {
-                if !isAttentionRunning(s) { return false }
+                if !isAttn { continue }
             } else if selectedFilter != "all" {
-                if s.harness.lowercased() != selectedFilter { return false }
+                if hLower != selectedFilter { continue }
             }
 
-            guard !trimmedQuery.isEmpty else { return true }
-            let proj = HubSessionDisplayHelper.deriveProjectLabel(s).lowercased()
-            return s.title.lowercased().contains(trimmedQuery)
-                || s.preview.lowercased().contains(trimmedQuery)
-                || s.cwd.lowercased().contains(trimmedQuery)
-                || proj.contains(trimmedQuery)
-                || s.harness.lowercased().contains(trimmedQuery)
-                || s.groupName.lowercased().contains(trimmedQuery)
-                || s.model.lowercased().contains(trimmedQuery)
-                || s.waitingPrompt.lowercased().contains(trimmedQuery)
-                || s.progressText.lowercased().contains(trimmedQuery)
-                || s.sessionId.lowercased().contains(trimmedQuery)
+            if hasQuery {
+                let proj = HubSessionDisplayHelper.deriveProjectLabel(s).lowercased()
+                let matched = s.title.lowercased().contains(trimmedQuery)
+                    || s.preview.lowercased().contains(trimmedQuery)
+                    || s.cwd.lowercased().contains(trimmedQuery)
+                    || proj.contains(trimmedQuery)
+                    || hLower.contains(trimmedQuery)
+                    || s.groupName.lowercased().contains(trimmedQuery)
+                    || s.model.lowercased().contains(trimmedQuery)
+                    || s.waitingPrompt.lowercased().contains(trimmedQuery)
+                    || s.progressText.lowercased().contains(trimmedQuery)
+                    || s.sessionId.lowercased().contains(trimmedQuery)
+                if !matched { continue }
+            }
+            filtered.append(s)
         }
+
+        var groupsById: [String: HubSessionGroup] = [:]
+        groupsById.reserveCapacity(coordinator.groups.count)
+        for g in coordinator.groups {
+            groupsById[g.id] = g
+        }
+
+        let sections = buildSections(from: filtered, waitingKeys: waitingKeys, customById: groupsById)
+        let collapsibleIds = sections.filter { $0.kind != .flat }.map(\.id)
+        return DirectoryComputedSnapshot(
+            waitingKeys: waitingKeys,
+            hasAnyWaiting: hasAnyWaiting,
+            runningCount: runningCount,
+            harnessCounts: harnessCounts,
+            groupsById: groupsById,
+            filteredSessions: filtered,
+            sections: sections,
+            collapsibleSectionIds: collapsibleIds
+        )
     }
 
-    private var groupedSections: [SessionDirectorySection] {
-        buildSections(from: filteredSessions)
+    private var isRegularIPadWidth: Bool {
+        horizontalSizeClass == .regular
     }
 
-    private var collapsibleSectionIds: [String] {
-        groupedSections.filter { $0.kind != .flat }.map(\.id)
+    private var resolvedIPadSession: HubSessionSummary? {
+        if let active = coordinator.activeDetail?.session {
+            return active
+        }
+        if let selected = iPadSelectedSession {
+            return coordinator.sessions.first(where: { $0.id == selected.id }) ?? selected
+        }
+        return nil
     }
 
-    private var allSectionsCollapsed: Bool {
-        let ids = collapsibleSectionIds
-        return !ids.isEmpty && ids.allSatisfy { coordinator.collapsedGroupIds.contains($0) }
+    @ViewBuilder
+    private var iPadSessionPlaceholder: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                .font(.system(size: 40, weight: .semibold))
+                .foregroundStyle(HubTheme.accent.opacity(0.85))
+            Text("选择一个会话开始协作")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(HubTheme.textPrimary)
+            Text("在左侧列表点选任意会话即可在右侧实时查看输出、审批交互或继续追问。")
+                .font(.system(size: 13.5))
+                .foregroundStyle(HubTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+            Button {
+                coordinator.triggerHaptic(.medium)
+                coordinator.showLaunchpadSheet = true
+            } label: {
+                Label("发起新会话", systemImage: "square.and.pencil")
+                    .font(.system(size: 14, weight: .semibold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(HubTheme.accent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(HubTheme.canvas)
     }
 
     public var body: some View {
         NavigationStack(path: $coordinator.sessionNavigationPath) {
             ZStack {
                 HubTheme.canvas.ignoresSafeArea()
-                directoryBody
+                if isRegularIPadWidth {
+                    HStack(spacing: 0) {
+                        if showIPadRail {
+                            directoryBody
+                                .frame(width: 330)
+                            Divider().overlay(HubTheme.border)
+                        }
+                        if let selected = resolvedIPadSession {
+                            SessionChatDetailView(coordinator: coordinator, initialSummary: selected, embeddedInIPadSplit: true)
+                                .id(selected.id)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            iPadSessionPlaceholder
+                        }
+                    }
+                } else {
+                    directoryBody
+                }
             }
             .navigationTitle("会话")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    connectionStatusPill
+                    HStack(spacing: 8) {
+                        if isRegularIPadWidth {
+                            Button {
+                                coordinator.triggerHaptic(.light)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showIPadRail.toggle()
+                                }
+                            } label: {
+                                Image(systemName: "sidebar.left")
+                                    .font(.system(size: 15, weight: .semibold))
+                            }
+                            .accessibilityLabel("切换会话列表栏")
+                        }
+                        connectionStatusPill
+                    }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
@@ -681,13 +832,64 @@ public struct SessionsTabRootView: View {
                 }
             }
             .searchable(text: $searchQuery, prompt: "搜索标题、项目、路径或内容…")
+            .onChange(of: searchQuery) { _, nextValue in
+                searchDebounceTask?.cancel()
+                let trimmed = nextValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    debouncedSearchQuery = ""
+                } else {
+                    searchDebounceTask = Task {
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled else { return }
+                        debouncedSearchQuery = nextValue
+                    }
+                }
+            }
             .navigationDestination(for: HubSessionSummary.self) { summary in
                 SessionChatDetailView(coordinator: coordinator, initialSummary: summary)
             }
         }
         .onChange(of: coordinator.sessionNavigationPath) { oldPath, newPath in
+            if isRegularIPadWidth {
+                if let last = newPath.last {
+                    iPadSelectedSession = last
+                    coordinator.sessionNavigationPath = []
+                }
+                return
+            }
             if !oldPath.isEmpty && newPath.isEmpty {
                 coordinator.closeActiveSession()
+            }
+        }
+        .onAppear {
+            if isRegularIPadWidth, let last = coordinator.sessionNavigationPath.last {
+                iPadSelectedSession = last
+                coordinator.sessionNavigationPath = []
+            }
+        }
+        .onChange(of: horizontalSizeClass) { _, nextClass in
+            if nextClass == .regular {
+                if let last = coordinator.sessionNavigationPath.last {
+                    iPadSelectedSession = last
+                    coordinator.sessionNavigationPath = []
+                }
+            } else if nextClass == .compact {
+                if let current = resolvedIPadSession, coordinator.sessionNavigationPath.isEmpty {
+                    coordinator.sessionNavigationPath = [current]
+                }
+            }
+        }
+        .onChange(of: coordinator.activeDetail?.session.id) { _, nextId in
+            if isRegularIPadWidth, let s = coordinator.activeDetail?.session, iPadSelectedSession?.id != nextId {
+                iPadSelectedSession = s
+            }
+        }
+        .onChange(of: coordinator.sessions) { oldSessions, nextSessions in
+            if let selected = iPadSelectedSession,
+               oldSessions.contains(where: { $0.id == selected.id }),
+               !nextSessions.contains(where: { $0.id == selected.id }),
+               coordinator.activeDetail?.session.id != selected.id {
+                iPadSelectedSession = nil
             }
         }
         .sheet(isPresented: $showGroupManagerSheet) {
@@ -759,8 +961,27 @@ public struct SessionsTabRootView: View {
         .buttonStyle(.plain)
     }
 
+    private func cachedDirectorySnapshot() -> DirectoryComputedSnapshot {
+        let key = DirectorySnapshotCache.Key(
+            sessionsRevision: coordinator.sessionsRevision,
+            interactionRevision: coordinator.interactionRevision,
+            groups: coordinator.groups,
+            selectedFilter: selectedFilter,
+            debouncedSearchQuery: debouncedSearchQuery,
+            sessionGroupMode: coordinator.sessionGroupMode
+        )
+        if directoryCache.key == key, let cached = directoryCache.snapshot {
+            return cached
+        }
+        let fresh = computeDirectorySnapshot()
+        directoryCache.key = key
+        directoryCache.snapshot = fresh
+        return fresh
+    }
+
     @ViewBuilder
     private var directoryBody: some View {
+        let snap = cachedDirectorySnapshot()
         VStack(spacing: 0) {
             if !coordinator.authenticated && !coordinator.isOfflineFallback {
                 unauthenticatedBanner
@@ -769,11 +990,11 @@ public struct SessionsTabRootView: View {
                     .padding(.bottom, 6)
             }
 
-            harnessFilterStrip
+            harnessFilterStrip(snap)
                 .padding(.top, 8)
                 .padding(.bottom, 6)
 
-            groupingToolbarRow
+            groupingToolbarRow(snap)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
 
@@ -790,16 +1011,16 @@ public struct SessionsTabRootView: View {
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
-            } else if groupedSections.isEmpty
-                || (filteredSessions.isEmpty && (!searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFilter != "all"))
-                || (groupedSections.count == 1 && groupedSections[0].items.isEmpty && coordinator.sessionGroupMode != .custom) {
+            } else if snap.sections.isEmpty
+                || (snap.filteredSessions.isEmpty && (!searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedFilter != "all"))
+                || (snap.sections.count == 1 && snap.sections[0].items.isEmpty && coordinator.sessionGroupMode != .custom) {
                 emptyDirectoryState
             } else {
                 List {
-                    ForEach(groupedSections) { section in
+                    ForEach(snap.sections) { section in
                         if section.kind == .flat {
                             ForEach(section.items) { session in
-                                sessionRowContainer(session)
+                                sessionRowContainer(session, snap: snap)
                             }
                         } else {
                             let isCollapsed = coordinator.collapsedGroupIds.contains(section.id)
@@ -818,7 +1039,7 @@ public struct SessionsTabRootView: View {
                                         .listRowSeparatorTint(HubTheme.border)
                                     } else {
                                         ForEach(section.items) { session in
-                                            sessionRowContainer(session)
+                                            sessionRowContainer(session, snap: snap)
                                         }
                                     }
                                 }
@@ -871,7 +1092,7 @@ public struct SessionsTabRootView: View {
         )
     }
 
-    private var harnessFilterStrip: some View {
+    private func harnessFilterStrip(_ snap: DirectoryComputedSnapshot) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 filterChip(
@@ -882,17 +1103,16 @@ public struct SessionsTabRootView: View {
                     highlightWarn: false
                 )
 
-                let runCount = coordinator.sessions.filter(isAttentionRunning).count
                 filterChip(
                     id: "running",
-                    title: "运行中 (\(runCount))",
+                    title: "运行中 (\(snap.runningCount))",
                     count: nil,
-                    accent: hasAnyWaitingInteraction ? HubTheme.warn : HubTheme.ok,
-                    highlightWarn: hasAnyWaitingInteraction
+                    accent: snap.hasAnyWaiting ? HubTheme.warn : HubTheme.ok,
+                    highlightWarn: snap.hasAnyWaiting
                 )
 
                 ForEach(HubSessionDisplayHelper.allHarnesses, id: \.self) { harness in
-                    let hCount = coordinator.sessions.filter { $0.harness.lowercased() == harness }.count
+                    let hCount = snap.harnessCounts[harness] ?? 0
                     filterChip(
                         id: harness,
                         title: HubTheme.harnessShortTitle(harness),
@@ -962,8 +1182,10 @@ public struct SessionsTabRootView: View {
         .buttonStyle(.plain)
     }
 
-    private var groupingToolbarRow: some View {
-        HStack(spacing: 6) {
+    private func groupingToolbarRow(_ snap: DirectoryComputedSnapshot) -> some View {
+        let allCollapsed = !snap.collapsibleSectionIds.isEmpty
+            && snap.collapsibleSectionIds.allSatisfy { coordinator.collapsedGroupIds.contains($0) }
+        return HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(SessionGroupMode.allCases) { mode in
@@ -1018,9 +1240,9 @@ public struct SessionsTabRootView: View {
             if coordinator.sessionGroupMode != .flat {
                 Button {
                     coordinator.triggerHaptic(.light)
-                    coordinator.toggleAllGroupsCollapsed(allIds: collapsibleSectionIds)
+                    coordinator.toggleAllGroupsCollapsed(allIds: snap.collapsibleSectionIds)
                 } label: {
-                    Image(systemName: allSectionsCollapsed ? "chevron.up.chevron.down" : "arrow.up.and.down.text.horizontal")
+                    Image(systemName: allCollapsed ? "chevron.up.chevron.down" : "arrow.up.and.down.text.horizontal")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(HubTheme.textSecondary)
                         .frame(width: 28, height: 26)
@@ -1034,7 +1256,7 @@ public struct SessionsTabRootView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(allSectionsCollapsed ? "全部展开" : "全部折叠")
+                .accessibilityLabel(allCollapsed ? "全部展开" : "全部折叠")
             }
         }
     }
@@ -1082,20 +1304,42 @@ public struct SessionsTabRootView: View {
         .textCase(nil)
     }
 
-    private func sessionRowContainer(_ session: HubSessionSummary) -> some View {
+    private func sessionRowContainer(_ session: HubSessionSummary, snap: DirectoryComputedSnapshot) -> some View {
         let isUnread = coordinator.unreadSessionKeys.contains(session.id)
-        let isWaiting = session.isWaitingInput || waitingInteractionSessionKeys.contains(session.id)
+        let isWaiting = session.isWaitingInput || snap.waitingKeys.contains(session.id)
         let canDelete = HubSessionDisplayHelper.canDelete(session)
 
-        return NavigationLink(value: session) {
-            SessionDirectoryRowView(
-                session: session,
-                customGroup: resolvedGroup(for: session),
-                isUnread: isUnread,
-                isWaiting: isWaiting
-            )
+        return Button {
+            coordinator.triggerHaptic(.light)
+            if isRegularIPadWidth {
+                iPadSelectedSession = session
+                Task { await coordinator.openSession(session, pushIfNeeded: false) }
+            } else {
+                Task { await coordinator.openSession(session, pushIfNeeded: true) }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                SessionDirectoryRowView(
+                    session: session,
+                    customGroup: resolvedGroup(for: session, groupsById: snap.groupsById),
+                    isUnread: isUnread,
+                    isWaiting: isWaiting
+                )
+                .equatable()
+                if !isRegularIPadWidth {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HubTheme.textTertiary.opacity(0.65))
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .listRowBackground(HubTheme.surface)
+        .buttonStyle(SessionRowPressButtonStyle())
+        .listRowBackground(
+            (isRegularIPadWidth && resolvedIPadSession?.id == session.id)
+                ? HubTheme.accent.opacity(0.12)
+                : HubTheme.surface
+        )
         .listRowSeparatorTint(HubTheme.border)
         .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -1190,9 +1434,9 @@ public struct SessionsTabRootView: View {
         }
     }
 
-    private func resolvedGroup(for session: HubSessionSummary) -> HubSessionGroup? {
+    private func resolvedGroup(for session: HubSessionSummary, groupsById: [String: HubSessionGroup]) -> HubSessionGroup? {
         guard !session.groupId.isEmpty else { return nil }
-        if let found = coordinator.groups.first(where: { $0.id == session.groupId }) {
+        if let found = groupsById[session.groupId] {
             return found
         }
         guard !session.groupName.isEmpty else { return nil }
@@ -1236,7 +1480,11 @@ public struct SessionsTabRootView: View {
         }
     }
 
-    private func buildSections(from list: [HubSessionSummary]) -> [SessionDirectorySection] {
+    private func buildSections(
+        from list: [HubSessionSummary],
+        waitingKeys: Set<String>,
+        customById: [String: HubSessionGroup]
+    ) -> [SessionDirectorySection] {
         let mode = coordinator.sessionGroupMode
         if mode == .flat {
             return [
@@ -1254,14 +1502,13 @@ public struct SessionsTabRootView: View {
         }
 
         let customGroups = coordinator.groups
-        let customById = Dictionary(uniqueKeysWithValues: customGroups.map { ($0.id, $0) })
 
         var runningItems: [HubSessionSummary] = []
         var pinnedItems: [HubSessionSummary] = []
         var rest: [HubSessionSummary] = []
 
         for s in list {
-            if isAttentionRunning(s) {
+            if s.isRunning || s.isWaitingInput || waitingKeys.contains(s.id) {
                 runningItems.append(s)
             } else if s.pinned {
                 pinnedItems.append(s)
@@ -1273,7 +1520,7 @@ public struct SessionsTabRootView: View {
         var sections: [SessionDirectorySection] = []
 
         if !runningItems.isEmpty {
-            let anyWaiting = runningItems.contains(where: { $0.isWaitingInput || waitingInteractionSessionKeys.contains($0.id) })
+            let anyWaiting = runningItems.contains(where: { $0.isWaitingInput || waitingKeys.contains($0.id) })
             sections.append(
                 SessionDirectorySection(
                     id: "sys:running",
@@ -1483,28 +1730,34 @@ public struct SessionsTabRootView: View {
 
 // MARK: - Session Row View
 
-private struct SessionDirectoryRowView: View {
+private struct SessionDirectoryRowView: View, Equatable {
     let session: HubSessionSummary
     let customGroup: HubSessionGroup?
     let isUnread: Bool
     let isWaiting: Bool
 
-    private var subtitleInfo: (text: String, color: Color) {
-        let waiting = session.waitingPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isWaiting && !waiting.isEmpty {
-            return (waiting.replacingOccurrences(of: "\n", with: " "), HubTheme.warn)
-        }
-        let progress = session.progressText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if session.isRunning && !progress.isEmpty {
-            return (progress.replacingOccurrences(of: "\n", with: " "), HubTheme.accent)
-        }
-        if !waiting.isEmpty && session.status == "error" {
-            return (waiting.replacingOccurrences(of: "\n", with: " "), HubTheme.danger)
-        }
-        let preview = session.preview
+    private static func oneLineClipped(_ raw: String, limit: Int = 160) -> String {
+        guard !raw.isEmpty else { return "" }
+        let clipped = raw.count > limit ? String(raw.prefix(limit)) : raw
+        return clipped
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var subtitleInfo: (text: String, color: Color) {
+        let waiting = Self.oneLineClipped(session.waitingPrompt)
+        if isWaiting && !waiting.isEmpty {
+            return (waiting, HubTheme.warn)
+        }
+        let progress = Self.oneLineClipped(session.progressText)
+        if session.isRunning && !progress.isEmpty {
+            return (progress, HubTheme.accent)
+        }
+        if !waiting.isEmpty && session.status == "error" {
+            return (waiting, HubTheme.danger)
+        }
+        let preview = Self.oneLineClipped(session.preview)
         return (preview.isEmpty ? "暂无预览内容" : preview, HubTheme.textSecondary)
     }
 
@@ -1622,18 +1875,61 @@ private struct SessionDirectoryRowView: View {
 
 // MARK: - 1B. SessionChatDetailView
 
-private enum TranscriptDisplayUnit: Identifiable {
-    case message(HubMessageItem)
+private struct UserBubbleDisplayPayload: Equatable, Sendable {
+    let quotes: [ParsedUserQuote]
+    let bodyText: String
+    let previewText: String
+    let isLong: Bool
+
+    static func build(from rawText: String) -> UserBubbleDisplayPayload {
+        let parsed = MarkdownBlockParser.parseUserQuotedPrefixDetailed(rawText)
+        let body = parsed.body
+        var newlines = 0
+        for byte in body.utf8 where byte == 0x0A {
+            newlines += 1
+            if newlines >= 12 { break }
+        }
+        let isLong = newlines >= 12 || body.count > 560
+        let previewText: String
+        if !isLong {
+            previewText = body
+        } else {
+            let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+            let clippedLines = lines.prefix(10).joined(separator: "\n")
+            if clippedLines.count > 480 {
+                let idx = clippedLines.index(clippedLines.startIndex, offsetBy: 480)
+                previewText = String(clippedLines[..<idx]) + "…"
+            } else {
+                previewText = clippedLines + "\n…"
+            }
+        }
+        return UserBubbleDisplayPayload(
+            quotes: parsed.quotes,
+            bodyText: body,
+            previewText: previewText,
+            isLong: isLong
+        )
+    }
+}
+
+private enum TranscriptDisplayUnit: Identifiable, Equatable, Sendable {
+    case message(HubMessageItem, userPayload: UserBubbleDisplayPayload?)
     case singleStep(HubMessageItem)
-    case stepGroup(id: String, steps: [HubMessageItem])
+    case stepGroup(id: String, summaryText: String, steps: [HubMessageItem])
 
     var id: String {
         switch self {
-        case .message(let m): return "msg-\(m.id)"
+        case .message(let m, _): return "msg-\(m.id)"
         case .singleStep(let m): return "step-\(m.id)"
-        case .stepGroup(let id, _): return id
+        case .stepGroup(let id, _, _): return id
         }
     }
+}
+
+private struct TranscriptRevisionKey: Equatable, Sendable {
+    let sessionId: String
+    let revision: UInt64
+    let isBusy: Bool
 }
 
 public struct SessionChatDetailView: View {
@@ -1642,9 +1938,10 @@ public struct SessionChatDetailView: View {
 
     @ObservedObject var coordinator: AppCoordinator
     public let initialSummary: HubSessionSummary
+    public let embeddedInIPadSplit: Bool
 
     @Environment(\.openURL) private var openURL
-    @State private var composerFocused = false
+    @State private var composerFocusToken: Int = 0
 
     // Per-session composer overrides
     @State private var showControlsBar = false
@@ -1652,15 +1949,24 @@ public struct SessionChatDetailView: View {
     @State private var selectedEffort: String = ""
     @State private var selectedPermission: String = ""
     @State private var selectedMode: String = ""
+    @State private var selectedContextPreset: String = ""
+    @State private var selectedNetworkAccess: Bool = true
+    @State private var selectedDeliverChannel: String = ""
 
     // Scroll & bottom tracking (never hijack when scrolled up)
     @State private var isNearBottom: Bool = true
     @State private var hasNewProgressBelow: Bool = false
-    @State private var followBottomIntent = true
-    @State private var visibleUnitLimit = Self.initialVisibleUnitWindow
     @State private var transcriptScrollActivity = NativeTranscriptScrollActivity()
     @State private var pendingScrollTargetId: String? = nil
     @State private var pendingSteeringRevealId: String?
+
+    // Memoized & windowed transcript state (prevents main-thread stalls on large sessions / IME strokes)
+    @State private var visibleUnitLimit: Int = Self.initialVisibleUnitWindow
+    @State private var cachedUnits: [TranscriptDisplayUnit] = []
+    @State private var cachedUserMessages: [HubMessageItem] = []
+    @State private var cachedPlan: HubPlanSummary? = nil
+    @State private var lastTranscriptKey: TranscriptRevisionKey? = nil
+    @State private var cachedMediaLoader: (@Sendable (String) async -> Data?)? = nil
 
     // Sheets & alerts
     @State private var showRenameAlert = false
@@ -1676,17 +1982,23 @@ public struct SessionChatDetailView: View {
     @State private var showPendingInteractions = false
 
     // UI expansion state
-    @State private var extractedPlan: HubPlanSummary?
     @State private var isPlanExpanded = false
     @State private var isQueueExpanded = true
     @State private var expandedUserMessageIds: Set<String> = []
     @State private var expandedStepGroupIds: Set<String> = []
-    @State private var copiedMessageId: String? = nil
+    @State private var expandedSingleStepIds: Set<String> = []
+    @State private var expandedSystemMessageIds: Set<String> = []
+    @State private var showLiveReasoning = false
+    @State private var showLiveRecentSteps = false
+    @State private var followBottomIntent = true
     @State private var selectedTranscriptMessageId: String?
+    @State private var interactiveSelectionMessageId: String? = nil
 
-    public init(coordinator: AppCoordinator, initialSummary: HubSessionSummary) {
+    @MainActor
+    public init(coordinator: AppCoordinator, initialSummary: HubSessionSummary, embeddedInIPadSplit: Bool = false) {
         self.coordinator = coordinator
         self.initialSummary = initialSummary
+        self.embeddedInIPadSplit = embeddedInIPadSplit
     }
 
     private var activeDetail: HubSessionDetailPayload? {
@@ -1702,26 +2014,8 @@ public struct SessionChatDetailView: View {
             ?? initialSummary
     }
 
-    private var matchesLiveStream: Bool {
-        let stream = coordinator.liveStreamState
-        guard stream.targetHarness == session.harness,
-              stream.targetSessionId == session.sessionId else {
-            return false
-        }
-        return stream.isStreaming
-            || !stream.liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !stream.reasoningText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !stream.liveCommentary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !stream.commentaries.isEmpty
-            || stream.activeToolTitle != nil
-            || stream.progressText != nil
-            || stream.errorText != nil
-    }
-
     private var isSessionBusy: Bool {
-        (activeDetail?.liveRunActive == true)
-            || session.isRunning
-            || (matchesLiveStream && coordinator.liveStreamState.isStreaming)
+        coordinator.isSessionBusy(activeDetail) || session.isRunning
     }
 
     private var sessionInteractions: [HubPendingInteraction] {
@@ -1748,29 +2042,8 @@ public struct SessionChatDetailView: View {
         }
     }
 
-    private var planTexts: [String] {
-        let recentMessages = (activeDetail?.messages ?? [])
-            .reversed()
-            .lazy
-            .filter { $0.role != "user" }
-            .prefix(PlanChecklistExtractor.maxScanMessages)
-        var texts = Array(recentMessages.reversed().map(\.text))
-        if matchesLiveStream && !coordinator.liveStreamState.liveText.isEmpty {
-            texts.append(coordinator.liveStreamState.liveText)
-        }
-        return texts
-    }
-
     private var userMessages: [HubMessageItem] {
-        visibleTranscriptMessages.filter { $0.role == "user" }
-    }
-
-    private var visibleTranscriptMessages: [HubMessageItem] {
-        activeDetail.map { coordinator.transcriptMessages($0) } ?? []
-    }
-
-    private var latestSteeringId: String? {
-        userMessages.last { $0.id.hasPrefix("optimistic-user-") }?.id
+        cachedUserMessages
     }
 
     private var effectiveExternalUrl: String {
@@ -1779,20 +2052,67 @@ public struct SessionChatDetailView: View {
         return ""
     }
 
-    @State private var transcriptUnits: [TranscriptDisplayUnit] = []
+    private var transcriptKey: TranscriptRevisionKey {
+        TranscriptRevisionKey(
+            sessionId: activeDetail?.session.id ?? "",
+            revision: coordinator.transcriptRevision,
+            isBusy: isSessionBusy
+        )
+    }
 
-    private func rebuildTranscriptUnits(_ messages: [HubMessageItem]) {
-        transcriptUnits = buildTranscriptUnits(from: messages)
+    private var visibleTranscriptMessages: [HubMessageItem] {
+        activeDetail.map { coordinator.transcriptMessages($0) } ?? []
     }
 
     private var loadMediaClosure: (@Sendable (String) async -> Data?)? {
-        Self.makeMediaLoader(coordinator)
+        cachedMediaLoader
     }
 
     private nonisolated static func makeMediaLoader(_ coord: AppCoordinator) -> @Sendable (String) async -> Data? {
         { @Sendable path in
             await coord.loadAuthenticatedMediaData(path: path)
         }
+    }
+
+    private func requestComposerFocus() {
+        composerFocusToken &+= 1
+    }
+
+    private func prepareTranscript(for key: TranscriptRevisionKey) async {
+        guard key != lastTranscriptKey, key == transcriptKey else { return }
+        let msgs = visibleTranscriptMessages
+        let work = Task.detached(priority: .userInitiated) {
+            let units = Self.buildTranscriptUnits(from: msgs, isRunning: key.isBusy)
+            let users = msgs.filter { $0.role == "user" }
+            let planTexts = msgs.suffix(60).lazy.filter { $0.role != "user" }.map(\.text)
+            let plan = Task.isCancelled ? nil : PlanChecklistExtractor.extract(fromTexts: Array(planTexts))
+            return (units, users, plan)
+        }
+        let (units, users, plan) = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        guard !Task.isCancelled, key == transcriptKey else { return }
+        let previousSteeringID = cachedUserMessages.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
+        let latestSteeringID = users.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
+        if let latestSteeringID, latestSteeringID != previousSteeringID, lastTranscriptKey?.sessionId == key.sessionId {
+            pendingSteeringRevealId = "msg-\(latestSteeringID)"
+        }
+        lastTranscriptKey = key
+        cachedUnits = units
+        // Preserve user expansion when a single expanded step grows into a grouped execution timeline.
+        if !expandedSingleStepIds.isEmpty {
+            for unit in cachedUnits {
+                if case let .stepGroup(groupId, _, steps) = unit,
+                   !expandedStepGroupIds.contains(groupId),
+                   steps.contains(where: { expandedSingleStepIds.contains($0.id) }) {
+                    expandedStepGroupIds.insert(groupId)
+                }
+            }
+        }
+        cachedUserMessages = users
+        cachedPlan = plan
     }
 
     private var subtitleLine: String {
@@ -1813,204 +2133,276 @@ public struct SessionChatDetailView: View {
         return parts.joined(separator: " · ")
     }
 
+    @ViewBuilder
+    private func applySessionNavigationChrome<Content: View>(_ content: Content) -> some View {
+        if embeddedInIPadSplit {
+            content
+        } else {
+            content
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .principal) {
+                        sessionTitleHeaderButton
+                    }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        sessionTrailingActions
+                    }
+                }
+        }
+    }
+
+    private var sessionTitleHeaderButton: some View {
+        Button {
+            renameDraft = session.title
+            showRenameAlert = true
+        } label: {
+            VStack(alignment: embeddedInIPadSplit ? .leading : .center, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(session.title.isEmpty ? session.sessionId : session.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(1)
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+                Text(subtitleLine)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(HubTheme.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: embeddedInIPadSplit ? .infinity : 210, alignment: embeddedInIPadSplit ? .leading : .center)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var sessionTrailingActions: some View {
+        if !session.cwd.isEmpty && !session.cwd.hasPrefix("__") {
+            Button {
+                coordinator.triggerHaptic(.light)
+                coordinator.showDiffSheet = true
+            } label: {
+                Image(systemName: "plus.forwardslash.minus")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .accessibilityLabel("工作区代码差异")
+        }
+
+        Button {
+            coordinator.triggerHaptic(.light)
+            coordinator.crossHarnessInitialTab = 0
+            coordinator.showCrossHarnessSheet = true
+        } label: {
+            Image(systemName: "arrow.left.arrow.right")
+                .font(.system(size: 14, weight: .semibold))
+        }
+        .accessibilityLabel("跨端协作")
+
+        Menu {
+            Button {
+                renameDraft = session.title
+                showRenameAlert = true
+            } label: {
+                Label("重命名会话", systemImage: "pencil")
+            }
+
+            Button {
+                Task { await coordinator.togglePin(session) }
+            } label: {
+                Label(session.pinned ? "取消置顶" : "置顶会话", systemImage: session.pinned ? "pin.slash" : "pin")
+            }
+
+            Button {
+                showGroupPickerSheet = true
+            } label: {
+                Label("归入分组", systemImage: "folder")
+            }
+
+            if let artifacts = activeDetail?.artifacts, !artifacts.isEmpty {
+                Button {
+                    showArtifactsSheet = true
+                } label: {
+                    Label("查看产物 (\(artifacts.count))", systemImage: "doc.richtext")
+                }
+            }
+
+            if userMessages.count >= 3 {
+                Button {
+                    showPromptJumpSheet = true
+                } label: {
+                    Label("提问跳转目录 (\(userMessages.count))", systemImage: "list.bullet.indent")
+                }
+            }
+
+            Divider()
+
+            Button {
+                UIPasteboard.general.string = session.sessionId
+                coordinator.triggerHaptic(.light)
+                coordinator.showToast("已复制会话 ID")
+            } label: {
+                Label("复制会话 ID", systemImage: "doc.on.doc")
+            }
+
+            if !session.cwd.isEmpty && !session.cwd.hasPrefix("__") {
+                Button {
+                    UIPasteboard.general.string = session.cwd
+                    coordinator.triggerHaptic(.light)
+                    coordinator.showToast("已复制项目路径")
+                } label: {
+                    Label("复制项目路径", systemImage: "folder.badge.gearshape")
+                }
+            }
+
+            if !effectiveExternalUrl.isEmpty, let url = URL(string: effectiveExternalUrl) {
+                Button {
+                    openURL(url)
+                } label: {
+                    Label("在外部打开", systemImage: "safari")
+                }
+            }
+
+            Button {
+                Task { await coordinator.openSession(session, pushIfNeeded: false, fresh: true) }
+            } label: {
+                Label("强制刷新会话", systemImage: "arrow.clockwise")
+            }
+
+            if HubSessionDisplayHelper.canDelete(session) {
+                Divider()
+                Button(role: .destructive) {
+                    showDeleteAlert = true
+                } label: {
+                    Label("删除会话", systemImage: "trash")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 15, weight: .semibold))
+        }
+    }
+
     public var body: some View {
-        let currentPlanTexts = planTexts
-        ZStack {
-            HubTheme.canvas.ignoresSafeArea()
+        applySessionNavigationChrome(
+            ZStack {
+                HubTheme.canvas.ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                if !lineageLinks.isEmpty {
-                    lineageStrip
-                }
+                VStack(spacing: 0) {
+                    if embeddedInIPadSplit {
+                        HStack(spacing: 10) {
+                            sessionTitleHeaderButton
+                            Spacer(minLength: 8)
+                            sessionTrailingActions
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(HubTheme.surface)
+                        Divider().overlay(HubTheme.border)
+                    }
 
-                if let plan = extractedPlan {
-                    planProgressStrip(plan)
-                }
+                    if !lineageLinks.isEmpty {
+                        lineageStrip
+                    }
 
-                transcriptSection
+                    if let plan = cachedPlan {
+                        planProgressStrip(plan)
+                    }
 
-                if !sessionInteractions.isEmpty {
-                    PendingInteractionDockView(
-                        interactions: sessionInteractions,
-                        onOpen: { showPendingInteractions = true }
+                    transcriptSection
+
+                    if !sessionInteractions.isEmpty {
+                        PendingInteractionDockView(
+                            interactions: sessionInteractions,
+                            onOpen: { showPendingInteractions = true }
+                        )
+                    }
+
+                    let queued = coordinator.queuedItems(for: session.id)
+                    if !queued.isEmpty {
+                        followUpQueueBar(queued)
+                    }
+
+                    let composerRuntime = SessionComposerRuntimeSnapshot(
+                        liveRunActive: activeDetail?.liveRunActive == true,
+                        nativeDesktopConnected: activeDetail?.session.nativeDesktopConnected == true,
+                        detailCanSteer: activeDetail?.canSteer,
+                        activeTurnId: activeDetail?.activeTurnId,
+                        antigravityCanSteer: session.harness == "antigravity" ? coordinator.canSteerActiveSession(activeDetail) : false
+                    )
+                    let composerSupportsImage = coordinator.capabilities[session.harness.lowercased()]?.supportsImageInput == true
+
+                    SessionComposerDockView(
+                        coordinator: coordinator,
+                        composer: coordinator.sessionComposer,
+                        liveStream: coordinator.liveStream,
+                        session: session,
+                        runtime: composerRuntime,
+                        sessionQuotes: coordinator.sessionQuotes,
+                        sessionImages: coordinator.sessionImages,
+                        supportsImageInput: composerSupportsImage,
+                        isSendingTurn: coordinator.isSendingTurn,
+                        hasBlockingInteractions: !sessionInteractions.isEmpty,
+                        focusRequestToken: composerFocusToken,
+                        showControlsBar: $showControlsBar,
+                        selectedModel: $selectedModel,
+                        selectedEffort: $selectedEffort,
+                        selectedPermission: $selectedPermission,
+                        selectedMode: $selectedMode,
+                        selectedContextPreset: $selectedContextPreset,
+                        selectedNetworkAccess: $selectedNetworkAccess,
+                        selectedDeliverChannel: $selectedDeliverChannel,
+                        onOpenPhotoPicker: {
+                            guard coordinator.capabilities[session.harness.lowercased()]?.supportsImageInput == true else {
+                                coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                                return
+                            }
+                            showPhotoPicker = true
+                        },
+                        onOpenQuickCommands: { showQuickCommandsSheet = true },
+                        onOpenSlashAssist: { showSlashAssistSheet = true },
+                        onOpenMentionAssist: { showMentionAssistSheet = true },
+                        onSlashAction: performSlashAction,
+                        onSend: { steer in
+                            await sendCurrentTurn(steer: steer)
+                        }
                     )
                 }
-
-                let queued = coordinator.queuedItems(for: session.id)
-                if !queued.isEmpty {
-                    followUpQueueBar(queued)
-                }
-
-                composerDock
             }
-        }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Button {
-                    renameDraft = session.title
-                    showRenameAlert = true
-                } label: {
-                    VStack(spacing: 1) {
-                        HStack(spacing: 4) {
-                            Text(session.title.isEmpty ? session.sessionId : session.title)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(HubTheme.textPrimary)
-                                .lineLimit(1)
-                            Image(systemName: "pencil")
-                                .font(.system(size: 10))
-                                .foregroundStyle(HubTheme.textTertiary)
-                        }
-                        Text(subtitleLine)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(HubTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: 210)
-                }
-                .buttonStyle(.plain)
-            }
-
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if !session.cwd.isEmpty && !session.cwd.hasPrefix("__") {
-                    Button {
-                        coordinator.triggerHaptic(.light)
-                        coordinator.showDiffSheet = true
-                    } label: {
-                        Image(systemName: "plus.forwardslash.minus")
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .accessibilityLabel("工作区代码差异")
-                }
-
-                Button {
-                    coordinator.triggerHaptic(.light)
-                    coordinator.crossHarnessInitialTab = 0
-                    coordinator.showCrossHarnessSheet = true
-                } label: {
-                    Image(systemName: "arrow.left.arrow.right")
-                        .font(.system(size: 14, weight: .semibold))
-                }
-                .accessibilityLabel("跨端协作")
-
-                Menu {
-                    Button {
-                        renameDraft = session.title
-                        showRenameAlert = true
-                    } label: {
-                        Label("重命名会话", systemImage: "pencil")
-                    }
-
-                    Button {
-                        Task { await coordinator.togglePin(session) }
-                    } label: {
-                        Label(session.pinned ? "取消置顶" : "置顶会话", systemImage: session.pinned ? "pin.slash" : "pin")
-                    }
-
-                    Button {
-                        showGroupPickerSheet = true
-                    } label: {
-                        Label("归入分组", systemImage: "folder")
-                    }
-
-                    if let artifacts = activeDetail?.artifacts, !artifacts.isEmpty {
-                        Button {
-                            showArtifactsSheet = true
-                        } label: {
-                            Label("查看产物 (\(artifacts.count))", systemImage: "doc.richtext")
-                        }
-                    }
-
-                    if userMessages.count >= 3 {
-                        Button {
-                            showPromptJumpSheet = true
-                        } label: {
-                            Label("提问跳转目录 (\(userMessages.count))", systemImage: "list.bullet.indent")
-                        }
-                    }
-
-                    Divider()
-
-                    Button {
-                        UIPasteboard.general.string = session.sessionId
-                        coordinator.triggerHaptic(.light)
-                        coordinator.showToast("已复制会话 ID")
-                    } label: {
-                        Label("复制会话 ID", systemImage: "doc.on.doc")
-                    }
-
-                    if !session.cwd.isEmpty && !session.cwd.hasPrefix("__") {
-                        Button {
-                            UIPasteboard.general.string = session.cwd
-                            coordinator.triggerHaptic(.light)
-                            coordinator.showToast("已复制项目路径")
-                        } label: {
-                            Label("复制项目路径", systemImage: "folder.badge.gearshape")
-                        }
-                    }
-
-                    if !effectiveExternalUrl.isEmpty, let url = URL(string: effectiveExternalUrl) {
-                        Button {
-                            openURL(url)
-                        } label: {
-                            Label("在外部打开", systemImage: "safari")
-                        }
-                    }
-
-                    Button {
-                        Task { await coordinator.openSession(session, pushIfNeeded: false, fresh: true) }
-                    } label: {
-                        Label("强制刷新会话", systemImage: "arrow.clockwise")
-                    }
-
-                    if HubSessionDisplayHelper.canDelete(session) {
-                        Divider()
-                        Button(role: .destructive) {
-                            showDeleteAlert = true
-                        } label: {
-                            Label("删除会话", systemImage: "trash")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 15, weight: .semibold))
-                }
-            }
-        }
+        )
         .task(id: initialSummary.id) {
+            if cachedMediaLoader == nil {
+                cachedMediaLoader = Self.makeMediaLoader(coordinator)
+            }
             visibleUnitLimit = Self.initialVisibleUnitWindow
-            followBottomIntent = true
+            interactiveSelectionMessageId = nil
             selectedModel = initialSummary.model
             selectedEffort = initialSummary.reasoningEffort
-            selectedPermission = initialSummary.permission
+            selectedPermission = ""
             selectedMode = ""
+            selectedContextPreset = initialSummary.contextPreset
+            selectedNetworkAccess = initialSummary.networkAccess ?? true
+            selectedDeliverChannel = ""
             expandedUserMessageIds = []
             expandedStepGroupIds = []
-            rebuildTranscriptUnits(visibleTranscriptMessages)
+            expandedSingleStepIds = []
+            expandedSystemMessageIds = []
+            showLiveReasoning = false
+            showLiveRecentSteps = false
+            isNearBottom = true
+            followBottomIntent = true
+            hasNewProgressBelow = false
             if coordinator.activeDetail?.session.id != initialSummary.id {
                 await coordinator.openSession(initialSummary, pushIfNeeded: false)
-                rebuildTranscriptUnits(visibleTranscriptMessages)
             }
             syncOverridesFromSession(session)
-        }
-        .task(id: currentPlanTexts) {
-            let extraction = Task.detached {
-                PlanChecklistExtractor.extract(fromTexts: currentPlanTexts)
-            }
-            let plan = await withTaskCancellationHandler {
-                await extraction.value
-            } onCancel: {
-                extraction.cancel()
-            }
-            guard !Task.isCancelled else { return }
-            extractedPlan = plan
         }
         .onDisappear {
             selectedTranscriptMessageId = nil
             transcriptScrollActivity.cancelFollow()
         }
-        .onChange(of: visibleTranscriptMessages) { _, messages in
-            rebuildTranscriptUnits(messages)
+        .task(id: transcriptKey) {
+            await prepareTranscript(for: transcriptKey)
         }
         .onChange(of: activeDetail?.session) { _, updated in
             if let updated {
@@ -2026,6 +2418,10 @@ public struct SessionChatDetailView: View {
         .sheet(isPresented: $showPhotoPicker) {
             let remaining = max(1, HubComposerImageProcessor.maxImages - coordinator.sessionImages.count)
             HubNativePhotoPickerSheet(maxSelectionCount: remaining) { rawDatas in
+                guard coordinator.capabilities[session.harness.lowercased()]?.supportsImageInput == true else {
+                    coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                    return
+                }
                 guard !rawDatas.isEmpty else { return }
                 Task {
                     let res = await HubComposerImageProcessor.loadItems(
@@ -2063,7 +2459,9 @@ public struct SessionChatDetailView: View {
         }
         .sheet(isPresented: $showArtifactsSheet) {
             SessionArtifactsSheet(
+                coordinator: coordinator,
                 artifacts: activeDetail?.artifacts ?? [],
+                cwd: activeDetail?.session.cwd ?? session.cwd,
                 loadImage: loadMediaClosure
             )
         }
@@ -2235,96 +2633,49 @@ public struct SessionChatDetailView: View {
     // MARK: Smart Native Transcript
 
     private var transcriptSection: some View {
-        let units = transcriptUnits.suffix(visibleUnitLimit)
-        let hiddenCount = transcriptUnits.count - units.count
-        let loadingHistory = coordinator.isLoadingSessionDetail && activeDetail == nil
-        let lastUnitId = loadingHistory ? nil : units.last?.id ?? (matchesLiveStream ? "live-stream-card" : nil)
+        let hiddenUnitCount = max(0, cachedUnits.count - visibleUnitLimit)
+        let displayedUnits: ArraySlice<TranscriptDisplayUnit> = hiddenUnitCount > 0
+            ? cachedUnits.suffix(visibleUnitLimit)
+            : cachedUnits[...]
+        let lastUnitId = displayedUnits.last?.id
+
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 NativeTranscriptViewport(
                     transcriptID: initialSummary.id,
-                    hasRows: lastUnitId != nil,
+                    hasRows: lastUnitId != nil || (activeDetail != nil && isSessionBusy),
                     bottomID: "transcript-bottom",
                     spacing: 12,
                     bottomPadding: 18,
                     scrollActivity: transcriptScrollActivity,
-                    measuresInitialRows: true,
                     onProximityChange: { isNear in
                         if isNear {
                             transcriptScrollActivity.markNearBottom()
-                            isNearBottom = true
-                            followBottomIntent = true
+                            if !isNearBottom { isNearBottom = true }
+                            if !followBottomIntent { followBottomIntent = true }
                             if hasNewProgressBelow { hasNewProgressBelow = false }
                         } else if transcriptScrollActivity.isUserScrolling {
-                            isNearBottom = false
-                            followBottomIntent = false
+                            if isNearBottom { isNearBottom = false }
+                            if followBottomIntent { followBottomIntent = false }
                             transcriptScrollActivity.cancelFollow()
-                        } else if followBottomIntent && selectedTranscriptMessageId == nil {
+                        } else if !followBottomIntent {
+                            if isNearBottom { isNearBottom = false }
+                        } else if selectedTranscriptMessageId == nil {
                             if transcriptScrollActivity.canAutoFollowFromNonNear {
                                 requestAutomaticFollow(proxy, fromNonNearProximity: true)
                             } else {
-                                isNearBottom = false
+                                if isNearBottom { isNearBottom = false }
                             }
                         } else {
-                            isNearBottom = false
+                            if isNearBottom { isNearBottom = false }
                         }
                     }
                 ) {
-                    if loadingHistory {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("正在加载对话记录…")
-                                .font(.system(size: 13))
-                                .foregroundStyle(HubTheme.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
-                    } else if units.isEmpty && !matchesLiveStream {
-                        ContentUnavailableView(
-                            "暂无消息记录",
-                            systemImage: "text.bubble",
-                            description: Text("在下方输入框发送第一条消息即可继续对话。")
-                        )
-                        .padding(.top, 40)
-                    } else {
-                        if hiddenCount > 0 {
-                            Button {
-                                coordinator.triggerHaptic(.light)
-                                visibleUnitLimit += Self.expandUnitWindowStep
-                            } label: {
-                                Label("加载更早消息（剩余 \(hiddenCount) 组）", systemImage: "arrow.up.doc")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(HubTheme.accent)
-                            }
-                            .buttonStyle(.plain)
-                            .frame(maxWidth: .infinity)
-                        }
-                        ForEach(units) { unit in
-                            transcriptUnitView(unit)
-                                .id(unit.id)
-                        }
-
-                        if matchesLiveStream {
-                            LiveStreamingTurnCardView(
-                                harness: session.harness,
-                                stream: coordinator.liveStreamState,
-                                loadImage: loadMediaClosure,
-                                onSelectionChange: updateTranscriptSelection,
-                                onQuoteReply: { item in
-                                    coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                                }
-                            )
-                            .id("live-stream-card")
-                        }
-                    }
+                    transcriptBodyRows(hiddenUnitCount: hiddenUnitCount, displayedUnits: displayedUnits, proxy: proxy)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await coordinator.openSession(session, pushIfNeeded: false, fresh: true)
-                }
-                .onChange(of: latestSteeringId) { _, id in
-                    guard let id else { return }
-                    pendingSteeringRevealId = "msg-\(id)"
                 }
                 .onChange(of: lastUnitId) { _, lastId in
                     guard lastId != nil else { return }
@@ -2334,28 +2685,18 @@ public struct SessionChatDetailView: View {
                     guard let target = pendingSteeringRevealId else { return }
                     transcriptScrollActivity.cancelFollow()
                     await Task.yield()
-                    guard !Task.isCancelled, pendingSteeringRevealId == target else { return }
-                    defer { pendingSteeringRevealId = nil }
-                    guard coordinator.activeDetail?.session.id == initialSummary.id,
-                          transcriptUnits.contains(where: { $0.id == target }) else { return }
+                    guard !Task.isCancelled, pendingSteeringRevealId == target,
+                          coordinator.activeDetail?.session.id == initialSummary.id,
+                          displayedUnits.contains(where: { $0.id == target }) else { return }
                     proxy.scrollTo(target, anchor: .bottom)
-                }
-                .onChange(of: coordinator.liveStreamState.liveText.utf16.count) { _, _ in
-                    guard matchesLiveStream else { return }
-                    requestAutomaticFollow(proxy)
-                }
-                .onChange(of: coordinator.liveStreamState.stepCount) { _, _ in
-                    guard matchesLiveStream else { return }
-                    requestAutomaticFollow(proxy)
+                    pendingSteeringRevealId = nil
                 }
                 .onChange(of: pendingScrollTargetId) { _, target in
                     guard let target else { return }
                     transcriptScrollActivity.cancelFollow()
                     pendingScrollTargetId = nil
-                    followBottomIntent = false
-                    if !units.contains(where: { $0.id == target }),
-                       let index = transcriptUnits.firstIndex(where: { $0.id == target }) {
-                        visibleUnitLimit = max(visibleUnitLimit, transcriptUnits.count - index)
+                    if cachedUnits.count > visibleUnitLimit {
+                        visibleUnitLimit = cachedUnits.count + 50
                     }
                     DispatchQueue.main.async {
                         guard coordinator.activeDetail?.session.id == initialSummary.id else { return }
@@ -2370,6 +2711,7 @@ public struct SessionChatDetailView: View {
                         transcriptScrollActivity.cancelFollow()
                         coordinator.triggerHaptic(.light)
                         followBottomIntent = true
+                        isNearBottom = true
                         hasNewProgressBelow = false
                         withAnimation(.easeOut(duration: 0.25)) {
                             proxy.scrollTo("transcript-bottom", anchor: .bottom)
@@ -2424,11 +2766,135 @@ public struct SessionChatDetailView: View {
     }
 
     @ViewBuilder
+    private func transcriptBodyRows(
+        hiddenUnitCount: Int,
+        displayedUnits: ArraySlice<TranscriptDisplayUnit>,
+        proxy: ScrollViewProxy
+    ) -> some View {
+                        if cachedUnits.isEmpty && (coordinator.isLoadingSessionDetail ||
+                                                   (activeDetail != nil && lastTranscriptKey != transcriptKey)) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("正在加载对话记录…")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(HubTheme.textSecondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 48)
+                        } else if cachedUnits.isEmpty && !isSessionBusy {
+                            ContentUnavailableView(
+                                "暂无消息记录",
+                                systemImage: "text.bubble",
+                                description: Text("在下方输入框发送第一条消息即可继续对话。")
+                            )
+                            .padding(.top, 40)
+                        } else {
+                            if activeDetail?.hasMoreMessages == true && hiddenUnitCount == 0 {
+                                Button {
+                                    coordinator.triggerHaptic(.light)
+                                    Task { await coordinator.loadFullActiveSessionHistory() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if coordinator.isLoadingFullHistory {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.up.doc")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        let totalCount = activeDetail?.totalMessageCount ?? 0
+                                        let loadedCount = activeDetail?.messages.count ?? 0
+                                        Text(
+                                            coordinator.isLoadingFullHistory
+                                                ? "正在拉取更早完整记录…"
+                                                : "加载更早完整历史（当前最近 \(loadedCount) / 共 \(totalCount) 条）"
+                                        )
+                                        .font(.system(size: 12, weight: .semibold))
+                                    }
+                                    .foregroundStyle(HubTheme.accent)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule()
+                                            .fill(HubTheme.surfaceElevated)
+                                            .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(coordinator.isLoadingFullHistory)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            }
+
+                            if hiddenUnitCount > 0 {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        coordinator.triggerHaptic(.light)
+                                        visibleUnitLimit += Self.expandUnitWindowStep
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.system(size: 11, weight: .semibold))
+                                            Text("加载更早消息（剩余 \(hiddenUnitCount) 组）")
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        .foregroundStyle(HubTheme.accent)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule()
+                                                .fill(HubTheme.surfaceElevated)
+                                                .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    if hiddenUnitCount > Self.expandUnitWindowStep {
+                                        Button {
+                                            coordinator.triggerHaptic(.light)
+                                            visibleUnitLimit = cachedUnits.count + 100
+                                        } label: {
+                                            Text("全部展开")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(HubTheme.textSecondary)
+                                                .padding(.horizontal, 9)
+                                                .padding(.vertical, 6)
+                                                .background(Capsule().fill(HubTheme.surfaceSubtle))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                            }
+
+                            ForEach(displayedUnits) { unit in
+                                transcriptUnitView(unit)
+                                    .id(unit.id)
+                            }
+
+                            SessionLiveStreamContainerView(
+                                liveStream: coordinator.liveStream,
+                                session: session,
+                                persistedMessages: activeDetail?.messages ?? [],
+                                showReasoning: $showLiveReasoning,
+                                showRecentSteps: $showLiveRecentSteps,
+                                loadImage: loadMediaClosure,
+                                onSelectionChange: updateTranscriptSelection,
+                                onQuoteReply: { item in
+                                    coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                                },
+                                onProgressTick: { requestAutomaticFollow(proxy) }
+                            )
+                        }
+
+    }
+
+    @ViewBuilder
     private func transcriptUnitView(_ unit: TranscriptDisplayUnit) -> some View {
         switch unit {
-        case .message(let msg):
+        case .message(let msg, let userPayload):
             if msg.role == "user" {
-                userMessageBubble(msg)
+                userMessageBubble(msg, precomputed: userPayload)
                     .onDisappear { updateTranscriptSelection(messageId: msg.id, selection: nil) }
             } else if msg.role == "system" || msg.systemContext {
                 systemMessageCard(msg)
@@ -2438,27 +2904,18 @@ public struct SessionChatDetailView: View {
             }
         case .singleStep(let step):
             singleStepDisclosureCard(step)
-        case .stepGroup(let groupId, let steps):
-            groupedStepsTimelineCard(groupId: groupId, steps: steps)
+        case .stepGroup(let groupId, let summaryText, let steps):
+            groupedStepsTimelineCard(groupId: groupId, summaryText: summaryText, steps: steps)
         }
     }
 
-    private func userMessageBubble(_ msg: HubMessageItem) -> some View {
-        let parsed = MarkdownBlockParser.parseUserQuotedPrefixDetailed(msg.text)
-        let bodyText = parsed.body
-        let lineCount = bodyText.split(separator: "\n", omittingEmptySubsequences: false).count
-        let isLong = lineCount > 12 || bodyText.count > 560
+    private func userMessageBubble(_ msg: HubMessageItem, precomputed: UserBubbleDisplayPayload?) -> some View {
+        let payload = precomputed ?? UserBubbleDisplayPayload.build(from: msg.text)
+        let bodyText = payload.bodyText
+        let isLong = payload.isLong
         let isExpanded = expandedUserMessageIds.contains(msg.id)
-        let displayBody: String = {
-            if !isLong || isExpanded { return bodyText }
-            let lines = bodyText.split(separator: "\n", omittingEmptySubsequences: false)
-            let clippedLines = lines.prefix(10).joined(separator: "\n")
-            if clippedLines.count > 480 {
-                let idx = clippedLines.index(clippedLines.startIndex, offsetBy: 480)
-                return String(clippedLines[..<idx]) + "…"
-            }
-            return clippedLines + "\n…"
-        }()
+        let displayBody = (!isLong || isExpanded) ? bodyText : payload.previewText
+        let isInteractive = interactiveSelectionMessageId == msg.id
 
         return HStack {
             Spacer(minLength: 28)
@@ -2486,8 +2943,8 @@ public struct SessionChatDetailView: View {
                     .buttonStyle(.plain)
                 }
 
-                if !parsed.quotes.isEmpty {
-                    UserQuoteCardView(quotes: parsed.quotes)
+                if !payload.quotes.isEmpty {
+                    UserQuoteCardView(quotes: payload.quotes)
                 }
 
                 if !displayBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2496,6 +2953,7 @@ public struct SessionChatDetailView: View {
                         sourceLabel: "你的消息",
                         messageId: msg.id,
                         allowPartialQuote: true,
+                        forceInteractiveSelection: isInteractive,
                         loadImage: loadMediaClosure,
                         onSelectionDraftChange: { updateTranscriptSelection(messageId: msg.id, selection: $0) }
                     )
@@ -2534,13 +2992,24 @@ public struct SessionChatDetailView: View {
         }
     }
 
+    private static func fastOneLineSnippet(_ raw: String, maxChars: Int = 140) -> String {
+        guard !raw.isEmpty else { return "" }
+        let prefix = raw.count > 260 ? String(raw.prefix(260)) : raw
+        let cleaned = MarkdownBlockParser.stripProtocolNoise(prefix)
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.count <= maxChars { return cleaned }
+        return String(cleaned.prefix(maxChars)) + "…"
+    }
+
     private func assistantMessageBubble(_ msg: HubMessageItem) -> some View {
         let harnessColor = HubTheme.harnessColor(session.harness)
         let harnessLabel = HubTheme.harnessShortTitle(session.harness)
-        let isCopied = copiedMessageId == msg.id
+        let isSelectionActive = interactiveSelectionMessageId == msg.id
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 HStack(spacing: 4) {
                     Circle()
                         .fill(harnessColor)
@@ -2557,36 +3026,35 @@ public struct SessionChatDetailView: View {
                         .foregroundStyle(HubTheme.textTertiary)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
+
+                CopyMessageButton(text: msg.text) {
+                    coordinator.triggerHaptic(.light)
+                    coordinator.showToast("已复制全文")
+                }
 
                 Button {
-                    UIPasteboard.general.string = MarkdownBlockParser.stripProtocolNoise(msg.text)
                     coordinator.triggerHaptic(.light)
-                    copiedMessageId = msg.id
-                    coordinator.showToast("已复制全文")
-                    let capturedId = msg.id
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if copiedMessageId == capturedId {
-                            copiedMessageId = nil
-                        }
-                    }
+                    interactiveSelectionMessageId = isSelectionActive ? nil : msg.id
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        Image(systemName: isSelectionActive ? "checkmark.circle.fill" : "selection.pin.in.out")
                             .font(.system(size: 10.5, weight: .semibold))
-                        Text(isCopied ? "已复制" : "复制全文")
+                        Text(isSelectionActive ? "完成选词" : "选词")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundStyle(isCopied ? HubTheme.ok : HubTheme.textSecondary)
+                    .foregroundStyle(isSelectionActive ? HubTheme.accent : HubTheme.textSecondary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(HubTheme.surfaceSubtle))
+                    .background(Capsule().fill(isSelectionActive ? HubTheme.accent.opacity(0.14) : HubTheme.surfaceSubtle))
                 }
                 .buttonStyle(.plain)
 
                 Button {
-                    coordinator.appendSessionQuote(roleLabel: "\(harnessLabel) 回复", text: MarkdownBlockParser.stripProtocolNoise(msg.text))
+                    coordinator.appendSessionQuote(
+                        roleLabel: "\(harnessLabel) 回复",
+                        text: MarkdownBlockParser.stripProtocolNoise(msg.text)
+                    )
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "quote.bubble")
@@ -2608,6 +3076,7 @@ public struct SessionChatDetailView: View {
                     sourceLabel: "\(harnessLabel) 回复",
                     messageId: msg.id,
                     allowPartialQuote: true,
+                    forceInteractiveSelection: isSelectionActive,
                     loadImage: loadMediaClosure,
                     onQuoteReply: { item in
                         coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
@@ -2641,20 +3110,37 @@ public struct SessionChatDetailView: View {
     }
 
     private func systemMessageCard(_ msg: HubMessageItem) -> some View {
-        DisclosureGroup {
-            Text(MarkdownBlockParser.stripProtocolNoise(msg.text))
-                .font(.system(size: 12))
-                .foregroundStyle(HubTheme.textSecondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 4)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(HubTheme.textTertiary)
-                Text(msg.title ?? "系统上下文")
-                    .font(.system(size: 12, weight: .medium))
+        let isExpanded = expandedSystemMessageIds.contains(msg.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if isExpanded {
+                    expandedSystemMessageIds.remove(msg.id)
+                } else {
+                    expandedSystemMessageIds.insert(msg.id)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(HubTheme.textTertiary)
+                    Text(msg.title ?? "系统上下文")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HubTheme.textSecondary)
+                    Spacer(minLength: 4)
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Text(MarkdownBlockParser.stripProtocolNoise(msg.text))
+                    .font(.system(size: 12))
                     .foregroundStyle(HubTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
             }
         }
         .padding(.horizontal, 12)
@@ -2666,6 +3152,7 @@ public struct SessionChatDetailView: View {
     }
 
     private func singleStepDisclosureCard(_ step: HubMessageItem) -> some View {
+        let isExpanded = expandedSingleStepIds.contains(step.id)
         let icon: String = {
             if step.role == "reasoning" { return "brain" }
             if step.role == "tool" { return "wrench.and.screwdriver" }
@@ -2676,60 +3163,78 @@ public struct SessionChatDetailView: View {
             if step.role == "tool" { return HubTheme.accent }
             return HubTheme.textSecondary
         }()
-        let cleaned = MarkdownBlockParser.stripProtocolNoise(step.text)
+        let snippet = Self.fastOneLineSnippet(step.text)
 
-        return DisclosureGroup {
-            VStack(alignment: .leading, spacing: 6) {
-                if !cleaned.isEmpty {
-                    if step.role == "tool" {
-                        Text(cleaned)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(HubTheme.textSecondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        RichMarkdownView(
-                            text: cleaned,
-                            sourceLabel: step.roleLabel,
-                            messageId: step.id,
-                            allowPartialQuote: true,
-                            loadImage: loadMediaClosure,
-                            onQuoteReply: { item in
-                                coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                            },
-                            onSelectionDraftChange: { updateTranscriptSelection(messageId: step.id, selection: $0) }
-                        )
-                        .onDisappear { updateTranscriptSelection(messageId: step.id, selection: nil) }
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if isExpanded {
+                    expandedSingleStepIds.remove(step.id)
+                } else {
+                    expandedSingleStepIds.insert(step.id)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tint)
+                    Text(step.roleLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(1)
+                    if !snippet.isEmpty {
+                        Text(snippet)
+                            .font(.system(size: 11))
+                            .foregroundStyle(HubTheme.textTertiary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    let ts = HubTheme.clockTime(fromMs: step.timestampMs)
+                    if !ts.isEmpty {
+                        Text(ts)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                let cleaned = MarkdownBlockParser.stripProtocolNoise(step.text)
+                let cappedToolText = cleaned.count > 16_000
+                    ? String(cleaned.prefix(16_000)) + "\n… [输出较长，已截断显示]"
+                    : cleaned
+                VStack(alignment: .leading, spacing: 6) {
+                    if !cappedToolText.isEmpty {
+                        if step.role == "tool" {
+                            Text(cappedToolText)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            RichMarkdownView(
+                                text: cappedToolText,
+                                sourceLabel: step.roleLabel,
+                                messageId: step.id,
+                                allowPartialQuote: true,
+                                loadImage: loadMediaClosure,
+                                onQuoteReply: { item in
+                                    coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                                },
+                                onSelectionDraftChange: { updateTranscriptSelection(messageId: step.id, selection: $0) }
+                            )
+                            .onDisappear { updateTranscriptSelection(messageId: step.id, selection: nil) }
+                        }
+                    }
+                    if !step.images.isEmpty {
+                        HubMessageImageGrid(images: step.images, loadImage: loadMediaClosure)
                     }
                 }
-                if !step.images.isEmpty {
-                    HubMessageImageGrid(images: step.images, loadImage: loadMediaClosure)
-                }
-            }
-            .padding(.top, 6)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(tint)
-                Text(step.roleLabel)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(HubTheme.textPrimary)
-                    .lineLimit(1)
-                let snippet = cleaned.replacingOccurrences(of: "\n", with: " ")
-                if !snippet.isEmpty {
-                    Text(snippet)
-                        .font(.system(size: 11))
-                        .foregroundStyle(HubTheme.textTertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                let ts = HubTheme.clockTime(fromMs: step.timestampMs)
-                if !ts.isEmpty {
-                    Text(ts)
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(HubTheme.textTertiary)
-                }
+                .padding(.top, 4)
             }
         }
         .padding(.horizontal, 12)
@@ -2744,50 +3249,47 @@ public struct SessionChatDetailView: View {
         )
     }
 
-    private func groupedStepsTimelineCard(groupId: String, steps: [HubMessageItem]) -> some View {
-        let reasoningCount = steps.filter { $0.role == "reasoning" }.count
-        let toolCount = steps.filter { $0.role == "tool" }.count
-        let commentaryCount = steps.count - reasoningCount - toolCount
+    private func groupedStepsTimelineCard(groupId: String, summaryText: String, steps: [HubMessageItem]) -> some View {
+        let isExpanded = expandedStepGroupIds.contains(groupId)
 
-        var summaryParts: [String] = []
-        if toolCount > 0 { summaryParts.append("\(toolCount) 次工具") }
-        if reasoningCount > 0 { summaryParts.append("\(reasoningCount) 段思考") }
-        if commentaryCount > 0 { summaryParts.append("\(commentaryCount) 条进展") }
-        let summaryText = summaryParts.joined(separator: " · ")
-
-        let isExpandedBinding = Binding<Bool>(
-            get: { expandedStepGroupIds.contains(groupId) },
-            set: { open in
-                if open {
-                    expandedStepGroupIds.insert(groupId)
-                } else {
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                if isExpanded {
                     expandedStepGroupIds.remove(groupId)
+                    expandedSingleStepIds.subtract(steps.lazy.map(\.id))
+                } else {
+                    expandedStepGroupIds.insert(groupId)
                 }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "timeline.selection")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HubTheme.accent)
+                    Text("执行过程 (\(steps.count) 步)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                    if !summaryText.isEmpty {
+                        Text(summaryText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(HubTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                }
+                .contentShape(Rectangle())
             }
-        )
+            .buttonStyle(.plain)
 
-        return DisclosureGroup(isExpanded: isExpandedBinding) {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(steps) { step in
-                    singleStepDisclosureCard(step)
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(steps) { step in
+                        singleStepDisclosureCard(step)
+                    }
                 }
-            }
-            .padding(.top, 8)
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "timeline.selection")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(HubTheme.accent)
-                Text("执行过程 (\(steps.count) 步)")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(HubTheme.textPrimary)
-                if !summaryText.isEmpty {
-                    Text(summaryText)
-                        .font(.system(size: 11))
-                        .foregroundStyle(HubTheme.textSecondary)
-                        .lineLimit(1)
-                }
-                Spacer()
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 12)
@@ -2802,7 +3304,46 @@ public struct SessionChatDetailView: View {
         )
     }
 
-    private func buildTranscriptUnits(from messages: [HubMessageItem]) -> [TranscriptDisplayUnit] {
+    private nonisolated static func buildTranscriptUnits(from messages: [HubMessageItem], isRunning: Bool) -> [TranscriptDisplayUnit] {
+        guard !messages.isEmpty else { return [] }
+
+        // Promote the final commentary in completed turns that have no primary assistant message (matching web/app.js)
+        var lastUserIndex = -1
+        for idx in messages.indices.reversed() {
+            if messages[idx].role == "user" && !messages[idx].systemContext {
+                lastUserIndex = idx
+                break
+            }
+        }
+        var promotedCommentaryIndices = Set<Int>()
+        var turnHasPrimaryAssistant = false
+        var lastCommentaryIdx = -1
+        var turnStartIdx = 0
+
+        func finalizeTurn(endExclusive: Int) {
+            let isActiveLatestTurn = isRunning && endExclusive == messages.count && turnStartIdx >= lastUserIndex
+            if !turnHasPrimaryAssistant && lastCommentaryIdx >= 0 && !isActiveLatestTurn {
+                promotedCommentaryIndices.insert(lastCommentaryIdx)
+            }
+            turnHasPrimaryAssistant = false
+            lastCommentaryIdx = -1
+        }
+
+        for (idx, item) in messages.enumerated() {
+            if Task.isCancelled { return [] }
+            if item.role == "user" && !item.systemContext {
+                if idx > 0 { finalizeTurn(endExclusive: idx) }
+                turnStartIdx = idx
+            } else if item.role == "assistant" {
+                if item.phase == "commentary" && item.images.isEmpty {
+                    lastCommentaryIdx = idx
+                } else if !MarkdownBlockParser.stripProtocolNoise(item.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !item.images.isEmpty {
+                    turnHasPrimaryAssistant = true
+                }
+            }
+        }
+        finalizeTurn(endExclusive: messages.count)
+
         var units: [TranscriptDisplayUnit] = []
         var pendingSteps: [HubMessageItem] = []
 
@@ -2810,15 +3351,36 @@ public struct SessionChatDetailView: View {
             guard !pendingSteps.isEmpty else { return }
             if pendingSteps.count >= 2 {
                 let firstId = pendingSteps[0].id
-                units.append(.stepGroup(id: "stepgrp-\(firstId)", steps: pendingSteps))
+                var reasoningCount = 0
+                var toolCount = 0
+                for s in pendingSteps {
+                    if s.role == "reasoning" { reasoningCount += 1 }
+                    else if s.role == "tool" { toolCount += 1 }
+                }
+                let commentaryCount = pendingSteps.count - reasoningCount - toolCount
+                var summaryParts: [String] = []
+                if toolCount > 0 { summaryParts.append("\(toolCount) 次工具") }
+                if reasoningCount > 0 { summaryParts.append("\(reasoningCount) 段思考") }
+                if commentaryCount > 0 { summaryParts.append("\(commentaryCount) 条进展") }
+                units.append(
+                    .stepGroup(
+                        id: "stepgrp-\(firstId)",
+                        summaryText: summaryParts.joined(separator: " · "),
+                        steps: pendingSteps
+                    )
+                )
             } else {
                 units.append(.singleStep(pendingSteps[0]))
             }
             pendingSteps.removeAll(keepingCapacity: true)
         }
 
-        for msg in messages {
-            let isStepRole = msg.role == "reasoning" || msg.role == "tool" || msg.phase == "commentary"
+        for (idx, msg) in messages.enumerated() {
+            if Task.isCancelled { return [] }
+            let isCommentaryStep = msg.role == "assistant"
+                && msg.phase == "commentary"
+                && !promotedCommentaryIndices.contains(idx)
+            let isStepRole = msg.role == "reasoning" || msg.role == "tool" || isCommentaryStep
             if isStepRole && msg.images.isEmpty {
                 pendingSteps.append(msg)
             } else {
@@ -2826,7 +3388,8 @@ public struct SessionChatDetailView: View {
                 if isStepRole {
                     units.append(.singleStep(msg))
                 } else {
-                    units.append(.message(msg))
+                    let userPayload = msg.role == "user" ? UserBubbleDisplayPayload.build(from: msg.text) : nil
+                    units.append(.message(msg, userPayload: userPayload))
                 }
             }
         }
@@ -2837,31 +3400,47 @@ public struct SessionChatDetailView: View {
     // MARK: Follow-Up Queue Bar
 
     private func followUpQueueBar(_ items: [FollowUpQueueItem]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isQueueExpanded.toggle()
+        let pauseReason = coordinator.pausedQueueReasons[session.id]
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isQueueExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: pauseReason != nil ? "pause.circle.fill" : "text.line.first.and.arrowtriangle.forward")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(pauseReason != nil ? HubTheme.warn : HubTheme.accent)
+                        Text("排队队列 (\(items.count))")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(HubTheme.textPrimary)
+                        Text(pauseReason ?? "本轮结束后按顺序自动发送")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(pauseReason != nil ? HubTheme.warn : HubTheme.textTertiary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: isQueueExpanded ? "chevron.down" : "chevron.up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(HubTheme.textTertiary)
+                    }
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(HubTheme.accent)
-                    Text("排队队列 (\(items.count))")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(HubTheme.textPrimary)
-                    Text("本轮结束后按顺序自动发送")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(HubTheme.textTertiary)
-                        .lineLimit(1)
-                    Spacer()
-                    Image(systemName: isQueueExpanded ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(HubTheme.textTertiary)
+                .buttonStyle(.plain)
+
+                if pauseReason != nil {
+                    Button("继续") {
+                        coordinator.triggerHaptic(.light)
+                        coordinator.resumeFollowUpQueue(forSessionKey: session.id)
+                    }
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(HubTheme.accent))
+                    .buttonStyle(.plain)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
 
             if isQueueExpanded {
                 VStack(spacing: 5) {
@@ -2905,7 +3484,9 @@ public struct SessionChatDetailView: View {
 
                             Button {
                                 coordinator.popQueuedItemToComposer(id: item.id)
-                                composerFocused = true
+                                selectedPermission = item.permissionOverride ?? ""
+                                selectedMode = item.modeOverride ?? ""
+                                requestComposerFocus()
                             } label: {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11, weight: .semibold))
@@ -2945,21 +3526,220 @@ public struct SessionChatDetailView: View {
         .overlay(alignment: .top) { Divider().overlay(HubTheme.border) }
     }
 
-    // MARK: Smart Native Composer
+    // MARK: Actions
 
-    private var hasComposerPayload: Bool {
-        coordinator.sessionComposer.hasText
-            || !coordinator.sessionQuotes.isEmpty
-            || !coordinator.sessionImages.isEmpty
+    private func syncOverridesFromSession(_ s: HubSessionSummary) {
+        if selectedModel.isEmpty && !s.model.isEmpty {
+            selectedModel = s.model
+        }
+        if selectedEffort.isEmpty && !s.reasoningEffort.isEmpty {
+            selectedEffort = s.reasoningEffort
+        }
+        if selectedContextPreset.isEmpty && !s.contextPreset.isEmpty {
+            selectedContextPreset = s.contextPreset
+        }
+        if let na = s.networkAccess {
+            selectedNetworkAccess = na
+        }
     }
 
-    private var composerDock: some View {
+    private func sendCurrentTurn(steer: Bool) async {
+        await coordinator.sendActiveSessionTurn(
+            overrideModel: selectedModel.isEmpty ? nil : selectedModel,
+            overrideEffort: selectedEffort.isEmpty ? nil : selectedEffort,
+            overridePermission: selectedPermission.isEmpty ? nil : selectedPermission,
+            overrideMode: selectedMode.isEmpty ? nil : selectedMode,
+            overrideContextPreset: session.harness.lowercased() == "muse" && !selectedContextPreset.isEmpty ? selectedContextPreset : nil,
+            overrideNetworkAccess: session.harness.lowercased() == "codex" ? selectedNetworkAccess : nil,
+            overrideDeliverChannel: session.harness.lowercased() == "openclaw" && !selectedDeliverChannel.isEmpty ? selectedDeliverChannel : nil,
+            steer: steer
+        )
+    }
+
+    private func submitComposerFromQuickCommand() async {
+        if coordinator.isSessionBusy(activeDetail) {
+            if coordinator.canSteerActiveSession(activeDetail) {
+                await sendCurrentTurn(steer: true)
+            } else {
+                coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
+            }
+        } else {
+            await sendCurrentTurn(steer: false)
+        }
+    }
+
+    private func insertIntoSessionComposer(_ snippet: String) {
+        let trimmed = snippet
+        guard !trimmed.isEmpty else { return }
+        if coordinator.sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            coordinator.sessionComposerText = trimmed
+        } else if coordinator.sessionComposerText.hasSuffix(" ") || coordinator.sessionComposerText.hasSuffix("\n") {
+            coordinator.sessionComposerText += trimmed
+        } else {
+            coordinator.sessionComposerText += " " + trimmed
+        }
+        coordinator.persistSessionDraftDebounced()
+        requestComposerFocus()
+    }
+
+    private func applySlashCommand(_ cmd: HubSlashCommand) {
+        if !performSlashAction(cmd) {
+            insertIntoSessionComposer(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
+        }
+    }
+
+    private func performSlashAction(_ cmd: HubSlashCommand) -> Bool {
+        switch cmd.actionKind {
+        case "set_option":
+            let key = cmd.actionOptionKey
+            let val = cmd.actionOptionValue
+            switch key {
+            case "model":
+                selectedModel = val
+            case "reasoningEffort", "thinking":
+                selectedEffort = val
+            case "sandbox", "agyPermission", "claudeMode", "permission":
+                selectedPermission = val
+            case "collaborationMode", "copilotMode", "agyMode", "museMode":
+                selectedMode = val
+            case "contextPreset":
+                selectedContextPreset = val
+            case "deliverChannel":
+                selectedDeliverChannel = val
+            default:
+                break
+            }
+            showControlsBar = true
+            coordinator.triggerHaptic(.light)
+            coordinator.showToast("已应用 \(cmd.label)")
+
+        case "open_picker":
+            showControlsBar = true
+            coordinator.triggerHaptic(.light)
+
+        case "ui_action":
+            switch cmd.actionOptionKey {
+            case "rename_session":
+                renameDraft = session.title
+                showRenameAlert = true
+            case "toggle_pin":
+                Task { await coordinator.togglePin(session) }
+            case "group_session":
+                showGroupPickerSheet = true
+            case "stop_run":
+                Task { await coordinator.interruptActiveSession() }
+            case "new_session":
+                coordinator.launchpadInitialHarness = session.harness
+                coordinator.showLaunchpadSheet = true
+            default:
+                break
+            }
+
+        default:
+            return false
+        }
+        return true
+    }
+}
+
+// MARK: - Isolated Session Composer Dock (IME-Safe & Mid-Run Steering)
+
+private struct SessionComposerRuntimeSnapshot: Equatable {
+    let liveRunActive: Bool
+    let nativeDesktopConnected: Bool
+    let detailCanSteer: Bool?
+    let activeTurnId: String?
+    let antigravityCanSteer: Bool
+}
+
+private struct SessionComposerDockView: View {
+    let coordinator: AppCoordinator
+    let composer: HubComposerState
+    let liveStream: HubLiveStreamState
+
+    let session: HubSessionSummary
+    let runtime: SessionComposerRuntimeSnapshot
+    let sessionQuotes: [QuoteReplyItem]
+    let sessionImages: [HubImageUploadItem]
+    let supportsImageInput: Bool
+    let isSendingTurn: Bool
+    let hasBlockingInteractions: Bool
+    let focusRequestToken: Int
+
+    @Binding var showControlsBar: Bool
+    @Binding var selectedModel: String
+    @Binding var selectedEffort: String
+    @Binding var selectedPermission: String
+    @Binding var selectedMode: String
+    @Binding var selectedContextPreset: String
+    @Binding var selectedNetworkAccess: Bool
+    @Binding var selectedDeliverChannel: String
+
+    let onOpenPhotoPicker: () -> Void
+    let onOpenQuickCommands: () -> Void
+    let onOpenSlashAssist: () -> Void
+    let onOpenMentionAssist: () -> Void
+    let onSlashAction: (HubSlashCommand) -> Bool
+    let onSend: (Bool) async -> Void
+
+    @State private var composerFocused: Bool = false
+    @State private var streamStatus = HubLiveStreamState.ComposerStatus()
+
+    private var hasComposerPayload: Bool {
+        composer.hasText
+            || !sessionQuotes.isEmpty
+            || (supportsImageInput && !sessionImages.isEmpty)
+    }
+
+    private var isSessionBusy: Bool {
+        return runtime.liveRunActive
+            || session.isRunning
+            || streamStatus.isStreaming
+    }
+
+    private var canSteer: Bool {
+        guard isSessionBusy, !hasBlockingInteractions, !session.isWaitingInput else { return false }
+        if session.harness == "antigravity" {
+            return runtime.antigravityCanSteer
+        }
+        let desktopConnected = runtime.nativeDesktopConnected
+        let effectiveCanSteer = desktopConnected ? (runtime.detailCanSteer ?? false) : (streamStatus.canSteer ?? (runtime.detailCanSteer ?? false))
+        let turnId = (desktopConnected ? runtime.activeTurnId : (streamStatus.turnId ?? runtime.activeTurnId)) ?? ""
+        guard effectiveCanSteer, !turnId.isEmpty else { return false }
+        let h = session.harness.lowercased()
+        if h == "copilot" || h == "codex" || runtime.nativeDesktopConnected {
+            return sessionImages.isEmpty
+        }
+        return true
+    }
+
+    private var placeholderText: String {
+        if isSessionBusy {
+            return canSteer
+                ? "直接输入即可插话当前轮次，或点排队…"
+                : "当前轮次运行中，输入后可点排队自动发送…"
+        }
+        return "输入消息、指令或跟进…"
+    }
+
+    private var controlsSummaryText: String {
+        var parts: [String] = []
+        let m = selectedModel.isEmpty ? session.model : selectedModel
+        parts.append(m.isEmpty ? "默认模型" : m)
+        let e = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
+        if !e.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(e)) }
+        let p = selectedPermission.isEmpty ? HubHarnessDescriptor.defaultPermissions(for: session.harness).first ?? "" : selectedPermission
+        if !p.isEmpty { parts.append(p) }
+        if !selectedMode.isEmpty { parts.append(selectedMode) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Quote chips strip
-            if !coordinator.sessionQuotes.isEmpty {
+            if !sessionQuotes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(coordinator.sessionQuotes) { quote in
+                        ForEach(sessionQuotes) { quote in
                             HStack(spacing: 5) {
                                 Image(systemName: "quote.bubble.fill")
                                     .font(.system(size: 10))
@@ -2997,7 +3777,7 @@ public struct SessionChatDetailView: View {
                             )
                         }
 
-                        if coordinator.sessionQuotes.count >= 2 {
+                        if sessionQuotes.count >= 2 {
                             Button("清空引用") {
                                 coordinator.clearSessionQuotes()
                             }
@@ -3010,21 +3790,27 @@ public struct SessionChatDetailView: View {
                 }
             }
 
-            // Image thumbnails strip
-            if !coordinator.sessionImages.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(coordinator.sessionImages) { img in
-                            ComposerImageThumbnailChip(item: img) {
-                                coordinator.sessionImages.removeAll { $0.id == img.id }
+            if !sessionImages.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !supportsImageInput {
+                        Text("当前引擎不支持图片输入，请移除后再发送")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HubTheme.warn)
+                            .padding(.horizontal, 12)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(sessionImages) { img in
+                                ComposerImageThumbnailChip(item: img) {
+                                    coordinator.sessionImages.removeAll { $0.id == img.id }
+                                }
                             }
                         }
+                        .padding(.horizontal, 12)
                     }
-                    .padding(.horizontal, 12)
                 }
             }
 
-            // Collapsible per-session controls pill + expanded pickers
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Button {
@@ -3057,24 +3843,25 @@ public struct SessionChatDetailView: View {
 
                     Spacer()
 
-                    // Compact assist buttons
-                    let remainingImages = max(0, HubComposerImageProcessor.maxImages - coordinator.sessionImages.count)
-                    Button {
-                        coordinator.triggerHaptic(.light)
-                        showPhotoPicker = true
-                    } label: {
-                        Image(systemName: "photo.badge.plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(remainingImages > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
-                            .frame(width: 28, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                    if supportsImageInput {
+                        let remainingImages = max(0, HubComposerImageProcessor.maxImages - sessionImages.count)
+                        Button {
+                            coordinator.triggerHaptic(.light)
+                            onOpenPhotoPicker()
+                        } label: {
+                            Image(systemName: "photo.badge.plus")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(remainingImages > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
+                                .frame(width: 28, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(remainingImages == 0)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(remainingImages == 0)
 
                     Button {
                         coordinator.triggerHaptic(.light)
-                        showQuickCommandsSheet = true
+                        onOpenQuickCommands()
                     } label: {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 12, weight: .semibold))
@@ -3087,7 +3874,7 @@ public struct SessionChatDetailView: View {
 
                     Button {
                         coordinator.triggerHaptic(.light)
-                        showSlashAssistSheet = true
+                        onOpenSlashAssist()
                     } label: {
                         Text("/")
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -3100,7 +3887,7 @@ public struct SessionChatDetailView: View {
 
                     Button {
                         coordinator.triggerHaptic(.light)
-                        showMentionAssistSheet = true
+                        onOpenMentionAssist()
                     } label: {
                         Text("@")
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
@@ -3110,6 +3897,20 @@ public struct SessionChatDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("引用文件与记忆")
+
+                    if composerFocused {
+                        Button {
+                            composerFocused = false
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .frame(width: 28, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起键盘")
+                    }
                 }
                 .padding(.horizontal, 12)
 
@@ -3119,21 +3920,36 @@ public struct SessionChatDetailView: View {
                 }
             }
 
-            // Text input + submit/stop/steer/queue buttons
             HStack(alignment: .bottom, spacing: 8) {
-                NativeAssistedComposer(
+                NativeObservedAssistedComposer(
                     coordinator: coordinator,
                     harness: session.harness,
                     cwd: session.cwd,
                     isChat: true,
                     isRunning: isSessionBusy,
-                    placeholder: isSessionBusy ? "输入中途引导或排队跟进…" : "输入消息、指令或跟进…",
-                    draft: .composer(coordinator.sessionComposer),
+                    placeholder: placeholderText,
+                    composer: composer,
                     isFocused: $composerFocused,
-                    canSubmit: { hasComposerPayload && !coordinator.isSendingTurn },
-                    onSubmit: { Task { await submitComposerFromQuickCommand() } },
-                    onTextChanged: { _ in coordinator.persistSessionDraftDebounced() },
-                    onSlashAction: performSlashAction
+                    minHeight: 38,
+                    maxHeight: 152,
+                    focusRequestToken: focusRequestToken,
+                    canAcceptImagePaste: { supportsImageInput },
+                    onImagePasteRejected: {
+                        coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                    },
+                    canSubmit: {
+                        let liveHasPayload = composer.hasText || !coordinator.sessionQuotes.isEmpty || (supportsImageInput && !coordinator.sessionImages.isEmpty)
+                        return liveHasPayload && !coordinator.isSendingTurn
+                    },
+                    onSubmit: {
+                        composerFocused = false
+                        let steerNow = isSessionBusy && canSteer
+                        Task { await onSend(steerNow) }
+                    },
+                    onTextChanged: { _ in
+                        coordinator.persistSessionDraftDebounced()
+                    },
+                    onSlashAction: onSlashAction
                 )
                 .padding(.horizontal, 4)
                 .background(
@@ -3144,15 +3960,22 @@ public struct SessionChatDetailView: View {
                                 .stroke(composerFocused ? HubTheme.accent.opacity(0.65) : HubTheme.border, lineWidth: 1)
                         )
                 )
+                .onDrop(of: [.image], isTargeted: nil) { _ in
+                    guard !supportsImageInput else { return false }
+                    coordinator.showToast("当前引擎不支持图片输入", isError: true)
+                    return true
+                }
 
                 if isSessionBusy {
                     runningSubmitControls
                 } else {
                     Button {
-                        Task { await sendCurrentTurn(steer: false) }
+                        NativeComposerTextView.flushActiveMarkedText()
+                        composerFocused = false
+                        Task { await onSend(false) }
                     } label: {
                         Group {
-                            if coordinator.isSendingTurn {
+                            if isSendingTurn {
                                 ProgressView()
                                     .tint(.white)
                                     .scaleEffect(0.8)
@@ -3165,14 +3988,14 @@ public struct SessionChatDetailView: View {
                         .frame(width: 36, height: 36)
                         .background(
                             Circle().fill(
-                                (hasComposerPayload && !coordinator.isSendingTurn)
+                                (hasComposerPayload && !isSendingTurn)
                                     ? HubTheme.accent
                                     : HubTheme.textTertiary.opacity(0.35)
                             )
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(!hasComposerPayload || coordinator.isSendingTurn)
+                    .disabled(!hasComposerPayload || isSendingTurn)
                     .accessibilityLabel("发送消息")
                 }
             }
@@ -3182,18 +4005,130 @@ public struct SessionChatDetailView: View {
         .padding(.top, 8)
         .background(HubTheme.surface)
         .overlay(alignment: .top) { Divider().overlay(HubTheme.border) }
+        .onReceive(liveStream.composerStatus(harness: session.harness, sessionId: session.sessionId)) { status in
+            if streamStatus != status { streamStatus = status }
+        }
     }
 
-    private var controlsSummaryText: String {
-        var parts: [String] = []
-        let m = selectedModel.isEmpty ? session.model : selectedModel
-        parts.append(m.isEmpty ? "默认模型" : m)
-        let e = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
-        if !e.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(e)) }
-        let p = selectedPermission.isEmpty ? session.permission : selectedPermission
-        if !p.isEmpty { parts.append(p) }
-        if !selectedMode.isEmpty { parts.append(selectedMode) }
-        return parts.joined(separator: " · ")
+    private var runningSubmitControls: some View {
+        let ready = hasComposerPayload && !isSendingTurn
+        return HStack(spacing: 6) {
+            if canSteer {
+                Button {
+                    NativeComposerTextView.flushActiveMarkedText()
+                    composerFocused = false
+                    Task { await onSend(true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isSendingTurn {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.up.message.fill")
+                                .font(.system(size: 11.5, weight: .bold))
+                        }
+                        Text("插话")
+                            .font(.system(size: 12.5, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background(
+                        Capsule().fill(ready ? HubTheme.accent : HubTheme.textTertiary.opacity(0.35))
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready)
+                .accessibilityLabel("插话引导当前运行轮次")
+
+                if hasComposerPayload {
+                    Menu {
+                        Button {
+                            NativeComposerTextView.flushActiveMarkedText()
+                            composerFocused = false
+                            coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
+                        } label: {
+                            Label("加入队尾排队", systemImage: "text.append")
+                        }
+                        Button {
+                            NativeComposerTextView.flushActiveMarkedText()
+                            composerFocused = false
+                            coordinator.enqueueCurrentComposer(toFront: true, permission: selectedPermission, mode: selectedMode)
+                        } label: {
+                            Label("排到队首（优先发送）", systemImage: "arrow.up.to.line")
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "text.badge.plus")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("排队")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 36)
+                        .background(
+                            Capsule()
+                                .fill(HubTheme.surfaceElevated)
+                                .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
+                        )
+                    } primaryAction: {
+                        NativeComposerTextView.flushActiveMarkedText()
+                        composerFocused = false
+                        coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
+                    }
+                }
+            } else {
+                Menu {
+                    Button {
+                        NativeComposerTextView.flushActiveMarkedText()
+                        composerFocused = false
+                        coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
+                    } label: {
+                        Label("加入队尾排队", systemImage: "text.append")
+                    }
+                    Button {
+                        NativeComposerTextView.flushActiveMarkedText()
+                        composerFocused = false
+                        coordinator.enqueueCurrentComposer(toFront: true, permission: selectedPermission, mode: selectedMode)
+                    } label: {
+                        Label("排到队首（优先发送）", systemImage: "arrow.up.to.line")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "text.badge.plus")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("排队")
+                            .font(.system(size: 12.5, weight: .bold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background(
+                        Capsule().fill(ready ? HubTheme.accent : HubTheme.textTertiary.opacity(0.35))
+                    )
+                } primaryAction: {
+                    NativeComposerTextView.flushActiveMarkedText()
+                    composerFocused = false
+                    coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
+                }
+                .disabled(!ready)
+                .accessibilityLabel("加入排队等本轮完成后自动发送")
+            }
+
+            Button {
+                Task { await coordinator.interruptActiveSession() }
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(HubTheme.danger))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("停止运行")
+        }
     }
 
     private var sessionControlsPickersRow: some View {
@@ -3247,7 +4182,7 @@ public struct SessionChatDetailView: View {
 
                 if !perms.isEmpty {
                     Menu {
-                        Button("保持当前") { selectedPermission = "" }
+                        Button("使用派发默认") { selectedPermission = "" }
                         ForEach(perms, id: \.id) { perm in
                             Button {
                                 selectedPermission = perm.id
@@ -3260,7 +4195,7 @@ public struct SessionChatDetailView: View {
                             }
                         }
                     } label: {
-                        let current = selectedPermission.isEmpty ? session.permission : selectedPermission
+                        let current = selectedPermission.isEmpty ? HubHarnessDescriptor.defaultPermissions(for: session.harness).first ?? "" : selectedPermission
                         let label = perms.first(where: { $0.id == current })?.label ?? (current.isEmpty ? "默认" : current)
                         controlMenuPill(title: "权限", value: label)
                     }
@@ -3283,6 +4218,74 @@ public struct SessionChatDetailView: View {
                     } label: {
                         let label = modes.first(where: { $0.id == selectedMode })?.label ?? (selectedMode.isEmpty ? "默认" : selectedMode)
                         controlMenuPill(title: "模式", value: label)
+                    }
+                }
+
+                if session.harness.lowercased() == "codex" {
+                    Button {
+                        coordinator.triggerHaptic(.light)
+                        selectedNetworkAccess.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: selectedNetworkAccess ? "network" : "network.slash")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(selectedNetworkAccess ? HubTheme.ok : HubTheme.textTertiary)
+                            Text(selectedNetworkAccess ? "联网开" : "联网关")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(HubTheme.textPrimary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(HubTheme.surfaceElevated)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(selectedNetworkAccess ? HubTheme.ok.opacity(0.45) : HubTheme.border, lineWidth: 1)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if session.harness.lowercased() == "muse" {
+                    Menu {
+                        ForEach(HubSessionDisplayHelper.museContextPresets, id: \.id) { preset in
+                            Button {
+                                selectedContextPreset = preset.id
+                            } label: {
+                                if (selectedContextPreset.isEmpty ? "none" : selectedContextPreset) == preset.id {
+                                    Label(preset.label, systemImage: "checkmark")
+                                } else {
+                                    Text(preset.label)
+                                }
+                            }
+                        }
+                    } label: {
+                        let current = selectedContextPreset.isEmpty ? "none" : selectedContextPreset
+                        let label = HubSessionDisplayHelper.museContextPresets.first(where: { $0.id == current })?.label ?? current
+                        controlMenuPill(title: "上下文", value: label)
+                    }
+                }
+
+                if session.harness.lowercased() == "openclaw" {
+                    let channels = coordinator.capabilities["openclaw"]?.channels ?? [HubOpenClawChannel(id: "", name: "仅面板")]
+                    Menu {
+                        ForEach(channels) { ch in
+                            Button {
+                                selectedDeliverChannel = ch.id
+                            } label: {
+                                if selectedDeliverChannel == ch.id {
+                                    Label(ch.name, systemImage: "checkmark")
+                                } else {
+                                    Text(ch.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        let label = channels.first(where: { $0.id == selectedDeliverChannel })?.name
+                            ?? (selectedDeliverChannel.isEmpty ? "仅面板" : selectedDeliverChannel)
+                        controlMenuPill(title: "推送", value: label)
                     }
                 }
             }
@@ -3315,171 +4318,94 @@ public struct SessionChatDetailView: View {
                 )
         )
     }
+}
 
-    private var runningSubmitControls: some View {
-        HStack(spacing: 6) {
-            if hasComposerPayload {
-                if activeDetail?.canSteer == true &&
-                    ((session.harness != "antigravity" && activeDetail?.session.nativeDesktopConnected != true) || coordinator.sessionImages.isEmpty) {
-                    Button {
-                        Task { await sendCurrentTurn(steer: true) }
-                    } label: {
-                        Text("引导")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .frame(height: 36)
-                            .background(Capsule().fill(HubTheme.accent))
+// MARK: - Isolated Live Streaming Card Container
+
+private struct SessionLiveStreamContainerView: View {
+    @ObservedObject var liveStream: HubLiveStreamState
+    let session: HubSessionSummary
+    let persistedMessages: [HubMessageItem]
+    @Binding var showReasoning: Bool
+    @Binding var showRecentSteps: Bool
+    let loadImage: (@Sendable (String) async -> Data?)?
+    let onSelectionChange: (String, QuoteReplyItem?) -> Void
+    let onQuoteReply: (QuoteReplyItem) -> Void
+    let onProgressTick: () -> Void
+
+    private static func mayContainProtocolNoise(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        return utf8.contains(UInt8(ascii: "<"))
+            || utf8.contains(UInt8(ascii: "\r"))
+            || text.contains("::")
+            || text.contains("sidecar://")
+            || text.contains("SIDECAR://")
+            || text.contains("[agent.codex_apps_")
+            || text.contains("\n\n\n")
+    }
+
+    private var effectiveStreamForDisplay: LiveRunStreamState? {
+        let s = liveStream.state
+        guard s.targetHarness == session.harness,
+              s.targetSessionId == session.sessionId else {
+            return nil
+        }
+        let hasError = !(s.errorText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Never display completed stream card once streaming ended without error (prevents duplicate reply replay!)
+        guard s.isStreaming || hasError else {
+            return nil
+        }
+        var copy = s
+        let liveTrimmed = copy.liveText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !liveTrimmed.isEmpty,
+           let lastAssistant = persistedMessages.last(where: { $0.role == "assistant" })?.text {
+            let assistantTrimmed = lastAssistant.trimmingCharacters(in: .whitespacesAndNewlines)
+            if assistantTrimmed == liveTrimmed {
+                copy.liveText = ""
+            } else {
+                let assistantHasNoise = Self.mayContainProtocolNoise(assistantTrimmed)
+                let liveHasNoise = Self.mayContainProtocolNoise(liveTrimmed)
+                if assistantHasNoise || liveHasNoise {
+                    let cleanedAssistant = assistantHasNoise
+                        ? MarkdownBlockParser.stripProtocolNoise(lastAssistant).trimmingCharacters(in: .whitespacesAndNewlines)
+                        : assistantTrimmed
+                    if !cleanedAssistant.isEmpty, liveTrimmed.utf8.count >= cleanedAssistant.utf8.count {
+                        let cleanedLive = liveHasNoise
+                            ? MarkdownBlockParser.stripProtocolNoise(liveTrimmed, cacheable: false).trimmingCharacters(in: .whitespacesAndNewlines)
+                            : liveTrimmed
+                        if cleanedAssistant == cleanedLive {
+                            copy.liveText = ""
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(coordinator.isSendingTurn)
                 }
-
-                Menu {
-                    Button {
-                        coordinator.enqueueCurrentComposer(toFront: false)
-                    } label: {
-                        Label("加入队尾排队", systemImage: "text.append")
-                    }
-                    Button {
-                        coordinator.enqueueCurrentComposer(toFront: true)
-                    } label: {
-                        Label("排到队首（优先发送）", systemImage: "arrow.up.to.line")
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "text.badge.plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("排队")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(HubTheme.textPrimary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 36)
-                    .background(
-                        Capsule()
-                            .fill(HubTheme.surfaceElevated)
-                            .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
-                    )
-                } primaryAction: {
-                    coordinator.enqueueCurrentComposer(toFront: false)
-                }
             }
+        }
+        return copy
+    }
 
-            Button {
-                Task { await coordinator.interruptActiveSession() }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(HubTheme.danger))
+    var body: some View {
+        Group {
+            if let displayStream = effectiveStreamForDisplay {
+                LiveStreamingTurnCardView(
+                    harness: session.harness,
+                    stream: displayStream,
+                    showReasoning: $showReasoning,
+                    showRecentSteps: $showRecentSteps,
+                    loadImage: loadImage,
+                    onSelectionChange: onSelectionChange,
+                    onQuoteReply: onQuoteReply
+                )
+                .id("live-stream-card")
+                .onChange(of: displayStream.liveText.utf16.count) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.stepCount) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.reasoningText.utf16.count) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.commentaries.count) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.liveCommentary.utf16.count) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.recentTools.count) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.progressText) { _, _ in onProgressTick() }
+                .onChange(of: displayStream.errorText) { _, _ in onProgressTick() }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("停止运行")
         }
-    }
-
-    // MARK: Actions
-
-    private func syncOverridesFromSession(_ s: HubSessionSummary) {
-        if selectedModel.isEmpty && !s.model.isEmpty {
-            selectedModel = s.model
-        }
-        if selectedEffort.isEmpty && !s.reasoningEffort.isEmpty {
-            selectedEffort = s.reasoningEffort
-        }
-        if selectedPermission.isEmpty && !s.permission.isEmpty {
-            selectedPermission = s.permission
-        }
-    }
-
-    private func sendCurrentTurn(steer: Bool) async {
-        composerFocused = false
-        await coordinator.sendActiveSessionTurn(
-            overrideModel: selectedModel.isEmpty ? nil : selectedModel,
-            overrideEffort: selectedEffort.isEmpty ? nil : selectedEffort,
-            overridePermission: selectedPermission.isEmpty ? nil : selectedPermission,
-            overrideMode: selectedMode.isEmpty ? nil : selectedMode,
-            steer: steer
-        )
-    }
-
-    private func submitComposerFromQuickCommand() async {
-        if isSessionBusy {
-            coordinator.enqueueCurrentComposer(toFront: false)
-        } else {
-            await sendCurrentTurn(steer: false)
-        }
-    }
-
-    private func insertIntoSessionComposer(_ snippet: String) {
-        let trimmed = snippet
-        guard !trimmed.isEmpty else { return }
-        if coordinator.sessionComposerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            coordinator.sessionComposerText = trimmed
-        } else if coordinator.sessionComposerText.hasSuffix(" ") || coordinator.sessionComposerText.hasSuffix("\n") {
-            coordinator.sessionComposerText += trimmed
-        } else {
-            coordinator.sessionComposerText += " " + trimmed
-        }
-        coordinator.persistSessionDraftDebounced()
-        composerFocused = true
-    }
-
-    private func applySlashCommand(_ cmd: HubSlashCommand) {
-        if !performSlashAction(cmd) {
-            insertIntoSessionComposer(cmd.actionInsertText.isEmpty ? "\(cmd.cmd) " : cmd.actionInsertText)
-        }
-    }
-
-    private func performSlashAction(_ cmd: HubSlashCommand) -> Bool {
-        switch cmd.actionKind {
-        case "set_option":
-            let key = cmd.actionOptionKey
-            let val = cmd.actionOptionValue
-            switch key {
-            case "model":
-                selectedModel = val
-            case "reasoningEffort", "thinking":
-                selectedEffort = val
-            case "sandbox", "agyPermission", "claudeMode", "permission":
-                selectedPermission = val
-            case "collaborationMode", "copilotMode", "agyMode", "museMode":
-                selectedMode = val
-            default:
-                break
-            }
-            showControlsBar = true
-            coordinator.triggerHaptic(.light)
-            coordinator.showToast("已应用 \(cmd.label)")
-
-        case "open_picker":
-            showControlsBar = true
-            coordinator.triggerHaptic(.light)
-
-        case "ui_action":
-            switch cmd.actionOptionKey {
-            case "rename_session":
-                renameDraft = session.title
-                showRenameAlert = true
-            case "toggle_pin":
-                Task { await coordinator.togglePin(session) }
-            case "group_session":
-                showGroupPickerSheet = true
-            case "stop_run":
-                Task { await coordinator.interruptActiveSession() }
-            case "new_session":
-                coordinator.launchpadInitialHarness = session.harness
-                coordinator.showLaunchpadSheet = true
-            default:
-                break
-            }
-
-        default:
-            return false
-        }
-        return true
     }
 }
 
@@ -3488,12 +4414,11 @@ public struct SessionChatDetailView: View {
 private struct LiveStreamingTurnCardView: View {
     let harness: String
     let stream: LiveRunStreamState
+    @Binding var showReasoning: Bool
+    @Binding var showRecentSteps: Bool
     let loadImage: (@Sendable (String) async -> Data?)?
     let onSelectionChange: (String, QuoteReplyItem?) -> Void
     let onQuoteReply: (QuoteReplyItem) -> Void
-
-    @State private var showReasoning = false
-    @State private var showRecentSteps = false
 
     var body: some View {
         let color = HubTheme.harnessColor(harness)
@@ -3561,7 +4486,7 @@ private struct LiveStreamingTurnCardView: View {
                         Text(stream.reasoningDone ? "思考完成" : "正在思考…")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(HubTheme.textPrimary)
-                        let preview = stream.reasoningText.replacingOccurrences(of: "\n", with: " ")
+                        let preview = String(stream.reasoningText.prefix(240)).replacingOccurrences(of: "\n", with: " ")
                         Text(preview)
                             .font(.system(size: 11))
                             .foregroundStyle(HubTheme.textTertiary)
@@ -3621,18 +4546,19 @@ private struct LiveStreamingTurnCardView: View {
             }
 
             if !stream.liveText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let messageId = "live-\(stream.activeRunId ?? "run")"
+                let messageID = "live-\(stream.activeRunId ?? "run")"
                 RichMarkdownView(
                     text: stream.liveText,
                     sourceLabel: "\(HubTheme.harnessShortTitle(harness)) 实时输出",
-                    messageId: messageId,
+                    messageId: messageID,
                     allowPartialQuote: true,
                     isStreaming: stream.isStreaming,
                     loadImage: loadImage,
                     onQuoteReply: onQuoteReply,
-                    onSelectionDraftChange: { onSelectionChange(messageId, $0) }
+                    onSelectionDraftChange: { onSelectionChange(messageID, $0) }
                 )
-                .onDisappear { onSelectionChange(messageId, nil) }
+                .id(messageID)
+                .onDisappear { onSelectionChange(messageID, nil) }
             }
 
             if let err = stream.errorText, !err.isEmpty {
@@ -4344,32 +5270,28 @@ struct PendingInteractionCardView: View {
                 }
                 continue
             }
-            let raw = (formValues[field.name] ?? field.defaultValue).trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackDefault = field.type.lowercased() == "boolean"
+                ? (field.defaultValue.isEmpty ? "false" : field.defaultValue)
+                : field.defaultValue
+            let raw = (formValues[field.name] ?? fallbackDefault).trimmingCharacters(in: .whitespacesAndNewlines)
             if field.required && raw.isEmpty {
                 coordinator.showToast("请填写必填项：\(field.title)", isError: true)
                 return
             }
             if !raw.isEmpty {
-                switch field.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-                case "boolean":
-                    if raw.lowercased() == "true" || raw == "1" { payload[field.name] = .bool(true) }
-                    else if raw.lowercased() == "false" || raw == "0" { payload[field.name] = .bool(false) }
-                    else { payload[field.name] = .string(raw) }
-                case "integer":
-                    if let v = Int(raw) { payload[field.name] = .int(v) }
-                    else {
-                        coordinator.showToast("「\(field.title)」需要填写整数", isError: true)
-                        return
-                    }
-                case "number":
-                    if let v = Double(raw), v.isFinite { payload[field.name] = .double(v) }
-                    else {
-                        coordinator.showToast("「\(field.title)」需要填写数字", isError: true)
-                        return
-                    }
-                default:
-                    payload[field.name] = .string(raw)
+                guard let typed = field.coerceFormValue(raw) else {
+                    let kindLabel: String = {
+                        switch field.type.lowercased() {
+                        case "integer": return "整数"
+                        case "number": return "数字"
+                        case "boolean": return "布尔值"
+                        default: return "有效内容"
+                        }
+                    }()
+                    coordinator.showToast("「\(field.title)」需要填写\(kindLabel)", isError: true)
+                    return
                 }
+                payload[field.name] = typed
             }
         }
         await submitPayload(.formElicitation(action: "accept", content: payload))
@@ -4385,7 +5307,83 @@ struct PendingInteractionCardView: View {
     }
 }
 
-// MARK: - Composer Image Thumbnail Chip (Shared with Launchpad)
+// MARK: - Isolated Copy Button & Cached Upload Thumbnail Chip
+
+private struct CopyMessageButton: View {
+    let text: String
+    let onCopied: () -> Void
+    @State private var isCopied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = MarkdownBlockParser.stripProtocolNoise(text)
+            isCopied = true
+            onCopied()
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                isCopied = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(isCopied ? "已复制" : "复制全文")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(isCopied ? HubTheme.ok : HubTheme.textSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(HubTheme.surfaceSubtle))
+        }
+        .buttonStyle(.plain)
+        .onDisappear { resetTask?.cancel() }
+    }
+}
+
+internal final class HubUploadThumbnailCache: @unchecked Sendable {
+    static let shared = HubUploadThumbnailCache()
+
+    private let cache = NSCache<NSString, UIImage>()
+    private let lock = NSLock()
+
+    private init() {
+        cache.countLimit = 48
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("io.harnesshub.ios.sessionCachesDidReset"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.removeAll()
+        }
+    }
+
+    func thumbnail(for item: HubImageUploadItem) -> UIImage? {
+        let key = item.id as NSString
+        lock.lock()
+        if let hit = cache.object(forKey: key) {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        guard let data = Data(base64Encoded: item.base64Data),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        lock.lock()
+        cache.setObject(image, forKey: key)
+        lock.unlock()
+        return image
+    }
+
+    func removeAll() {
+        lock.lock()
+        cache.removeAllObjects()
+        lock.unlock()
+    }
+}
 
 internal struct ComposerImageThumbnailChip: View {
     let item: HubImageUploadItem
@@ -4394,8 +5392,7 @@ internal struct ComposerImageThumbnailChip: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 2) {
-                if let data = Data(base64Encoded: item.base64Data),
-                   let uiImage = UIImage(data: data) {
+                if let uiImage = HubUploadThumbnailCache.shared.thumbnail(for: item) {
                     Image(uiImage: uiImage)
                         .resizable()
                         .scaledToFill()
@@ -4742,33 +5739,73 @@ private struct SessionGroupPickerSheet: View {
 // MARK: - Artifacts Sheet
 
 private struct SessionArtifactsSheet: View {
+    @ObservedObject var coordinator: AppCoordinator
     let artifacts: [HubSessionArtifact]
+    let cwd: String
     let loadImage: (@Sendable (String) async -> Data?)?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     init(
+        coordinator: AppCoordinator,
         artifacts: [HubSessionArtifact],
+        cwd: String = "",
         loadImage: (@Sendable (String) async -> Data?)? = nil
     ) {
+        self.coordinator = coordinator
         self.artifacts = artifacts
+        self.cwd = cwd
         self.loadImage = loadImage
+    }
+
+    private func externalURL(for raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = URL(string: trimmed), HubInlineMarkdown.isOpenableURL(direct) {
+            return direct
+        }
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let fallback = URL(string: encoded),
+           HubInlineMarkdown.isOpenableURL(fallback) {
+            return fallback
+        }
+        return nil
     }
 
     var body: some View {
         NavigationStack {
             List {
                 ForEach(artifacts) { art in
+                    let artifactMatch = HubArtifactReference.resolve(
+                        raw: art.url,
+                        cwd: cwd,
+                        bareName: true,
+                        allowDeferredBareRelative: true
+                    )
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 8) {
                             HubPillTag(art.kind.isEmpty ? "产物" : art.kind, color: HubTheme.accent, icon: "doc.richtext")
                             Spacer()
-                            if !art.url.isEmpty, let url = URL(string: art.url) {
-                                Button("打开链接") {
-                                    openURL(url)
+                            if artifactMatch != nil {
+                                Button {
+                                    coordinator.presentArtifactPreview(path: art.url, cwd: cwd)
+                                } label: {
+                                    Label("站内预览", systemImage: "eye.fill")
+                                        .font(.system(size: 12, weight: .semibold))
                                 }
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(HubTheme.accent)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .tint(HubTheme.accent)
+                            } else if let url = externalURL(for: art.url) {
+                                Button {
+                                    openURL(url)
+                                } label: {
+                                    Label("打开链接", systemImage: "arrow.up.right.square")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .tint(HubTheme.accent)
                             }
                         }
                         Text(art.title)
@@ -4801,6 +5838,7 @@ private struct SessionArtifactsSheet: View {
                 }
             }
         }
+        .hubArtifactPreviewHost(coordinator: coordinator, preferredCwd: cwd)
         .presentationDetents([.medium, .large])
     }
 }

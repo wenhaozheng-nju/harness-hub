@@ -7,6 +7,7 @@ import UIKit
 
 public struct RuntimeAndSubscriptionsView: View {
     @ObservedObject public var coordinator: AppCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var cronQuery: String = ""
     @State private var expandedCronErrorIds: Set<String> = []
@@ -18,6 +19,7 @@ public struct RuntimeAndSubscriptionsView: View {
     }
 
     public var body: some View {
+        let isWide = horizontalSizeClass == .regular
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
@@ -27,9 +29,11 @@ public struct RuntimeAndSubscriptionsView: View {
                     cronJobsSection
                     bridgeDiagnosticsSection
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, isWide ? 24 : 16)
                 .padding(.top, 12)
                 .padding(.bottom, 28)
+                .frame(maxWidth: isWide ? 1180 : .infinity)
+                .frame(maxWidth: .infinity)
             }
             .background(HubTheme.canvas.ignoresSafeArea())
             .navigationTitle("运行与订阅")
@@ -129,7 +133,12 @@ public struct RuntimeAndSubscriptionsView: View {
                         subtitle: "下拉或点击右上角「刷新额度」重新采集各端配额。"
                     )
                 } else {
-                    VStack(spacing: 12) {
+                    LazyVGrid(
+                        columns: horizontalSizeClass == .regular
+                            ? [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)]
+                            : [GridItem(.flexible(), spacing: 12, alignment: .top)],
+                        spacing: 12
+                    ) {
                         ForEach(sub.items) { card in
                             SubscriptionCardView(
                                 card: card,
@@ -233,10 +242,10 @@ public struct RuntimeAndSubscriptionsView: View {
 
         VStack(spacing: 10) {
             LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 10),
-                    GridItem(.flexible(), spacing: 10),
-                ],
+                columns: Array(
+                    repeating: GridItem(.flexible(), spacing: 10),
+                    count: horizontalSizeClass == .regular ? 4 : 2
+                ),
                 spacing: 10
             ) {
                 RuntimeKPITile(
@@ -345,10 +354,10 @@ public struct RuntimeAndSubscriptionsView: View {
                 )
             } else {
                 LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10),
-                    ],
+                    columns: Array(
+                        repeating: GridItem(.flexible(), spacing: 10),
+                        count: horizontalSizeClass == .regular ? 3 : 2
+                    ),
                     spacing: 10
                 ) {
                     ForEach(gateways) { gw in
@@ -462,7 +471,12 @@ public struct RuntimeAndSubscriptionsView: View {
                     subtitle: "请更换关键词，或清空搜索条件查看全部 \(allJobs.count) 项任务。"
                 )
             } else {
-                VStack(spacing: 10) {
+                LazyVGrid(
+                    columns: horizontalSizeClass == .regular
+                        ? [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)]
+                        : [GridItem(.flexible(), spacing: 10, alignment: .top)],
+                    spacing: 10
+                ) {
                     ForEach(filtered) { job in
                         CronJobCardView(
                             job: job,

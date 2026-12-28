@@ -37,14 +37,66 @@ private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     func respond(_ json: String, status: Int = 200, contentType: String = "application/json") {
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": contentType])!
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": contentType])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
     func fail(_ error: Error) { client?.urlProtocol(self, didFailWithError: error) }
+}
+
+private final class AutoRouteURLProtocol: URLProtocol, @unchecked Sendable {
+    struct RouteResponse: Sendable {
+        var status: Int = 200
+        var body: String = #"{"ok":true}"#
+        var delayMs: UInt64 = 0
+        var failError: URLError.Code? = nil
+    }
+
+    private static let routes = OSAllocatedUnfairLock(initialState: [String: RouteResponse]())
+
+    static func setRoute(host: String, path: String, response: RouteResponse) {
+        routes.withLock { $0["\(host)\(path)"] = response }
+    }
+
+    static func clearRoutes() {
+        routes.withLock { $0.removeAll() }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let key = "\(url.host ?? "")\(url.path)"
+        let matched = Self.routes.withLock { map -> RouteResponse in
+            if let exact = map[key] { return exact }
+            if let byPath = map["*\(url.path)"] { return byPath }
+            return RouteResponse(status: 200, body: "{}")
+        }
+        let deliver = { [weak self] in
+            guard let self else { return }
+            if let err = matched.failError {
+                self.client?.urlProtocol(self, didFailWithError: URLError(err))
+                return
+            }
+            let response = HTTPURLResponse(url: url, statusCode: matched.status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(matched.body.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if matched.delayMs > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(Int(matched.delayMs)), execute: deliver)
+        } else {
+            deliver()
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 @main
@@ -77,76 +129,81 @@ private struct NativeRefreshQA {
         await verifyReopeningAcrossCompletion(coordinator)
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
+        await verifyNavigationAndRouteStability()
         print("Native refresh regression passed")
     }
 
     @MainActor
     private static func verifyRunningClaudeTranscript(_ coordinator: AppCoordinator) async {
-        let session = HubSessionSummary(harness: "claude", sessionId: "running", title: "Claude running", status: "running")
-        let route = "/api/sessions/claude/running"
-        let first = ["id": "first", "role": "user", "text": "Question"]
-        let partial = ["id": "answer", "role": "assistant", "text": "Working"]
-        let complete = ["id": "answer", "role": "assistant", "text": "Working result"]
-        let latest = ["id": "latest", "role": "assistant", "text": "Fresh Claude output"]
-        func encode(_ messages: [[String: String]], timestamp: Int, turn: String, canReply: Bool = true) -> String {
-            let summary: [String: Any] = ["harness": session.harness, "id": session.sessionId, "title": session.title,
-                                          "status": "running", "updatedAtMs": timestamp]
-            let payload: [String: Any] = ["type": "session.transcript", "harness": session.harness,
-                                          "sessionId": session.sessionId, "session": summary, "messages": messages,
-                                          "activeTurnId": turn, "canReply": canReply, "hasMoreMessages": messages.first?["id"] != "first"]
-            return String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        let session = HubSessionSummary(harness: "claude-mac", sessionId: "running", title: "Claude running", status: "running")
+        let summary: [String: Any] = ["harness": session.harness, "id": session.sessionId, "title": session.title,
+                                      "status": "running", "updatedAtMs": 100]
+        let messages = (1...120).map { index in
+            ["id": "tool-\(index)", "role": "tool", "text": String(repeating: "Tool output \(index)\n", count: 150)]
+        }
+        func encode(_ object: [String: Any]) -> String {
+            String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
         }
 
         let opening = Task { await coordinator.openSession(session) }
-        await RefreshURLProtocol.nextRequest(route).respond(encode([first, partial], timestamp: 100, turn: "turn-1"))
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        let request = await RefreshURLProtocol.nextRequest("/api/sessions/claude-mac/running")
+        check(coordinator.sessionNavigationPath.last?.id == session.id && coordinator.isLoadingSessionDetail,
+              "Running Claude navigation is published while transcript I/O is pending")
+        request.respond(encode(["session": summary, "messages": messages, "canReply": true]))
         await opening.value
-        check(coordinator.activeDetail?.messages.last?.text == "Working", "Initial Claude request publishes its native partial reply")
+        check(coordinator.activeDetail?.messages.count == 120 && coordinator.activeDetail?.liveRunActive == true,
+              "Opening a running Claude session retains all 120 native messages and running status")
 
         let update = Task {
-            for await detail in coordinator.$activeDetail.values where detail?.messages.last?.id == "latest" {
+            for await detail in coordinator.$activeDetail.values where detail?.messages.last?.id == "live" {
                 return detail
             }
             return nil
         }
         coordinator.startForegroundSSE()
-        let live = encode([complete, latest], timestamp: 110, turn: "turn-1", canReply: false)
-        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(live)\n\n", contentType: "text/event-stream")
-        let observed = await update.value
+        let live = ["id": "live", "role": "assistant", "text": "Claude native progress"]
+        var liveSummary = summary
+        liveSummary["updatedAtMs"] = 110
+        let event = encode(["type": "session.transcript", "harness": session.harness, "sessionId": session.sessionId,
+                            "session": liveSummary, "messages": Array(messages.suffix(40)) + [live], "canReply": false])
+        let otherEvent = encode(["type": "session.transcript", "harness": "codex", "sessionId": "neighbor",
+                                 "messages": [["id": "unrelated", "role": "assistant", "text": "Different session"]]])
+        await RefreshURLProtocol.nextRequest("/api/events").respond("data: \(otherEvent)\n\ndata: \(event)\n\n", contentType: "text/event-stream")
+        let detail = await update.value
         coordinator.stopForegroundSSE()
-        check(observed?.messages.map(\.id) == ["first", "answer", "latest"], "A windowed Claude SSE update preserves earlier transcript history")
+        check(detail?.messages.count == 121 && detail?.messages.first?.id == "tool-1" &&
+              detail?.canReply == false && detail?.liveRunActive == true,
+              "Native SSE isolates the active session, merges its running Claude tail and applies live reply permission")
 
-        coordinator.closeActiveSession()
+        let refreshing = Task { await coordinator.openSession(session, pushIfNeeded: false, fresh: true) }
+        let staleClaudeRequest = await RefreshURLProtocol.nextRequest("/api/sessions/claude-mac/running")
+        let neighbor = HubSessionSummary(harness: "codex", sessionId: "neighbor", title: "Neighbor")
+        let switching = Task { await coordinator.openSession(neighbor) }
+        await RefreshURLProtocol.nextRequest("/api/sessions/codex/neighbor")
+            .respond(#"{"session":{"harness":"codex","id":"neighbor"},"messages":[{"id":"direct","role":"assistant","text":"Neighbor loaded"}]}"#)
+        await switching.value
+        staleClaudeRequest.respond(encode(["session": summary, "messages": messages]))
+        await refreshing.value
+        check(coordinator.sessionNavigationPath.last?.id == neighbor.id && coordinator.activeDetail?.messages.first?.id == "direct",
+              "A late running Claude refresh cannot replace the session selected afterward")
+
         let reopening = Task { await coordinator.openSession(session) }
-        let request = await RefreshURLProtocol.nextRequest(route)
-        check(coordinator.activeDetail?.messages.last?.id == "latest", "Reopened Claude shows the observed live message before HTTP returns")
-        request.respond(encode([first, partial], timestamp: 100, turn: "turn-1"))
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
+        await RefreshURLProtocol.nextRequest("/api/sessions/claude-mac/running")
+            .respond(encode(["session": summary, "messages": messages]))
         await reopening.value
-        check(coordinator.activeDetail?.messages.map(\.text) == ["Question", "Working result", "Fresh Claude output"],
-              "Older HTTP data cannot shorten an observed reply or drop its Claude tail")
-        check(coordinator.activeDetail?.session.updatedAtMs == 110, "An older HTTP response preserves the observed transcript timestamp")
-        check(coordinator.activeDetail?.canReply == false, "An older HTTP response cannot reset current Claude reply permissions")
-
-        let nextTurn = Task { await coordinator.openSession(session, fresh: true) }
-        let new = ["id": "new", "role": "assistant", "text": "A different turn has started"]
-        await RefreshURLProtocol.nextRequest(route).respond(encode([first, new], timestamp: 120, turn: "turn-2"))
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
-        await nextTurn.value
-        check(coordinator.activeDetail?.messages.map(\.id) == ["first", "new"] && coordinator.activeDetail?.activeTurnId == "turn-2",
-              "A different Claude turn replaces the old snapshot without carrying over its tail")
+        check(coordinator.activeDetail?.messages.count == 121 && coordinator.activeDetail?.messages.last?.id == "live",
+              "Reopening a Claude session after an older native read preserves the observed SSE tail once")
     }
 
     @MainActor
     private static func verifyReopeningSettledTranscript(_ coordinator: AppCoordinator) async {
         let session = HubSessionSummary(harness: "codex", sessionId: "settled-tail", title: "Settled transcript")
         let path = "/api/sessions/codex/settled-tail"
-        let stale = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}]}"#
-        let complete = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"terminalTurnId":"finished","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100},{"id":"final","role":"assistant","text":"Newest saved reply","createdAtMs":180}]}"#
+        let stale = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":230},"terminalTurnId":"turn-a","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}]}"#
+        let complete = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"terminalTurnId":"turn-a","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100},{"id":"final","role":"assistant","text":"Newest saved reply","createdAtMs":180}]}"#
 
         let initial = Task { await coordinator.openSession(session) }
         await RefreshURLProtocol.nextRequest(path).respond(complete)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await initial.value
         check(coordinator.activeDetail?.messages.last?.id == "final", "The original open reads back the settled reply")
         coordinator.closeActiveSession()
@@ -154,12 +211,17 @@ private struct NativeRefreshQA {
         let reopeningRequest = await RefreshURLProtocol.nextRequest(path)
         check(coordinator.activeDetail?.messages.last?.id == "final", "The reopening preview displays the settled reply")
         reopeningRequest.respond(stale)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await reopening.value
         check(coordinator.activeDetail?.messages.map(\.id) == ["anchor", "final"],
-              "Reopening after a same-timestamp idle snapshot keeps the observed settled reply once")
+              "Reopening after a newer-summary, same-turn idle snapshot keeps the observed settled reply once")
 
-        let staleSSE = #"{"type":"session.transcript","harness":"codex","sessionId":"settled-tail","session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}],"canReply":false}"#
+        let fullHistory = Task { await coordinator.loadFullActiveSessionHistory() }
+        await RefreshURLProtocol.nextRequest(path).respond(stale)
+        await fullHistory.value
+        check(coordinator.activeDetail?.messages.map(\.id) == ["anchor", "final"],
+              "A lagging full history response cannot erase the observed settled reply")
+
+        let staleSSE = #"{"type":"session.transcript","harness":"codex","sessionId":"settled-tail","session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":200},"terminalTurnId":"turn-a","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}],"canReply":false}"#
         let applied = Task {
             for await detail in coordinator.$activeDetail.values where detail?.canReply == false {
                 return detail
@@ -173,18 +235,9 @@ private struct NativeRefreshQA {
         check(updated?.messages.map(\.id) == ["anchor", "final"],
               "A lagging focused SSE snapshot cannot erase the observed settled reply")
 
-        let newerSummaryWithSameTerminal = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":250},"terminalTurnId":"finished","messages":[{"id":"anchor","role":"user","text":"Newest request","createdAtMs":100}]}"#
-        let sameTerminal = Task { await coordinator.openSession(session, fresh: true) }
-        await RefreshURLProtocol.nextRequest(path).respond(newerSummaryWithSameTerminal)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
-        await sameTerminal.value
-        check(coordinator.activeDetail?.messages.map(\.id) == ["anchor", "final"],
-              "A newer summary for the same terminal turn cannot erase its observed reply")
-
-        let newNativeHistory = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":300},"terminalTurnId":"replaced","messages":[{"id":"anchor","role":"user","text":"Edited native request","createdAtMs":250}]}"#
+        let newNativeHistory = #"{"session":{"harness":"codex","id":"settled-tail","status":"idle","updatedAtMs":300},"terminalTurnId":"turn-b","messages":[{"id":"anchor","role":"user","text":"Edited native request","createdAtMs":250}]}"#
         let newer = Task { await coordinator.openSession(session, fresh: true) }
         await RefreshURLProtocol.nextRequest(path).respond(newNativeHistory)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await newer.value
         check(coordinator.activeDetail?.messages.map(\.id) == ["anchor"] &&
               coordinator.activeDetail?.messages.first?.text == "Edited native request",
@@ -198,14 +251,13 @@ private struct NativeRefreshQA {
         let running = #"{"session":{"harness":"copilot","id":"reopen-live","status":"running"},"messages":[],"liveRun":{"runId":"run","turnId":"turn","status":"running","assistantText":"Already visible","reasoningText":"Thought so far"}}"#
         let initial = Task { await coordinator.openSession(session) }
         await RefreshURLProtocol.nextRequest(path).respond(running)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await initial.value
-        check(coordinator.liveStreamState.liveText == "Already visible" &&
-              coordinator.liveStreamState.reasoningText == "Thought so far",
+        check(coordinator.liveStream.state.liveText == "Already visible" &&
+              coordinator.liveStream.state.reasoningText == "Thought so far",
               "The native coordinator displays the current live content from the HTTP snapshot before a new SSE delta")
 
         let progressing = Task {
-            for await state in coordinator.$liveStreamState.values where state.liveText == "Already visible with a new suffix" {
+            for await state in coordinator.liveStream.$state.values where state.liveText == "Already visible with a new suffix" {
                 return
             }
         }
@@ -218,20 +270,18 @@ private struct NativeRefreshQA {
 
         let reopening = Task { await coordinator.openSession(session) }
         let request = await RefreshURLProtocol.nextRequest(path)
-        check(coordinator.liveStreamState.liveText == "Already visible with a new suffix",
+        check(coordinator.liveStream.state.liveText == "Already visible with a new suffix",
               "Reopening immediately restores the same turn's stream before the network response")
         request.respond(running)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await reopening.value
-        check(coordinator.liveStreamState.liveText == "Already visible with a new suffix",
+        check(coordinator.liveStream.state.liveText == "Already visible with a new suffix",
               "A lagging same-turn HTTP snapshot cannot shorten the live reply after reopening")
 
         let nextRun = #"{"session":{"harness":"copilot","id":"reopen-live","status":"running"},"messages":[],"liveRun":{"runId":"next","turnId":"new-turn","status":"running","assistantText":"New turn"}}"#
         let newer = Task { await coordinator.openSession(session, fresh: true) }
         await RefreshURLProtocol.nextRequest(path).respond(nextRun)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await newer.value
-        check(coordinator.liveStreamState.liveText == "New turn",
+        check(coordinator.liveStream.state.liveText == "New turn",
               "A different active turn does not inherit the preceding live reply")
         coordinator.closeActiveSession()
     }
@@ -244,11 +294,10 @@ private struct NativeRefreshQA {
         let baseDetail = #"{"session":{"harness":"claude","id":"ios-case1","status":"idle","updatedAtMs":100},"messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}]}"#
         let open1 = Task { await coordinator.openSession(s1) }
         await RefreshURLProtocol.nextRequest(p1).respond(baseDetail)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await open1.value
 
         let completedWait = Task {
-            for await st in coordinator.$liveStreamState.values where st.liveText == "Just completed reply" && !st.isStreaming {
+            for await st in coordinator.liveStream.$state.values where st.liveText == "Just completed reply" && !st.isStreaming {
                 return
             }
         }
@@ -261,11 +310,10 @@ private struct NativeRefreshQA {
         coordinator.closeActiveSession()
         let reopen1 = Task { await coordinator.openSession(s1) }
         let req1 = await RefreshURLProtocol.nextRequest(p1)
-        let previewLiveText = coordinator.liveStreamState.liveText
+        let previewLiveText = coordinator.liveStream.state.liveText
         req1.respond(baseDetail)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await reopen1.value
-        let afterLiveText1 = coordinator.liveStreamState.liveText
+        let afterLiveText1 = coordinator.liveStream.state.liveText
         check(previewLiveText == "Just completed reply" && afterLiveText1 == previewLiveText,
               "Back after completion preserves the displayed reply through a lagging history response")
 
@@ -275,29 +323,26 @@ private struct NativeRefreshQA {
         let running = #"{"session":{"harness":"copilot","id":"ios-case2","status":"running","updatedAtMs":100},"messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}],"liveRun":{"runId":"r2","turnId":"t2","status":"running","assistantText":"Streaming reply before leave"}}"#
         let open2 = Task { await coordinator.openSession(s2) }
         await RefreshURLProtocol.nextRequest(p2).respond(running)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await open2.value
-        check(coordinator.liveStreamState.liveText == "Streaming reply before leave", "Live text visible before leaving")
+        check(coordinator.liveStream.state.liveText == "Streaming reply before leave", "Live text visible before leaving")
         coordinator.closeActiveSession()
 
         let completedLagging = #"{"session":{"harness":"copilot","id":"ios-case2","status":"idle","updatedAtMs":200},"terminalTurnId":"t2","messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90}]}"#
         let reopen2 = Task { await coordinator.openSession(s2) }
         let req2 = await RefreshURLProtocol.nextRequest(p2)
-        let restoredPreview = coordinator.liveStreamState.liveText
+        let restoredPreview = coordinator.liveStream.state.liveText
         req2.respond(completedLagging)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await reopen2.value
-        let afterLiveText2 = coordinator.liveStreamState.liveText
-        check(restoredPreview == "Streaming reply before leave" && afterLiveText2 == restoredPreview && !coordinator.liveStreamState.isStreaming,
+        let afterLiveText2 = coordinator.liveStream.state.liveText
+        check(restoredPreview == "Streaming reply before leave" && afterLiveText2 == restoredPreview && !coordinator.liveStream.state.isStreaming,
               "A known turn settling before reopen keeps the displayed text while native history catches up")
 
 
         let persisted = #"{"session":{"harness":"copilot","id":"ios-case2","status":"idle","updatedAtMs":300},"terminalTurnId":"t2","messages":[{"id":"u1","role":"user","text":"Hi","createdAtMs":90},{"id":"r2-native","role":"assistant","text":"Streaming reply before leave with its final suffix","phase":"final_answer","createdAtMs":220}]}"#
         let finished = Task { await coordinator.openSession(s2, fresh: true) }
         await RefreshURLProtocol.nextRequest(p2).respond(persisted)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await finished.value
-        check(coordinator.liveStreamState.liveText.isEmpty && coordinator.activeDetail?.messages.map(\.id) == ["u1", "r2-native"],
+        check(coordinator.liveStream.state.liveText.isEmpty && coordinator.activeDetail?.messages.map(\.id) == ["u1", "r2-native"],
               "Native catch-up replaces the temporary card with one authoritative final reply")
         coordinator.closeActiveSession()
     }
@@ -313,12 +358,12 @@ private struct NativeRefreshQA {
         check(coordinator.sessions == [cachedSession], "Pull-to-refresh leaves the cached list visible during the request")
         check(pending.request.url?.query?.contains("fresh=1") == true, "Pull-to-refresh requests only the fresh session section")
         pending.fail(URLError(.cancelled))
-        _ = await cancelled.value
+        await cancelled.value
         check(coordinator.toastMessage == nil && coordinator.sessions == [cachedSession], "Network cancellation neither raises a warning nor clears the session list")
 
         let failed = Task { await coordinator.refreshSessions() }
         await RefreshURLProtocol.nextRequest("/api/sessions").fail(URLError(.timedOut))
-        _ = await failed.value
+        await failed.value
         check(coordinator.toastIsError && coordinator.toastMessage != nil && coordinator.sessions == [cachedSession], "A time-out warns without losing the cached list")
         coordinator.toastMessage = nil
 
@@ -346,7 +391,6 @@ private struct NativeRefreshQA {
 
         let open = Task { await coordinator.openSession(session, pushIfNeeded: false) }
         await RefreshURLProtocol.nextRequest("/api/sessions/codex/detail").respond(#"{"session":{"harness":"codex","id":"detail"},"messages":[{"id":"a","role":"assistant","text":"Cached message"}]}"#)
-        await RefreshURLProtocol.nextRequest("/api/quick-commands").respond("{}")
         await open.value
         let cachedDetail = coordinator.activeDetail
         check(cachedDetail?.messages.count == 1, "Loaded one real transcript row through the native client")
@@ -368,18 +412,32 @@ private struct NativeRefreshQA {
 
         let skills = Task { await coordinator.refreshSkills() }
         await RefreshURLProtocol.nextRequest("/api/skills").fail(URLError(.cancelled))
-        _ = await skills.value
+        await skills.value
         check(coordinator.toastMessage == nil && !coordinator.isLoadingSkills, "Cancelled skills refresh stays silent")
 
         let kb = Task { await coordinator.refreshKB() }
         await RefreshURLProtocol.nextRequest("/api/kb").fail(URLError(.cancelled))
-        _ = await kb.value
+        await kb.value
         check(coordinator.toastMessage == nil && !coordinator.isLoadingKB, "Cancelled knowledge-base refresh stays silent")
 
         let scores = Task { await coordinator.loadAssistantModelScores() }
         await RefreshURLProtocol.nextRequest("/api/assistant/model-scores").fail(URLError(.cancelled))
         await scores.value
         check(coordinator.toastMessage == nil, "Cancelled model-score refresh stays silent")
+
+        // Concurrent non-fresh refreshAssistantState calls coalesce onto a single in-flight HTTP request
+        let concurrentCalls = (0..<6).map { idx in
+            Task { await coordinator.refreshAssistantState(threadId: "shared-thread", probe: false, fresh: false, quiet: idx > 0) }
+        }
+        let singleAssistantReq = await RefreshURLProtocol.nextRequest("/api/assistant/state")
+        check(coordinator.isLoadingAssistant, "Non-quiet coalesced waiter keeps isLoadingAssistant=true")
+        singleAssistantReq.respond(#"{"threads":[{"id":"shared-thread","title":"Coalesced","status":"awaiting_confirm"}],"activeThread":{"id":"shared-thread","title":"Coalesced","turns":[]}}"#)
+        var coalescedOutcomes: [Bool] = []
+        for task in concurrentCalls {
+            coalescedOutcomes.append(await task.value)
+        }
+        check(coalescedOutcomes == Array(repeating: true, count: 6) && !coordinator.isLoadingAssistant && coordinator.assistantState.activeThread?.id == "shared-thread",
+              "Six concurrent refreshAssistantState(!fresh) calls coalesce into a single /api/assistant/state request")
     }
 
     @MainActor
@@ -399,8 +457,90 @@ private struct NativeRefreshQA {
         overview.fail(URLError(.timedOut))
         health.respond("{}")
         maintenance.respond("{}")
-        _ = await runtime.value
+        await runtime.value
         check(coordinator.overviewSnapshot == cachedOverview && coordinator.bridgeDiagnostics != nil && !coordinator.isLoadingRuntime, "A failed runtime section retains its cache while diagnostics finish independently")
+    }
+
+    @MainActor
+    private static func verifyNavigationAndRouteStability() async {
+        AutoRouteURLProtocol.clearRoutes()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AutoRouteURLProtocol.self]
+        let urlSession = URLSession(configuration: cfg)
+        let client = HubAPIClient(session: urlSession, sseSession: urlSession)
+        let racer = EndpointRacer(timeoutInterval: 1.5, session: urlSession)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = OfflineSnapshotStore(fileURL: dir.appendingPathComponent("nav-snapshots.json"))
+        let coordinator = AppCoordinator(apiClient: client, snapshotStore: store, endpointRacer: racer)
+
+        let epNas = HubEndpoint(id: "lan-nas", name: "NAS", baseURLString: "http://nas.fixture.test:18788", healthPath: "/api/bridge-health", kind: .lanNas)
+        let epMac = HubEndpoint(id: "lan-mac", name: "Mac", baseURLString: "http://mac.fixture.test:18788", healthPath: "/healthz", kind: .lanMac)
+        let epHttps = HubEndpoint(id: "ugreen-https", name: "HTTPS", baseURLString: "https://public.fixture.test", healthPath: "/api/bridge-health", kind: .publicHttps)
+        coordinator.endpoints = [epNas, epMac, epHttps]
+        coordinator.pinnedEndpointId = nil
+        coordinator.activeEndpoint = epNas
+        coordinator.authenticated = true
+        coordinator.isOfflineFallback = false
+
+        let session = HubSessionSummary(harness: "codex", sessionId: "reading-1", title: "Reading Session")
+        let otherSession = HubSessionSummary(harness: "codex", sessionId: "other-2", title: "Other Session")
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/auth/status", response: .init(body: #"{"authenticated":true,"username":"codex"}"#))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/auth/logout", response: .init(body: #"{"ok":true}"#))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/events", response: .init(failError: .cancelled))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/bootstrap", response: .init(body: #"{"sessions":[{"harness":"codex","id":"reading-1","title":"Reading Session"}]}"#))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/sessions/codex/reading-1", response: .init(body: #"{"session":{"harness":"codex","id":"reading-1","title":"Reading Session"},"messages":[{"id":"m1","role":"assistant","text":"Stable transcript body"}]}"#))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/sessions/codex/other-2", response: .init(body: #"{"session":{"harness":"codex","id":"other-2","title":"Other Session"},"messages":[{"id":"m2","role":"assistant","text":"Other body"}]}"#))
+        AutoRouteURLProtocol.setRoute(host: "*", path: "/api/assistant/state", response: .init(body: #"{"threads":[{"id":"thread-1","title":"Assistant Thread","status":"idle","turnCount":1,"updatedAtMs":1000}],"activeThread":{"id":"thread-1","title":"Assistant Thread","turns":[{"id":"t1","status":"done","userPrompt":"hi","assistantReply":"hello"}]}}"#))
+
+        // Open a session, keep an unsent draft, and populate an active assistant thread.
+        await coordinator.openSession(session, pushIfNeeded: true)
+        coordinator.sessionComposerText = "草稿不丢失"
+        _ = await coordinator.refreshAssistantState(threadId: "thread-1", probe: false, quiet: true)
+        check(coordinator.sessionNavigationPath.map(\.id) == [session.id], "Session pushed onto NavigationStack")
+        check(coordinator.activeDetail?.session.id == session.id, "Active detail loaded before route events")
+
+        // 1. LAN jitter: Mac responds faster than NAS by >25ms; active NAS route must stay sticky and NOT pop session.
+        AutoRouteURLProtocol.setRoute(host: "nas.fixture.test", path: "/api/bridge-health", response: .init(body: #"{"ok":true}"#, delayMs: 40))
+        AutoRouteURLProtocol.setRoute(host: "mac.fixture.test", path: "/healthz", response: .init(body: "ok", delayMs: 1))
+        AutoRouteURLProtocol.setRoute(host: "public.fixture.test", path: "/api/bridge-health", response: .init(body: #"{"ok":true}"#, delayMs: 60))
+        await coordinator.raceAndConnect()
+        check(coordinator.activeEndpoint.id == "lan-nas", "LAN jitter keeps active NAS endpoint sticky without flapping")
+        check(coordinator.sessionNavigationPath.map(\.id) == [session.id], "LAN jitter does not pop user back to main screen")
+        check(coordinator.activeDetail?.session.id == session.id && coordinator.sessionComposerText == "草稿不丢失", "LAN jitter preserves active session detail and unsent draft")
+        check(coordinator.assistantState.activeThread?.id == "thread-1", "LAN jitter preserves active assistant thread")
+
+        // 2. Failover: NAS and Mac become unreachable (left home Wi-Fi); switch to public HTTPS WITHOUT popping session.
+        AutoRouteURLProtocol.setRoute(host: "nas.fixture.test", path: "/api/bridge-health", response: .init(failError: .cannotConnectToHost))
+        AutoRouteURLProtocol.setRoute(host: "mac.fixture.test", path: "/healthz", response: .init(failError: .cannotConnectToHost))
+        AutoRouteURLProtocol.setRoute(host: "public.fixture.test", path: "/api/bridge-health", response: .init(body: #"{"ok":true}"#))
+        await coordinator.raceAndConnect()
+        check(coordinator.activeEndpoint.id == "ugreen-https", "Unreachable LAN fails over to public HTTPS")
+        check(coordinator.sessionNavigationPath.map(\.id) == [session.id], "Route failover preserves open session navigation path")
+        check(coordinator.activeDetail?.session.id == session.id && coordinator.sessionComposerText == "草稿不丢失", "Route failover preserves active detail and unsent draft")
+        check(coordinator.assistantState.activeThread?.id == "thread-1", "Route failover preserves active assistant thread")
+
+        // 3. Upgrade back to LAN while user is viewing Assistant tab: must keep .assistant tab AND open session intact.
+        coordinator.selectedTab = .assistant
+        AutoRouteURLProtocol.setRoute(host: "nas.fixture.test", path: "/api/bridge-health", response: .init(body: #"{"ok":true}"#))
+        await coordinator.raceAndConnect()
+        check(coordinator.activeEndpoint.id == "lan-nas", "Returning to LAN upgrades from public HTTPS back to NAS")
+        check(coordinator.selectedTab == .assistant, "Route upgrade does not steal the user's active tab")
+        check(coordinator.sessionNavigationPath.map(\.id) == [session.id] && coordinator.activeDetail?.session.id == session.id, "Route upgrade preserves open session")
+
+        // 4. Background/inline openSession(pushIfNeeded: false) must NEVER yank selectedTab away from another tab.
+        coordinator.selectedTab = .runtime
+        await coordinator.openSession(session, pushIfNeeded: false, fresh: true)
+        check(coordinator.selectedTab == .runtime, "openSession(pushIfNeeded: false) never hijacks selectedTab")
+
+        // 5. Explicit openSession(pushIfNeeded: true) switches to .sessions and pushes target session.
+        await coordinator.openSession(otherSession, pushIfNeeded: true)
+        check(coordinator.selectedTab == .sessions && coordinator.sessionNavigationPath.map(\.id) == [otherSession.id], "Explicit openSession(pushIfNeeded: true) navigates to Sessions tab and pushes detail")
+
+        // 6. Explicit logout DOES clear session navigation path and active detail.
+        await coordinator.logoutAndReset(clearKeychain: false)
+        check(coordinator.sessionNavigationPath.isEmpty && coordinator.activeDetail == nil && !coordinator.authenticated, "Explicit logout clears session navigation stack and active detail")
+        coordinator.stopForegroundSSE()
     }
 
     private static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
