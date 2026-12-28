@@ -92,7 +92,7 @@ export function consoleCatalog({ adapters, models, workspaces, openclawAgents })
     const harness = adapter.id;
     const catalog = (models[harness] || []).map((model) => typeof model === "string"
       ? { id: model, displayName: model }
-      : { ...model, displayName: model.displayName || model.name || model.id });
+      : { ...model, displayName: model.displayName || model.name || model.label || model.id });
     let options = Array.isArray(adapter.workspaces) && adapter.workspaces.length > 0
       ? adapter.workspaces
       : (adapter.remote ? [] : workspaceEntries);

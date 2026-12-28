@@ -61,6 +61,9 @@ const ast = {
   preferencesSave: Promise.resolve(),
   masterModels: [],
   masterHealth: null,
+  modelScores: null,
+  modelScoreError: "",
+  modelScoreFilters: { harness: "all", difficulty: "hard", query: "", page: 0 },
   quotaSnapshot: null,
   harnessOnline: {},
   imageHarnesses: [],
@@ -95,6 +98,118 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function modelPrice(model) {
+  const price = model?.tokenPrices;
+  if (!price) return "价格未知";
+  return "$" + (price.input * 1000).toFixed(3) + " / $" + (price.output * 1000).toFixed(3) + " 每 1K 输入/输出";
+}
+
+export function renderModelScoresHtml(data, filters = {}) {
+  if (!data?.harnesses) return '<p class="ast-score-empty">尚未加载模型目录。</p>';
+  const harness = filters.harness || "all";
+  const difficulty = ["simple", "medium", "hard", "expert"].includes(filters.difficulty) ? filters.difficulty : "hard";
+  const query = String(filters.query || "").trim().toLowerCase();
+  const page = Math.max(0, Number(filters.page) || 0);
+  const rows = Object.entries(data.harnesses)
+    .flatMap(([name, models]) => (harness === "all" || name === harness ? models : []))
+    .filter((model) => !query || (model.modelId + " " + model.displayName).toLowerCase().includes(query))
+    .sort(
+      (a, b) =>
+        Number(a.unroutable || a.quotaBlocked || a.healthBlocked || !a.online) -
+          Number(b.unroutable || b.quotaBlocked || b.healthBlocked || !b.online) ||
+        b.scores[difficulty] - a.scores[difficulty] ||
+        a.modelId.localeCompare(b.modelId)
+    );
+  const pages = Math.max(1, Math.ceil(rows.length / 30));
+  const current = Math.min(page, pages - 1);
+  const shown = rows.slice(current * 30, current * 30 + 30);
+  const status = (model) =>
+    model.unroutable ? "不可路由" : model.quotaBlocked ? "配额熔断" : model.healthBlocked ? "运行冷却" : !model.online ? "离线" : "可用";
+  return (
+    '<div class="ast-score-meta">' +
+    esc(String(rows.length)) +
+    " 个模型 · " +
+    esc(DIFFICULTY_META[difficulty].label) +
+    "评分 · " +
+    (current + 1) +
+    "/" +
+    pages +
+    " 页</div>" +
+    '<div class="ast-score-table-wrap"><table class="ast-score-table"><thead><tr><th>引擎 / 型号</th><th>综合 / 能力</th><th>价 / 速</th><th>配额 / 状态</th></tr></thead><tbody>' +
+    shown
+      .map((model) => {
+        const friendly = model.displayName && model.displayName !== model.modelId ? esc(model.displayName) : "";
+        return (
+          "<tr><td><strong>" +
+          esc(HARNESS_LABELS[model.harness] || model.harness) +
+          "</strong><br>" +
+          (friendly
+            ? friendly + '<small class="ast-score-id">' + esc(model.modelId) + "</small>"
+            : '<span class="ast-score-id">' + esc(model.modelId) + "</span>") +
+          (model.profileSource === "fallback" ? "<small>能力为估算</small>" : "") +
+          "</td><td>" +
+          model.scores[difficulty].toFixed(1) +
+          " / " +
+          model.intrinsicScore.toFixed(1) +
+          "<small>" +
+          esc(model.tier.toUpperCase()) +
+          "</small></td><td>" +
+          (model.costScore == null ? "未知" : model.costScore.toFixed(1)) +
+          " / " +
+          model.dimensions.speed +
+          "<small>" +
+          esc(modelPrice(model)) +
+          "</small></td><td>" +
+          (model.remainingPct == null ? "未知" : model.remainingPct + "%") +
+          "<small>" +
+          esc(status(model)) +
+          (model.cheap ? " · 最高推理档" : "") +
+          "</small></td></tr>"
+        );
+      })
+      .join("") +
+    "</tbody></table></div>" +
+    (rows.length ? "" : '<p class="ast-score-empty">没有匹配的模型。</p>') +
+    '<div class="ast-score-pages"><button type="button" class="ast-btn-sm" data-score-page="-1"' +
+    (current === 0 ? " disabled" : "") +
+    ">上一页</button>" +
+    '<button type="button" class="ast-btn-sm" data-score-page="1"' +
+    (current >= pages - 1 ? " disabled" : "") +
+    ">下一页</button></div>"
+  );
+}
+
+function renderModelScoresPanel() {
+  const panel = document.getElementById("astModelScoresPanel");
+  if (!panel) return;
+  const filters = ast.modelScoreFilters;
+  const controls = panel.querySelector('[data-score-filter="harness"]');
+  if (controls && controls.options.length === 1) {
+    for (const [value, label] of Object.entries(HARNESS_LABELS)) controls.add(new Option(label, value));
+  }
+  const result = panel.querySelector("[data-score-result]");
+  if (result) {
+    result.innerHTML = ast.modelScoreError
+      ? '<p class="ast-score-empty">' + esc(ast.modelScoreError) + "</p>"
+      : renderModelScoresHtml(ast.modelScores, filters);
+  }
+  const current = panel.querySelector('[data-score-filter="difficulty"]');
+  if (current) current.value = filters.difficulty;
+  if (controls) controls.value = filters.harness;
+}
+
+async function loadModelScores() {
+  try {
+    const result = await ast.deps.api("/api/assistant/model-scores");
+    if (!result?.ok) throw new Error(result?.error || "读取模型评分失败");
+    ast.modelScores = result;
+    ast.modelScoreError = "";
+  } catch (error) {
+    ast.modelScoreError = String(error?.message || error);
+  }
+  renderModelScoresPanel();
 }
 
 const PENDING_MESSAGE_KEY = "hh_ast_pending_message";
@@ -458,8 +573,15 @@ function mountScaffold() {
     '      </div>',
     '      <button type="button" class="ast-toggle-chip" id="astBtnAutoEscalate" title="若子会话执行报错或未达验收，自动按更强模型/引擎升级重试 1 次">⚡ 失败自动升级</button>',
     '      <button type="button" class="ast-icon-action" id="astBtnRefresh" title="刷新主模型状态与实时配额">刷新</button>',
+    '      <button type="button" class="ast-icon-action" id="astBtnModelScores" aria-expanded="false" aria-controls="astModelScoresPanel">模型评分</button>',
     '    </div>',
     '  </div>',
+    '  <section class="ast-score-panel" id="astModelScoresPanel" hidden aria-label="全可用模型性价比评分">',
+    '    <div class="ast-score-controls"><strong>全可用模型性价比</strong><select data-score-filter="harness" aria-label="筛选引擎"><option value="all">全部引擎</option></select>',
+    '    <select data-score-filter="difficulty" aria-label="评分难度"><option value="simple">简单</option><option value="medium">中等</option><option value="hard">困难</option><option value="expert">专家级</option></select>',
+    '    <input type="search" data-score-filter="query" placeholder="搜索型号" aria-label="搜索型号"></div>',
+    '    <div data-score-result></div>',
+    '  </section>',
     '  <div class="ast-viewport" id="astViewport">',
     '    <div class="ast-stream" id="astStream"></div>',
     '  </div>',
@@ -577,8 +699,56 @@ function bindStaticEvents() {
   });
 
   document.getElementById("astBtnRefresh")?.addEventListener("click", async () => {
-    await ensureAssistantLoaded({ force: true, probe: true });
+    await ensureAssistantLoaded({ force: true, probe: true, fresh: true });
+    const scorePanel = document.getElementById("astModelScoresPanel");
+    if (ast.modelScores || (scorePanel && !scorePanel.hidden)) await loadModelScores();
     ast.deps.toast?.("已刷新主模型健康状态与实时配额");
+  });
+
+  document.getElementById("astBtnModelScores")?.addEventListener("click", () => {
+    const panel = document.getElementById("astModelScoresPanel");
+    if (!panel) return;
+    panel.hidden = !panel.hidden;
+    document.getElementById("astBtnModelScores")?.setAttribute("aria-expanded", String(!panel.hidden));
+    if (!panel.hidden) {
+      renderModelScoresPanel();
+      if (!ast.modelScores) loadModelScores();
+    }
+  });
+  document.getElementById("astModelScoresPanel")?.addEventListener("change", (event) => {
+    const key = event.target.getAttribute?.("data-score-filter");
+    if (key === "harness" || key === "difficulty") {
+      ast.modelScoreFilters[key] = event.target.value;
+      ast.modelScoreFilters.page = 0;
+      renderModelScoresPanel();
+    }
+  });
+  let modelScoreSearchTimer = null;
+  document.getElementById("astModelScoresPanel")?.addEventListener("input", (event) => {
+    if (event.target.getAttribute?.("data-score-filter") !== "query") return;
+    if (event?.isComposing) return;
+    const nextVal = event.target.value;
+    ast.modelScoreFilters.query = nextVal;
+    ast.modelScoreFilters.page = 0;
+    if (modelScoreSearchTimer) {
+      clearTimeout(modelScoreSearchTimer);
+      modelScoreSearchTimer = null;
+    }
+    if (!String(nextVal || "").trim()) {
+      renderModelScoresPanel();
+      return;
+    }
+    modelScoreSearchTimer = setTimeout(() => {
+      modelScoreSearchTimer = null;
+      renderModelScoresPanel();
+    }, 120);
+  });
+  document.getElementById("astModelScoresPanel")?.addEventListener("click", (event) => {
+    const button = event.target.closest?.("[data-score-page]");
+    if (button && !button.disabled) {
+      ast.modelScoreFilters.page += Number(button.getAttribute("data-score-page"));
+      renderModelScoresPanel();
+    }
   });
 
   const ta = document.getElementById("astComposerInput");
@@ -863,7 +1033,7 @@ function buildModelOptionsHtml(harness, selectedModel) {
     opts.push('<option value="' + esc(selectedModel) + '" selected>' + esc(selectedModel) + "</option>");
   }
   for (const m of models) {
-    const label = m.displayName || m.name || m.id;
+    const label = m.displayName || m.name || m.label || m.id;
     opts.push(
       '<option value="' +
         esc(m.id) +
@@ -2266,7 +2436,7 @@ export async function openAssistantThread(threadId, { syncHash = false } = {}) {
   }
 }
 
-export async function ensureAssistantLoaded({ force = false, probe = true, threadId = "" } = {}) {
+export async function ensureAssistantLoaded({ force = false, probe = true, fresh = false, threadId = "" } = {}) {
   mountScaffold();
   if (ast.loading && !force) return;
   if (ast.loaded && !force && !threadId) {
@@ -2281,6 +2451,7 @@ export async function ensureAssistantLoaded({ force = false, probe = true, threa
     const q = new URLSearchParams();
     if (threadId || ast.activeThreadId) q.set("threadId", threadId || ast.activeThreadId);
     q.set("probe", probe ? "1" : "0");
+    if (fresh) q.set("fresh", "1");
     const res = await ast.deps.api("/api/assistant/state?" + q.toString());
     if (loadSeq !== ast.loadSeq) return;
     if (res?.ok) {

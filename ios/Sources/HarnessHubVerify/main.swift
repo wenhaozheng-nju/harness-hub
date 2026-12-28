@@ -1035,6 +1035,144 @@ struct HarnessHubVerifyMain {
             t.check(false, "AttributedString failed to parse preprocessed Markdown")
         }
 
+        // MARK: Wave 3 — Clean Model Display Labels, Multi-Harness Catalog Merge & Flow Layout Width Clamping
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("my-claude-gemini-4-carbon[1m]") == "Gemini 4 Carbon (1M)",
+            "cleanModelDisplayLabel cleans my-claude-gemini-4-carbon[1m]"
+        )
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("gemini_app/my-claude-gemini-app-hydrogen[1m]") == "Gemini App 4 Hydrogen (1M)",
+            "cleanModelDisplayLabel cleans gemini_app/my-claude-gemini-app-hydrogen[1m]"
+        )
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("github-copilot/gemini-4-carbon") == "Copilot · Gemini 4 Carbon",
+            "cleanModelDisplayLabel cleans github-copilot/gemini-4-carbon"
+        )
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("ollama/orcarouter/Qwen3.8-27B-Uncensored:iq4_xs") == "Ollama · Qwen3.8-27B-Uncensored",
+            "cleanModelDisplayLabel cleans ollama/orcarouter/Qwen3.8-27B-Uncensored:iq4_xs"
+        )
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("claude-opus-5-5") == "Claude Opus 5.5",
+            "cleanModelDisplayLabel formats claude-opus-5-5 version digits"
+        )
+        let explicitOptions = [
+            HubModelOption(id: "azure-openai/claude-opus-5-6", label: "Azure · Claude Opus 5.6 (1M)")
+        ]
+        t.check(
+            HubModelDisplayFormatter.cleanModelDisplayLabel("azure-openai/claude-opus-5-6", options: explicitOptions) == "Azure · Claude Opus 5.6 (1M)",
+            "cleanModelDisplayLabel prefers friendly label from options without mutating raw id"
+        )
+        t.check(explicitOptions[0].id == "azure-openai/claude-opus-5-6", "HubModelOption preserves raw model id")
+
+        // Multi-harness catalog merge (ensures gateway overview never hides antigravity/openclaw/claude/codex/gemini/muse)
+        let overviewOnlyCopilot = [
+            HubModelOption(
+                id: "gpt-6.2-sol",
+                label: "GPT-6.2 Sol",
+                family: "OpenAI",
+                contextWindow: 400_000,
+                efforts: ["low", "medium", "high", "xhigh"],
+                supportsVision: true,
+                supportsToolCalls: true
+            ),
+            HubModelOption(
+                id: "gemini-4-carbon",
+                label: "Gemini 4 Carbon",
+                family: "Google",
+                contextWindow: 1_000_000
+            ),
+        ]
+        let modelOptsByHarness: [String: [HubModelOption]] = [
+            "copilot": [
+                HubModelOption(id: "gpt-6.2-sol", label: "GPT-6.2 Sol", quotaText: "剩 82%"),
+            ],
+            "antigravity": [
+                HubModelOption(id: "claude-opus-5-5", label: "Claude Opus 5.5", group: "Anthropic", quotaText: "100%"),
+                HubModelOption(id: "gemini-pro-orchestrator", label: "Gemini Pro Orchestrator", group: "Google"),
+            ],
+            "openclaw": [
+                HubModelOption(id: "ollama/orcarouter/Qwen3.8-27B-Uncensored:iq4_xs", provider: "ollama"),
+                HubModelOption(id: "minimax/MiniMax-M2.7", provider: "minimax"),
+            ],
+            "claude-mac": [
+                HubModelOption(id: "my-claude-gemini-4-carbon[1m]"),
+            ],
+        ]
+        let capsByHarness: [String: HubHarnessDescriptor] = [
+            "codex": HubHarnessDescriptor(
+                id: "codex",
+                label: "Codex",
+                shortLabel: "Codex",
+                models: [HubModelOption(id: "gpt-6.2-sol", efforts: ["medium", "high", "max"])]
+            ),
+            "muse": HubHarnessDescriptor(
+                id: "muse",
+                label: "Muse",
+                shortLabel: "Muse",
+                models: [HubModelOption(id: "muse-research", label: "Muse Deep Research")]
+            ),
+        ]
+        let unifiedCatalog = HubUnifiedModelCatalog.mergeAll(
+            modelOptionsByHarness: modelOptsByHarness,
+            capabilities: capsByHarness,
+            modelsByHarness: ["gemini": ["gemini-thinking"]],
+            scoredHarnesses: [
+                "claude": [
+                    AssistantScoredModel(
+                        harness: "claude",
+                        modelId: "claude-sonnet-5-5",
+                        displayName: "Claude Sonnet 5.5",
+                        contextWindow: 200_000,
+                        efforts: ["medium", "high"]
+                    ),
+                ],
+            ],
+            overviewModels: overviewOnlyCopilot
+        )
+        let catalogIds = Set(unifiedCatalog.map { $0.id })
+        t.check(catalogIds.contains("gpt-6.2-sol"), "Unified catalog includes gateway / copilot / codex model")
+        t.check(catalogIds.contains("claude-opus-5-5"), "Unified catalog preserves antigravity claude-opus-5-5 even when gateway overview is non-empty")
+        t.check(catalogIds.contains("gemini-pro-orchestrator"), "Unified catalog preserves antigravity orchestrator model")
+        t.check(catalogIds.contains("ollama/orcarouter/Qwen3.8-27B-Uncensored:iq4_xs"), "Unified catalog preserves openclaw ollama model")
+        t.check(catalogIds.contains("minimax/MiniMax-M2.7"), "Unified catalog preserves openclaw minimax model")
+        t.check(catalogIds.contains("my-claude-gemini-4-carbon[1m]"), "Unified catalog preserves claude-mac model")
+        t.check(catalogIds.contains("claude-sonnet-5-5"), "Unified catalog includes scored claude model fallback")
+        t.check(catalogIds.contains("gemini-thinking"), "Unified catalog includes gemini raw string fallback")
+        t.check(catalogIds.contains("muse-research"), "Unified catalog includes muse capability model")
+
+        if let mergedSol = unifiedCatalog.first(where: { $0.id == "gpt-6.2-sol" }) {
+            t.check(mergedSol.harnesses.contains("copilot") && mergedSol.harnesses.contains("codex"), "Merged shared model tracks both copilot and codex harnesses")
+            t.check(mergedSol.contextWindow == 400_000, "Merged shared model enriches contextWindow from gateway overview")
+            t.check(mergedSol.quotaText == "剩 82%", "Merged shared model keeps quotaText from harness option")
+            t.check(mergedSol.efforts.contains("xhigh") && mergedSol.efforts.contains("max"), "Merged shared model unions efforts across sources")
+        } else {
+            t.check(false, "Expected gpt-6.2-sol in unifiedCatalog")
+        }
+
+        // Flow layout width clamping (ensures oversized pills never exceed card bounds on 338pt / 375pt iPhone)
+        let flowMaxWidth: Double = 338.0
+        let unconstrained = [
+            (width: 42.0, height: 22.0),
+            (width: 84.0, height: 22.0),
+            (width: 460.0, height: 22.0), // Long raw model pill wider than card!
+            (width: 96.0, height: 22.0),
+        ]
+        let clampedFlow = HubFlowLayoutMath.arrange(
+            count: unconstrained.count,
+            maxWidth: flowMaxWidth,
+            horizontalSpacing: 6.0,
+            verticalSpacing: 5.0,
+            measureUnconstrained: { idx in unconstrained[idx] },
+            measureClamped: { idx, maxW in
+                (width: min(unconstrained[idx].width, maxW), height: 22.0)
+            }
+        )
+        t.check(clampedFlow.totalSize.width <= flowMaxWidth + 0.001, "HubFlowLayoutMath clamps total width within 338pt card border")
+        for (i, frame) in clampedFlow.placements.enumerated() {
+            t.check(frame.x >= 0 && frame.x + frame.width <= flowMaxWidth + 0.001, "HubFlowLayoutMath item[\(i)] right edge (\(frame.x + frame.width)) stays inside \(flowMaxWidth)pt border")
+        }
+
         print("\nSummary: \(t.passed) passed, \(t.failed) failed")
         if t.failed > 0 {
             Foundation.exit(1)

@@ -8,16 +8,33 @@ import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPromptDerivedTitle } from "./session-titles.mjs";
 import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
-import { isModelQuotaExhausted, rankModelsByCapability, scoreModel, summarizeModelScores } from "./model-scoring.mjs";
+import {
+  ANTIGRAVITY_LOW_PCT,
+  ANTIGRAVITY_RESERVE_PCT,
+  COPILOT_ABUNDANT_PCT,
+  allCatalogScores,
+  assertDispatchModelAllowed,
+  ensureResolvedScoringConfig,
+  isMaiModel,
+  isModelQuotaExhausted,
+  rankModelsByCapability,
+  rankModelsForHarness,
+  resolveModelScoringConfig,
+  scoreCatalogModel,
+  scoreModel,
+  summarizeModelScores,
+} from "./model-scoring.mjs";
 import { fallbackRepairEvidence, matchRepairEvidence, sanitizeRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "./assistant-repair-evidence.mjs";
 import { MANUAL_VERIFICATION_POLICY, explicitManualVerificationGate, manualVerificationOnly, reviewManualVerification } from "./assistant-manual-verification.mjs";
 import { buildAssistantHandoff, handoffSessionRef } from "./assistant-handoff.mjs";
 import { memoryRecallEvidence } from "./memory-recall.mjs";
 import {
   detectRequestedHarness,
+  detectRequestedModel,
   extractExplicitWorkspacePath,
   isBrokenWorkerToolBridgeReply,
   isMissingCodexResume,
+  matchModelInCatalog,
   matchRequestedModel,
   replacementForMissingSession,
 } from "./assistant-routing-resilience.mjs";
@@ -109,6 +126,21 @@ const DEFAULT_PREFERENCES = Object.freeze({
   autoEscalate: false,
   autoFallbackMaster: true,
 });
+
+export const MASTER_MODELS = Object.freeze([
+  { id: "copilot:gpt-6.2-sol", provider: "copilot", model: "gpt-6.2-sol", label: "Copilot · GPT-6.2 Sol" },
+  { id: "copilot:gpt-6.1-terra", provider: "copilot", model: "gpt-6.1-terra", label: "Copilot · GPT-6.1 Terra" },
+  { id: "copilot:gemini-4-carbon", provider: "copilot", model: "gemini-4-carbon", label: "Copilot · Gemini 4 Carbon" },
+  { id: "copilot:gemini-4-neon", provider: "copilot", model: "gemini-4-neon", label: "Copilot · Gemini 4 Neon" },
+  { id: "copilot:gpt-5.6-sol", provider: "copilot", model: "gpt-5.6-sol", label: "Copilot · GPT-5.6 Sol" },
+  { id: "copilot:gpt-5.3-codex", provider: "copilot", model: "gpt-5.3-codex", label: "Copilot · GPT-5.3 Codex" },
+  { id: "copilot:grok-4.7", provider: "copilot", model: "grok-4.7", label: "Copilot · Grok 4.7" },
+  { id: "openai:gpt-5", provider: "openai", model: "gpt-5", label: "OpenAI · GPT-5" },
+  { id: "openai:gpt-4.1", provider: "openai", model: "gpt-4.1", label: "OpenAI · GPT-4.1" },
+  { id: "anthropic:claude-opus-4-6", provider: "anthropic", model: "claude-opus-4-6", label: "Anthropic · Claude Opus 4.6" },
+  { id: "anthropic:claude-sonnet-4-6", provider: "anthropic", model: "claude-sonnet-4-6", label: "Anthropic · Claude Sonnet 4.6" },
+  { id: "builtin:heuristic", provider: "builtin", model: "heuristic", label: "Built-in Smart Router" },
+]);
 
 const EFFORT_RANK = Object.freeze({
   off: 0,
@@ -766,14 +798,118 @@ function pickClosestEffort(validEfforts, desired) {
   return atOrAbove || sorted[sorted.length - 1];
 }
 
-function pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring) {
-  const models = normalizeModelList(modelsByHarness?.[harness]);
+function extractHarnessModelEntries(modelsByHarnessOrCaps, harness) {
+  const entry = modelsByHarnessOrCaps?.[harness];
+  if (Array.isArray(entry)) return entry;
+  if (entry && Array.isArray(entry.models)) return entry.models;
+  return [];
+}
+
+function normalizeModelsByHarnessMap(modelsByHarness = {}, capabilities = null) {
+  const out = {};
+  const source = capabilities && typeof capabilities === "object" && Object.keys(capabilities).length
+    ? { ...(modelsByHarness || {}), ...capabilities }
+    : (modelsByHarness || {});
+  for (const [h, val] of Object.entries(source)) {
+    out[h] = Array.isArray(val) ? val : Array.isArray(val?.models) ? val.models : [];
+  }
+  return out;
+}
+
+function antigravityCostTier(model) {
+  const clean = String(model || "").toLowerCase();
+  if (/hydrogen|argon|flash|haiku/.test(clean)) return 0;
+  if (/^(?:claude|gemini).*(?:sonnet|neon|helium)/.test(clean) && !clean.includes("orchestrator")) return 1;
+  if (/opus|carbon|orchestrator/.test(clean)) return 2;
+  return null;
+}
+
+function chooseAntigravityWorker(ranked, difficulty, baseline) {
+  if (!baseline || baseline.quotaBlocked || baseline.healthBlocked) return null;
+  if (difficulty === "expert" && baseline.fiveHourRemainingPct == null) return null;
+  const flagshipRequired = difficulty === "hard" || difficulty === "expert";
+  const eligible = ranked.filter((candidate) => !candidate.unroutable && !candidate.quotaBlocked && !candidate.healthBlocked &&
+    candidate.modelObj?.supportsToolCalls !== false && !candidate.modelObj?.leavingSoon &&
+    (flagshipRequired ? candidate.tier === "tier1" && candidate.capabilityScore >= baseline.capabilityScore - 4 : candidate.tier !== "tier3"));
+  const ample = eligible.filter((candidate) => candidate.fiveHourRemainingPct >= ANTIGRAVITY_LOW_PCT);
+  const baselineShort = baseline.fiveHourRemainingPct;
+  const savingWindow = Number.isFinite(baselineShort) && baselineShort < ANTIGRAVITY_LOW_PCT && ample.length;
+  const baselineCost = antigravityCostTier(baseline.canonicalId);
+  const options = ample.length ? ample : eligible;
+  const cheaper = options.filter((candidate) => {
+    if (Number.isFinite(baselineShort) && !savingWindow &&
+        (candidate.fiveHourRemainingPct == null || candidate.fiveHourRemainingPct < Math.min(baselineShort, ANTIGRAVITY_LOW_PCT))) return false;
+    if (candidate.blendedCost != null && baseline.blendedCost != null) return candidate.blendedCost < baseline.blendedCost;
+    const cost = antigravityCostTier(candidate.canonicalId);
+    return cost != null && baselineCost != null && cost < baselineCost;
+  });
+  cheaper.sort((a, b) => a.blendedCost != null && b.blendedCost != null
+    ? a.blendedCost - b.blendedCost
+    : (antigravityCostTier(a.canonicalId) ?? Infinity) - (antigravityCostTier(b.canonicalId) ?? Infinity));
+  return cheaper[0] || (savingWindow ? ample[0] : null);
+}
+
+function isCatalogScoringOptions(arg) {
+  return Boolean(
+    arg &&
+    typeof arg === "object" &&
+    ("scoringConfig" in arg ||
+      "quotaSnapshot" in arg ||
+      "excludeModels" in arg ||
+      "modelHealth" in arg ||
+      "routingHistory" in arg ||
+      "preferSeparateQuota" in arg)
+  );
+}
+
+export function pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring) {
+  const rawList = extractHarnessModelEntries(modelsByHarness, harness);
+  const models = normalizeModelList(rawList).filter((m) => !isMaiModel(m));
   if (!models.length) {
     return {
       model: "",
       effort: "",
+      score: 0,
+      quotaBlocked: false,
+      remainingPct: null,
+      breakdown: null,
     };
   }
+  const hasStructuredCap = Boolean(modelsByHarness?.[harness] && !Array.isArray(modelsByHarness[harness]) && Array.isArray(modelsByHarness[harness].models));
+  if (isCatalogScoringOptions(modelScoring) || hasStructuredCap) {
+    const opts = isCatalogScoringOptions(modelScoring) ? modelScoring : {};
+    const cfg = ensureResolvedScoringConfig(opts.scoringConfig ?? (!isCatalogScoringOptions(modelScoring) ? modelScoring : undefined));
+    const ranked = rankModelsForHarness({
+      harness,
+      models,
+      difficulty,
+      quotaSnapshot: opts.quotaSnapshot || {},
+      preferSeparateQuota: Boolean(opts.preferSeparateQuota),
+      scoringConfig: cfg,
+      excludeModels: opts.excludeModels || null,
+      modelHealth: opts.modelHealth || null,
+      routingHistory: opts.routingHistory || [],
+    });
+    const top = ranked.find((item) => !item.unroutable);
+    const best = harness === "antigravity" ? chooseAntigravityWorker(ranked, difficulty, top) || top : top;
+    if (!best) {
+      return { model: "", effort: "", score: 0, quotaBlocked: false, remainingPct: null, breakdown: null };
+    }
+    const efforts = Array.isArray(best.modelObj?.efforts) ? best.modelObj.efforts : [];
+    return {
+      model: best.modelId,
+      effort: pickClosestEffort(efforts, desiredEffortForDifficulty(difficulty, harness)),
+      score: best.total,
+      capabilityScore: best.capabilityScore,
+      intrinsicScore: best.intrinsicScore,
+      tier: best.tier,
+      quotaBlocked: Boolean(best.quotaBlocked),
+      remainingPct: best.remainingPct,
+      quotaPool: best.quotaPool,
+      breakdown: best,
+    };
+  }
+
   const eligible = models.filter((model) => !isModelQuotaExhausted(model));
   const healthy = eligible.filter((model) => model.healthBlocked !== true);
   const pool = healthy.length ? healthy : eligible.length ? eligible : models;
@@ -924,33 +1060,49 @@ export function buildDefaultEscalationBackup({
   currentEffort,
   adapters = [],
   modelsByHarness = {},
+  capabilities = null,
+  harnessOnline = null,
+  quotaSnapshot = null,
+  scoringConfig = undefined,
   modelScoring,
-  failureKind = "reasoning_gap",
+  failureKind = "reasoning_error_or_gap",
   excludeModels = null,
   excludeAcrossHarnesses = false,
   lang = "en",
 }) {
-  const curModels = normalizeModelList(modelsByHarness?.[currentHarness]);
+  const effectiveScoring = modelScoring ?? scoringConfig;
+  const normalizedMap = normalizeModelsByHarnessMap(modelsByHarness, capabilities);
+  const effectiveAdapters = Array.isArray(adapters) && adapters.length > 0
+    ? adapters
+    : Object.keys(normalizedMap).map((id) => ({
+        id,
+        name: id,
+        available: harnessOnline?.[id] !== false && capabilities?.[id]?.online !== false,
+      }));
+  const curModels = normalizeModelList(normalizedMap?.[currentHarness]).filter((m) => !isMaiModel(m));
   const curModelObj = curModels.find((m) => m.id === currentModel);
+  const curIsMai = isMaiModel(currentModel);
   const curEfforts = curModelObj?.efforts || [];
-  const curTier = classifyModelTier(currentHarness, currentModel, modelScoring);
+  const curTier = curIsMai ? "tier3" : classifyModelTier(currentHarness, currentModel, effectiveScoring);
   const excludedSet = new Set(Array.isArray(excludeModels) ? excludeModels.filter(Boolean) : []);
+  if (curIsMai && currentModel) excludedSet.add(currentModel);
   const filterModels = (h, models) => {
-    const list = normalizeModelList(models);
+    const list = normalizeModelList(models).filter((m) => !isMaiModel(m));
     if (!excludedSet.size) return list;
     const excludeHere = h === currentHarness || excludeAcrossHarnesses;
     if (!excludeHere) return list;
     return list.filter((m) => !excludedSet.has(m.id));
   };
-  const filteredModelsByHarness = excludedSet.size
-    ? Object.fromEntries(
-        Object.entries(modelsByHarness || {}).map(([h, models]) => [h, filterModels(h, models)])
-      )
-    : modelsByHarness;
+  const filteredModelsByHarness = Object.fromEntries(
+    Object.entries(normalizedMap || {}).map(([h, models]) => [h, filterModels(h, models)])
+  );
+  const pickOpts = scoringConfig !== undefined || quotaSnapshot
+    ? { scoringConfig: effectiveScoring, quotaSnapshot: quotaSnapshot || {} }
+    : effectiveScoring;
 
-  if ((failureKind !== "runtime_error" && curTier !== "tier1") || curModelObj?.healthBlocked === true) {
-    const top = pickBestModelForHarness(currentHarness, filteredModelsByHarness, "expert", modelScoring);
-    if (top.model && top.model !== currentModel && !excludedSet.has(top.model)) {
+  if ((failureKind !== "runtime_error" && curTier !== "tier1") || curIsMai || curModelObj?.healthBlocked === true) {
+    const top = pickBestModelForHarness(currentHarness, filteredModelsByHarness, "expert", pickOpts);
+    if (top.model && top.model !== currentModel && !excludedSet.has(top.model) && !isMaiModel(top.model)) {
       return {
         harness: currentHarness,
         model: top.model,
@@ -968,7 +1120,7 @@ export function buildDefaultEscalationBackup({
   const maxEffort = curEfforts.length
     ? [...curEfforts].sort((a, b) => (EFFORT_RANK[b] ?? 0) - (EFFORT_RANK[a] ?? 0))[0]
     : "";
-  if (failureKind !== "runtime_error" && !curModelObj?.healthBlocked && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
+  if (!curIsMai && failureKind !== "runtime_error" && !curModelObj?.healthBlocked && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
     return {
       harness: currentHarness,
       model: currentModel,
@@ -981,21 +1133,21 @@ export function buildDefaultEscalationBackup({
     };
   }
 
-  const alternatives = (adapters || []).filter(
+  const alternatives = (effectiveAdapters || []).filter(
     (a) =>
       a &&
       a.available &&
       a.id !== currentHarness &&
       getHarnessProfile(a.id, a).canEditLocalFiles &&
-      (!excludeAcrossHarnesses || !excludedSet.size || filterModels(a.id, modelsByHarness?.[a.id]).length > 0)
+      (!excludeAcrossHarnesses || !excludedSet.size || filterModels(a.id, normalizedMap?.[a.id]).length > 0)
   );
   if (alternatives.length > 0) {
     const target = chooseBestCapableHarness({
-      adapters: alternatives, modelsByHarness: filteredModelsByHarness, modelScoring,
+      adapters: alternatives, modelsByHarness: filteredModelsByHarness, modelScoring: effectiveScoring,
       profile: { needsCodeExecution: true, inferredDifficulty: "expert" },
     });
     const alt = alternatives.find((adapter) => adapter.id === target) || alternatives[0];
-    const top = pickBestModelForHarness(alt.id, filteredModelsByHarness, "expert", modelScoring);
+    const top = pickBestModelForHarness(alt.id, filteredModelsByHarness, "expert", pickOpts);
     return {
       harness: alt.id,
       model: top.model,
@@ -1008,9 +1160,10 @@ export function buildDefaultEscalationBackup({
     };
   }
 
+  const fallbackModel = curIsMai ? (curModels[0]?.id || "") : currentModel;
   return {
     harness: currentHarness,
-    model: currentModel,
+    model: fallbackModel,
     reasoningEffort: maxEffort,
     reason: L(
       lang,
@@ -1066,6 +1219,10 @@ export function validateAndNormalizeRoutingDecision({
   prompt,
   adapters = [],
   modelsByHarness = {},
+  capabilities = null,
+  harnessOnline = null,
+  quotaSnapshot = null,
+  scoringConfig = undefined,
   modelScoring,
   workspaces = [],
   telemetry = {},
@@ -1077,6 +1234,20 @@ export function validateAndNormalizeRoutingDecision({
   explicitEffort = false,
   lang = "en",
 }) {
+  const effectiveScoring = modelScoring ?? scoringConfig;
+  const resolvedScoringCfg = ensureResolvedScoringConfig(scoringConfig ?? modelScoring);
+  const effectiveQuotaSnapshot = quotaSnapshot || telemetry?.subscriptions || null;
+  modelsByHarness = normalizeModelsByHarnessMap(modelsByHarness, capabilities);
+  if ((!Array.isArray(adapters) || adapters.length === 0) && capabilities && typeof capabilities === "object") {
+    adapters = Object.keys(capabilities).map((id) => ({
+      id,
+      name: id,
+      available: harnessOnline?.[id] !== false && capabilities[id]?.online !== false,
+      safeModes: ["read-only", "workspace-write", "default"],
+      defaultMode: "default",
+    }));
+  }
+  const useWave3CatalogScoring = Boolean(capabilities || quotaSnapshot || scoringConfig !== undefined);
   const adjustments = [];
   const profile = inferTaskProfile(prompt);
   const intent = inspectTaskIntent(prompt);
@@ -1329,17 +1500,89 @@ export function validateAndNormalizeRoutingDecision({
     ws.projectName = path.basename(explicitCwd) || explicitCwd;
   }
 
-  const availModels = normalizeModelList(modelsByHarness?.[harness]);
+  const promptDetectedMai = detectRequestedModel(prompt);
+  if (promptDetectedMai && isMaiModel(promptDetectedMai)) {
+    assertDispatchModelAllowed(promptDetectedMai);
+  }
+  if (explicitModel && d.model) {
+    assertDispatchModelAllowed(d.model);
+  }
+
+  // Balance away from Antigravity when its 5h / effective quota is low (< 25%) and an alternative engine is healthy
+  if (
+    useWave3CatalogScoring &&
+    !explicitHarness &&
+    !explicitModel &&
+    action === "create_session" &&
+    harness === "antigravity"
+  ) {
+    const agyPick = pickBestModelForHarness("antigravity", capabilities || modelsByHarness, difficulty, {
+      quotaSnapshot: effectiveQuotaSnapshot || {},
+      scoringConfig: resolvedScoringCfg,
+    });
+    const agyShortLow =
+      agyPick.quotaBlocked ||
+      (agyPick.breakdown?.fiveHourRemainingPct != null && agyPick.breakdown.fiveHourRemainingPct < ANTIGRAVITY_LOW_PCT) ||
+      (agyPick.remainingPct != null && agyPick.remainingPct < ANTIGRAVITY_LOW_PCT &&
+        Number.isFinite(effectiveQuotaSnapshot?.copilotRemainingPct) &&
+        effectiveQuotaSnapshot.copilotRemainingPct >= COPILOT_ABUNDANT_PCT);
+    if (agyShortLow) {
+      const altCandidates = (adapters || []).filter(
+        (a) => a && a.available !== false && a.id !== "antigravity" && getHarnessProfile(a.id, a).canEditLocalFiles &&
+          normalizeModelList(modelsByHarness?.[a.id]).some((m) => !isMaiModel(m))
+      );
+      for (const alt of altCandidates) {
+        const altPick = pickBestModelForHarness(alt.id, capabilities || modelsByHarness, difficulty, {
+          quotaSnapshot: effectiveQuotaSnapshot || {},
+          scoringConfig: resolvedScoringCfg,
+        });
+        if (altPick.model && !altPick.quotaBlocked && (altPick.remainingPct == null || altPick.remainingPct >= ANTIGRAVITY_LOW_PCT)) {
+          harness = alt.id;
+          d = { ...d, model: "" };
+          adjustments.push(
+            L(
+              lang,
+              "Antigravity 5h window is low; balanced dispatch to " + harness + ".",
+              "Antigravity 5h 滚动窗口余量偏低，已均衡切换至 " + harness + "。"
+            )
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  const rawAvailModels = normalizeModelList(modelsByHarness?.[harness]);
+  const availModels = rawAvailModels.filter((m) => !isMaiModel(m));
   const reqModel = safeTrim(d.model ?? targetSession?.model);
-  const requestedModel = matchRequestedModel(prompt, availModels);
-  if (requestedModel) explicitModel = true;
+  const requestedModel = matchRequestedModel(prompt, rawAvailModels);
+  if (requestedModel) {
+    assertDispatchModelAllowed(requestedModel);
+    explicitModel = true;
+  }
+  const nonMaiReqModel = !explicitModel && isMaiModel(reqModel) ? "" : reqModel;
   let matchedModel =
-    availModels.find((m) => m.id.toLowerCase() === (requestedModel || reqModel).toLowerCase()) ||
-    availModels.find((m) => m.name.toLowerCase() === (requestedModel || reqModel).toLowerCase()) ||
+    matchModelInCatalog(requestedModel || nonMaiReqModel, availModels) ||
+    availModels.find((m) => m.id.toLowerCase() === (requestedModel || nonMaiReqModel).toLowerCase()) ||
+    availModels.find((m) => m.name.toLowerCase() === (requestedModel || nonMaiReqModel).toLowerCase()) ||
     null;
 
-  const quotaFallback = !explicitModel && !targetSession && isModelQuotaExhausted(matchedModel) &&
-    availModels.some((model) => !isModelQuotaExhausted(model));
+  const isMatchedExhausted = (modelObj) => {
+    if (!modelObj) return false;
+    if (isModelQuotaExhausted(modelObj)) return true;
+    if (!useWave3CatalogScoring) return false;
+    return scoreCatalogModel({
+      harness,
+      modelId: modelObj.id,
+      modelObj,
+      difficulty,
+      quotaSnapshot: effectiveQuotaSnapshot || {},
+      scoringConfig: resolvedScoringCfg,
+    }).quotaBlocked;
+  };
+
+  const quotaFallback = !explicitModel && !targetSession && isMatchedExhausted(matchedModel) &&
+    availModels.some((model) => !isMatchedExhausted(model));
   if (quotaFallback) {
     adjustments.push(L(lang,
       "Selected another model because " + matchedModel.id + " has at most 5% reported quota remaining.",
@@ -1347,28 +1590,47 @@ export function validateAndNormalizeRoutingDecision({
     matchedModel = null;
   }
 
+  const pickOpts = useWave3CatalogScoring
+    ? { quotaSnapshot: effectiveQuotaSnapshot || {}, scoringConfig: resolvedScoringCfg }
+    : effectiveScoring;
+
   if (!matchedModel && !explicitModel && availModels.length > 0) {
-    const picked = pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring);
+    const picked = pickBestModelForHarness(harness, capabilities || modelsByHarness, difficulty, pickOpts);
     matchedModel = availModels.find((m) => m.id === picked.model) || availModels[0];
-    if (reqModel && !quotaFallback) {
+    if (nonMaiReqModel && !quotaFallback) {
       adjustments.push(
         L(
           lang,
-          "Model " + reqModel + " is not listed on " + harness + "; resolved to " + matchedModel.id + ".",
-          "模型 " + reqModel + " 不在 " + harness + " 可用列表中，已匹配为 " + matchedModel.id + "。"
+          "Model " + nonMaiReqModel + " is not listed on " + harness + "; resolved to " + matchedModel.id + ".",
+          "模型 " + nonMaiReqModel + " 不在 " + harness + " 可用列表中，已匹配为 " + matchedModel.id + "。"
         )
       );
     }
   }
 
-  let finalModel = matchedModel?.id || requestedModel || reqModel || "";
-  const tier = classifyModelTier(harness, finalModel, modelScoring);
+  let finalModel = matchedModel?.id || requestedModel || nonMaiReqModel || "";
+  if (finalModel) assertDispatchModelAllowed(finalModel);
+
+  const computeEffectiveTier = (modelId, modelObj) => {
+    if (!useWave3CatalogScoring) return classifyModelTier(harness, modelId, effectiveScoring);
+    return scoreCatalogModel({
+      harness,
+      modelId,
+      modelObj,
+      difficulty,
+      quotaSnapshot: effectiveQuotaSnapshot || {},
+      scoringConfig: resolvedScoringCfg,
+    }).tier;
+  };
+
+  const tier = computeEffectiveTier(finalModel, matchedModel);
   if (!explicitModel && !targetSession && (difficulty === "hard" || difficulty === "expert") && tier !== "tier1" && availModels.length > 0) {
-    const upgraded = pickBestModelForHarness(harness, modelsByHarness, difficulty, modelScoring);
+    const upgraded = pickBestModelForHarness(harness, capabilities || modelsByHarness, difficulty, pickOpts);
+    const upgradedObj = availModels.find((m) => m.id === upgraded.model);
     if (
       upgraded.model &&
       upgraded.model !== finalModel &&
-      classifyModelTier(harness, upgraded.model, modelScoring) === "tier1"
+      computeEffectiveTier(upgraded.model, upgradedObj) === "tier1"
     ) {
       adjustments.push(
         L(
@@ -1378,10 +1640,10 @@ export function validateAndNormalizeRoutingDecision({
         )
       );
       finalModel = upgraded.model;
-      matchedModel = availModels.find((m) => m.id === finalModel) || matchedModel;
+      matchedModel = upgradedObj || matchedModel;
     }
   } else if (!explicitModel && !targetSession && difficulty === "medium" && profile.needsCodeExecution && tier === "tier3" && availModels.length > 0) {
-    const upgraded = pickBestModelForHarness(harness, modelsByHarness, "medium", modelScoring);
+    const upgraded = pickBestModelForHarness(harness, capabilities || modelsByHarness, "medium", pickOpts);
     if (upgraded.model && upgraded.model !== finalModel) {
       adjustments.push(
         L(
@@ -1392,6 +1654,36 @@ export function validateAndNormalizeRoutingDecision({
       );
       finalModel = upgraded.model;
       matchedModel = availModels.find((m) => m.id === finalModel) || matchedModel;
+    }
+  }
+
+  if (
+    useWave3CatalogScoring &&
+    !explicitModel &&
+    !explicitEffort &&
+    action === "create_session" &&
+    harness === "antigravity" &&
+    availModels.length > 1
+  ) {
+    const ranked = rankModelsForHarness({
+      harness: "antigravity",
+      models: availModels,
+      difficulty,
+      quotaSnapshot: effectiveQuotaSnapshot || {},
+      scoringConfig: resolvedScoringCfg,
+    });
+    const baselineScore = ranked.find((entry) => entry.modelId === finalModel) || ranked[0];
+    const economy = chooseAntigravityWorker(ranked, difficulty, baselineScore);
+    if (economy && economy.modelId !== finalModel) {
+      adjustments.push(
+        L(
+          lang,
+          "Antigravity selected lighter eligible model " + economy.modelId + " preserving tier and 5h quota.",
+          "Antigravity 优先使用符合能力门槛及 5h 余量要求的模型 " + economy.modelId + "。"
+        )
+      );
+      finalModel = economy.modelId;
+      matchedModel = economy.modelObj || availModels.find((m) => m.id === finalModel) || matchedModel;
     }
   }
 
@@ -1473,12 +1765,45 @@ export function validateAndNormalizeRoutingDecision({
     currentEffort: finalEffort,
     adapters,
     modelsByHarness,
-    modelScoring,
+    capabilities,
+    harnessOnline,
+    quotaSnapshot: effectiveQuotaSnapshot,
+    scoringConfig: resolvedScoringCfg,
+    modelScoring: effectiveScoring,
     lang,
   });
 
   const adapterLabel = adapterDesc?.name || harness;
   const networkAccess = workerNetworkAccess(intent, harness, mode);
+  const computedModelScore = finalModel
+    ? (() => {
+        const baseScore = scoreModel(harness, finalModel, difficulty, effectiveScoring);
+        const catScore = scoreCatalogModel({
+          harness,
+          modelId: finalModel,
+          modelObj: matchedModel,
+          difficulty,
+          quotaSnapshot: effectiveQuotaSnapshot || {},
+          scoringConfig: resolvedScoringCfg,
+        });
+        const normTokenPrices =
+          matchedModel?.tokenPrices &&
+          typeof matchedModel.tokenPrices === "object" &&
+          (Number.isFinite(matchedModel.tokenPrices.inputPerM) || Number.isFinite(matchedModel.tokenPrices.outputPerM))
+            ? {
+                inputPerM: Number.isFinite(matchedModel.tokenPrices.inputPerM) ? matchedModel.tokenPrices.inputPerM : null,
+                outputPerM: Number.isFinite(matchedModel.tokenPrices.outputPerM) ? matchedModel.tokenPrices.outputPerM : null,
+              }
+            : null;
+        return {
+          ...catScore,
+          ...baseScore,
+          id: finalModel,
+          tier: catScore.tier,
+          tokenPrices: normTokenPrices,
+        };
+      })()
+    : undefined;
   return {
     action,
     difficulty,
@@ -1491,7 +1816,7 @@ export function validateAndNormalizeRoutingDecision({
     projectCwd: ws.cwd,
     projectName: ws.projectName,
     model: finalModel,
-    ...(finalModel ? { modelScore: scoreModel(harness, finalModel, difficulty, modelScoring) } : {}),
+    ...(computedModelScore ? { modelScore: computedModelScore } : {}),
     reasoningEffort: finalEffort,
     mode,
     ...(networkAccess !== undefined ? { networkAccess } : {}),
@@ -1981,7 +2306,7 @@ export async function discoverMasterProviders({
   const models = [];
   const seen = new Set();
   const addModel = (spec) => {
-    if (!spec?.id || seen.has(spec.id)) return;
+    if (!spec?.id || seen.has(spec.id) || isMaiModel(spec.model) || isMaiModel(spec.id)) return;
     seen.add(spec.id);
     models.push(spec);
   };
@@ -2964,8 +3289,12 @@ export function createUnifiedAssistantManager({
       ].filter(Boolean).join("\n\n");
     }
 
+    if (routing.model) {
+      assertDispatchModelAllowed(routing.model);
+    }
     const body = {
       prompt: originalDelivered ? taskPrompt : workerPromptWithLinks(taskPrompt, turn.userPrompt, lang),
+      restrictDispatchModel: true,
       ...(routing.model ? { model: routing.model } : {}),
       ...(routing.mode ? { mode: routing.mode } : {}),
       ...(typeof routing.networkAccess === "boolean" ? { networkAccess: routing.networkAccess } : {}),
@@ -4638,8 +4967,40 @@ export function createUnifiedAssistantManager({
     return { ok: true, result, thread: th, turn };
   }
 
+  async function getModelScores() {
+    const ctx = await resolveRuntimeContextForSnapshot({ probe: false, fresh: false });
+    const capabilitiesMap = {};
+    const harnessOnlineMap = {};
+    for (const ad of ctx.adapters || []) {
+      harnessOnlineMap[ad.id] = Boolean(ad.available);
+      capabilitiesMap[ad.id] = {
+        online: Boolean(ad.available),
+        models: Array.isArray(ctx.models?.[ad.id]) ? ctx.models[ad.id] : [],
+      };
+    }
+    for (const [h, list] of Object.entries(ctx.models || {})) {
+      if (!capabilitiesMap[h]) {
+        capabilitiesMap[h] = { online: true, models: Array.isArray(list) ? list : [] };
+      }
+    }
+    const resolvedCfg = resolveModelScoringConfig({
+      ...(assistantConfig?.modelScoring && typeof assistantConfig.modelScoring === "object"
+        ? assistantConfig.modelScoring
+        : {}),
+      useFile: false,
+    });
+    return allCatalogScores({
+      capabilities: capabilitiesMap,
+      harnessOnline: harnessOnlineMap,
+      quotaSnapshot: ctx.subscriptions || {},
+      scoringConfig: resolvedCfg,
+      modelHealth,
+    });
+  }
+
   return {
     getStateSnapshot,
+    getModelScores,
     listThreads,
     suggestConversationTitle,
     updateLinkedSessionTitle,

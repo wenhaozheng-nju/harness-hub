@@ -207,6 +207,12 @@ public struct LaunchpadSheetView: View {
                     applyDefaults(for: selectedHarness)
                 }
             }
+            .task(id: selectedHarness) {
+                await coordinator.ensureModelsLoaded(for: selectedHarness)
+                if selectedModel.isEmpty && (selectedHarness == "copilot" || selectedHarness == "antigravity" || selectedHarness == "gemini") {
+                    applyDefaults(for: selectedHarness)
+                }
+            }
             .onChange(of: selectedHarness) { _, next in
                 applyDefaults(for: next)
             }
@@ -319,6 +325,7 @@ public struct LaunchpadSheetView: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(HubTheme.textPrimary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
 
                 if let badge = quotaBadge, !badge.text.isEmpty {
                     let qColor = badge.pct != nil
@@ -328,6 +335,7 @@ public struct LaunchpadSheetView: View {
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(qColor)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.78)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(qColor.opacity(0.14)))
@@ -335,10 +343,11 @@ public struct LaunchpadSheetView: View {
                     Text(isOnline ? "在线" : "离线")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(isOnline ? HubTheme.textTertiary : HubTheme.danger)
+                        .lineLimit(1)
                 }
             }
             .padding(10)
-            .frame(width: 104, alignment: .leading)
+            .frame(width: 108, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .fill(isSelected ? brand.opacity(0.14) : HubTheme.surface)
@@ -347,6 +356,7 @@ public struct LaunchpadSheetView: View {
                             .stroke(isSelected ? brand : HubTheme.border, lineWidth: isSelected ? 1.5 : 1)
                     )
             )
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -373,11 +383,13 @@ public struct LaunchpadSheetView: View {
 
     private var capabilityControlsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("引擎参数配置")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 4)
                 engineEnvironmentTag
             }
 
@@ -493,11 +505,13 @@ public struct LaunchpadSheetView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Menu {
                     if includeGeneralOption {
                         Button {
@@ -562,11 +576,13 @@ public struct LaunchpadSheetView: View {
         let internalOnly = agents.filter { $0.isInternal }
         let current = agents.first(where: { $0.id == selectedAgentId })
 
-        return HStack {
+        return HStack(spacing: 8) {
             Text("专职 Agent")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textSecondary)
-            Spacer()
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Menu {
                 if !interactive.isEmpty {
                     Section("主力交互 Agent") {
@@ -621,20 +637,26 @@ public struct LaunchpadSheetView: View {
         let selectedObj = models.first(where: { $0.id == selectedModel })
         let displayName: String = {
             if let obj = selectedObj {
-                return obj.label
+                return HubTheme.cleanModelDisplayLabel(obj.id, options: [obj])
             }
-            if !selectedModel.isEmpty { return selectedModel }
+            if !selectedModel.isEmpty {
+                return HubTheme.cleanModelDisplayLabel(selectedModel, options: models)
+            }
             if let defTitle = defaultTitle { return defTitle }
-            if let def = descriptor?.defaultModel, !def.isEmpty { return "默认 (\(def))" }
+            if let def = descriptor?.defaultModel, !def.isEmpty {
+                return "默认 (\(HubTheme.cleanModelDisplayLabel(def, options: models)))"
+            }
             return "默认模型"
         }()
 
         return VStack(alignment: .leading, spacing: 5) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Menu {
                     if allowDefault {
                         Button {
@@ -690,7 +712,8 @@ public struct LaunchpadSheetView: View {
     }
 
     private func modelMenuItem(_ opt: HubModelOption, showQuota: Bool) -> some View {
-        let title = (showQuota && !opt.quotaText.isEmpty) ? "\(opt.label) · \(opt.quotaText)" : opt.label
+        let cleanLabel = HubTheme.cleanModelDisplayLabel(opt.id, options: [opt])
+        let title = (showQuota && !opt.quotaText.isEmpty) ? "\(cleanLabel) · \(opt.quotaText)" : cleanLabel
         return Button {
             selectedModel = opt.id
         } label: {
@@ -721,11 +744,13 @@ public struct LaunchpadSheetView: View {
     @ViewBuilder
     private func effortPickerRow(label: String, emptyLabel: String) -> some View {
         if !efforts.isEmpty {
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Menu {
                     Button {
                         selectedEffort = ""
@@ -758,11 +783,13 @@ public struct LaunchpadSheetView: View {
     private func modePickerRow(label: String) -> some View {
         if !modes.isEmpty {
             let currentLabel = modes.first(where: { $0.id == selectedMode })?.label ?? (modes.first?.label ?? "默认")
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Menu {
                     ForEach(modes, id: \.id) { mode in
                         Button {
@@ -786,11 +813,13 @@ public struct LaunchpadSheetView: View {
     private func permissionPickerRow(label: String) -> some View {
         if !permissions.isEmpty {
             let currentLabel = permissions.first(where: { $0.id == selectedPermission })?.label ?? (permissions.first?.label ?? "默认")
-            HStack {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 8)
                 Menu {
                     ForEach(permissions, id: \.id) { perm in
                         Button {
@@ -814,11 +843,13 @@ public struct LaunchpadSheetView: View {
         let channels = openClawChannels
         let currentLabel = channels.first(where: { $0.id == selectedDeliverChannel })?.name
             ?? (selectedDeliverChannel.isEmpty ? "仅同步在 OpenClaw 面板" : selectedDeliverChannel)
-        return HStack {
+        return HStack(spacing: 8) {
             Text("同步推送")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textSecondary)
-            Spacer()
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Menu {
                 ForEach(channels) { ch in
                     Button {
@@ -839,11 +870,13 @@ public struct LaunchpadSheetView: View {
 
     private var museContextPickerRow: some View {
         let currentLabel = museContextPresets.first(where: { $0.id == selectedContextPreset })?.label ?? "纯联网研究"
-        return HStack {
+        return HStack(spacing: 8) {
             Text("本地上下文")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textSecondary)
-            Spacer()
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
             Menu {
                 ForEach(museContextPresets, id: \.id) { item in
                     Button {
@@ -868,10 +901,12 @@ public struct LaunchpadSheetView: View {
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textPrimary)
                 .lineLimit(1)
-                .frame(maxWidth: 210, alignment: .trailing)
+                .truncationMode(.middle)
+                .frame(minWidth: 0, maxWidth: 205, alignment: .trailing)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9.5, weight: .bold))
                 .foregroundStyle(HubTheme.textTertiary)
+                .fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -883,6 +918,7 @@ public struct LaunchpadSheetView: View {
                         .stroke(HubTheme.border, lineWidth: 1)
                 )
         )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: Quick Starters
@@ -905,14 +941,18 @@ public struct LaunchpadSheetView: View {
                             Image(systemName: "sparkle")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(HubTheme.harnessColor(selectedHarness))
+                                .fixedSize()
                             Text(starter)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(HubTheme.textPrimary)
                                 .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .lineLimit(2)
+                                .truncationMode(.tail)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                             Image(systemName: "arrow.up.left")
                                 .font(.system(size: 10))
                                 .foregroundStyle(HubTheme.textTertiary)
+                                .fixedSize()
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)
@@ -924,6 +964,7 @@ public struct LaunchpadSheetView: View {
                                         .stroke(HubTheme.border, lineWidth: 1)
                                 )
                         )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }

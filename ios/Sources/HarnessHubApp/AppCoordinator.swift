@@ -9,6 +9,15 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
+public extension HubTheme {
+    static func cleanModelDisplayLabel(
+        _ rawIdOrLabel: String,
+        options: [HubModelOption] = []
+    ) -> String {
+        HubModelDisplayFormatter.cleanModelDisplayLabel(rawIdOrLabel, options: options)
+    }
+}
+
 public enum HubMainTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     case sessions = "sessions"
     case assistant = "assistant"
@@ -540,6 +549,8 @@ public final class AppCoordinator: ObservableObject {
     private var assistantDraftPersistTask: Task<Void, Never>?
     private var bootstrapRefreshTask: Task<Void, Never>?
     private var assistantRefreshTask: Task<Void, Never>?
+    private var modelCatalogEnsureTask: Task<Void, Never>?
+    private var lastFreshCatalogProbeAt: [String: Date] = [:]
     private var isDetailRefreshRunning = false
     private var isBootstrapRefreshRunning = false
     private var isAssistantRefreshRunning = false
@@ -936,6 +947,9 @@ public final class AppCoordinator: ObservableObject {
         previousRunningKeys.removeAll()
         drainingQueueSessionKeys.removeAll()
         pausedQueueReasons.removeAll()
+        modelCatalogEnsureTask?.cancel()
+        modelCatalogEnsureTask = nil
+        lastFreshCatalogProbeAt.removeAll()
         groups = []
         capabilities = [:]
         modelsByHarness = [:]
@@ -1203,7 +1217,7 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: Bootstrap & Sessions
 
-    public func refreshBootstrap(quiet: Bool = true) async {
+    public func refreshBootstrap(fresh: Bool = false, quiet: Bool = true) async {
         guard authenticated else { return }
         if !quiet { isLoadingBootstrap = true }
         defer { if !quiet { isLoadingBootstrap = false } }
@@ -1211,7 +1225,7 @@ public final class AppCoordinator: ObservableObject {
         let pendingRevision = interactionRevision
         let listRevision = sessionsRevision
         do {
-            let boot = try await apiClient.fetchBootstrap(endpoint: endpoint)
+            let boot = try await apiClient.fetchBootstrap(endpoint: endpoint, fresh: fresh)
             guard !Task.isCancelled, authenticated, endpoint == activeEndpoint else { return }
             lastWatchdogBootstrapAt = Date()
             applyBootstrap(boot, applySessions: listRevision == sessionsRevision, applyInteractions: pendingRevision == interactionRevision)
@@ -1228,6 +1242,72 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    public func resolvedModelOptions(for harness: String) -> [HubModelOption] {
+        HubUnifiedModelCatalog.modelsForHarness(
+            harness,
+            modelOptionsByHarness: modelOptionsByHarness,
+            capabilities: capabilities,
+            modelsByHarness: modelsByHarness,
+            scoredHarnesses: assistantScores?.harnesses ?? [:],
+            overviewModels: overviewSnapshot?.models ?? []
+        )
+    }
+
+    public var unifiedModelCatalog: [HubModelOption] {
+        HubUnifiedModelCatalog.mergeAll(
+            modelOptionsByHarness: modelOptionsByHarness,
+            capabilities: capabilities,
+            modelsByHarness: modelsByHarness,
+            scoredHarnesses: assistantScores?.harnesses ?? [:],
+            overviewModels: overviewSnapshot?.models ?? []
+        )
+    }
+
+    public func ensureModelsLoaded(for harness: String? = nil, forceFresh: Bool = false) async {
+        guard authenticated, !isOfflineFallback else { return }
+        let now = Date()
+        let probeKey: String
+        let needsRefresh: Bool
+        if let rawHarness = harness?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawHarness.isEmpty {
+            probeKey = rawHarness
+            let hasDirectModels = !(modelOptionsByHarness[rawHarness]?.isEmpty ?? true)
+                || !(capabilities[rawHarness]?.models.isEmpty ?? true)
+                || !(assistantScores?.harnesses[rawHarness]?.isEmpty ?? true)
+            let skipAdapterProbe = rawHarness == "muse" || rawHarness == "gemini"
+            needsRefresh = forceFresh || capabilities.isEmpty || (!hasDirectModels && !skipAdapterProbe)
+        } else {
+            probeKey = "__all__"
+            needsRefresh = forceFresh || capabilities.isEmpty || modelOptionsByHarness.isEmpty
+        }
+
+        if !forceFresh, let lastProbe = lastFreshCatalogProbeAt[probeKey], now.timeIntervalSince(lastProbe) < 20 {
+            return
+        }
+        guard needsRefresh else { return }
+        lastFreshCatalogProbeAt[probeKey] = now
+
+        if let inflight = modelCatalogEnsureTask {
+            await inflight.value
+            return
+        }
+
+        let endpoint = activeEndpoint
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.modelCatalogEnsureTask = nil }
+            await self.refreshBootstrap(fresh: true, quiet: true)
+            guard !Task.isCancelled, self.authenticated, self.activeEndpoint == endpoint else { return }
+            if self.assistantScores == nil {
+                await self.loadAssistantModelScores()
+            }
+            if self.assistantState.masterModels.isEmpty {
+                _ = await self.refreshAssistantState(probe: false, fresh: false, quiet: true)
+            }
+        }
+        modelCatalogEnsureTask = task
+        await task.value
+    }
+
     private func applyBootstrap(_ boot: HubBootstrapPayload, applySessions: Bool, applyInteractions: Bool) {
         if applySessions {
             updateUnreadFromTransition(newSessions: boot.sessions)
@@ -1235,9 +1315,45 @@ public final class AppCoordinator: ObservableObject {
         }
         if groups != boot.groups { groups = boot.groups }
         if !boot.groupColors.isEmpty && groupColors != boot.groupColors { groupColors = boot.groupColors }
-        if capabilities != boot.capabilities { capabilities = boot.capabilities }
-        if modelsByHarness != boot.modelsByHarness { modelsByHarness = boot.modelsByHarness }
-        if modelOptionsByHarness != boot.models { modelOptionsByHarness = boot.models }
+
+        // Preserve non-empty per-harness model/effort lists across transient adapter timeouts on the same endpoint
+        var mergedCapabilities = boot.capabilities
+        for (h, prevCap) in capabilities {
+            if var incomingCap = mergedCapabilities[h] {
+                if incomingCap.models.isEmpty && !prevCap.models.isEmpty {
+                    incomingCap.models = prevCap.models
+                }
+                if incomingCap.efforts.isEmpty && !prevCap.efforts.isEmpty {
+                    incomingCap.efforts = prevCap.efforts
+                }
+                if incomingCap.defaultModel.isEmpty && !prevCap.defaultModel.isEmpty {
+                    incomingCap.defaultModel = prevCap.defaultModel
+                }
+                mergedCapabilities[h] = incomingCap
+            } else {
+                mergedCapabilities[h] = prevCap
+            }
+        }
+        var mergedModelOptions = boot.models
+        for (h, prevModels) in modelOptionsByHarness where !prevModels.isEmpty {
+            if mergedModelOptions[h]?.isEmpty ?? true {
+                mergedModelOptions[h] = prevModels
+            } else if let incoming = mergedModelOptions[h] {
+                mergedModelOptions[h] = HubUnifiedModelCatalog.mergeOptionLists(
+                    primary: incoming,
+                    secondary: prevModels,
+                    harness: h
+                )
+            }
+        }
+        var mergedModelIds = boot.modelsByHarness
+        for (h, opts) in mergedModelOptions where !opts.isEmpty {
+            mergedModelIds[h] = opts.map(\.id)
+        }
+
+        if capabilities != mergedCapabilities { capabilities = mergedCapabilities }
+        if modelsByHarness != mergedModelIds { modelsByHarness = mergedModelIds }
+        if modelOptionsByHarness != mergedModelOptions { modelOptionsByHarness = mergedModelOptions }
         if workspaces != boot.workspaces { workspaces = boot.workspaces }
         if codexProjects != boot.codexProjects { codexProjects = boot.codexProjects }
         if openclawAgents != boot.openclawAgents { openclawAgents = boot.openclawAgents }
@@ -3178,12 +3294,18 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func loadModelOverviewIfNeeded() async {
-        guard authenticated, !isOfflineFallback, overviewSnapshot == nil else { return }
+        guard authenticated, !isOfflineFallback else { return }
         let endpoint = activeEndpoint
-        guard let overview = try? await apiClient.fetchOverview(endpoint: endpoint, fresh: false),
-              !Task.isCancelled, authenticated, endpoint == activeEndpoint,
-              overviewSnapshot == nil else { return }
-        overviewSnapshot = overview
+        if overviewSnapshot == nil {
+            if let overview = try? await apiClient.fetchOverview(endpoint: endpoint, fresh: false),
+               !Task.isCancelled, authenticated, endpoint == activeEndpoint,
+               overviewSnapshot == nil {
+                overviewSnapshot = overview
+            }
+        }
+        if capabilities.isEmpty || modelOptionsByHarness.isEmpty || assistantScores == nil {
+            await ensureModelsLoaded(forceFresh: false)
+        }
     }
 
     // MARK: Skills Matrix

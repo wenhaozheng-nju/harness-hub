@@ -8,52 +8,7 @@ import UIKit
 
 // MARK: - Wrapping Pill Flow Layout
 
-private struct AssistantFlowLayout: Layout {
-    var horizontalSpacing: CGFloat = 6
-    var verticalSpacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxUsedWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > 0 && currentX + size.width > maxWidth {
-                currentX = 0
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            rowHeight = max(rowHeight, size.height)
-            maxUsedWidth = max(maxUsedWidth, currentX + size.width)
-            currentX += size.width + horizontalSpacing
-        }
-        return CGSize(width: proposal.width ?? maxUsedWidth, height: currentY + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
-                currentX = bounds.minX
-                currentY += rowHeight + verticalSpacing
-                rowHeight = 0
-            }
-            subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
-            )
-            rowHeight = max(rowHeight, size.height)
-            currentX += size.width + horizontalSpacing
-        }
-    }
-}
+private typealias AssistantFlowLayout = HubFlowLayout
 
 // MARK: - Pure-Native JPEG Image Encoder (<= 4 MiB)
 
@@ -159,10 +114,12 @@ private enum AssistantDisplayMeta {
         }
         let cleaned = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "默认主控" }
-        if let tail = cleaned.split(separator: ":").last {
-            return String(tail)
+        let formatted = HubTheme.cleanModelDisplayLabel(cleaned)
+        if let dotPart = formatted.components(separatedBy: "·").last?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !dotPart.isEmpty {
+            return dotPart
         }
-        return cleaned.split(separator: "/").last.map(String.init) ?? cleaned
+        return formatted
     }
 
     static func fullMasterModelLabel(
@@ -172,7 +129,7 @@ private enum AssistantDisplayMeta {
         if let spec = masterModels.first(where: { $0.id == id }) {
             return spec.label
         }
-        return id.isEmpty ? "主 Agent" : id
+        return id.isEmpty ? "主 Agent" : HubTheme.cleanModelDisplayLabel(id)
     }
 
     static func threadStatusBadge(_ status: String) -> (label: String, color: Color) {
@@ -562,21 +519,26 @@ public struct NativeUnifiedAssistantView: View {
                     coordinator.triggerHaptic(.light)
                     showPreferencesSheet = true
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Circle()
                             .fill(healthMeta.color)
                             .frame(width: 7, height: 7)
+                            .fixedSize()
                         Text(healthMeta.label)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(HubTheme.textPrimary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         Text("·")
                             .foregroundStyle(HubTheme.textTertiary)
+                            .fixedSize()
                         Text(shortModel)
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(HubTheme.textSecondary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
+                    .frame(minWidth: 0)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .background(
@@ -584,14 +546,17 @@ public struct NativeUnifiedAssistantView: View {
                             .fill(HubTheme.surface)
                             .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
                     )
+                    .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(-1)
 
                 HubPillTag(
                     isPlanMode ? "先审后派" : "自动派活",
                     color: isPlanMode ? HubTheme.warn : HubTheme.accent,
                     icon: isPlanMode ? "checklist" : "bolt.fill"
                 )
+                .fixedSize()
 
                 Spacer(minLength: 4)
 
@@ -616,6 +581,7 @@ public struct NativeUnifiedAssistantView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .disabled(coordinator.isLoadingAssistant || !coordinator.authenticated)
                 .accessibilityLabel("刷新主控与配额")
 
@@ -631,6 +597,7 @@ public struct NativeUnifiedAssistantView: View {
                         .background(Circle().fill(HubTheme.surfaceSubtle))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .accessibilityLabel(showQuotaStrip ? "收起配额脉冲条" : "展开配额脉冲条")
             }
 
@@ -1205,7 +1172,9 @@ public struct NativeUnifiedAssistantView: View {
             // Mode toggle pill + Master Model quick menu
             HStack(spacing: 8) {
                 dispatchModeTogglePill
+                    .fixedSize()
                 masterModelQuickMenu
+                    .layoutPriority(-1)
                 Spacer(minLength: 4)
                 if isEncodingImages {
                     HStack(spacing: 4) {
@@ -1213,7 +1182,9 @@ public struct NativeUnifiedAssistantView: View {
                         Text("处理图片…")
                             .font(.system(size: 11))
                             .foregroundStyle(HubTheme.textSecondary)
+                            .lineLimit(1)
                     }
+                    .fixedSize()
                 } else if coordinator.assistantState.preferences.autoEscalate {
                     Button {
                         coordinator.triggerHaptic(.light)
@@ -1225,6 +1196,7 @@ public struct NativeUnifiedAssistantView: View {
                         HubPillTag("自动升级", color: HubTheme.warn, icon: "bolt.fill")
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, 12)
@@ -1318,11 +1290,15 @@ public struct NativeUnifiedAssistantView: View {
             HStack(spacing: 4) {
                 Image(systemName: "cpu")
                     .font(.system(size: 10.5, weight: .semibold))
+                    .fixedSize()
                 Text(shortLabel)
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 8.5, weight: .bold))
+                    .fixedSize()
             }
             .foregroundStyle(HubTheme.accent)
             .padding(.horizontal, 8.5)
@@ -1332,6 +1308,7 @@ public struct NativeUnifiedAssistantView: View {
                     .fill(HubTheme.accent.opacity(0.12))
                     .overlay(Capsule().stroke(HubTheme.accent.opacity(0.28), lineWidth: 1))
             )
+            .clipShape(Capsule())
         }
     }
 
@@ -1761,13 +1738,18 @@ private struct AssistantTurnCardView: View {
                 Image(systemName: "sparkles")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(HubTheme.accent)
+                    .fixedSize()
                 Text("主 Agent · \(masterLabel)")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(HubTheme.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0)
+                    .layoutPriority(-1)
 
                 if turn.masterFallbackUsed {
                     HubPillTag("已自动回退", color: HubTheme.warn, icon: "arrow.triangle.branch")
+                        .fixedSize()
                 }
 
                 Spacer(minLength: 4)
@@ -1778,9 +1760,12 @@ private struct AssistantTurnCardView: View {
                         Text(busyStatusLabel(turn.status))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(HubTheme.accent)
+                            .lineLimit(1)
                     }
+                    .fixedSize()
                 } else if turn.isAwaitingConfirm {
                     HubPillTag("待你确认", color: HubTheme.warn, icon: "hand.tap.fill")
+                        .fixedSize()
                 }
             }
 
@@ -2027,7 +2012,11 @@ private struct AssistantTurnCardView: View {
                 }
 
                 if !routing.model.isEmpty {
-                    HubPillTag(routing.model, color: HubTheme.textPrimary, icon: "cpu")
+                    let cleanModel = HubTheme.cleanModelDisplayLabel(
+                        routing.model,
+                        options: coordinator.resolvedModelOptions(for: routing.harness)
+                    )
+                    HubPillTag(cleanModel, color: HubTheme.textPrimary, icon: "cpu")
                 }
 
                 if !routing.reasoningEffort.isEmpty {
@@ -2220,6 +2209,15 @@ private struct AssistantTurnCardView: View {
 
     private func formatRoutingScoreLine(_ routing: AssistantRoutingDecision) -> String? {
         var parts: [String] = []
+        if !routing.model.isEmpty {
+            let clean = HubTheme.cleanModelDisplayLabel(
+                routing.model,
+                options: coordinator.resolvedModelOptions(for: routing.harness)
+            )
+            if clean != routing.model {
+                parts.append("ID \(routing.model)")
+            }
+        }
         if let total = routing.modelScoreTotal {
             parts.append("综合 \(String(format: "%.1f", total))")
         }
@@ -2351,7 +2349,11 @@ private struct AssistantTurnCardView: View {
                         HubPillTag(dispatch.projectName, color: HubTheme.textSecondary, icon: "folder.fill")
                     }
                     if !dispatch.model.isEmpty {
-                        HubPillTag(dispatch.model, color: HubTheme.textPrimary, icon: "cpu")
+                        let cleanModel = HubTheme.cleanModelDisplayLabel(
+                            dispatch.model,
+                            options: coordinator.resolvedModelOptions(for: dispatch.harness)
+                        )
+                        HubPillTag(cleanModel, color: HubTheme.textPrimary, icon: "cpu")
                     }
                     if !dispatch.reasoningEffort.isEmpty {
                         HubPillTag("推理：\(dispatch.reasoningEffort)", color: HubTheme.accent)
@@ -2580,10 +2582,16 @@ private struct AssistantTurnCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             if let plan = suggestedPlan {
                 VStack(alignment: .leading, spacing: 3) {
+                    let cleanPlanModel = plan.model.isEmpty
+                        ? ""
+                        : HubTheme.cleanModelDisplayLabel(
+                            plan.model,
+                            options: coordinator.resolvedModelOptions(for: plan.harness)
+                        )
                     let targetSummary = [
                         HubTheme.harnessTitle(plan.harness),
                         plan.projectName.isEmpty ? plan.projectCwd : plan.projectName,
-                        plan.model,
+                        cleanPlanModel,
                         plan.reasoningEffort.isEmpty ? "" : "(\(plan.reasoningEffort))",
                     ]
                     .filter { !$0.isEmpty }
@@ -2849,6 +2857,7 @@ private struct AssistantOverrideFormView: View {
     let submitTitle: String
     let submitIcon: String
     let onSubmit: (AssistantTurnOverrides) async -> Void
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var selectedHarness: String
     @State private var selectedProject: String
@@ -2950,7 +2959,13 @@ private struct AssistantOverrideFormView: View {
     private var modelOptions: [HubModelOption] {
         var list = rawModelOptions(for: selectedHarness)
         if !selectedModel.isEmpty && !list.contains(where: { $0.id == selectedModel }) {
-            list.insert(HubModelOption(id: selectedModel, label: selectedModel), at: 0)
+            list.insert(
+                HubModelOption(
+                    id: selectedModel,
+                    label: HubTheme.cleanModelDisplayLabel(selectedModel)
+                ),
+                at: 0
+            )
         }
         if list.isEmpty {
             list.append(HubModelOption(id: "", label: "默认模型"))
@@ -2959,16 +2974,7 @@ private struct AssistantOverrideFormView: View {
     }
 
     private func rawModelOptions(for harness: String) -> [HubModelOption] {
-        if let rich = coordinator.modelOptionsByHarness[harness], !rich.isEmpty {
-            return rich
-        }
-        if let capModels = coordinator.capabilities[harness]?.models, !capModels.isEmpty {
-            return capModels
-        }
-        if let names = coordinator.modelsByHarness[harness], !names.isEmpty {
-            return names.map { HubModelOption(id: $0) }
-        }
-        return []
+        coordinator.resolvedModelOptions(for: harness)
     }
 
     private var effortOptions: [(value: String, label: String)] {
@@ -2991,6 +2997,112 @@ private struct AssistantOverrideFormView: View {
         return coordinator.capabilities[harness]?.efforts ?? []
     }
 
+    private var selectedProjectDisplayLabel: String {
+        if let matched = projectOptions.first(where: { $0.value == selectedProject }) {
+            return matched.label
+        }
+        if selectedProject.isEmpty {
+            return selectedHarness == "openclaw" ? "main" : "默认工作空间"
+        }
+        let leaf = (selectedProject as NSString).lastPathComponent
+        return leaf.isEmpty ? selectedProject : leaf
+    }
+
+    private var selectedModelDisplayLabel: String {
+        if selectedModel.isEmpty {
+            if let def = coordinator.capabilities[selectedHarness]?.defaultModel, !def.isEmpty {
+                return "默认 · \(HubTheme.cleanModelDisplayLabel(def, options: modelOptions))"
+            }
+            return "默认模型"
+        }
+        return HubTheme.cleanModelDisplayLabel(selectedModel, options: modelOptions)
+    }
+
+    private var selectedEffortDisplayLabel: String {
+        if let matched = effortOptions.first(where: { $0.value == selectedEffort }) {
+            return matched.label
+        }
+        return selectedEffort.isEmpty ? "随模式自动" : selectedEffort
+    }
+
+    private var harnessMenuField: some View {
+        overrideMenuField(
+            title: "目标引擎",
+            selectedText: HubTheme.harnessTitle(selectedHarness)
+        ) {
+            ForEach(harnessChoices, id: \.self) { h in
+                Button {
+                    selectedHarness = h
+                } label: {
+                    if selectedHarness == h {
+                        Label(HubTheme.harnessTitle(h), systemImage: "checkmark")
+                    } else {
+                        Text(HubTheme.harnessTitle(h))
+                    }
+                }
+            }
+        }
+    }
+
+    private var projectMenuField: some View {
+        overrideMenuField(
+            title: selectedHarness == "openclaw" ? "OpenClaw Agent" : "项目目录",
+            selectedText: selectedProjectDisplayLabel
+        ) {
+            ForEach(projectOptions, id: \.value) { opt in
+                Button {
+                    selectedProject = opt.value
+                } label: {
+                    if selectedProject == opt.value {
+                        Label(opt.label, systemImage: "checkmark")
+                    } else {
+                        Text(opt.label)
+                    }
+                }
+            }
+        }
+    }
+
+    private var modelMenuField: some View {
+        overrideMenuField(
+            title: "执行模型",
+            selectedText: selectedModelDisplayLabel
+        ) {
+            ForEach(modelOptions) { m in
+                let cleanTitle = m.id.isEmpty ? m.label : HubTheme.cleanModelDisplayLabel(m.id, options: [m])
+                let suffix = m.quotaText.isEmpty ? "" : " · \(m.quotaText)"
+                Button {
+                    selectedModel = m.id
+                } label: {
+                    if selectedModel == m.id {
+                        Label("\(cleanTitle)\(suffix)", systemImage: "checkmark")
+                    } else {
+                        Text("\(cleanTitle)\(suffix)")
+                    }
+                }
+            }
+        }
+    }
+
+    private var effortMenuField: some View {
+        overrideMenuField(
+            title: "推理复杂度",
+            selectedText: selectedEffortDisplayLabel
+        ) {
+            ForEach(effortOptions, id: \.value) { opt in
+                Button {
+                    selectedEffort = opt.value
+                } label: {
+                    if selectedEffort == opt.value {
+                        Label(opt.label, systemImage: "checkmark")
+                    } else {
+                        Text(opt.label)
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         if harnessChoices.isEmpty {
             HStack(spacing: 8) {
@@ -3005,51 +3117,27 @@ private struct AssistantOverrideFormView: View {
             .background(RoundedRectangle(cornerRadius: 10).fill(HubTheme.warn.opacity(0.12)))
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 8),
-                        GridItem(.flexible(), spacing: 8),
-                    ],
-                    spacing: 8
-                ) {
-                    pickerField(title: "目标引擎") {
-                        Picker("目标引擎", selection: $selectedHarness) {
-                            ForEach(harnessChoices, id: \.self) { h in
-                                Text(HubTheme.harnessTitle(h)).tag(h)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
+                if horizontalSizeClass == .regular {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 8),
+                            GridItem(.flexible(), spacing: 8),
+                        ],
+                        spacing: 8
+                    ) {
+                        harnessMenuField
+                        projectMenuField
+                        modelMenuField
+                        effortMenuField
                     }
-
-                    pickerField(title: selectedHarness == "openclaw" ? "OpenClaw Agent" : "项目目录") {
-                        Picker("项目 / Agent", selection: $selectedProject) {
-                            ForEach(projectOptions, id: \.value) { opt in
-                                Text(opt.label).tag(opt.value)
-                            }
+                } else {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            harnessMenuField
+                            effortMenuField
                         }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                    }
-
-                    pickerField(title: "执行模型") {
-                        Picker("执行模型", selection: $selectedModel) {
-                            ForEach(modelOptions) { m in
-                                Text(m.label).tag(m.id)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
-                    }
-
-                    pickerField(title: "推理复杂度") {
-                        Picker("推理复杂度", selection: $selectedEffort) {
-                            ForEach(effortOptions, id: \.value) { opt in
-                                Text(opt.label).tag(opt.value)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
+                        projectMenuField
+                        modelMenuField
                     }
                 }
 
@@ -3092,6 +3180,10 @@ private struct AssistantOverrideFormView: View {
             .onAppear {
                 reconcileAllSelections(preserveExisting: true)
             }
+            .task(id: selectedHarness) {
+                await coordinator.ensureModelsLoaded(for: selectedHarness)
+                reconcileAllSelections(preserveExisting: true)
+            }
             .onChange(of: selectedHarness) { _, _ in
                 reconcileAllSelections(preserveExisting: false)
             }
@@ -3101,24 +3193,43 @@ private struct AssistantOverrideFormView: View {
         }
     }
 
-    private func pickerField<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+    private func overrideMenuField<MenuItems: View>(
+        title: String,
+        selectedText: String,
+        @ViewBuilder items: () -> MenuItems
+    ) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(title)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textSecondary)
-            HStack {
-                content()
-                    .tint(HubTheme.textPrimary)
-                Spacer(minLength: 0)
+                .lineLimit(1)
+            Menu {
+                items()
+            } label: {
+                HStack(spacing: 4) {
+                    Text(selectedText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(HubTheme.surfaceSubtle)
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(HubTheme.border, lineWidth: 1))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(HubTheme.surfaceSubtle)
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(HubTheme.border, lineWidth: 1))
-            )
+            .buttonStyle(.plain)
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     private func reconcileAllSelections(preserveExisting: Bool) {

@@ -227,11 +227,12 @@ public struct AssistantModelScoresSheet: View {
         let scoreTint = unavailable ? HubTheme.textTertiary : scoreColor(totalScore)
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Header row: rank, harness, tier, status
-            HStack(spacing: 6) {
+            // Header row: rank, harness, tier, status (flow-wrapped so 5 pills never overflow 338pt cards)
+            HubFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                 Text("#\(rank)")
                     .font(.system(size: 11, weight: .bold).monospacedDigit())
                     .foregroundStyle(rank <= 3 && !unavailable ? HubTheme.accent : HubTheme.textTertiary)
+                    .lineLimit(1)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2.5)
                     .background(
@@ -252,19 +253,20 @@ public struct AssistantModelScoresSheet: View {
                     HubPillTag("高性价比满档", color: HubTheme.ok, icon: "leaf.fill")
                 }
 
-                Spacer(minLength: 4)
-
                 HubPillTag(status.label, color: status.color, icon: status.icon)
             }
 
-            // Model display name & ID
+        let displayLabel = model.displayName.isEmpty || model.displayName == model.modelId
+            ? HubTheme.cleanModelDisplayLabel(model.modelId)
+            : model.displayName
+        // Model display name & ID
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.displayName)
+                Text(displayLabel)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(unavailable ? HubTheme.textSecondary : HubTheme.textPrimary)
                     .lineLimit(2)
 
-                if model.displayName != model.modelId {
+                if displayLabel != model.modelId {
                     Text(model.modelId)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(HubTheme.textTertiary)
@@ -422,16 +424,22 @@ public struct AssistantModelScoresSheet: View {
             Image(systemName: icon)
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(tint)
+                .fixedSize()
             Text(label)
                 .font(.system(size: 11))
                 .foregroundStyle(HubTheme.textSecondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
             Spacer(minLength: 2)
             Text(formatted)
                 .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .fixedSize()
         }
-        .padding(.horizontal, 8)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .padding(.horizontal, 7)
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 8)

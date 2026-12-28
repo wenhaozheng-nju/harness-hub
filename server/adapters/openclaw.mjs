@@ -11,6 +11,12 @@ import {
   writeFileAtomic
 } from "../lib/platform.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import {
+  deduplicateDatedModelSnapshots,
+  formatHumanModelName,
+  isNonChatModelId,
+} from "../lib/model-catalog-utils.mjs";
 import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { createCliFlagProbe } from "../lib/native-cli-capabilities.mjs";
 import {
@@ -626,6 +632,8 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
 
     const addModel = (entry) => {
       if (!entry?.id || seen.has(entry.id)) return;
+      const leafId = entry.id.includes("/") ? entry.id.split("/").slice(1).join("/") : entry.id;
+      if (isNonChatModelId(leafId) || /^mai[-_/]/i.test(leafId)) return;
       if (allowSet.size > 0 && !allowSet.has(entry.id)) return;
       seen.add(entry.id);
       models.push(entry);
@@ -641,10 +649,12 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
         const rawId = typeof m === "string" ? m : m?.id;
         const fullId = formatCanonicalModel(rawId, providerId);
         if (!fullId) continue;
-        const shortName =
+        const leafId = fullId.split("/").slice(1).join("/") || fullId;
+        const explicitName =
           typeof m === "object" && typeof m?.name === "string" && m.name.trim()
             ? scrubSecrets(m.name.trim()).slice(0, 120)
-            : fullId.split("/").slice(1).join("/") || fullId;
+            : "";
+        const friendly = formatHumanModelName(leafId, explicitName);
         const reasoning = typeof m === "object" ? m?.reasoning !== false : true;
         let efforts;
         if (!reasoning) {
@@ -658,7 +668,9 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
         const ctxWin = typeof m === "object" ? Number(m?.contextWindow || 0) : 0;
         addModel({
           id: fullId,
-          label: `${shortName} (${providerId})`,
+          displayName: friendly,
+          name: friendly,
+          label: `${friendly} (${providerId})`,
           provider: providerId,
           default: Boolean(defaultModel && fullId === defaultModel),
           reasoning,
@@ -679,25 +691,33 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
       const fullId = normalizeSafeModelId(rawId);
       if (!fullId) continue;
       const provider = fullId.includes("/") ? fullId.split("/")[0] : "openclaw";
+      const leafId = fullId.includes("/") ? fullId.split("/").slice(1).join("/") : fullId;
       const meta = defaultsModels[fullId] || {};
-      const shortName = meta.name || meta.alias || (fullId.includes("/") ? fullId.split("/").slice(1).join("/") : fullId);
+      const explicitName = meta.name || meta.alias || "";
+      const friendly = formatHumanModelName(leafId, explicitName);
       addModel({
         id: fullId,
-        label: provider !== "openclaw" ? `${shortName} (${provider})` : shortName,
+        displayName: friendly,
+        name: friendly,
+        label: provider !== "openclaw" ? `${friendly} (${provider})` : friendly,
         provider,
         default: Boolean(defaultModel && fullId === defaultModel),
         ...(meta.reasoning === false ? { reasoning: false, efforts: ["off"] } : {}),
       });
     }
 
-    if (models.length === 0) {
-      return [{ id: "default", label: "OpenClaw Default Agent", provider: "openclaw", default: true }];
+    const deduped = deduplicateDatedModelSnapshots(models, {
+      preserveIds: defaultModel ? [defaultModel] : [],
+    });
+
+    if (deduped.length === 0) {
+      return [{ id: "default", displayName: "OpenClaw Default Agent", name: "OpenClaw Default Agent", label: "OpenClaw Default Agent", provider: "openclaw", default: true }];
     }
 
-    if (!models.some((m) => m.default)) {
-      models[0].default = true;
+    if (!deduped.some((m) => m.default)) {
+      deduped[0].default = true;
     }
-    return models;
+    return deduped;
   };
 
   const listAgents = async () => {
@@ -1411,6 +1431,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     cwd,
     prompt,
     model,
+    restrictDispatchModel = false,
     mode,
     thinking,
     reasoningEffort,
@@ -1419,6 +1440,9 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     relayChain,
     onEvent
   } = {}) => {
+    if (restrictDispatchModel && model) {
+      assertDispatchModelAllowed(model);
+    }
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt) {

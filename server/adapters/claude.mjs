@@ -21,6 +21,12 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import {
+  deduplicateDatedModelSnapshots,
+  formatHumanModelName,
+  sanitizeChatModelCatalog,
+} from "../lib/model-catalog-utils.mjs";
 import { normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { createCliFlagProbe, createCliHelpProbe } from "../lib/native-cli-capabilities.mjs";
 import { findBinaryOnPath } from "../discovery/local.mjs";
@@ -280,9 +286,9 @@ export function createClaudeInteractionChannel({ runId = "", getSessionId = () =
 }
 
 const PUBLIC_CLAUDE_MODELS = Object.freeze([
-  { id: "sonnet", label: "Claude Sonnet (Official CLI)", provider: "anthropic", default: true },
-  { id: "opus", label: "Claude Opus (Official CLI)", provider: "anthropic" },
-  { id: "haiku", label: "Claude Haiku (Official CLI)", provider: "anthropic" }
+  { id: "sonnet", displayName: "Claude Sonnet", name: "Claude Sonnet", label: "Claude Sonnet (Official CLI)", provider: "anthropic", default: true },
+  { id: "opus", displayName: "Claude Opus", name: "Claude Opus", label: "Claude Opus (Official CLI)", provider: "anthropic" },
+  { id: "haiku", displayName: "Claude Haiku", name: "Claude Haiku", label: "Claude Haiku (Official CLI)", provider: "anthropic" }
 ]);
 
 async function readBoundedText(filePath, maxBytes = MAX_JSONL_BYTES) {
@@ -638,7 +644,94 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     };
   };
 
-  const listModels = async () => PUBLIC_CLAUDE_MODELS.map((m) => ({ ...m }));
+  let modelCatalog = { until: 0, promise: null };
+
+  const loadModelCatalog = async () => {
+    const fallback = () => PUBLIC_CLAUDE_MODELS.map((m) => ({ ...m }));
+    if (config.demo) return fallback();
+    let settings = null;
+    try {
+      const settingsPath = assertPathUnderRoots(path.join(claudeHome, "settings.json"), [claudeHome]);
+      settings = JSON.parse(await readBoundedText(settingsPath, 256 * 1024));
+    } catch {}
+    const pickerOptions = Array.isArray(settings?.modelPicker?.options)
+      ? settings.modelPicker.options
+      : [];
+    const envModel = String(
+      settings?.env?.ANTHROPIC_MODEL || settings?.model || ""
+    ).trim();
+    const rawBaseUrl = String(
+      config.claudeModelsUrl ||
+      process.env.HARNESS_HUB_CLAUDE_MODELS_URL ||
+      settings?.env?.ANTHROPIC_BASE_URL ||
+      ""
+    ).trim();
+    let gatewayItems = [];
+    if (rawBaseUrl && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(rawBaseUrl)) {
+      try {
+        const endpoint = rawBaseUrl.endsWith("/v1/models")
+          ? rawBaseUrl
+          : `${rawBaseUrl.replace(/\/+$/, "")}/v1/models`;
+        const res = await fetch(endpoint, { signal: AbortSignal.timeout(1200) });
+        if (res.ok) {
+          const payload = await res.json();
+          if (Array.isArray(payload?.data)) gatewayItems = payload.data;
+          else if (Array.isArray(payload?.models)) gatewayItems = payload.models;
+        }
+      } catch {}
+    }
+    const rawCandidates = [
+      ...pickerOptions.map((opt) =>
+        typeof opt === "string"
+          ? { id: opt, label: formatHumanModelName(opt) }
+          : {
+              id: String(opt?.value || opt?.id || opt?.model || "").trim(),
+              displayName: opt?.label || opt?.displayName || opt?.name || "",
+              description: opt?.description || "",
+            }
+      ),
+      ...gatewayItems,
+    ].filter((entry) => entry && (typeof entry === "string" || entry.id));
+    if (!rawCandidates.length && !envModel) return fallback();
+    const sanitized = deduplicateDatedModelSnapshots(
+      sanitizeChatModelCatalog(rawCandidates, { excludeMai: true, defaultProvider: "anthropic" }),
+      { preserveIds: envModel ? [envModel] : [] }
+    );
+    const merged = sanitized.length ? sanitized : fallback();
+    if (envModel && !/^mai[-_/]/i.test(envModel)) {
+      const idx = merged.findIndex((m) => m.id === envModel);
+      const chosen = idx >= 0
+        ? merged.splice(idx, 1)[0]
+        : {
+            id: envModel,
+            displayName: formatHumanModelName(envModel),
+            name: formatHumanModelName(envModel),
+            label: formatHumanModelName(envModel),
+            provider: "anthropic",
+          };
+      for (const m of merged) delete m.default;
+      merged.unshift({ ...chosen, default: true });
+    } else if (merged.length && !merged.some((m) => m.default)) {
+      merged[0].default = true;
+    }
+    return merged.map((m) => {
+      const friendly = formatHumanModelName(m.id, m.displayName || m.name);
+      return {
+        ...m,
+        displayName: friendly,
+        name: friendly,
+        label: m.label || friendly,
+      };
+    });
+  };
+
+  const listModels = async () => {
+    const now = Date.now();
+    if (!modelCatalog.promise || modelCatalog.until <= now) {
+      modelCatalog = { until: now + 30_000, promise: loadModelCatalog() };
+    }
+    return modelCatalog.promise;
+  };
 
   const saveHubSession = async (record) => {
     const cleanFile = safeSessionFilename(record.session.id);
@@ -903,7 +996,10 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     };
   };
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, claudeMode, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, restrictDispatchModel = false, mode, claudeMode, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
+    if (restrictDispatchModel && model) {
+      assertDispatchModelAllowed(model);
+    }
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {

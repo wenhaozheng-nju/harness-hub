@@ -733,7 +733,7 @@ export function createCrossHarnessController({
                   '"' +
                   (m.id === selectedValue ? " selected" : "") +
                   ">" +
-                  escHtml(m.displayName || m.name || m.id) +
+                  escHtml(m.displayName || m.name || m.label || m.id) +
                   "</option>"
               )
               .join("") +
@@ -750,7 +750,7 @@ export function createCrossHarnessController({
           '"' +
           (m.id === selectedValue ? " selected" : "") +
           ">" +
-          escHtml(m.displayName || m.name || m.id) +
+          escHtml(m.displayName || m.name || m.label || m.id) +
           "</option>"
       )
       .join("");
@@ -846,7 +846,9 @@ export function createCrossHarnessController({
       );
     } else {
       const defModel = cap.defaultModel || "";
-      const modelLabel = defModel ? "默认 (" + defModel + ")" : "使用引擎默认模型";
+      const defObj = models.find((m) => m.id === defModel);
+      const defFriendly = defObj ? (defObj.displayName || defObj.name || defObj.label || defModel) : defModel;
+      const modelLabel = defFriendly ? "默认 (" + defFriendly + ")" : "使用引擎默认模型";
       if (models.length) {
         fields.push(
           '<label class="ch-field"><span>模型（可选）</span>' +

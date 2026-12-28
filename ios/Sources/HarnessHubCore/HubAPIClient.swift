@@ -1325,8 +1325,9 @@ public actor HubAPIClient {
 
     // MARK: Bootstrap & Sessions
 
-    public func fetchBootstrap(endpoint: HubEndpoint) async throws -> HubBootstrapPayload {
-        let data = try await performGET(endpoint: endpoint, path: "/api/bootstrap", timeout: 25)
+    public func fetchBootstrap(endpoint: HubEndpoint, fresh: Bool = false) async throws -> HubBootstrapPayload {
+        let path = fresh ? "/api/bootstrap?fresh=1" : "/api/bootstrap"
+        let data = try await performGET(endpoint: endpoint, path: path, timeout: 25)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return HubBootstrapPayload()
         }
@@ -1362,21 +1363,42 @@ public actor HubAPIClient {
                 if let list = rawArr as? [Any] {
                     let parsed = list.compactMap(HubModelOption.fromAny)
                     if !parsed.isEmpty {
-                        models[harness] = parsed
-                        modelsByHarness[harness] = parsed.map(\.id)
+                        let merged = HubUnifiedModelCatalog.mergeOptionLists(
+                            primary: parsed,
+                            secondary: capabilities[harness]?.models ?? [],
+                            harness: harness
+                        )
+                        models[harness] = merged
+                        modelsByHarness[harness] = merged.map(\.id)
                     }
                 }
             }
         }
         for (h, desc) in capabilities {
-            if models[h] == nil && !desc.models.isEmpty {
-                models[h] = desc.models
-                modelsByHarness[h] = desc.models.map(\.id)
+            if !desc.models.isEmpty {
+                let merged = HubUnifiedModelCatalog.mergeOptionLists(
+                    primary: models[h] ?? [],
+                    secondary: desc.models,
+                    harness: h
+                )
+                models[h] = merged
+                modelsByHarness[h] = merged.map(\.id)
             }
         }
-        if modelsByHarness.isEmpty, let overviewModels = overview?.models, !overviewModels.isEmpty {
-            models["all"] = overviewModels
-            modelsByHarness["all"] = overviewModels.map(\.id)
+        if let overviewModels = overview?.models, !overviewModels.isEmpty {
+            if models["copilot"]?.isEmpty ?? true {
+                let mergedCopilot = HubUnifiedModelCatalog.mergeOptionLists(
+                    primary: models["copilot"] ?? [],
+                    secondary: overviewModels,
+                    harness: "copilot"
+                )
+                models["copilot"] = mergedCopilot
+                modelsByHarness["copilot"] = mergedCopilot.map(\.id)
+            }
+            if modelsByHarness.isEmpty {
+                models["all"] = overviewModels
+                modelsByHarness["all"] = overviewModels.map(\.id)
+            }
         }
 
         let openclawAgents = HubJSON.dictArray(obj, "openclawAgents").compactMap(HubOpenClawAgent.fromJSON)

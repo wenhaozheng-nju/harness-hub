@@ -22,6 +22,12 @@ import {
 import { COPILOT_IMAGE_ONLY_PROMPT, stripInputImageMarkers } from "../lib/input-images.mjs";
 import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
+import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import {
+  deduplicateDatedModelSnapshots,
+  formatHumanModelName,
+  isNonChatModelId,
+} from "../lib/model-catalog-utils.mjs";
 import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { countDialogueMessages, mergeHubAndNativeMessages } from "./transcript.mjs";
 import {
@@ -90,10 +96,10 @@ function normalizeSqliteTimestampMs(msVal, secVal, fallbackMs) {
 }
 
 const PUBLIC_CODEX_MODELS = Object.freeze([
-  { id: "gpt-5-codex", label: "GPT-5 Codex", provider: "openai", default: true },
-  { id: "gpt-5", label: "GPT-5", provider: "openai" },
-  { id: "o4-mini", label: "o4-mini", provider: "openai" },
-  { id: "o3", label: "o3", provider: "openai" }
+  { id: "gpt-5-codex", displayName: "GPT-5 Codex", name: "GPT-5 Codex", label: "GPT-5 Codex", provider: "openai", default: true },
+  { id: "gpt-5", displayName: "GPT-5", name: "GPT-5", label: "GPT-5", provider: "openai" },
+  { id: "o4-mini", displayName: "o4-mini", name: "o4-mini", label: "o4-mini", provider: "openai" },
+  { id: "o3", displayName: "o3", name: "o3", label: "o3", provider: "openai" }
 ]);
 
 function parseNativeModelCatalog(items) {
@@ -101,21 +107,25 @@ function parseNativeModelCatalog(items) {
   return items.filter((model) => !model?.hidden && model?.visibility !== "hide")
     .map((model) => {
       const id = String(model?.model || model?.slug || model?.id || "").trim();
+      if (!id || isNonChatModelId(id) || /^mai[-_/]/i.test(id)) return null;
       const rawLevels = model?.supportedReasoningEfforts ?? model?.supported_reasoning_levels;
       const efforts = Array.isArray(rawLevels)
         ? [...new Set(rawLevels.map((level) => String(level?.reasoningEffort || level?.effort || level || "").trim())
           .filter((level) => /^[a-z][a-z0-9_-]{0,31}$/.test(level)))]: undefined;
       const defaultEffort = model?.defaultReasoningEffort || model?.default_reasoning_level;
+      const friendly = formatHumanModelName(id, model?.displayName || model?.display_name);
       return {
         id,
-        label: model?.displayName || model?.display_name || id,
+        displayName: friendly,
+        name: friendly,
+        label: friendly,
         provider: "openai",
         ...(model?.isDefault ? { default: true } : {}),
         ...(efforts ? { efforts } : {}),
         ...(efforts?.includes(defaultEffort) ? { defaultEffort } : {}),
       };
     })
-    .filter((model) => model.id);
+    .filter((model) => model?.id);
 }
 
 function rolloutTail(buffer, truncated) {
@@ -1393,17 +1403,26 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     const settings = nativeConfig.split(/^\s*\[/m, 1)[0];
     const cfgModel = settings.match(/^\s*model\s*=\s*["']([^"'\r\n]+)["']/m)?.[1]?.trim();
     const cfgEffort = settings.match(/^\s*model_reasoning_effort\s*=\s*["']([^"'\r\n]+)["']/m)?.[1]?.trim();
-    if (cfgModel) {
+    if (cfgModel && !/^mai[-_/]/i.test(cfgModel) && !isNonChatModelId(cfgModel)) {
       const index = list.findIndex((model) => model.id === cfgModel);
+      const friendlyCfg = formatHumanModelName(cfgModel);
       const configured = index < 0
-        ? { id: cfgModel, label: `${cfgModel} (configured)`, provider: "openai" }
+        ? { id: cfgModel, displayName: friendlyCfg, name: friendlyCfg, label: `${friendlyCfg} (configured)`, provider: "openai" }
         : list.splice(index, 1)[0];
       for (const model of list) delete model.default;
       list.unshift({ ...configured, default: true,
         ...(configured.efforts?.includes(cfgEffort) ? { defaultEffort: cfgEffort } : {}),
       });
     }
-    return list;
+    return deduplicateDatedModelSnapshots(list, { preserveIds: cfgModel ? [cfgModel] : [] }).map((entry) => {
+      const friendly = formatHumanModelName(entry.id, entry.displayName || entry.name);
+      return {
+        ...entry,
+        displayName: friendly,
+        name: friendly,
+        label: entry.label || friendly,
+      };
+    });
   };
 
   const listModels = () => {
@@ -1930,9 +1949,12 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     };
   }
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, sandbox, reasoningEffort, collaborationMode, networkAccess, relayDepth, relayChain, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, restrictDispatchModel = false, mode, sandbox, reasoningEffort, collaborationMode, networkAccess, relayDepth, relayChain, onEvent } = {}) => {
     const safeMode = resolveSafeMode(sandbox || mode);
     const requestedModel = String(model || "").trim();
+    if (restrictDispatchModel && requestedModel) {
+      assertDispatchModelAllowed(requestedModel);
+    }
     const rawEffort = String(reasoningEffort || "").trim().toLowerCase();
     const requestedEffort = ["auto", "default"].includes(rawEffort) ? "" : rawEffort;
     if (requestedEffort && !/^[a-z][a-z0-9_-]{0,31}$/.test(requestedEffort)) {

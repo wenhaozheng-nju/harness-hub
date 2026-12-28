@@ -1,5 +1,63 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isMaiModel, normalizeModelKey } from "./model-scoring.mjs";
+
+const NEGATED_MODEL_PREFIX_RE =
+  /(?:不|不要|别|先别|再别|禁止|请勿|勿|无需|非|\bdon['’]t\b|\bdo not\b|\bnever\b)(?:\s*(?:再|先|去|继续|默认|直接|优先))*\s*$/i;
+
+const EXPLICIT_MODEL_ALIASES = [
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:azure[\s/-]*)?(?:gpt[-\s]*)?6\.3[-\s]*astra\b|(?:调用|使用|用)\s*6\.3\s*astra/i, canonical: "gpt-6.3-astra" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:gpt[-\s]*)?6\.2[-\s]*sol\b/i, canonical: "gpt-6.2-sol" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:azure[\s/-]*)?(?:gpt[-\s]*)?6\.2[-\s]*astra\b/i, canonical: "gpt-6.2-astra" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*mai[-\s]*code[-\s]*2\.1\b/i, canonical: "mai-code-2.1" },
+  { re: /(?:调用|使用|用|通过|走|切(?:换)?到|指定|\buse\b|\bwith\b|\bvia\b)\s*(?:(?:gemini[_-]app\s*\/\s*)?gemini[-\s]*app[-\s]*neon\b|gemini[-\s]*app[-\s]*proxy\b|(?:gemini\s*app\s*)?翻译中继)/i, canonical: "gemini-app-neon" },
+  { re: /(?:调用|使用|用|通过|走|切(?:换)?到|指定|\buse\b|\bwith\b|\bvia\b)\s*(?:gemini[_-]app\s*\/\s*)?gemini[-\s]*app[-\s]*(?:hydrogen|helium)\b/i, canonical: "gemini-app-hydrogen" },
+  { re: /(?:调用|使用|用|通过|走|切(?:换)?到|指定|\buse\b|\bwith\b|\bvia\b)\s*(?:gemini[_-]app\s*\/\s*)?gemini[-\s]*app[-\s]*auto\b/i, canonical: "gemini-app-auto" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:gemini[-\s]*4[-\s]*)?carbon\b/i, canonical: "gemini-4-carbon" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:gemini[-\s]*4[-\s]*)?neon\b/i, canonical: "gemini-4-neon" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:gemini[-\s]*4[-\s]*)?hydrogen\b/i, canonical: "gemini-4-hydrogen" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:gemini[-\s]*)?helium\b/i, canonical: "gemini-helium" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:claude[-\s]*)?opus[-\s]*5[-.\s]*5\b/i, canonical: "claude-opus-5-5" },
+  { re: /(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*(?:claude[-\s]*)?sonnet[-\s]*5[-.\s]*5\b/i, canonical: "claude-sonnet-5-5" },
+];
+
+export function matchModelInCatalog(requestedModel, availableModels = []) {
+  const req = String(requestedModel || "").trim();
+  if (!req || !Array.isArray(availableModels) || !availableModels.length) return null;
+  const lower = req.toLowerCase();
+  const exact =
+    availableModels.find((m) => String(m?.id || "").toLowerCase() === lower) ||
+    availableModels.find((m) => String(m?.shortId || "").toLowerCase() === lower);
+  if (exact) return exact;
+  const reqCanonical = normalizeModelKey(req).canonical;
+  if (!reqCanonical) return null;
+  return availableModels.find((m) => {
+    const id = String(m?.id || "");
+    return normalizeModelKey(id).canonical === reqCanonical || id.toLowerCase().endsWith("/" + lower);
+  }) || null;
+}
+
+export function detectRequestedModel(prompt, availableModels = []) {
+  const text = String(prompt || "");
+  if (!text.trim()) return "";
+  for (const { re, canonical } of EXPLICIT_MODEL_ALIASES) {
+    const m = re.exec(text);
+    if (!m) continue;
+    const prefix = text.slice(Math.max(0, m.index - 18), m.index);
+    if (NEGATED_MODEL_PREFIX_RE.test(prefix)) continue;
+    if (Array.isArray(availableModels) && availableModels.length) {
+      const hit = matchModelInCatalog(canonical, availableModels);
+      if (hit) return hit.id;
+    }
+    return canonical;
+  }
+  for (const match of text.matchAll(/(?:调用|使用|用|切(?:换)?到|指定|\buse\b|\bwith\b)\s*([a-z0-9][a-z0-9._:/-]*(?:\[1m\])?)/gi)) {
+    if (isMaiModel(match[1]) && !NEGATED_MODEL_PREFIX_RE.test(text.slice(Math.max(0, match.index - 18), match.index))) {
+      return match[1];
+    }
+  }
+  return matchRequestedModel(text, availableModels);
+}
 
 export function extractExplicitWorkspacePath(prompt) {
   const text = String(prompt || "");

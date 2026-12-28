@@ -322,24 +322,7 @@ internal enum HubSessionDisplayHelper {
 
     @MainActor
     static func modelOptions(for harness: String, coordinator: AppCoordinator) -> [HubModelOption] {
-        if let descModels = coordinator.capabilities[harness]?.models, !descModels.isEmpty {
-            return descModels
-        }
-        if let opts = coordinator.modelOptionsByHarness[harness], !opts.isEmpty {
-            return opts
-        }
-        if let rawIds = coordinator.modelsByHarness[harness], !rawIds.isEmpty {
-            return rawIds.map { HubModelOption(id: $0) }
-        }
-        if harness.lowercased() == "gemini" {
-            return [
-                HubModelOption(id: "gemini-auto", label: "Gemini (自动/当前)"),
-                HubModelOption(id: "gemini-fast", label: "Gemini 快速 (Fast)"),
-                HubModelOption(id: "gemini-thinking", label: "Gemini 思考 (Thinking)"),
-                HubModelOption(id: "gemini-pro", label: "Gemini Pro"),
-            ]
-        }
-        return []
+        coordinator.resolvedModelOptions(for: harness)
     }
 
     @MainActor
@@ -489,59 +472,6 @@ internal enum HubComposerImageProcessor {
         let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
         return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: newSize))
-        }
-    }
-}
-
-internal struct HubFlowLayout: Layout {
-    var spacing: CGFloat = 6
-    var lineSpacing: CGFloat = 6
-
-    init(spacing: CGFloat = 6, lineSpacing: CGFloat = 6) {
-        self.spacing = spacing
-        self.lineSpacing = lineSpacing
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var curX: CGFloat = 0
-        var curY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var usedWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            if curX > 0 && curX + size.width > maxWidth {
-                curX = 0
-                curY += rowHeight + lineSpacing
-                rowHeight = 0
-            }
-            curX += size.width
-            usedWidth = max(usedWidth, curX)
-            curX += spacing
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: proposal.width ?? usedWidth, height: curY + rowHeight)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var curX = bounds.minX
-        var curY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            if curX > bounds.minX && curX + size.width > bounds.maxX + 0.5 {
-                curX = bounds.minX
-                curY += rowHeight + lineSpacing
-                rowHeight = 0
-            }
-            subview.place(
-                at: CGPoint(x: curX, y: curY),
-                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
-            )
-            curX += size.width + spacing
-            rowHeight = max(rowHeight, size.height)
         }
     }
 }
@@ -1837,10 +1767,12 @@ private struct SessionDirectoryRowView: View, Equatable {
                     }
 
                     if !session.model.isEmpty {
-                        Text("· \(session.model)")
+                        Text("· \(HubTheme.cleanModelDisplayLabel(session.model))")
                             .font(.system(size: 10.5))
                             .foregroundStyle(HubTheme.textTertiary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(minWidth: 0)
                     }
                 }
             }
@@ -2118,7 +2050,10 @@ public struct SessionChatDetailView: View {
     private var subtitleLine: String {
         var parts: [String] = [HubTheme.harnessShortTitle(session.harness)]
         let model = selectedModel.isEmpty ? session.model : selectedModel
-        if !model.isEmpty { parts.append(model) }
+        if !model.isEmpty {
+            let modelOpts = HubSessionDisplayHelper.modelOptions(for: session.harness, coordinator: coordinator)
+            parts.append(HubTheme.cleanModelDisplayLabel(model, options: modelOpts))
+        }
         let effort = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
         if !effort.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(effort)) }
         let syncText: String = {
@@ -2162,16 +2097,19 @@ public struct SessionChatDetailView: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(HubTheme.textPrimary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     Image(systemName: "pencil")
                         .font(.system(size: 10))
                         .foregroundStyle(HubTheme.textTertiary)
+                        .fixedSize()
                 }
                 Text(subtitleLine)
                     .font(.system(size: 10.5))
                     .foregroundStyle(HubTheme.textSecondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .frame(maxWidth: embeddedInIPadSplit ? .infinity : 210, alignment: embeddedInIPadSplit ? .leading : .center)
+            .frame(minWidth: 0, maxWidth: embeddedInIPadSplit ? .infinity : 210, alignment: embeddedInIPadSplit ? .leading : .center)
         }
         .buttonStyle(.plain)
     }
@@ -3725,7 +3663,12 @@ private struct SessionComposerDockView: View {
     private var controlsSummaryText: String {
         var parts: [String] = []
         let m = selectedModel.isEmpty ? session.model : selectedModel
-        parts.append(m.isEmpty ? "默认模型" : m)
+        if m.isEmpty {
+            parts.append("默认模型")
+        } else {
+            let modelOpts = HubSessionDisplayHelper.modelOptions(for: session.harness, coordinator: coordinator)
+            parts.append(HubTheme.cleanModelDisplayLabel(m, options: modelOpts))
+        }
         let e = selectedEffort.isEmpty ? session.reasoningEffort : selectedEffort
         if !e.isEmpty { parts.append(HubSessionDisplayHelper.effortLabel(e)) }
         let p = selectedPermission.isEmpty ? HubHarnessDescriptor.defaultPermissions(for: session.harness).first ?? "" : selectedPermission
@@ -3823,13 +3766,17 @@ private struct SessionComposerDockView: View {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(HubTheme.accent)
+                                .fixedSize()
                             Text(controlsSummaryText)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(HubTheme.textSecondary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(minWidth: 0)
                             Image(systemName: showControlsBar ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundStyle(HubTheme.textTertiary)
+                                .fixedSize()
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
@@ -3838,79 +3785,84 @@ private struct SessionComposerDockView: View {
                                 .fill(HubTheme.surfaceElevated)
                                 .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
                         )
+                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .layoutPriority(-1)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
-                    if supportsImageInput {
-                        let remainingImages = max(0, HubComposerImageProcessor.maxImages - sessionImages.count)
+                    HStack(spacing: 6) {
+                        if supportsImageInput {
+                            let remainingImages = max(0, HubComposerImageProcessor.maxImages - sessionImages.count)
+                            Button {
+                                coordinator.triggerHaptic(.light)
+                                onOpenPhotoPicker()
+                            } label: {
+                                Image(systemName: "photo.badge.plus")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(remainingImages > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
+                                    .frame(width: 28, height: 26)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(remainingImages == 0)
+                        }
+
                         Button {
                             coordinator.triggerHaptic(.light)
-                            onOpenPhotoPicker()
+                            onOpenQuickCommands()
                         } label: {
-                            Image(systemName: "photo.badge.plus")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(remainingImages > 0 ? HubTheme.textPrimary : HubTheme.textTertiary)
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(HubTheme.warn)
                                 .frame(width: 28, height: 26)
                                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
                         }
                         .buttonStyle(.plain)
-                        .disabled(remainingImages == 0)
-                    }
+                        .accessibilityLabel("快捷指令")
 
-                    Button {
-                        coordinator.triggerHaptic(.light)
-                        onOpenQuickCommands()
-                    } label: {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(HubTheme.warn)
-                            .frame(width: 28, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("快捷指令")
-
-                    Button {
-                        coordinator.triggerHaptic(.light)
-                        onOpenSlashAssist()
-                    } label: {
-                        Text("/")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundStyle(HubTheme.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("斜杠指令")
-
-                    Button {
-                        coordinator.triggerHaptic(.light)
-                        onOpenMentionAssist()
-                    } label: {
-                        Text("@")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundStyle(HubTheme.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("引用文件与记忆")
-
-                    if composerFocused {
                         Button {
-                            composerFocused = false
+                            coordinator.triggerHaptic(.light)
+                            onOpenSlashAssist()
                         } label: {
-                            Image(systemName: "keyboard.chevron.compact.down")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(HubTheme.textSecondary)
-                                .frame(width: 28, height: 26)
+                            Text("/")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(HubTheme.textPrimary)
+                                .frame(width: 26, height: 26)
                                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("收起键盘")
+                        .accessibilityLabel("斜杠指令")
+
+                        Button {
+                            coordinator.triggerHaptic(.light)
+                            onOpenMentionAssist()
+                        } label: {
+                            Text("@")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundStyle(HubTheme.textPrimary)
+                                .frame(width: 26, height: 26)
+                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("引用文件与记忆")
+
+                        if composerFocused {
+                            Button {
+                                composerFocused = false
+                            } label: {
+                                Image(systemName: "keyboard.chevron.compact.down")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(HubTheme.textSecondary)
+                                    .frame(width: 28, height: 26)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(HubTheme.surfaceSubtle))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("收起键盘")
+                        }
                     }
+                    .fixedSize()
                 }
                 .padding(.horizontal, 12)
 
@@ -4141,22 +4093,26 @@ private struct SessionComposerDockView: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 7) {
                 if !models.isEmpty {
+                    let cleanActiveModelLabel = activeModelId.isEmpty
+                        ? "默认"
+                        : HubTheme.cleanModelDisplayLabel(activeModelId, options: models)
                     Menu {
                         Button("跟随会话默认") { selectedModel = "" }
                         ForEach(models) { opt in
                             Button {
                                 selectedModel = opt.id
                             } label: {
+                                let cleanLabel = HubTheme.cleanModelDisplayLabel(opt.id, options: [opt])
                                 let suffix = opt.quotaText.isEmpty ? "" : " (\(opt.quotaText))"
                                 if selectedModel == opt.id {
-                                    Label("\(opt.label)\(suffix)", systemImage: "checkmark")
+                                    Label("\(cleanLabel)\(suffix)", systemImage: "checkmark")
                                 } else {
-                                    Text("\(opt.label)\(suffix)")
+                                    Text("\(cleanLabel)\(suffix)")
                                 }
                             }
                         }
                     } label: {
-                        controlMenuPill(title: "模型", value: activeModelId.isEmpty ? "默认" : activeModelId)
+                        controlMenuPill(title: "模型", value: cleanActiveModelLabel)
                     }
                 }
 
@@ -4291,6 +4247,9 @@ private struct SessionComposerDockView: View {
             }
             .padding(.horizontal, 12)
         }
+        .task(id: session.harness) {
+            await coordinator.ensureModelsLoaded(for: session.harness)
+        }
     }
 
     private func controlMenuPill(title: String, value: String) -> some View {
@@ -4298,14 +4257,17 @@ private struct SessionComposerDockView: View {
             Text(title)
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(HubTheme.textTertiary)
+                .fixedSize()
             Text(value)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(HubTheme.textPrimary)
                 .lineLimit(1)
-                .frame(maxWidth: 130, alignment: .leading)
+                .truncationMode(.middle)
+                .frame(minWidth: 0, maxWidth: 175, alignment: .leading)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 8.5))
                 .foregroundStyle(HubTheme.textTertiary)
+                .fixedSize()
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
@@ -4317,6 +4279,7 @@ private struct SessionComposerDockView: View {
                         .stroke(HubTheme.border, lineWidth: 1)
                 )
         )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 

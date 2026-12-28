@@ -20,6 +20,12 @@ import {
   scrubSecrets
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
+import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import {
+  deduplicateDatedModelSnapshots,
+  formatHumanModelName,
+  sanitizeChatModelCatalog,
+} from "../lib/model-catalog-utils.mjs";
 import { openReadOnlyDb } from "../lib/db-utils.mjs";
 import { mergeAssistantText, mergeHubAndNativeMessages, transcriptMessageLimit } from "./transcript.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT } from "../lib/input-images.mjs";
@@ -104,11 +110,11 @@ async function hasShebang(filePath) {
 }
 
 const OFFICIAL_COPILOT_MODELS = Object.freeze([
-  { id: "claude-sonnet-4.5", label: "Claude Sonnet 4.5 (Copilot CLI)", provider: "github-copilot", default: true },
-  { id: "mai-code-2.1", label: "MAI Code 2.1 (Early Access)", provider: "github-copilot" },
-  { id: "gpt-5", label: "GPT-5 (Copilot CLI)", provider: "github-copilot" },
-  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro (Copilot CLI)", provider: "github-copilot" },
-  { id: "gpt-4.1", label: "GPT-4.1 (Copilot CLI)", provider: "github-copilot" }
+  { id: "claude-sonnet-4.5", displayName: "Claude Sonnet 4.5", name: "Claude Sonnet 4.5", label: "Claude Sonnet 4.5 (Copilot CLI)", provider: "github-copilot", default: true },
+  { id: "mai-code-2.1", displayName: "MAI Code 2.1", name: "MAI Code 2.1", label: "MAI Code 2.1 (Early Access)", provider: "github-copilot" },
+  { id: "gpt-5", displayName: "GPT-5", name: "GPT-5", label: "GPT-5 (Copilot CLI)", provider: "github-copilot" },
+  { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", name: "Gemini 2.5 Pro", label: "Gemini 2.5 Pro (Copilot CLI)", provider: "github-copilot" },
+  { id: "gpt-4.1", displayName: "GPT-4.1", name: "GPT-4.1", label: "GPT-4.1 (Copilot CLI)", provider: "github-copilot" }
 ]);
 
 async function readBoundedText(filePath, maxBytes = MAX_EVENTS_BYTES) {
@@ -1213,7 +1219,80 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     };
   };
 
-  const listModels = async () => OFFICIAL_COPILOT_MODELS.map((m) => ({ ...m }));
+  let modelCatalog = { until: 0, promise: null };
+
+  const loadModelCatalog = async () => {
+    const base = OFFICIAL_COPILOT_MODELS.map((m) => ({ ...m }));
+    if (config.demo) return base;
+    let cfgModel = "";
+    try {
+      const cfgPath = assertPathUnderRoots(path.join(copilotDbRoot, "config.json"), [copilotDbRoot]);
+      const parsed = JSON.parse(await readBoundedText(cfgPath, 128 * 1024));
+      cfgModel = String(parsed?.model || parsed?.defaultModel || "").trim();
+    } catch {}
+    const modelsUrl = String(
+      config.copilotModelsUrl || process.env.HARNESS_HUB_COPILOT_MODELS_URL || ""
+    ).trim();
+    let discovered = [];
+    if (modelsUrl && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(modelsUrl)) {
+      try {
+        const endpoint = modelsUrl.endsWith("/v1/models")
+          ? modelsUrl
+          : `${modelsUrl.replace(/\/+$/, "")}/v1/models`;
+        const res = await fetch(endpoint, { signal: AbortSignal.timeout(1200) });
+        if (res.ok) {
+          const payload = await res.json();
+          const rawList = Array.isArray(payload?.data)
+            ? payload.data
+            : Array.isArray(payload?.models)
+              ? payload.models
+              : [];
+          discovered = deduplicateDatedModelSnapshots(
+            sanitizeChatModelCatalog(rawList, { excludeMai: true, defaultProvider: "github-copilot" }),
+            { preserveIds: cfgModel ? [cfgModel] : [] }
+          );
+        }
+      } catch {}
+    }
+    const byId = new Map();
+    for (const item of [...discovered, ...base]) {
+      if (!item?.id || byId.has(item.id)) continue;
+      const friendly = formatHumanModelName(item.id, item.displayName || item.name);
+      byId.set(item.id, {
+        ...item,
+        displayName: friendly,
+        name: friendly,
+        label: item.label || friendly,
+      });
+    }
+    const merged = [...byId.values()];
+    if (cfgModel && !/^mai[-_/]/i.test(cfgModel)) {
+      const idx = merged.findIndex((m) => m.id === cfgModel);
+      const friendlyCfg = formatHumanModelName(cfgModel);
+      const chosen = idx >= 0
+        ? merged.splice(idx, 1)[0]
+        : {
+            id: cfgModel,
+            displayName: friendlyCfg,
+            name: friendlyCfg,
+            label: `${friendlyCfg} (Copilot CLI)`,
+            provider: "github-copilot",
+          };
+      for (const m of merged) delete m.default;
+      merged.unshift({ ...chosen, default: true });
+    } else if (merged.length && !merged.some((m) => m.default)) {
+      merged[0].default = true;
+    }
+    return merged;
+  };
+
+  const listModels = async () => {
+    const now = Date.now();
+    if (!modelCatalog.promise || modelCatalog.until <= now) {
+      modelCatalog = { until: now + 30_000, promise: loadModelCatalog() };
+    }
+    return modelCatalog.promise;
+  };
 
   const saveHubSession = async (record) => {
     const cleanFile = safeSessionFilename(record.session.id);
@@ -2273,7 +2352,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     };
   }
 
-  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, mode, copilotMode, sandbox, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
+  const startTurn = async ({ runId, sessionId, cwd, prompt, inputImages = [], model, restrictDispatchModel = false, mode, copilotMode, sandbox, reasoningEffort, title, relayDepth, relayChain, onEvent } = {}) => {
     const emit = typeof onEvent === "function" ? onEvent : () => {};
     const cleanPrompt = String(prompt || "").trim();
     if (!cleanPrompt && !inputImages.length) {
@@ -2291,6 +2370,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
     const nativeTitle = typeof title === "string" ? title.trim().slice(0, 64) : "";
     const requestedModel = model ? String(model).trim() : "";
+    if (restrictDispatchModel && requestedModel) {
+      assertDispatchModelAllowed(requestedModel);
+    }
     let turnId = `turn_${crypto.randomBytes(4).toString("hex")}`;
     const activeKey = runId || turnId;
     const now = Date.now();

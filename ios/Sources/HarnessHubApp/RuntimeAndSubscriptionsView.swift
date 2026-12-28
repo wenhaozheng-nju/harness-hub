@@ -764,7 +764,7 @@ private struct SubscriptionCardView: View {
                         .frame(width: 4, height: 22)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
+                        HubFlowLayout(horizontalSpacing: 6, verticalSpacing: 4) {
                             Text(card.name)
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(HubTheme.textPrimary)
@@ -775,14 +775,14 @@ private struct SubscriptionCardView: View {
                             }
                         }
                     }
-
-                    Spacer(minLength: 6)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                     if !card.statusLabel.isEmpty || !card.status.isEmpty {
                         HubPillTag(
                             card.statusLabel.isEmpty ? card.status : card.statusLabel,
                             color: statusColor
                         )
+                        .fixedSize()
                     }
                 }
 
@@ -863,11 +863,12 @@ private struct SubscriptionCardView: View {
                     VStack(spacing: 7) {
                         ForEach(card.breakdown) { row in
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(row.label)
+                                Text(HubTheme.cleanModelDisplayLabel(row.label))
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(HubTheme.textSecondary)
-                                    .lineLimit(2)
-                                Spacer(minLength: 8)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                                 VStack(alignment: .trailing, spacing: 2) {
                                     Text(row.value)
                                         .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
@@ -876,6 +877,7 @@ private struct SubscriptionCardView: View {
                                                 ? HubTheme.textPrimary
                                                 : RuntimeFormatters.statusColor(row.tone)
                                         )
+                                        .lineLimit(1)
                                     if !row.sub.isEmpty {
                                         Text(row.sub)
                                             .font(.system(size: 10.5))
@@ -883,6 +885,7 @@ private struct SubscriptionCardView: View {
                                             .lineLimit(1)
                                     }
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             .padding(.vertical, 2)
                         }

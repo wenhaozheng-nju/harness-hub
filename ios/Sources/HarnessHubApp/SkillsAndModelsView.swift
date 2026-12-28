@@ -27,8 +27,21 @@ public struct SkillsAndModelsView: View {
     @State private var selectedSegment: Segment = .skills
     @State private var searchText: String = ""
     @State private var statusFilter: SkillStatusFilter = .all
+    @State private var selectedModelHarness: String = "all"
     @State private var selectedSkill: HubSkillRow? = nil
     @State private var isRefreshingModels: Bool = false
+
+    private static let modelHarnessFilters: [(id: String, title: String)] = [
+        ("all", "全部"),
+        ("codex", "Codex"),
+        ("antigravity", "反重力"),
+        ("copilot", "Copilot"),
+        ("claude-mac", "Claude Mac"),
+        ("claude", "Claude Win"),
+        ("openclaw", "OpenClaw"),
+        ("gemini", "Gemini"),
+        ("muse", "Muse"),
+    ]
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -119,6 +132,13 @@ public struct SkillsAndModelsView: View {
                     await coordinator.loadModelOverviewIfNeeded()
                 }
             }
+            .task(id: "\(selectedSegment.rawValue):\(selectedModelHarness)") {
+                guard selectedSegment == .models,
+                      selectedModelHarness != "all",
+                      coordinator.authenticated,
+                      !coordinator.isOfflineFallback else { return }
+                await coordinator.ensureModelsLoaded(for: selectedModelHarness)
+            }
             .sheet(item: $selectedSkill) { skill in
                 SkillDetailSheet(coordinator: coordinator, skill: skill)
                     .hubArtifactPreviewHost(coordinator: coordinator)
@@ -144,8 +164,10 @@ public struct SkillsAndModelsView: View {
             isRefreshingModels = true
             defer { isRefreshingModels = false }
             await coordinator.refreshRuntimeAndSubscriptions(fresh: true)
-            if coordinator.overviewSnapshot?.models.isEmpty ?? true {
-                await coordinator.refreshBootstrap(quiet: true)
+            await coordinator.refreshBootstrap(fresh: true, quiet: true)
+            await coordinator.loadAssistantModelScores()
+            if selectedModelHarness != "all" {
+                await coordinator.ensureModelsLoaded(for: selectedModelHarness, forceFresh: true)
             }
         }
     }
@@ -276,110 +298,118 @@ public struct SkillsAndModelsView: View {
         }
     }
 
-    // MARK: - Segment 2: Copilot API 统一模型目录 (:4141)
+    // MARK: - Segment 2: 跨端全量模型目录 (Multi-Harness Unified Catalog)
 
-    private struct ResolvedModelsResult {
-        let models: [HubModelOption]
-        let isFromOverview: Bool
+    private var allUnifiedModels: [HubModelOption] {
+        coordinator.unifiedModelCatalog
     }
 
-    private var resolvedModels: ResolvedModelsResult {
-        if let overviewModels = coordinator.overviewSnapshot?.models, !overviewModels.isEmpty {
-            return ResolvedModelsResult(models: overviewModels, isFromOverview: true)
-        }
+    private func modelsMatchingHarness(_ models: [HubModelOption], harness: String) -> [HubModelOption] {
+        guard harness != "all" else { return models }
+        return models.filter { $0.harnesses.contains(harness) }
+    }
 
-        let preferredOrder = ["copilot", "codex", "openclaw", "antigravity", "claude", "claude-mac", "muse", "gemini"]
-        var orderedKeys: [String] = []
-        var seenKeys = Set<String>()
-        for key in preferredOrder where coordinator.modelOptionsByHarness[key] != nil {
-            orderedKeys.append(key)
-            seenKeys.insert(key)
-        }
-        for key in coordinator.modelOptionsByHarness.keys.sorted() where !seenKeys.contains(key) {
-            orderedKeys.append(key)
-        }
-
-        var deduped: [HubModelOption] = []
-        var indexById: [String: Int] = [:]
-
-        for harness in orderedKeys {
-            for rawModel in coordinator.modelOptionsByHarness[harness] ?? [] {
-                var enriched = rawModel
-                if enriched.provider.isEmpty {
-                    enriched.provider = HubTheme.harnessShortTitle(harness)
-                }
-                if let existingIdx = indexById[enriched.id] {
-                    let prev = deduped[existingIdx]
-                    if prev.contextWindow == nil && enriched.contextWindow != nil {
-                        deduped[existingIdx] = enriched
-                    }
-                } else {
-                    indexById[enriched.id] = deduped.count
-                    deduped.append(enriched)
-                }
-            }
-        }
-
-        if deduped.isEmpty {
-            for harness in coordinator.modelsByHarness.keys.sorted() {
-                for modelId in coordinator.modelsByHarness[harness] ?? [] {
-                    let clean = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !clean.isEmpty, indexById[clean] == nil else { continue }
-                    indexById[clean] = deduped.count
-                    deduped.append(
-                        HubModelOption(
-                            id: clean,
-                            provider: HubTheme.harnessShortTitle(harness)
-                        )
-                    )
-                }
-            }
-        }
-
-        return ResolvedModelsResult(models: deduped, isFromOverview: false)
+    private var harnessScopedModels: [HubModelOption] {
+        modelsMatchingHarness(allUnifiedModels, harness: selectedModelHarness)
     }
 
     private var filteredModels: [HubModelOption] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let models = resolvedModels.models
+        let models = harnessScopedModels
         guard !query.isEmpty else { return models }
         return models.filter { model in
             model.id.lowercased().contains(query)
                 || model.label.lowercased().contains(query)
+                || model.rawLabel.lowercased().contains(query)
                 || model.family.lowercased().contains(query)
                 || model.provider.lowercased().contains(query)
                 || model.group.lowercased().contains(query)
+                || model.harnesses.contains(where: {
+                    $0.lowercased().contains(query) || HubTheme.harnessTitle($0).lowercased().contains(query)
+                })
                 || model.efforts.contains(where: { $0.lowercased().contains(query) })
         }
     }
 
     @ViewBuilder
     private var modelsDirectoryContent: some View {
-        let resolved = resolvedModels
-        let allModels = resolved.models
+        let allModels = allUnifiedModels
+        let scopedModels = harnessScopedModels
         let visibleModels = filteredModels
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "cpu.fill")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HubTheme.harnessColor("copilot"))
-                Text(resolved.isFromOverview ? "Copilot API 统一模型目录 (:4141)" : "多端可用模型目录（聚合回退）")
+                    .foregroundStyle(HubTheme.accent)
+                    .fixedSize()
+                Text("跨端统一模型目录")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(HubTheme.textPrimary)
                     .lineLimit(1)
+                    .layoutPriority(1)
                 Spacer(minLength: 4)
                 HubPillTag("\(visibleModels.count) / \(allModels.count)", color: HubTheme.accent)
             }
 
-            if !allModels.isEmpty {
-                let visionCount = allModels.filter(\.supportsVision).count
-                let toolsCount = allModels.filter { $0.supportsToolCalls == true }.count
-                let reasoningCount = allModels.filter { !$0.efforts.isEmpty }.count
+            // Horizontal scrolling harness filter bar
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(Self.modelHarnessFilters, id: \.id) { filter in
+                        let isSelected = selectedModelHarness == filter.id
+                        let count = modelsMatchingHarness(allModels, harness: filter.id).count
+                        let tint: Color = filter.id == "all"
+                            ? HubTheme.accent
+                            : HubTheme.harnessColor(filter.id)
+
+                        Button {
+                            coordinator.triggerHaptic(.light)
+                            selectedModelHarness = filter.id
+                        } label: {
+                            HStack(spacing: 5) {
+                                if filter.id != "all" {
+                                    Image(systemName: HubTheme.harnessIcon(filter.id))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                }
+                                Text(filter.title)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                Text("\(count)")
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .opacity(0.86)
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(isSelected ? Color.white : tint)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(isSelected ? tint : tint.opacity(0.12))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(isSelected ? Color.clear : tint.opacity(0.28), lineWidth: 1)
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if !scopedModels.isEmpty {
+                let visionCount = scopedModels.filter(\.supportsVision).count
+                let toolsCount = scopedModels.filter { $0.supportsToolCalls == true }.count
+                let reasoningCount = scopedModels.filter { !$0.efforts.isEmpty }.count
+                let harnessCoverCount = Set(scopedModels.flatMap(\.harnesses)).count
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        SkillsSummaryStatPill(label: "模型总数", value: allModels.count, color: HubTheme.accent)
+                        SkillsSummaryStatPill(
+                            label: selectedModelHarness == "all" ? "全端模型数" : "\(HubTheme.harnessShortTitle(selectedModelHarness)) 模型",
+                            value: scopedModels.count,
+                            color: HubTheme.accent
+                        )
+                        SkillsSummaryStatPill(label: "覆盖引擎", value: harnessCoverCount, color: HubTheme.harnessColor("copilot"))
                         SkillsSummaryStatPill(label: "Vision", value: visionCount, color: HubTheme.ok)
                         SkillsSummaryStatPill(label: "Tools", value: toolsCount, color: HubTheme.harnessColor("codex"))
                         SkillsSummaryStatPill(label: "支持推理强度", value: reasoningCount, color: HubTheme.harnessColor("antigravity"))
@@ -390,8 +420,8 @@ public struct SkillsAndModelsView: View {
             if allModels.isEmpty {
                 SkillsEmptyStateCard(
                     icon: "tray",
-                    title: isCurrentlyLoading ? "正在拉取统一模型目录…" : "暂无可用模型数据",
-                    subtitle: "请确认 Copilot API (:4141) 在线，下拉页面或点击右上角刷新重试。",
+                    title: isCurrentlyLoading ? "正在拉取跨端模型目录…" : "暂无可用模型数据",
+                    subtitle: "下拉页面或点击右上角刷新，聚合 Codex、反重力、Copilot、Claude、OpenClaw、Gemini 与 Muse 模型。",
                     actionTitle: coordinator.authenticated && !isCurrentlyLoading ? "重新拉取" : nil
                 ) {
                     Task { await refreshActiveSegment() }
@@ -400,7 +430,9 @@ public struct SkillsAndModelsView: View {
                 SkillsEmptyStateCard(
                     icon: "magnifyingglass",
                     title: "无匹配的模型",
-                    subtitle: "请更换关键词搜索模型 ID、家族或推理强度。"
+                    subtitle: selectedModelHarness == "all"
+                        ? "请更换关键词搜索模型名称、ID、提供方或推理强度。"
+                        : "当前「\(HubTheme.harnessTitle(selectedModelHarness))」下暂无匹配模型，可切换至「全部」或下拉刷新探测。"
                 )
             } else {
                 LazyVGrid(
@@ -1226,33 +1258,34 @@ private struct ModelCatalogCardView: View {
     }
 
     var body: some View {
+        let displayTitle = HubTheme.cleanModelDisplayLabel(model.id, options: [model])
         VStack(alignment: .leading, spacing: 9) {
-            // Model ID + Family + Deprecated
+            // Clean Display Name + Copyable Raw ID + Family/Deprecated
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
+                    Text(displayTitle)
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
                     Button(action: onCopyId) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Text(model.id)
-                                .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(HubTheme.textPrimary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(HubTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(minWidth: 0)
                             Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 10))
                                 .foregroundStyle(HubTheme.textTertiary)
+                                .fixedSize()
                         }
                     }
                     .buttonStyle(.plain)
-
-                    if !model.label.isEmpty && model.label != model.id {
-                        Text(model.label)
-                            .font(.system(size: 12))
-                            .foregroundStyle(HubTheme.textSecondary)
-                            .lineLimit(1)
-                    }
                 }
-
-                Spacer(minLength: 6)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .trailing, spacing: 4) {
                     if !model.family.isEmpty {
@@ -1267,55 +1300,61 @@ private struct ModelCatalogCardView: View {
                 }
             }
 
-            // Context Window & Max Output
-            HStack(spacing: 10) {
+            // Harnesses Exposing This Model (flow-wrapped so badges never overflow card border)
+            if !model.harnesses.isEmpty {
+                HubFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    ForEach(model.harnesses, id: \.self) { harness in
+                        HubHarnessBadge(harness, compact: true)
+                    }
+                }
+            }
+
+            // Context Window, Max Output & Quota (flow-wrapped for narrow screens)
+            HubFlowLayout(horizontalSpacing: 8, verticalSpacing: 5) {
                 modelSpecChip(title: "上下文", value: HubTheme.formatTokens(model.contextWindow), icon: "arrow.left.and.right")
                 modelSpecChip(title: "最大输出", value: HubTheme.formatTokens(model.maxOutputTokens), icon: "text.alignleft")
                 if !model.quotaText.isEmpty {
                     HubPillTag(model.quotaText, color: HubTheme.warn)
                 }
-                Spacer(minLength: 0)
             }
 
-            // Capability Badges + Provider/Group
-            if model.supportsVision || model.supportsToolCalls != nil || (!model.provider.isEmpty && !model.family.isEmpty && model.provider.lowercased() != model.family.lowercased()) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if model.supportsVision {
-                            HubPillTag("Vision", color: HubTheme.ok, icon: "eye.fill")
-                        }
-                        if let supportsTools = model.supportsToolCalls {
-                            HubPillTag(
-                                supportsTools ? "Tools" : "无 Tools",
-                                color: supportsTools ? HubTheme.accent : HubTheme.textTertiary,
-                                icon: supportsTools ? "wrench.and.screwdriver.fill" : "wrench"
-                            )
-                        }
-                        if !model.provider.isEmpty && !model.family.isEmpty && model.provider.lowercased() != model.family.lowercased() {
-                            HubPillTag(model.provider, color: HubTheme.textSecondary)
-                        }
-                        if !model.group.isEmpty {
-                            HubPillTag(model.group, color: HubTheme.textSecondary)
-                        }
+            // Capability Badges + Provider/Group (flow-wrapped)
+            if model.supportsVision || model.supportsToolCalls != nil || (!model.provider.isEmpty && !model.family.isEmpty && model.provider.lowercased() != model.family.lowercased()) || !model.group.isEmpty {
+                HubFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    if model.supportsVision {
+                        HubPillTag("Vision", color: HubTheme.ok, icon: "eye.fill")
+                    }
+                    if let supportsTools = model.supportsToolCalls {
+                        HubPillTag(
+                            supportsTools ? "Tools" : "无 Tools",
+                            color: supportsTools ? HubTheme.accent : HubTheme.textTertiary,
+                            icon: supportsTools ? "wrench.and.screwdriver.fill" : "wrench"
+                        )
+                    }
+                    if !model.provider.isEmpty && !model.family.isEmpty && model.provider.lowercased() != model.family.lowercased() {
+                        HubPillTag(model.provider, color: HubTheme.textSecondary)
+                    }
+                    if !model.group.isEmpty {
+                        HubPillTag(model.group, color: HubTheme.textSecondary)
                     }
                 }
             }
 
             // Supported Reasoning Efforts Chips
             if !model.efforts.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("推理强度")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(HubTheme.textTertiary)
-                        ForEach(model.efforts, id: \.self) { effort in
-                            Text(effort)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(effortColor(effort))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(Capsule().fill(effortColor(effort).opacity(0.13)))
-                        }
+                HubFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    Text("推理强度")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .padding(.vertical, 2.5)
+                    ForEach(model.efforts, id: \.self) { effort in
+                        Text(effort)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(effortColor(effort))
+                            .lineLimit(1)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(effortColor(effort).opacity(0.13)))
                     }
                 }
             }
@@ -1324,7 +1363,7 @@ private struct ModelCatalogCardView: View {
             if hasPricing {
                 Divider()
                     .overlay(HubTheme.border)
-                HStack(spacing: 12) {
+                HubFlowLayout(horizontalSpacing: 12, verticalSpacing: 4) {
                     if let inputPrice = model.inputPrice {
                         HStack(spacing: 4) {
                             Text("输入")
@@ -1345,10 +1384,10 @@ private struct ModelCatalogCardView: View {
                                 .foregroundStyle(HubTheme.textPrimary)
                         }
                     }
-                    Spacer(minLength: 0)
                 }
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(13)
         .background(
             RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -1358,6 +1397,7 @@ private struct ModelCatalogCardView: View {
                         .stroke(model.deprecated ? HubTheme.danger.opacity(0.32) : HubTheme.border, lineWidth: 1)
                 )
         )
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
     }
 
     private func modelSpecChip(title: String, value: String, icon: String) -> some View {

@@ -306,49 +306,66 @@ public struct HubSessionGroup: Identifiable, Codable, Equatable, Hashable, Senda
 public struct HubModelOption: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: String
     public var label: String
+    public var rawLabel: String
     public var provider: String
     public var group: String
     public var family: String
     public var contextWindow: Int?
     public var maxOutputTokens: Int?
     public var efforts: [String]
+    public var defaultEffort: String
     public var supportsVision: Bool
     public var supportsToolCalls: Bool?
     public var deprecated: Bool
     public var quotaText: String
+    public var quotaPct: Double?
     public var inputPrice: Double?
     public var outputPrice: Double?
+    public var harnesses: [String]
 
     public init(
         id: String,
         label: String? = nil,
+        rawLabel: String = "",
         provider: String = "",
         group: String = "",
         family: String = "",
         contextWindow: Int? = nil,
         maxOutputTokens: Int? = nil,
         efforts: [String] = [],
+        defaultEffort: String = "",
         supportsVision: Bool = false,
         supportsToolCalls: Bool? = nil,
         deprecated: Bool = false,
         quotaText: String = "",
+        quotaPct: Double? = nil,
         inputPrice: Double? = nil,
-        outputPrice: Double? = nil
+        outputPrice: Double? = nil,
+        harnesses: [String] = []
     ) {
         self.id = id
-        self.label = (label?.isEmpty == false) ? label! : id
+        let resolvedRaw = rawLabel.isEmpty ? (label ?? "") : rawLabel
+        self.rawLabel = resolvedRaw
+        if let explicit = label, !explicit.isEmpty, explicit != id {
+            self.label = HubModelDisplayFormatter.normalizeExplicitLabel(explicit)
+        } else {
+            self.label = HubModelDisplayFormatter.formatIdentifier(id)
+        }
         self.provider = provider
         self.group = group
         self.family = family
         self.contextWindow = contextWindow
         self.maxOutputTokens = maxOutputTokens
         self.efforts = efforts
+        self.defaultEffort = defaultEffort
         self.supportsVision = supportsVision
         self.supportsToolCalls = supportsToolCalls
         self.deprecated = deprecated
         self.quotaText = quotaText
+        self.quotaPct = quotaPct
         self.inputPrice = inputPrice
         self.outputPrice = outputPrice
+        self.harnesses = harnesses
     }
 
     public static func fromAny(_ raw: Any) -> HubModelOption? {
@@ -366,34 +383,617 @@ public struct HubModelOption: Identifiable, Codable, Equatable, Hashable, Sendab
     public static func fromJSON(_ dict: [String: Any]) -> HubModelOption? {
         let id = HubJSON.trimmedStr(dict, "id", "modelId", "model", "name")
         guard !id.isEmpty else { return nil }
-        let label = HubJSON.trimmedStr(dict, "displayName", "label", "name", default: id)
+        let rawLabel = HubJSON.trimmedStr(dict, "rawLabel", "displayName", "label", "name")
+        let explicitLabel = HubJSON.trimmedStr(dict, "displayName", "label", "rawLabel", "name", default: id)
         var efforts = HubJSON.strArray(dict, "efforts", "reasoningEfforts", "providerEfforts")
         if efforts.isEmpty, let caps = HubJSON.dict(dict, "capabilities"),
            let supports = HubJSON.dict(caps, "supports") {
             efforts = HubJSON.strArray(supports, "reasoning_effort")
         }
+        let defaultEffort = HubJSON.trimmedStr(dict, "defaultEffort", "defaultReasoningEffort")
         var inputPrice = HubJSON.optDouble(dict, "inputPrice")
         var outputPrice = HubJSON.optDouble(dict, "outputPrice")
         if let tp = HubJSON.dict(dict, "tokenPrices") {
             inputPrice = inputPrice ?? HubJSON.optDouble(tp, "input", "inputPerMillion")
             outputPrice = outputPrice ?? HubJSON.optDouble(tp, "output", "outputPerMillion")
         }
+        let quotaPct = HubJSON.optDouble(dict, "quotaPct", "remainingPct", "quotaRemainingPct")
+        var quotaText = HubJSON.trimmedStr(dict, "quotaText", "quotaLabel", "badge")
+        if quotaText.isEmpty, let pct = quotaPct {
+            quotaText = "\(Int(pct.rounded()))%"
+        }
+        let harnesses = HubJSON.strArray(dict, "harnesses")
         return HubModelOption(
             id: id,
-            label: label,
+            label: explicitLabel,
+            rawLabel: rawLabel,
             provider: HubJSON.trimmedStr(dict, "provider", "owned_by", "vendor"),
             group: HubJSON.trimmedStr(dict, "group", "category", "tier"),
             family: HubJSON.trimmedStr(dict, "family"),
             contextWindow: HubJSON.optInt(dict, "contextWindow", "context_window"),
             maxOutputTokens: HubJSON.optInt(dict, "maxOutputTokens", "max_output_tokens"),
             efforts: efforts,
+            defaultEffort: defaultEffort,
             supportsVision: HubJSON.bool(dict, "supportsVision", "vision"),
             supportsToolCalls: HubJSON.optBool(dict, "supportsToolCalls", "toolCalls"),
             deprecated: HubJSON.bool(dict, "deprecated"),
-            quotaText: HubJSON.trimmedStr(dict, "quotaText", "quotaLabel", "badge"),
+            quotaText: quotaText,
+            quotaPct: quotaPct,
             inputPrice: inputPrice,
-            outputPrice: outputPrice
+            outputPrice: outputPrice,
+            harnesses: harnesses
         )
+    }
+}
+
+public enum HubModelDisplayFormatter {
+    public static func cleanModelDisplayLabel(
+        _ rawIdOrLabel: String,
+        options: [HubModelOption] = []
+    ) -> String {
+        let trimmed = rawIdOrLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let exact = options.first(where: { $0.id == trimmed })
+            ?? options.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            if !exact.label.isEmpty && exact.label != exact.id {
+                return normalizeExplicitLabel(exact.label)
+            }
+            if !exact.rawLabel.isEmpty && exact.rawLabel != exact.id {
+                return normalizeExplicitLabel(exact.rawLabel)
+            }
+            return formatIdentifier(exact.id)
+        }
+
+        let strippedMyClaude = stripMyClaudePrefix(trimmed)
+        if strippedMyClaude != trimmed,
+           let matched = options.first(where: { $0.id.caseInsensitiveCompare(strippedMyClaude) == .orderedSame }) {
+            if !matched.label.isEmpty && matched.label != matched.id {
+                return normalizeExplicitLabel(matched.label)
+            }
+        }
+
+        if looksLikeExplicitDisplayLabel(trimmed) {
+            return normalizeExplicitLabel(trimmed)
+        }
+        return formatIdentifier(trimmed)
+    }
+
+    public static func normalizeExplicitLabel(_ label: String) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if !looksLikeExplicitDisplayLabel(trimmed) {
+            return formatIdentifier(trimmed)
+        }
+        return normalizeBracketContextSuffix(in: trimmed)
+    }
+
+    public static func formatIdentifier(_ raw: String) -> String {
+        var work = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !work.isEmpty else { return "" }
+
+        var contextSuffix = ""
+        if let bracketRange = work.range(of: #"\[([0-9]+[kKmM])\]$"#, options: .regularExpression) {
+            let inner = work[bracketRange].dropFirst().dropLast().uppercased()
+            contextSuffix = inner
+            work.removeSubrange(bracketRange)
+        }
+
+        var providerPrefix = ""
+        let slashParts = work.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var leaf = work
+        if slashParts.count >= 2 {
+            providerPrefix = mapProviderName(slashParts[0])
+            leaf = slashParts.last ?? work
+        } else if let colonIdx = work.firstIndex(of: ":") {
+            let head = String(work[..<colonIdx])
+            let tail = String(work[work.index(after: colonIdx)...])
+            let mappedHead = mapProviderName(head)
+            if !mappedHead.isEmpty && !tail.isEmpty && isKnownProviderKey(head) {
+                providerPrefix = mappedHead
+                leaf = tail
+            }
+        }
+
+        if let colonIdx = leaf.firstIndex(of: ":") {
+            let tag = String(leaf[leaf.index(after: colonIdx)...])
+            leaf = String(leaf[..<colonIdx])
+            if contextSuffix.isEmpty,
+               tag.range(of: #"^[0-9]+[kKmM]$"#, options: .regularExpression) != nil {
+                contextSuffix = tag.uppercased()
+            }
+        }
+
+        leaf = stripMyClaudePrefix(leaf)
+        leaf = leaf.replacingOccurrences(
+            of: #"-(?:20\d{2}-\d{2}-\d{2}|20\d{6})$"#,
+            with: "",
+            options: .regularExpression
+        )
+
+        let formattedLeaf = humanizeModelLeaf(leaf)
+        var result = formattedLeaf
+        if !contextSuffix.isEmpty && !result.localizedCaseInsensitiveContains("(\(contextSuffix))") {
+            result += " (\(contextSuffix))"
+        }
+
+        if !providerPrefix.isEmpty {
+            if providerPrefix == "Gemini App" && result.lowercased().hasPrefix("gemini app") {
+                return result
+            }
+            if !result.lowercased().hasPrefix(providerPrefix.lowercased()) {
+                result = "\(providerPrefix) · \(result)"
+            }
+        }
+        return result
+    }
+
+    private static func looksLikeExplicitDisplayLabel(_ value: String) -> Bool {
+        if value.contains(" · ") || value.contains(" ") {
+            let lower = value.lowercased()
+            if lower.hasPrefix("my-claude-")
+                || lower.hasPrefix("gemini_app/")
+                || lower.hasPrefix("github-copilot/")
+                || lower.hasPrefix("ollama/")
+                || lower.hasPrefix("openrouter/") {
+                return false
+            }
+            return true
+        }
+        for scalar in value.unicodeScalars where scalar.value >= 0x4E00 && scalar.value <= 0x9FFF {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeBracketContextSuffix(in text: String) -> String {
+        guard let range = text.range(of: #"\s*\[([0-9]+[kKmM])\]$"#, options: .regularExpression) else {
+            return text
+        }
+        let matched = String(text[range]).trimmingCharacters(in: .whitespaces)
+        let inner = matched.dropFirst().dropLast().uppercased()
+        var base = text
+        base.removeSubrange(range)
+        return "\(base) (\(inner))"
+    }
+
+    private static func stripMyClaudePrefix(_ value: String) -> String {
+        if value.lowercased().hasPrefix("my-claude-") {
+            return String(value.dropFirst("my-claude-".count))
+        }
+        return value
+    }
+
+    private static func isKnownProviderKey(_ raw: String) -> Bool {
+        switch raw.lowercased() {
+        case "gemini_app", "gemini-app", "github-copilot", "copilot",
+             "ollama", "openrouter", "minimax", "azure", "azure-openai",
+             "anthropic", "openai", "antigravity", "xai", "google":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func mapProviderName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "gemini_app", "gemini-app": return "Gemini App"
+        case "github-copilot", "copilot": return "Copilot"
+        case "ollama": return "Ollama"
+        case "openrouter": return "OpenRouter"
+        case "minimax": return "MiniMax"
+        case "azure", "azure-openai": return "Azure"
+        case "anthropic": return "Anthropic"
+        case "openai": return "OpenAI"
+        case "antigravity": return "Antigravity"
+        case "xai": return "xAI"
+        case "google": return "Google"
+        default: return raw
+        }
+    }
+
+    private static func humanizeModelLeaf(_ leaf: String) -> String {
+        let trimmed = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+
+        switch lower {
+        case "gemini-app-neon": return "Gemini App 4 Neon"
+        case "gemini-app-hydrogen", "gemini-app-helium": return "Gemini App 4 Hydrogen"
+        case "gemini-app-auto": return "Gemini App Auto"
+        case "gemini-auto": return "Gemini Auto"
+        case "gemini-fast": return "Gemini Fast"
+        case "gemini-thinking": return "Gemini Thinking"
+        case "gemini-pro": return "Gemini Pro"
+        case "muse-auto": return "Muse Auto"
+        case "auto": return "Auto"
+        default: break
+        }
+
+        // Preserve deliberate mixed-case vendor model slugs (e.g. Qwen3.8-27B-Uncensored, DeepSeek-R1)
+        let hasUppercase = trimmed.unicodeScalars.contains { CharacterSet.uppercaseLetters.contains($0) }
+        let hasLowercase = trimmed.unicodeScalars.contains { CharacterSet.lowercaseLetters.contains($0) }
+        if hasUppercase && hasLowercase {
+            return trimmed
+        }
+
+        // Normalize claude-<tier>-<major>-<minor> into Claude <Tier> <major>.<minor>
+        var normalized = lower.replacingOccurrences(
+            of: #"^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?=-|$)"#,
+            with: "claude-$1-$2.$3",
+            options: .regularExpression
+        )
+
+        // Normalize gpt-<ver> into GPT-<ver>
+        if normalized.hasPrefix("gpt-oss-") {
+            let rest = String(normalized.dropFirst("gpt-oss-".count))
+            let tailTokens = rest.split(separator: "-").map { titleToken(String($0)) }
+            return (["GPT-OSS"] + tailTokens).joined(separator: " ")
+        }
+        if let gptMatch = normalized.range(of: #"^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$"#, options: .regularExpression) {
+            let full = String(normalized[gptMatch])
+            let parts = full.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+            if parts.count >= 2 {
+                let head = "GPT-\(parts[1])"
+                let tail = parts.dropFirst(2).map(titleToken)
+                return ([head] + tail).joined(separator: " ")
+            }
+        }
+
+        normalized = normalized.replacingOccurrences(of: "_", with: "-")
+        let tokens = normalized.split(separator: "-", omittingEmptySubsequences: true).map { titleToken(String($0)) }
+        return tokens.joined(separator: " ")
+    }
+
+    private static func titleToken(_ token: String) -> String {
+        let lower = token.lowercased()
+        switch lower {
+        case "gpt": return "GPT"
+        case "oss": return "OSS"
+        case "ai": return "AI"
+        case "cli": return "CLI"
+        case "api": return "API"
+        case "claude": return "Claude"
+        case "gemini": return "Gemini"
+        case "grok": return "Grok"
+        case "qwen": return "Qwen"
+        case "deepseek": return "DeepSeek"
+        case "minimax": return "MiniMax"
+        case "muse": return "Muse"
+        case "codex": return "Codex"
+        case "xhigh": return "XHigh"
+        default:
+            if lower.range(of: #"^\d+(?:\.\d+)?[bBkKmM]$"#, options: .regularExpression) != nil {
+                return lower.uppercased()
+            }
+            guard let first = lower.first else { return token }
+            return first.uppercased() + lower.dropFirst()
+        }
+    }
+}
+
+public struct HubFlowItemPlacement: Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct HubFlowArrangement: Equatable, Sendable {
+    public var placements: [HubFlowItemPlacement]
+    public var totalSize: (width: Double, height: Double)
+
+    public static func == (lhs: HubFlowArrangement, rhs: HubFlowArrangement) -> Bool {
+        lhs.placements == rhs.placements
+            && lhs.totalSize.width == rhs.totalSize.width
+            && lhs.totalSize.height == rhs.totalSize.height
+    }
+}
+
+public enum HubFlowLayoutMath {
+    /// Arranges flow items while strictly clamping any item wider than `maxWidth` via `measureClamped`.
+    public static func arrange(
+        count: Int,
+        maxWidth: Double,
+        horizontalSpacing: Double = 6,
+        verticalSpacing: Double = 6,
+        measureUnconstrained: (Int) -> (width: Double, height: Double),
+        measureClamped: (Int, Double) -> (width: Double, height: Double)
+    ) -> HubFlowArrangement {
+        let hasFiniteBound = maxWidth.isFinite && maxWidth > 0
+        var placements: [HubFlowItemPlacement] = []
+        placements.reserveCapacity(count)
+
+        var currentX: Double = 0
+        var currentY: Double = 0
+        var rowHeight: Double = 0
+        var maxUsedWidth: Double = 0
+
+        for idx in 0..<count {
+            let raw = measureUnconstrained(idx)
+            let itemWidth: Double
+            let itemHeight: Double
+            if hasFiniteBound && raw.width > maxWidth {
+                let remeasured = measureClamped(idx, maxWidth)
+                itemWidth = max(0, min(remeasured.width, maxWidth))
+                itemHeight = max(0, remeasured.height)
+            } else {
+                itemWidth = max(0, hasFiniteBound ? min(raw.width, maxWidth) : raw.width)
+                itemHeight = max(0, raw.height)
+            }
+
+            if hasFiniteBound && currentX > 0 && currentX + itemWidth > maxWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+
+            placements.append(
+                HubFlowItemPlacement(
+                    x: currentX,
+                    y: currentY,
+                    width: itemWidth,
+                    height: itemHeight
+                )
+            )
+            rowHeight = max(rowHeight, itemHeight)
+            maxUsedWidth = max(maxUsedWidth, currentX + itemWidth)
+            currentX += itemWidth + horizontalSpacing
+        }
+
+        let finalWidth = hasFiniteBound ? min(maxWidth, maxUsedWidth) : maxUsedWidth
+        return HubFlowArrangement(
+            placements: placements,
+            totalSize: (width: finalWidth, height: currentY + rowHeight)
+        )
+    }
+}
+
+public enum HubUnifiedModelCatalog {
+    public static let orderedHarnesses: [String] = [
+        "codex", "antigravity", "copilot", "claude-mac", "claude", "openclaw", "gemini", "muse"
+    ]
+
+    public static func mergeOptionLists(
+        primary: [HubModelOption],
+        secondary: [HubModelOption],
+        harness: String = ""
+    ) -> [HubModelOption] {
+        var result: [HubModelOption] = []
+        var indexById: [String: Int] = [:]
+        let cleanHarness = harness.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func ingest(_ option: HubModelOption) {
+            let cleanId = option.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty else { return }
+            var candidate = option
+            candidate.id = cleanId
+            if !cleanHarness.isEmpty && !candidate.harnesses.contains(cleanHarness) {
+                candidate.harnesses.append(cleanHarness)
+            }
+            if let idx = indexById[cleanId] {
+                result[idx] = mergeTwo(existing: result[idx], incoming: candidate)
+            } else {
+                indexById[cleanId] = result.count
+                result.append(candidate)
+            }
+        }
+
+        for item in primary { ingest(item) }
+        for item in secondary { ingest(item) }
+        return result
+    }
+
+    public static func modelsForHarness(
+        _ harness: String,
+        modelOptionsByHarness: [String: [HubModelOption]],
+        capabilities: [String: HubHarnessDescriptor],
+        modelsByHarness: [String: [String]],
+        scoredHarnesses: [String: [AssistantScoredModel]] = [:],
+        overviewModels: [HubModelOption] = []
+    ) -> [HubModelOption] {
+        let key = harness.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return [] }
+
+        var merged = mergeOptionLists(
+            primary: modelOptionsByHarness[key] ?? modelOptionsByHarness[harness] ?? [],
+            secondary: capabilities[key]?.models ?? capabilities[harness]?.models ?? [],
+            harness: key
+        )
+
+        if let scored = scoredHarnesses[key] ?? scoredHarnesses[harness], !scored.isEmpty {
+            let fromScores = scored.filter { !$0.unroutable }.map { item in
+                HubModelOption(
+                    id: item.modelId,
+                    label: item.displayName,
+                    rawLabel: item.displayName,
+                    group: item.tier,
+                    contextWindow: item.contextWindow,
+                    efforts: item.efforts,
+                    supportsToolCalls: item.supportsToolCalls,
+                    quotaText: item.remainingPct.map { "\(Int($0.rounded()))%" } ?? "",
+                    quotaPct: item.remainingPct,
+                    harnesses: [key]
+                )
+            }
+            merged = mergeOptionLists(primary: merged, secondary: fromScores, harness: key)
+        }
+
+        if let rawIds = modelsByHarness[key] ?? modelsByHarness[harness], !rawIds.isEmpty {
+            let rawOpts = rawIds.compactMap { id -> HubModelOption? in
+                let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : HubModelOption(id: trimmed, harnesses: [key])
+            }
+            merged = mergeOptionLists(primary: merged, secondary: rawOpts, harness: key)
+        }
+
+        if key == "copilot", !overviewModels.isEmpty {
+            merged = mergeOptionLists(primary: merged, secondary: overviewModels, harness: key)
+        }
+
+        if merged.isEmpty {
+            switch key {
+            case "gemini":
+                return [
+                    HubModelOption(id: "gemini-auto", label: "Gemini (自动/当前)", harnesses: ["gemini"]),
+                    HubModelOption(id: "gemini-fast", label: "Gemini 快速 (Fast)", harnesses: ["gemini"]),
+                    HubModelOption(id: "gemini-thinking", label: "Gemini 思考 (Thinking)", harnesses: ["gemini"]),
+                    HubModelOption(id: "gemini-pro", label: "Gemini Pro", harnesses: ["gemini"]),
+                ]
+            case "muse":
+                return [
+                    HubModelOption(id: "muse-auto", label: "Muse 研究引擎 (Auto)", harnesses: ["muse"]),
+                ]
+            default:
+                break
+            }
+        }
+        return merged
+    }
+
+    public static func mergeAll(
+        modelOptionsByHarness: [String: [HubModelOption]],
+        capabilities: [String: HubHarnessDescriptor],
+        modelsByHarness: [String: [String]] = [:],
+        scoredHarnesses: [String: [AssistantScoredModel]] = [:],
+        overviewModels: [HubModelOption] = []
+    ) -> [HubModelOption] {
+        var allHarnesses: [String] = []
+        var seenHarnesses = Set<String>()
+        for h in orderedHarnesses where seenHarnesses.insert(h).inserted {
+            allHarnesses.append(h)
+        }
+        let extraKeys = Set(modelOptionsByHarness.keys)
+            .union(capabilities.keys)
+            .union(modelsByHarness.keys)
+            .union(scoredHarnesses.keys)
+            .map { $0.lowercased() }
+            .filter { $0 != "all" && !$0.isEmpty }
+            .sorted()
+        for h in extraKeys where seenHarnesses.insert(h).inserted {
+            allHarnesses.append(h)
+        }
+
+        var unified: [HubModelOption] = []
+        var indexById: [String: Int] = [:]
+
+        func upsert(_ model: HubModelOption, harness: String?) {
+            let cleanId = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty else { return }
+            var item = model
+            item.id = cleanId
+            if let h = harness, !h.isEmpty, !item.harnesses.contains(h) {
+                item.harnesses.append(h)
+            }
+            if let idx = indexById[cleanId] {
+                unified[idx] = mergeTwo(existing: unified[idx], incoming: item)
+            } else {
+                indexById[cleanId] = unified.count
+                unified.append(item)
+            }
+        }
+
+        for h in allHarnesses {
+            let perHarness = modelsForHarness(
+                h,
+                modelOptionsByHarness: modelOptionsByHarness,
+                capabilities: capabilities,
+                modelsByHarness: modelsByHarness,
+                scoredHarnesses: scoredHarnesses,
+                overviewModels: []
+            )
+            // Only include built-in Gemini/Muse fallback entries when no real harness data exists yet or when online/configured
+            let hasExplicitSource = !(modelOptionsByHarness[h]?.isEmpty ?? true)
+                || !(capabilities[h]?.models.isEmpty ?? true)
+                || !(modelsByHarness[h]?.isEmpty ?? true)
+                || !(scoredHarnesses[h]?.isEmpty ?? true)
+            if !hasExplicitSource && (h == "gemini" || h == "muse") && capabilities[h]?.online != true {
+                continue
+            }
+            for opt in perHarness {
+                upsert(opt, harness: h)
+            }
+        }
+
+        for ovModel in overviewModels {
+            let cleanId = ovModel.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty else { continue }
+            if indexById[cleanId] != nil {
+                upsert(ovModel, harness: nil)
+            } else {
+                upsert(ovModel, harness: "copilot")
+            }
+        }
+
+        return unified
+    }
+
+    private static func mergeTwo(existing: HubModelOption, incoming: HubModelOption) -> HubModelOption {
+        var merged = existing
+        let existingIsRaw = merged.label.isEmpty || merged.label == merged.id
+        let incomingHasClean = !incoming.label.isEmpty && incoming.label != incoming.id
+        if existingIsRaw && incomingHasClean {
+            merged.label = incoming.label
+        }
+        if merged.rawLabel.isEmpty && !incoming.rawLabel.isEmpty {
+            merged.rawLabel = incoming.rawLabel
+        }
+        if merged.provider.isEmpty && !incoming.provider.isEmpty {
+            merged.provider = incoming.provider
+        }
+        if merged.group.isEmpty && !incoming.group.isEmpty {
+            merged.group = incoming.group
+        }
+        if merged.family.isEmpty && !incoming.family.isEmpty {
+            merged.family = incoming.family
+        }
+        if merged.contextWindow == nil {
+            merged.contextWindow = incoming.contextWindow
+        }
+        if merged.maxOutputTokens == nil {
+            merged.maxOutputTokens = incoming.maxOutputTokens
+        }
+        if !incoming.efforts.isEmpty {
+            var seen = Set(merged.efforts)
+            for eff in incoming.efforts where seen.insert(eff).inserted {
+                merged.efforts.append(eff)
+            }
+        }
+        if merged.defaultEffort.isEmpty && !incoming.defaultEffort.isEmpty {
+            merged.defaultEffort = incoming.defaultEffort
+        }
+        if !merged.supportsVision && incoming.supportsVision {
+            merged.supportsVision = true
+        }
+        if merged.supportsToolCalls == nil {
+            merged.supportsToolCalls = incoming.supportsToolCalls
+        }
+        if incoming.deprecated {
+            merged.deprecated = true
+        }
+        if merged.quotaText.isEmpty && !incoming.quotaText.isEmpty {
+            merged.quotaText = incoming.quotaText
+        }
+        if merged.quotaPct == nil {
+            merged.quotaPct = incoming.quotaPct
+        }
+        if merged.inputPrice == nil {
+            merged.inputPrice = incoming.inputPrice
+        }
+        if merged.outputPrice == nil {
+            merged.outputPrice = incoming.outputPrice
+        }
+        for h in incoming.harnesses where !merged.harnesses.contains(h) {
+            merged.harnesses.append(h)
+        }
+        return merged
     }
 }
 
@@ -3071,7 +3671,13 @@ public struct HubOverviewSnapshot: Codable, Equatable, Sendable {
         }
         let macRes = HubJSON.dict(dict, "macResources").map(HubMacResources.fromJSON)
         let cronJobs = HubJSON.dictArray(dict, "cronJobs").enumerated().compactMap { HubCronJob.fromJSON($1, index: $0) }
-        let models = ((dict["models"] as? [Any]) ?? []).compactMap(HubModelOption.fromAny)
+        var rawModels = (dict["models"] as? [Any]) ?? []
+        if rawModels.isEmpty, let copilotApi = HubJSON.dict(dict, "copilotApi") {
+            rawModels = (copilotApi["models"] as? [Any])
+                ?? ((copilotApi["data"] as? [String: Any])?["data"] as? [Any])
+                ?? []
+        }
+        let models = rawModels.compactMap(HubModelOption.fromAny)
         let activeRunsCount: Int
         if let arr = dict["activeRuns"] as? [Any] {
             activeRunsCount = arr.count

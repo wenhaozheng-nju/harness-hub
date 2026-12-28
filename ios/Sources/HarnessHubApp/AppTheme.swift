@@ -226,11 +226,14 @@ public struct HubHarnessBadge: View {
             Text(compact ? HubTheme.harnessShortTitle(harness) : HubTheme.harnessTitle(harness))
                 .font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0)
         }
         .foregroundStyle(color)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(Capsule().fill(color.opacity(0.14)))
+        .clipShape(Capsule())
     }
 }
 
@@ -250,15 +253,104 @@ public struct HubPillTag: View {
             if let icon {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .semibold))
+                    .fixedSize()
             }
             Text(text)
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 0)
         }
         .foregroundStyle(color)
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
         .background(Capsule().fill(color.opacity(0.13)))
+        .clipShape(Capsule())
+    }
+}
+
+/// Width-clamping wrapping flow layout for badges and pills.
+/// When a subview's unconstrained width exceeds `maxWidth`, re-measures and places it
+/// with `ProposedViewSize(width: maxWidth, height: nil)` so text middle-truncates
+/// strictly inside parent card borders on narrow iPhone / split-view widths.
+public struct HubFlowLayout: Layout {
+    public var horizontalSpacing: CGFloat
+    public var verticalSpacing: CGFloat
+
+    public init(horizontalSpacing: CGFloat = 6, verticalSpacing: CGFloat = 6) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    public init(spacing: CGFloat, lineSpacing: CGFloat = 6) {
+        self.horizontalSpacing = spacing
+        self.verticalSpacing = lineSpacing
+    }
+
+    private struct ItemFrame {
+        var x: CGFloat
+        var y: CGFloat
+        var size: CGSize
+    }
+
+    private func computeArrangement(maxWidth: CGFloat, subviews: Subviews) -> (items: [ItemFrame], totalSize: CGSize) {
+        let hasFiniteBound = maxWidth.isFinite && maxWidth > 0
+        var items: [ItemFrame] = []
+        items.reserveCapacity(subviews.count)
+
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxUsedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let unconstrained = subview.sizeThatFits(.unspecified)
+            let itemSize: CGSize
+            if hasFiniteBound && unconstrained.width > maxWidth {
+                let clamped = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+                itemSize = CGSize(width: max(0, min(clamped.width, maxWidth)), height: max(0, clamped.height))
+            } else {
+                itemSize = CGSize(
+                    width: max(0, hasFiniteBound ? min(unconstrained.width, maxWidth) : unconstrained.width),
+                    height: max(0, unconstrained.height)
+                )
+            }
+
+            if hasFiniteBound && currentX > 0 && currentX + itemSize.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+
+            items.append(ItemFrame(x: currentX, y: currentY, size: itemSize))
+            rowHeight = max(rowHeight, itemSize.height)
+            maxUsedWidth = max(maxUsedWidth, currentX + itemSize.width)
+            currentX += itemSize.width + horizontalSpacing
+        }
+
+        let finalWidth = hasFiniteBound ? min(maxWidth, maxUsedWidth) : maxUsedWidth
+        return (items, CGSize(width: finalWidth, height: currentY + rowHeight))
+    }
+
+    public func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let arranged = computeArrangement(maxWidth: maxWidth, subviews: subviews)
+        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 0 {
+            return CGSize(width: proposedWidth, height: arranged.totalSize.height)
+        }
+        return arranged.totalSize
+    }
+
+    public func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width > 0 ? bounds.width : (proposal.width ?? .infinity)
+        let arranged = computeArrangement(maxWidth: maxWidth, subviews: subviews)
+        for (index, subview) in subviews.enumerated() where index < arranged.items.count {
+            let item = arranged.items[index]
+            subview.place(
+                at: CGPoint(x: bounds.minX + item.x, y: bounds.minY + item.y),
+                proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+            )
+        }
     }
 }
 

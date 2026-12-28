@@ -43,6 +43,11 @@
   font-size: 11.5px;
   color: var(--text-2);
   font-family: var(--font-mono);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .kb-meta-chip.ok {
@@ -146,6 +151,10 @@
   font-family: var(--font-mono);
   color: var(--text-2);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .kb-h-badge i {
@@ -357,6 +366,10 @@ html[data-theme="light"] .kb-state-pill.observing.is-active {
   background: var(--bg-elevated);
   color: var(--text-2);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .kb-pill.domain {
@@ -384,6 +397,10 @@ html[data-theme="light"] .kb-state-pill.observing.is-active {
   font-size: 11.5px;
   font-weight: 620;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .kb-status-badge.resolved {

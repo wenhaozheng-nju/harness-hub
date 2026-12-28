@@ -43,6 +43,7 @@ import {
 } from "./lib/input-images.mjs";
 import { generateQr } from "./lib/qr.mjs";
 import { createQuickCommandsStore } from "./lib/quick-commands.mjs";
+import { assertDispatchModelAllowed } from "./lib/model-scoring.mjs";
 import { createSubscriptionsCollector } from "./lib/subscriptions.mjs";
 import {
   collectHostResources,
@@ -1636,6 +1637,10 @@ export async function createHubServer(opts = {}) {
     const isCopilot = baseHarness === "copilot";
     const supportedCopilotMode = (mode) => ["read-only", "sandbox", "full", "allow-all"].includes(mode) ? mode : undefined;
     const effectiveModel = dir.model || body.model || undefined;
+    const restrictDispatchModel = Boolean(fromAssistant || body.restrictDispatchModel);
+    if (restrictDispatchModel && effectiveModel) {
+      assertDispatchModelAllowed(effectiveModel);
+    }
     const effectiveSandbox = !isCopilot && (dir.sandbox || body.sandbox);
     const effectiveClaudeMode = dir.claudeMode || body.claudeMode || undefined;
     const effectiveAgyPermission = dir.agyPermission || body.agyPermission || undefined;
@@ -1849,6 +1854,7 @@ export async function createHubServer(opts = {}) {
         ...(upload ? { inputImages: upload.inputImages } : {}),
         ...(providedTitle ? { title: providedTitle } : {}),
         model: effectiveModel,
+        ...(restrictDispatchModel ? { restrictDispatchModel: true } : {}),
         mode: effectiveMode,
         ...(effectiveSandbox ? { sandbox: effectiveSandbox } : {}),
         ...(effectiveClaudeMode ? { claudeMode: effectiveClaudeMode } : {}),
@@ -3271,6 +3277,12 @@ export async function createHubServer(opts = {}) {
           url.searchParams.get("fresh") === "1" || url.searchParams.get("fresh") === "true";
         const snap = await unifiedAssistant.getStateSnapshot({ threadId, probe, fresh });
         sendJson(res, 200, { ok: true, ...snap });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/assistant/model-scores") {
+        const scores = await unifiedAssistant.getModelScores();
+        sendJson(res, 200, { ok: true, ...scores });
         return;
       }
 

@@ -796,6 +796,11 @@ function openOptionPicker(sel, triggerBtn) {
     '<div class="op-list" role="listbox"></div>';
 
   const listEl = sheet.querySelector(".op-list");
+  const isModelSelect =
+    /^(capModel|chatModel|astMasterModelSelect)$/.test(sel.id || "") ||
+    sel.dataset.chOpt === "model" ||
+    sel.getAttribute("name") === "model" ||
+    sel.getAttribute("data-override") === "model";
   const optionText = (item) => (sel.options[item.index]?.textContent || item.text).trim();
   const renderList = (query = "") => {
     const q = query.trim().toLowerCase();
@@ -815,6 +820,9 @@ function openOptionPicker(sel, triggerBtn) {
       }
       for (const it of matched) {
         shown++;
+        const text = optionText(it);
+        const valStr = String(it.value || "").trim();
+        const showSub = isModelSelect && valStr && valStr !== text && !valStr.startsWith("__");
         html +=
           '<button type="button" role="option" aria-selected="' +
           (it.selected ? "true" : "false") +
@@ -824,9 +832,16 @@ function openOptionPicker(sel, triggerBtn) {
           it.index +
           '"' +
           (it.disabled ? " disabled" : "") +
-          '><span class="op-item-text">' +
-          esc(optionText(it)) +
-          '</span><span class="op-item-check">' +
+          (showSub ? ' title="' + esc(valStr) + '"' : "") +
+          ">" +
+          (showSub
+            ? '<span class="op-item-body"><span class="op-item-text">' +
+              esc(text) +
+              '</span><span class="op-item-sub">' +
+              esc(valStr) +
+              "</span></span>"
+            : '<span class="op-item-text">' + esc(text) + "</span>") +
+          '<span class="op-item-check">' +
           (it.selected ? "✓" : "") +
           "</span></button>";
       }
@@ -1318,9 +1333,10 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
       "ChatGPT.app 原生项目",
       (w, idx) => isDefaultWorkspace(w, idx)
     );
+    const defCodexLabel = resolveFriendlyModelLabel(defModelId, models);
     const mOpts = [
-      '<option value="">默认 (' + esc(defModelId) + ")</option>",
-      ...models.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.displayName || m.id) + "</option>"),
+      '<option value="">默认 (' + esc(defCodexLabel || defModelId) + ")</option>",
+      ...models.map((m) => '<option value="' + esc(m.id) + '">' + esc(formatModelOptionLabel(m)) + "</option>"),
     ].join("");
     bar.innerHTML = `
       <div class="cap-field"><label>项目归属</label><select id="capCwd">${wsHtml}</select></div>
@@ -1381,7 +1397,7 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
         '<optgroup label="Provider: ' +
         esc(prov) +
         '">' +
-        list.map((m) => '<option value="' + esc(m.id) + '">' + esc(m.name || m.shortId || m.id) + "</option>").join("") +
+        list.map((m) => '<option value="' + esc(m.id) + '">' + esc(formatModelOptionLabel(m)) + "</option>").join("") +
         "</optgroup>";
     }
 
@@ -1429,7 +1445,7 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
           '"' +
           (m.id === defModel ? " selected" : "") +
           ">" +
-          esc(m.displayName || m.id) +
+          esc(formatModelOptionLabel(m)) +
           "</option>"
       )
       .join("");
@@ -1630,8 +1646,9 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
         (w, idx) => isDefaultWorkspace(w, idx)
       );
     }
+    const defClaudeLabel = resolveFriendlyModelLabel(defModel, models);
     const mHtml = [
-      '<option value="">默认 (' + esc(defModel) + ")</option>",
+      '<option value="">默认' + (defClaudeLabel ? " (" + esc(defClaudeLabel) + ")" : "") + "</option>",
       ...models.map(
         (m) =>
           '<option value="' +
@@ -1639,7 +1656,7 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
           '"' +
           (m.id === defModel ? " selected" : "") +
           ">" +
-          esc(m.displayName || m.name || m.id) +
+          esc(formatModelOptionLabel(m)) +
           "</option>"
       ),
     ].join("");
@@ -1767,6 +1784,36 @@ function renderCapabilityBar({ preserveSelection = false } = {}) {
   }
   enhanceSelects(bar);
   if (h === "antigravity") renderAntigravityModelQuotaLabels();
+}
+
+function formatModelOptionLabel(m) {
+  if (!m) return "";
+  return String(m.displayName || m.name || m.label || m.shortId || m.id || "").trim();
+}
+
+function resolveFriendlyModelLabel(rawId, models = []) {
+  const id = String(rawId || "").trim();
+  if (!id) return "";
+  const hit = Array.isArray(models) ? models.find((m) => m && m.id === id) : null;
+  if (hit) return formatModelOptionLabel(hit);
+  const has1M = /\[1m\]$/i.test(id);
+  let core = id.replace(/\[1m\]$/i, "");
+  let prefix = "";
+  const slashIdx = core.indexOf("/");
+  if (slashIdx > 0) {
+    const prov = core.slice(0, slashIdx).toLowerCase();
+    core = core.slice(slashIdx + 1);
+    if (prov === "azure") prefix = "Azure · ";
+    else if (prov === "gemini_app" || prov === "gemini-app") prefix = "Gemini App · ";
+    else if (prov === "github-copilot") prefix = "Copilot · ";
+    else if (prov === "ollama") prefix = "Ollama · ";
+    else if (prov.startsWith("minimax")) prefix = "MiniMax · ";
+    else if (prov === "gmi") prefix = "GMI · ";
+  }
+  core = core.replace(/^my-claude-/i, "").replace(/^gemini-app-/i, "");
+  if (core.includes("/")) core = core.split("/").pop();
+  if (core.includes(":")) core = core.split(":")[0];
+  return prefix + core + (has1M ? " (1M)" : "");
 }
 
 function renderQuickStarters() {
@@ -5360,7 +5407,8 @@ function buildChatModelOptionsHtml(harness, models, selectedModelId, isCustomOpt
   if (!selectedModelId) {
     chunks.push('<option value="" selected>保持原会话模型</option>');
   } else if (isCustomOption) {
-    chunks.push('<option value="' + esc(selectedModelId) + '" selected>' + esc(selectedModelId) + " (当前会话)</option>");
+    const customLabel = resolveFriendlyModelLabel(selectedModelId, models) || selectedModelId;
+    chunks.push('<option value="' + esc(selectedModelId) + '" selected>' + esc(customLabel) + " (当前会话)</option>");
   }
   if (harness === "antigravity") {
     const byGroup = new Map();
@@ -5382,7 +5430,7 @@ function buildChatModelOptionsHtml(harness, models, selectedModelId, isCustomOpt
                 '"' +
                 (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
                 ">" +
-                esc(m.rawLabel || m.displayName || m.id) +
+                esc(m.displayName || m.rawLabel || m.id) +
                 "</option>"
             )
             .join("") +
@@ -5409,7 +5457,7 @@ function buildChatModelOptionsHtml(harness, models, selectedModelId, isCustomOpt
                 '"' +
                 (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
                 ">" +
-                esc(m.name || m.shortId || m.id) +
+                esc(formatModelOptionLabel(m)) +
                 "</option>"
             )
             .join("") +
@@ -5424,7 +5472,7 @@ function buildChatModelOptionsHtml(harness, models, selectedModelId, isCustomOpt
           '"' +
           (!isCustomOption && m.id === selectedModelId ? " selected" : "") +
           ">" +
-          esc(m.displayName || m.name || m.id) +
+          esc(formatModelOptionLabel(m)) +
           "</option>"
       );
     }

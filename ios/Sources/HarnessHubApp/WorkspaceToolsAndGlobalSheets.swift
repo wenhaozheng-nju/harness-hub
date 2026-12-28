@@ -1054,17 +1054,7 @@ public struct CrossHarnessSheetView: View {
     }
 
     private func models(for harness: String) -> [HubModelOption] {
-        if let opts = coordinator.modelOptionsByHarness[harness], !opts.isEmpty {
-            return opts
-        }
-        let desc = descriptor(for: harness)
-        if !desc.models.isEmpty {
-            return desc.models
-        }
-        if let raw = coordinator.modelsByHarness[harness], !raw.isEmpty {
-            return raw.map { HubModelOption(id: $0) }
-        }
-        return []
+        coordinator.resolvedModelOptions(for: harness)
     }
 
     private func efforts(for harness: String) -> [String] {
@@ -1167,90 +1157,211 @@ public struct CrossHarnessSheetView: View {
             }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("目标参数配置")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(HubTheme.textPrimary)
-                Spacer()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                Spacer(minLength: 6)
                 HubHarnessBadge(targetHarness, compact: false)
             }
 
             if targetHarness == "openclaw" {
-                optionPickerRow(title: "OpenClaw Agent") {
-                    Picker("OpenClaw Agent", selection: $selectedAgentId) {
-                        ForEach(availableOpenClawAgents) { ag in
-                            Text(ag.name == ag.id ? ag.id : "\(ag.name) (\(ag.id))").tag(ag.id)
+                let currentAgentLabel: String = {
+                    if let matched = availableOpenClawAgents.first(where: { $0.id == selectedAgentId }) {
+                        return matched.name == matched.id ? matched.id : "\(matched.name) (\(matched.id))"
+                    }
+                    return selectedAgentId.isEmpty ? "main" : selectedAgentId
+                }()
+                optionMenuRow(title: "OpenClaw Agent", selectedText: currentAgentLabel) {
+                    ForEach(availableOpenClawAgents) { ag in
+                        let label = ag.name == ag.id ? ag.id : "\(ag.name) (\(ag.id))"
+                        Button {
+                            selectedAgentId = ag.id
+                        } label: {
+                            if selectedAgentId == ag.id {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
                         }
                     }
-                    .pickerStyle(.menu)
                 }
             }
 
             if targetHarness == "muse" {
-                optionPickerRow(title: "Muse 任务形态") {
-                    Picker("Muse 任务形态", selection: $selectedMuseMode) {
-                        Text("默认 (chat)").tag("")
-                        ForEach(museModeItems, id: \.id) { item in
-                            Text(item.label).tag(item.id)
+                let currentMuseLabel = museModeItems.first(where: { $0.id == selectedMuseMode })?.label
+                    ?? (selectedMuseMode.isEmpty ? "默认 (chat)" : selectedMuseMode)
+                optionMenuRow(title: "Muse 任务形态", selectedText: currentMuseLabel) {
+                    Button {
+                        selectedMuseMode = ""
+                    } label: {
+                        if selectedMuseMode.isEmpty {
+                            Label("默认 (chat)", systemImage: "checkmark")
+                        } else {
+                            Text("默认 (chat)")
                         }
                     }
-                    .pickerStyle(.menu)
+                    ForEach(museModeItems, id: \.id) { item in
+                        Button {
+                            selectedMuseMode = item.id
+                        } label: {
+                            if selectedMuseMode == item.id {
+                                Label(item.label, systemImage: "checkmark")
+                            } else {
+                                Text(item.label)
+                            }
+                        }
+                    }
                 }
             }
 
             if !modelList.isEmpty {
-                optionPickerRow(title: targetHarness == "openclaw" ? "覆盖模型" : "目标模型") {
-                    Picker("目标模型", selection: $selectedModel) {
-                        Text(desc.defaultModel.isEmpty ? "默认" : "默认 (\(desc.defaultModel))").tag("")
-                        ForEach(modelList) { m in
-                            Text(m.label).tag(m.id)
+                let defaultModelLabel = desc.defaultModel.isEmpty
+                    ? "默认"
+                    : "默认 (\(HubTheme.cleanModelDisplayLabel(desc.defaultModel, options: modelList)))"
+                let currentModelLabel = selectedModel.isEmpty
+                    ? defaultModelLabel
+                    : HubTheme.cleanModelDisplayLabel(selectedModel, options: modelList)
+                optionMenuRow(
+                    title: targetHarness == "openclaw" ? "覆盖模型" : "目标模型",
+                    selectedText: currentModelLabel
+                ) {
+                    Button {
+                        selectedModel = ""
+                    } label: {
+                        if selectedModel.isEmpty {
+                            Label(defaultModelLabel, systemImage: "checkmark")
+                        } else {
+                            Text(defaultModelLabel)
                         }
                     }
-                    .pickerStyle(.menu)
-                    .onChange(of: selectedModel) { _, _ in
-                        if !selectedEffort.isEmpty && !efforts(for: targetHarness).contains(selectedEffort) {
-                            selectedEffort = ""
+                    ForEach(modelList) { m in
+                        let cleanLabel = HubTheme.cleanModelDisplayLabel(m.id, options: [m])
+                        let suffix = m.quotaText.isEmpty ? "" : " · \(m.quotaText)"
+                        Button {
+                            selectedModel = m.id
+                        } label: {
+                            if selectedModel == m.id {
+                                Label("\(cleanLabel)\(suffix)", systemImage: "checkmark")
+                            } else {
+                                Text("\(cleanLabel)\(suffix)")
+                            }
                         }
+                    }
+                }
+                .onChange(of: selectedModel) { _, _ in
+                    if !selectedEffort.isEmpty && !efforts(for: targetHarness).contains(selectedEffort) {
+                        selectedEffort = ""
                     }
                 }
             }
 
             if !effortList.isEmpty {
-                optionPickerRow(title: targetHarness == "openclaw" ? "思考档位" : "推理深度") {
-                    Picker("推理深度", selection: $selectedEffort) {
-                        Text("默认").tag("")
-                        ForEach(effortList, id: \.self) { lv in
-                            Text(lv).tag(lv)
+                let currentEffortLabel = selectedEffort.isEmpty ? "默认" : HubSessionDisplayHelper.effortLabel(selectedEffort)
+                optionMenuRow(
+                    title: targetHarness == "openclaw" ? "思考档位" : "推理深度",
+                    selectedText: currentEffortLabel
+                ) {
+                    Button {
+                        selectedEffort = ""
+                    } label: {
+                        if selectedEffort.isEmpty {
+                            Label("默认", systemImage: "checkmark")
+                        } else {
+                            Text("默认")
                         }
                     }
-                    .pickerStyle(.menu)
+                    ForEach(effortList, id: \.self) { lv in
+                        let lvLabel = HubSessionDisplayHelper.effortLabel(lv)
+                        Button {
+                            selectedEffort = lv
+                        } label: {
+                            if selectedEffort == lv {
+                                Label(lvLabel, systemImage: "checkmark")
+                            } else {
+                                Text(lvLabel)
+                            }
+                        }
+                    }
                 }
             }
 
             if !permList.isEmpty {
-                optionPickerRow(title: "权限预设") {
-                    Picker("权限预设", selection: $selectedPermission) {
-                        Text("默认 (\(permList.first ?? "auto"))").tag("")
-                        ForEach(permList, id: \.self) { p in
-                            Text(p).tag(p)
+                let defaultPermLabel = "默认 (\(permList.first ?? "auto"))"
+                let currentPermLabel = selectedPermission.isEmpty ? defaultPermLabel : selectedPermission
+                optionMenuRow(title: "权限预设", selectedText: currentPermLabel) {
+                    Button {
+                        selectedPermission = ""
+                    } label: {
+                        if selectedPermission.isEmpty {
+                            Label(defaultPermLabel, systemImage: "checkmark")
+                        } else {
+                            Text(defaultPermLabel)
                         }
                     }
-                    .pickerStyle(.menu)
+                    ForEach(permList, id: \.self) { p in
+                        Button {
+                            selectedPermission = p
+                        } label: {
+                            if selectedPermission == p {
+                                Label(p, systemImage: "checkmark")
+                            } else {
+                                Text(p)
+                            }
+                        }
+                    }
                 }
             }
         }
         .padding(12)
         .background(crossCardBackground)
+        .task(id: targetHarness) {
+            await coordinator.ensureModelsLoaded(for: targetHarness)
+        }
     }
 
-    private func optionPickerRow<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack {
+    private func optionMenuRow<Items: View>(
+        title: String,
+        selectedText: String,
+        @ViewBuilder items: () -> Items
+    ) -> some View {
+        HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 13))
                 .foregroundStyle(HubTheme.textSecondary)
-            Spacer()
-            content()
-                .tint(HubTheme.accent)
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            Menu {
+                items()
+            } label: {
+                HStack(spacing: 5) {
+                    Text(selectedText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HubTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(minWidth: 0, maxWidth: 205, alignment: .trailing)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(HubTheme.textTertiary)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(HubTheme.surfaceElevated)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(HubTheme.border, lineWidth: 1)
+                        )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
         }
         .padding(.vertical, 2)
     }
@@ -1266,10 +1377,15 @@ public struct CrossHarnessSheetView: View {
                     Text("来源会话")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(HubTheme.textTertiary)
+                        .fixedSize()
                     HubHarnessBadge(src.harness, compact: true)
-                    Spacer()
+                    Spacer(minLength: 4)
                     if !src.model.isEmpty {
-                        HubPillTag(src.model, color: HubTheme.textSecondary)
+                        HubPillTag(
+                            HubTheme.cleanModelDisplayLabel(src.model, options: models(for: src.harness)),
+                            color: HubTheme.textSecondary
+                        )
+                        .layoutPriority(-1)
                     }
                 }
                 Text(src.title)
