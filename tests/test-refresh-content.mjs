@@ -98,6 +98,8 @@ test("an idle snapshot retains an observed terminal tail with the same turn iden
   assert.equal(retainObservedTranscriptTail(settledWithoutTurn, lagging).messages.length, 2);
   const corrected = { ...lagging, messages: [prompt, { ...reply, text: "Corrected answer" }] };
   assert.equal(retainObservedTranscriptTail(previous, corrected), corrected);
+  const staleCachedReply = { ...reply, id: "old-cached-reply", createdAtMs: 90 };
+  assert.equal(retainObservedTranscriptTail({ ...previous, messages: [prompt, reply, staleCachedReply] }, previous), previous);
 });
 
 test("a terminal event can promote the buffered reply from the exact same run", () => {

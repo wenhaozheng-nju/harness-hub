@@ -3245,42 +3245,7 @@ public struct SessionChatDetailView: View {
     private nonisolated static func buildTranscriptUnits(from messages: [HubMessageItem], isRunning: Bool) -> [TranscriptDisplayUnit] {
         guard !messages.isEmpty else { return [] }
 
-        // Promote the final commentary in completed turns that have no primary assistant message (matching web/app.js)
-        var lastUserIndex = -1
-        for idx in messages.indices.reversed() {
-            if messages[idx].role == "user" && !messages[idx].systemContext {
-                lastUserIndex = idx
-                break
-            }
-        }
-        var promotedCommentaryIndices = Set<Int>()
-        var turnHasPrimaryAssistant = false
-        var lastCommentaryIdx = -1
-        var turnStartIdx = 0
-
-        func finalizeTurn(endExclusive: Int) {
-            let isActiveLatestTurn = isRunning && endExclusive == messages.count && turnStartIdx >= lastUserIndex
-            if !turnHasPrimaryAssistant && lastCommentaryIdx >= 0 && !isActiveLatestTurn {
-                promotedCommentaryIndices.insert(lastCommentaryIdx)
-            }
-            turnHasPrimaryAssistant = false
-            lastCommentaryIdx = -1
-        }
-
-        for (idx, item) in messages.enumerated() {
-            if Task.isCancelled { return [] }
-            if item.role == "user" && !item.systemContext {
-                if idx > 0 { finalizeTurn(endExclusive: idx) }
-                turnStartIdx = idx
-            } else if item.role == "assistant" {
-                if item.phase == "commentary" && item.images.isEmpty {
-                    lastCommentaryIdx = idx
-                } else if !MarkdownBlockParser.stripProtocolNoise(item.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !item.images.isEmpty {
-                    turnHasPrimaryAssistant = true
-                }
-            }
-        }
-        finalizeTurn(endExclusive: messages.count)
+        let promotedCommentaryIndices = HubMessageItem.fallbackReplyIndices(in: messages, isRunning: isRunning)
 
         var units: [TranscriptDisplayUnit] = []
         var pendingSteps: [HubMessageItem] = []

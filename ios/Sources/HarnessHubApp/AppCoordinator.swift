@@ -1476,8 +1476,10 @@ public final class AppCoordinator: ObservableObject {
         let sameAnchor = last.text == known.text || extendsKnown
         let overlappingLag = sameAnchor && (sameTerminal
             || (sameUpdatedAt && last.createdAtMs > 0 && last.createdAtMs == known.createdAtMs))
-        let retainTail = index < previous.messages.count - 1
-            && (older || (busy && last.createdAtMs > 0) || overlappingLag)
+        let tail = previous.messages.dropFirst(index + 1).filter {
+            last.createdAtMs <= 0 || $0.createdAtMs <= 0 || $0.createdAtMs >= last.createdAtMs
+        }
+        let retainTail = !tail.isEmpty && (older || (busy && last.createdAtMs > 0) || overlappingLag)
         let retainText = extendsKnown && (older || busy || overlappingLag)
         guard retainText || retainTail else { return }
         if retainText {
@@ -1485,7 +1487,7 @@ public final class AppCoordinator: ObservableObject {
         }
         if retainTail {
             let incomingIDs = Set(detail.messages.map(\.id))
-            detail.messages.append(contentsOf: previous.messages[(index + 1)...].filter { !incomingIDs.contains($0.id) })
+            detail.messages.append(contentsOf: tail.filter { !incomingIDs.contains($0.id) })
         }
         if detail.terminalTurnId == nil && !detail.liveRunActive {
             detail.terminalTurnId = previous.terminalTurnId
@@ -1967,7 +1969,8 @@ public final class AppCoordinator: ObservableObject {
             let previousMessages = activeDetail?.session.id == s.id ? activeDetail?.messages ?? [] : detail.messages
             var transcript = steeringTranscripts[s.id, default: HubSteeringTranscript()]
             transcript.insert(HubMessageItem(id: optimisticId, role: "user", text: composed,
-                                             createdAtMs: Date().timeIntervalSince1970 * 1000), existing: previousMessages)
+                                             createdAtMs: Date().timeIntervalSince1970 * 1000,
+                                             turnId: req.expectedTurnId), existing: previousMessages)
             steeringTranscripts[s.id] = transcript
         }
         do {

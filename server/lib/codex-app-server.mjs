@@ -267,6 +267,7 @@ function messageFromItem(item, createdAtMs, status = "completed") {
   }
   if (typeof item.id !== "string" || typeof rawText !== "string") return null;
   const msg = { id: item.id, role, text: sanitizeMessageText(rawText, { role }), status, createdAtMs };
+  if (role === "assistant" && (item.phase === "commentary" || item.phase === "final_answer")) msg.phase = item.phase;
   if (localImagePaths) msg[NATIVE_INPUT_IMAGE_PATHS] = localImagePaths;
   return msg;
 }
@@ -457,12 +458,14 @@ export function createCodexAppServer({
           id: params.itemId, role: "assistant", status: "running",
           text: ((previous?.text || "") + params.delta).slice(0, MAX_WATCH_MESSAGE_TEXT),
           createdAtMs: previous?.createdAtMs || Date.now(),
+          ...(previous?.phase ? { phase: previous.phase } : {}),
         };
       } else if (params.item) {
         message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
         if (message) {
           const previous = watch.messages.get(message.id);
           message.text = (message.text || previous?.text || "").slice(0, MAX_WATCH_MESSAGE_TEXT);
+          if (!message.phase && previous?.phase) message.phase = previous.phase;
         }
       }
       if (message) {
@@ -610,8 +613,9 @@ export function createCodexAppServer({
       if (recent && !recentMatches) recentWatchTails.delete(threadId);
       const stream = live || (watched?.messages.size ? watched : null) || (recentMatches ? recent : null);
       for (const message of stream?.messages.values() || []) {
-        if (!messages.has(message.id) || messages.get(message.id).text.length <= message.text.length) {
-          messages.set(message.id, { ...message, turnId: stream.turnId });
+        const history = messages.get(message.id);
+        if (!history || history.text.length <= message.text.length) {
+          messages.set(message.id, { ...history, ...message, turnId: stream.turnId });
         }
       }
       const failedTurn = nativeTurnId && thread.turns?.find((turn) =>
@@ -792,7 +796,8 @@ export function createCodexAppServer({
         if (!delta) return;
         current.text += delta;
         run.messages.set(current.id, current);
-        emit({ type: "message.delta", messageId: current.id, role: "assistant", delta, text: current.text });
+        emit({ type: "message.delta", messageId: current.id, role: "assistant",
+          ...(current.phase ? { phase: current.phase } : {}), delta, text: current.text });
       } else if ((method === "item/started" || method === "item/completed") && params.item) {
         const rawItemType = String(params.item?.type || "");
         if (rawItemType === "reasoning" || rawItemType === "Reasoning") {
@@ -806,9 +811,12 @@ export function createCodexAppServer({
         const message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
         if (!message) return;
         const previous = run.messages.get(message.id);
-        if (previous && !message.text) message.text = previous.text;
+        if (previous) {
+          if (!message.text) message.text = previous.text;
+          if (!message.phase && previous.phase) message.phase = previous.phase;
+        }
         run.messages.set(message.id, message);
-        if (message.role === "assistant" && method === "item/completed") reply = message.text;
+        if (message.role === "assistant" && message.phase !== "commentary" && method === "item/completed") reply = message.text;
         emit({ type: method === "item/started" ? "message.created" : "message.completed", message });
       } else if (method === "turn/completed") {
         onServerNotification?.(method, params, {
@@ -964,7 +972,7 @@ export function createCodexAppServer({
       const readAssistantReply = (turnObj) =>
         (turnObj?.items || []).filter((item) => item.phase !== "commentary").map((item) => messageFromItem(item, Date.now()))
           .filter((message) => message?.role === "assistant").at(-1)?.text ||
-        [...run.messages.values()].filter((message) => message.role === "assistant").at(-1)?.text || "";
+        [...run.messages.values()].filter((message) => message.role === "assistant" && message.phase !== "commentary").at(-1)?.text || "";
       const turnItems = Array.isArray(final?.items) ? final.items : [];
       const hasFinalReasoning = hadReasoningItem || turnItems.some((item) => /^(?:reasoning|Reasoning)$/.test(String(item?.type || "")));
       const hasFinalTools = hadToolItem || turnItems.some((item) => {

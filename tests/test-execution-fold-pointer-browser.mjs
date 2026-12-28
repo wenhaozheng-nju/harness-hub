@@ -16,6 +16,13 @@ if (!playwright && process.env.HARNESS_HUB_REQUIRE_BROWSER === "1") {
 const webRoot = fileURLToPath(new URL("../web/", import.meta.url));
 const contentTypes = { ".js": "text/javascript", ".html": "text/html", ".css": "text/css" };
 
+function serveAsset(pathname, response) {
+  const asset = path.resolve(webRoot, pathname === "/" ? "index.html" : pathname.slice(1));
+  if (!asset.startsWith(webRoot) || !fs.existsSync(asset)) return response.writeHead(404).end();
+  response.writeHead(200, { "Content-Type": contentTypes[path.extname(asset)] || "application/octet-stream" });
+  fs.createReadStream(asset).pipe(response);
+}
+
 test("one pointer click opens and closes the execution fold during native transcript updates", {
   skip: !playwright && "Set HARNESS_HUB_TEST_PLAYWRIGHT to run Chromium",
   timeout: 30_000,
@@ -49,10 +56,7 @@ test("one pointer click opens and closes the execution fold during native transc
       return;
     }
     if (pathname.startsWith("/api/")) return send({});
-    const asset = path.resolve(webRoot, pathname === "/" ? "index.html" : pathname.slice(1));
-    if (!asset.startsWith(webRoot) || !fs.existsSync(asset)) return res.writeHead(404).end();
-    res.writeHead(200, { "Content-Type": contentTypes[path.extname(asset)] || "application/octet-stream" });
-    fs.createReadStream(asset).pipe(res);
+    serveAsset(pathname, res);
   }).listen(0, "127.0.0.1");
   await once(server, "listening");
   const browser = await playwright.chromium.launch({ executablePath: process.env.HARNESS_HUB_TEST_CHROME || undefined });
@@ -119,4 +123,78 @@ test("one pointer click opens and closes the execution fold during native transc
   await body.locator(":scope > .msg-row").last().waitFor({ state: "visible" });
   assert.equal(await body.locator(":scope > .msg-row").count(), 5);
   assert.deepEqual(errors, []);
+});
+
+test("Codex same-turn steering keeps progress in execution folds and preserves separate replies", {
+  skip: !playwright && "Set HARNESS_HUB_TEST_PLAYWRIGHT to run Chromium",
+  timeout: 30_000,
+}, async (t) => {
+  const session = { id: "history", harness: "codex", title: "Steered history", status: "idle", updatedAtMs: Date.now() };
+  const active = { ...session, id: "active", title: "Active steering", status: "running" };
+  const interrupted = { ...session, id: "interrupted", title: "Interrupted after steering" };
+  const sessions = [session, active, interrupted];
+  const row = (id, role, text, turnId, phase) => ({ id, role, text, turnId, phase });
+  const steered = [
+    row("prompt", "user", "Initial request", "first"),
+    row("step", "tool", "Tool output", "first"),
+    row("progress", "assistant", "Progress before steering", "first", "commentary"),
+    row("steer", "user", "Steering input", "first"),
+    row("later-progress", "assistant", "Progress after steering", "first", "commentary"),
+  ];
+  const history = [
+    ...steered,
+    row("final", "assistant", "The final response", "first", "final_answer"),
+    row("second-prompt", "user", "New request", "second"),
+    row("fallback", "assistant", "Separate turn fallback", "second", "commentary"),
+    row("legacy-prompt", "user", "Older session format"),
+    row("legacy-reply", "assistant", "Legacy fallback", undefined, "commentary"),
+  ];
+  const server = http.createServer((request, response) => {
+    const { pathname } = new URL(request.url, "http://localhost");
+    const send = (body) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ ok: true, ...body }));
+    };
+    if (pathname === "/api/auth/status") return send({ authenticated: true, username: "fixture" });
+    if (pathname === "/api/bootstrap") return send({ sessions, models: {}, capabilities: {}, overview: {}, pendingInteractions: [] });
+    if (pathname === "/api/sessions") return send({ sessions });
+    if (pathname === "/api/sessions/codex/history") return send({ session, messages: history, canReply: true });
+    if (pathname === "/api/sessions/codex/active") return send({ session: active, messages: steered, canReply: true, activeTurnId: "first" });
+    if (pathname === "/api/sessions/codex/interrupted") return send({ session: interrupted, messages: steered.slice(0, -1), canReply: true });
+    if (pathname.startsWith("/api/")) return send({});
+    serveAsset(pathname, response);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const browser = await playwright.chromium.launch({ executablePath: process.env.HARNESS_HUB_TEST_CHROME || undefined });
+  t.after(async () => {
+    await browser.close();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(5_000);
+  const origin = "http://127.0.0.1:" + server.address().port;
+  await page.route("**/*", (route) => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
+  await page.goto(origin);
+  await page.locator('#sessionList .session-item[data-id="history"]').click();
+  const viewport = page.locator("#messagesViewport");
+  const replies = viewport.locator(":scope > .msg-row.assistant");
+  await replies.getByText("The final response", { exact: true }).waitFor();
+  assert.deepEqual(await replies.evaluateAll((rows) => rows.map((row) => row.dataset.msgId)), ["final", "fallback", "legacy-reply"]);
+  const users = viewport.locator(":scope > .msg-row.user");
+  assert.match(await users.nth(1).innerText(), /Steering input/);
+  const group = viewport.locator("details.msg-step-group[data-fold-id='grp-step']");
+  await group.locator(":scope > summary").click();
+  const progress = group.locator("details.is-commentary[data-fold-id='progress']");
+  await progress.locator(":scope > summary").click();
+  await progress.getByText("Progress before steering", { exact: true }).last().waitFor({ state: "visible" });
+
+  await page.locator('#sessionList .session-item[data-id="active"]').click();
+  await viewport.locator("details.is-commentary[data-fold-id='later-progress']").waitFor();
+  assert.equal(await replies.count(), 0);
+
+  await page.locator('#sessionList .session-item[data-id="interrupted"]').click();
+  await viewport.locator(".msg-row.user").getByText("Steering input", { exact: true }).waitFor();
+  await viewport.locator("details.is-commentary[data-fold-id='later-progress']").waitFor({ state: "detached" });
+  assert.equal(await replies.count(), 0, "A stopped turn cannot use progress from before the steer as its reply");
 });

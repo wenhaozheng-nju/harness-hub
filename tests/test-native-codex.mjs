@@ -130,9 +130,47 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
     connectClient, finish, broadcast, calls, events,
     dropTurnSocket: () => dropTurnSocket(),
     addAssistantReply: (text) => thread.turns.at(-1).items.push({ id: "fixture-final", phase: "final_answer", type: "agentMessage", text }),
+    addCommentary: (text) => {
+      const item = { id: "fixture-progress", phase: "commentary", type: "agentMessage", text };
+      thread.turns.at(-1).items.push(item);
+      broadcast("item/started", { threadId, turnId, item: { ...item, text: "" } });
+      broadcast("item/agentMessage/delta", { threadId, turnId, itemId: item.id, delta: text });
+      broadcast("item/completed", { threadId, turnId, item });
+    },
     clientCount: () => clients.size,
   };
 }
+
+test("native Codex retains progress, same-turn steering, and the final reply in order", async () => {
+  const app = daemon();
+  const events = [];
+  const started = new EventEmitter();
+  const ready = once(started, "turn.started");
+  const resultPromise = app.service.startTurn({
+    sessionId: threadId,
+    prompt: "Check the fixture",
+    mode: "read-only",
+    onEvent(event) {
+      events.push(event);
+      if (event.type === "turn.started") started.emit(event.type);
+    },
+  });
+  await ready;
+  app.addCommentary("Checking the fixture");
+  await app.service.steerTurn({ sessionId: threadId, expectedTurnId: turnId, prompt: "Check one more condition" });
+  app.addAssistantReply("Finished checking the fixture");
+  app.finish();
+  const result = await resultPromise;
+  assert.equal(result.reply, "Finished checking the fixture");
+  assert.equal(events.find((event) => event.type === "message.delta")?.phase, "commentary");
+  const detail = await app.service.getSessionDetail(threadId);
+  assert.deepEqual(detail.messages.map(({ role, text, phase, turnId }) => [role, text, phase, turnId]), [
+    ["user", "Check the fixture", undefined, turnId],
+    ["assistant", "Checking the fixture", "commentary", turnId],
+    ["user", "Check one more condition", undefined, turnId],
+    ["assistant", "Finished checking the fixture", "final_answer", turnId],
+  ]);
+});
 
 test("native Codex resume validates effort against its actual model before sending the turn", async () => {
   const app = daemon({ nativeModel: "fixture-native-model" });

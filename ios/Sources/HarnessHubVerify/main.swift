@@ -99,6 +99,20 @@ struct HarnessHubVerifyMain {
         steeringTranscript.remove(id: pendingSteer.id)
         t.check(steeringTranscript.isEmpty && steeringTranscript.messages(merging: [oldPrompt]) == [oldPrompt], "A rejected send removes only its optimistic row")
 
+        let nativePrompt = HubMessageItem(id: "prompt", role: "user", text: "Initial request", turnId: "turn-1")
+        let nativeProgress = HubMessageItem(id: "progress", role: "assistant", text: "Checking", phase: "commentary", turnId: "turn-1")
+        let sameTurnSteer = HubMessageItem.fromJSON(["id": "steer", "role": "user", "text": "Add a condition", "turnId": "turn-1"], fallbackIndex: 0)!
+        let nativeFinal = HubMessageItem(id: "final", role: "assistant", text: "Done", phase: "final_answer", turnId: "turn-1")
+        let separatePrompt = HubMessageItem(id: "next", role: "user", text: "New request", turnId: "turn-2")
+        let onlyReply = HubMessageItem(id: "fallback", role: "assistant", text: "One response", phase: "commentary", turnId: "turn-2")
+        let runningSteer = [nativePrompt, nativeProgress, sameTurnSteer]
+        t.check(HubMessageItem.fallbackReplyIndices(in: runningSteer, isRunning: true).isEmpty,
+                "A same-turn steer keeps progress folded before the final")
+        t.check(HubMessageItem.fallbackReplyIndices(in: runningSteer, isRunning: false).isEmpty,
+                "A turn ending after steering cannot promote progress that preceded the latest prompt")
+        t.check(HubMessageItem.fallbackReplyIndices(in: runningSteer + [nativeFinal, separatePrompt, onlyReply], isRunning: false) == [5],
+                "Only the separate completed turn without a final reply promotes its last progress message")
+
         print("=== Native Pending Questions ===")
         let questionSession = HubSessionSummary(harness: "codex", sessionId: "native-thread", title: "Question fixture", sessionKey: "native-alias", activeRunId: "active-run")
         let questionFixture = HubPendingInteraction.fromJSON([

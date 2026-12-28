@@ -221,6 +221,7 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
     public var systemContext: Bool
     public var toolName: String?
     public var timestampMs: Double
+    public var turnId: String?
 
     public init(
         id: String,
@@ -234,7 +235,8 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
         phase: String = "",
         systemContext: Bool = false,
         toolName: String? = nil,
-        timestampMs: Double? = nil
+        timestampMs: Double? = nil,
+        turnId: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -248,11 +250,12 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
         self.systemContext = systemContext
         self.toolName = toolName
         self.timestampMs = timestampMs ?? createdAtMs
+        self.turnId = turnId
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, title, status, createdAtMs, collapsible
-        case images, phase, systemContext, toolName, timestampMs
+        case images, phase, systemContext, toolName, timestampMs, turnId
     }
 
     public init(from decoder: Decoder) throws {
@@ -270,6 +273,7 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
         self.systemContext = (try? c.decodeIfPresent(Bool.self, forKey: .systemContext)) ?? false
         self.toolName = try? c.decodeIfPresent(String.self, forKey: .toolName)
         self.timestampMs = (try? c.decodeIfPresent(Double.self, forKey: .timestampMs)) ?? created
+        self.turnId = try? c.decodeIfPresent(String.self, forKey: .turnId)
     }
 
     public var roleLabel: String {
@@ -310,8 +314,45 @@ public struct HubMessageItem: Identifiable, Codable, Equatable, Hashable, Sendab
             phase: HubJSON.trimmedStr(dict, "phase"),
             systemContext: HubJSON.bool(dict, "systemContext", "isSystemContext"),
             toolName: toolName,
-            timestampMs: ts
+            timestampMs: ts,
+            turnId: HubJSON.optStr(dict, "turnId")
         )
+    }
+
+    public static func fallbackReplyIndices(in messages: [HubMessageItem], isRunning: Bool) -> Set<Int> {
+        var fallbackReplies = Set<Int>()
+        var turnId: String?
+        var hasPrimaryReply = false
+        var lastCommentary: Int?
+
+        func finishTurn() {
+            if !hasPrimaryReply, let lastCommentary { fallbackReplies.insert(lastCommentary) }
+            hasPrimaryReply = false
+            lastCommentary = nil
+        }
+
+        for (index, item) in messages.enumerated() {
+            if Task.isCancelled { return [] }
+            if item.systemContext { continue }
+            let itemTurnId = item.turnId.flatMap { $0.isEmpty ? nil : $0 }
+            let sameTurn = itemTurnId != nil && itemTurnId == turnId
+            // Steering messages share the turn ID of the work already in progress.
+            if !sameTurn && (item.role == "user" || (itemTurnId != nil && turnId != nil)) {
+                finishTurn()
+                turnId = nil
+            }
+            if let itemTurnId { turnId = itemTurnId }
+            if item.role == "user" { lastCommentary = nil }
+            if item.role == "assistant" {
+                if item.phase == "commentary" && item.images.isEmpty {
+                    lastCommentary = index
+                } else if !item.images.isEmpty || !MarkdownBlockParser.stripProtocolNoise(item.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    hasPrimaryReply = true
+                }
+            }
+        }
+        if !isRunning { finishTurn() }
+        return fallbackReplies
     }
 }
 

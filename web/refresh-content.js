@@ -63,7 +63,10 @@ export function retainObservedTranscriptTail(previous, incoming) {
     const isAnchor = (item) => item.role === last.role && Number(item.createdAtMs) === incomingTime && item.text === last.text;
     if (known.filter(isAnchor).length === 1) matchingIndex = known.findIndex(isAnchor);
   }
-  const knownAfterAnchor = matchingIndex >= 0 ? known.slice(matchingIndex + 1) : [];
+  const knownAfterAnchor = matchingIndex >= 0 ? known.slice(matchingIndex + 1).filter((item) => {
+    const time = Number(item.createdAtMs || 0);
+    return !incomingTime || !time || time >= incomingTime;
+  }) : [];
   const confirmedEnding = terminal && (previous.activeTurnId === terminal || (!previous.activeTurnId && !knownBusy)) &&
     knownAfterAnchor.some((item) => item.role === "assistant" && (!item.turnId || item.turnId === terminal) &&
       (item.phase === "final_answer" || (item.status === "completed" && item.phase !== "commentary")) &&
@@ -79,7 +82,7 @@ export function retainObservedTranscriptTail(previous, incoming) {
   const sameAnchor = matchingIndex >= 0 && (extendsKnown || last.text === known[matchingIndex].text);
   const laterObservedMessage = incomingTime > 0 && previousTime >= incomingTime &&
     (incomingBusy || knownBusy || previousTime > incomingTime);
-  const missingTail = matchingIndex >= 0 && matchingIndex < known.length - 1 &&
+  const missingTail = knownAfterAnchor.length > 0 &&
     sameAnchor && (summaryOlder || sameTerminal || confirmedEnding || laterObservedMessage);
   const emptyLagging = !incoming.messages.length && known.length > 0 &&
     (summaryOlder || sameTerminal || confirmedEnding ||
@@ -89,7 +92,7 @@ export function retainObservedTranscriptTail(previous, incoming) {
   const messages = emptyLagging ? known : [...incoming.messages.slice(0, -1), extendsKnown ? known[matchingIndex] : last];
   if (missingTail) {
     const seen = new Set(incoming.messages.map((item) => item.id));
-    messages.push(...known.slice(matchingIndex + 1).filter((item) => !seen.has(item.id)));
+    messages.push(...knownAfterAnchor.filter((item) => !seen.has(item.id)));
   }
   const totalMessageCount = Math.max(messages.length, previous.totalMessageCount || 0, incoming.totalMessageCount || 0);
   return {

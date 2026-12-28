@@ -3942,8 +3942,9 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
     });
     if (state.activeSession?.harness === harness && state.activeSession?.id === id && state.chatDetail?.messages) {
       const optId = "u-" + nowMs;
-      pendingOptimisticUser = { sessionKey: key, text: prompt, images: res.images || [], id: optId, priorUserIds };
-      state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [] });
+      const turnId = expectedTurnId ? acknowledgedTurnId : undefined;
+      pendingOptimisticUser = { sessionKey: key, text: prompt, images: res.images || [], id: optId, priorUserIds, turnId };
+      state.chatDetail.messages.push({ id: optId, role: "user", text: prompt, images: res.images || [], turnId });
       if (!expectedTurnId && displayedTurnId) state.chatDetail.activeTurnId = displayedTurnId;
       if (!expectedTurnId) applyCopilotSteeringStart(state.chatDetail, { ...res, harness, turnId: displayedTurnId });
       if (state.chatDetail.session) {
@@ -4832,6 +4833,7 @@ function reconcileFetchedSessionDetail(
             role: "user",
             text: optText,
             ...(optImages.length ? { images: optImages } : {}),
+            turnId: pendingOptimisticUser.turnId,
             createdAtMs: Date.now(),
           },
         ],
@@ -6791,21 +6793,14 @@ function scheduleRailRender() {
 }
 
 function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderCtx, meta, isRunning, live }) {
-  let lastUserIdxInMsgs = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === "user" && !msgs[i]?.systemContext) {
-      lastUserIdxInMsgs = i;
-      break;
-    }
-  }
+  const lastUserIdxInMsgs = msgs.findLastIndex((item) => item?.role === "user" && !item.systemContext);
   const promotedAssistantIndices = new Set();
   {
+    let turnId;
     let turnHasPrimaryAssistant = false;
     let lastCommentaryIdxInTurn = -1;
-    let turnStartIdx = 0;
-    const finalizeTurnCheck = (endExclusive) => {
-      const isActiveLatestTurn = isRunning && endExclusive === msgs.length && turnStartIdx >= lastUserIdxInMsgs;
-      if (!turnHasPrimaryAssistant && lastCommentaryIdxInTurn >= 0 && !isActiveLatestTurn) {
+    const finalizeTurnCheck = () => {
+      if (!turnHasPrimaryAssistant && lastCommentaryIdxInTurn >= 0) {
         promotedAssistantIndices.add(lastCommentaryIdxInTurn);
       }
       turnHasPrimaryAssistant = false;
@@ -6813,11 +6808,17 @@ function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderC
     };
     for (let i = 0; i < msgs.length; i++) {
       const item = msgs[i];
-      if (!item) continue;
-      if (item.role === "user" && !item.systemContext) {
-        if (i > 0) finalizeTurnCheck(i);
-        turnStartIdx = i;
-      } else if (item.role === "assistant") {
+      if (!item || item.systemContext) continue;
+      const itemTurnId = item.turnId;
+      const sameTurn = itemTurnId && itemTurnId === turnId;
+      // A steering prompt is another user row in the same native turn.
+      if (!sameTurn && (item.role === "user" || (itemTurnId && turnId))) {
+        finalizeTurnCheck();
+        turnId = undefined;
+      }
+      if (itemTurnId) turnId = itemTurnId;
+      if (item.role === "user") lastCommentaryIdxInTurn = -1;
+      if (item.role === "assistant") {
         if (item.phase === "commentary" && !(Array.isArray(item.images) && item.images.length > 0)) {
           lastCommentaryIdxInTurn = i;
         } else if (stripRawProtocolNoise(item.text).trim() || (Array.isArray(item.images) && item.images.length > 0)) {
@@ -6825,7 +6826,7 @@ function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderC
         }
       }
     }
-    if (msgs.length > 0) finalizeTurnCheck(msgs.length);
+    if (!isRunning) finalizeTurnCheck();
   }
 
   lazyFoldFactories.clear();
@@ -7457,6 +7458,7 @@ function connectSSE() {
                 role: "user",
                 text: optText,
                 ...(optImages.length ? { images: optImages } : {}),
+                turnId: pendingOptimisticUser.turnId,
                 createdAtMs: Date.now(),
               },
             ];

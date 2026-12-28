@@ -1780,9 +1780,10 @@ export async function createHubServer(opts = {}) {
       }
       if (typeof evt.reply === "string" && evt.reply) {
         runRecord.reply = evt.reply;
-      } else if (evt.type === "message.delta" && typeof evt.text === "string") {
+      } else if (evt.type === "message.delta" && evt.phase !== "commentary" && typeof evt.text === "string") {
         runRecord.reply = evt.text;
-      } else if (evt.type === "message.completed" && evt.message?.role === "assistant" && evt.message?.text) {
+      } else if (evt.type === "message.completed" && evt.message?.role === "assistant" &&
+                 evt.message.phase !== "commentary" && evt.message.text) {
         runRecord.reply = evt.message.text;
       }
 
@@ -1797,7 +1798,7 @@ export async function createHubServer(opts = {}) {
           turnId: evt.turnId || runRecord.turnId,
         });
       }
-      if (evt.message?.role === "assistant" && evt.message?.id) {
+      if (evt.message?.role === "assistant" && evt.message.phase !== "commentary" && evt.message.id) {
         runRecord.assistantMessageId = String(evt.message.id);
       }
       if (evtType === "turn.started" || evt.message?.role === "assistant" || terminalStatus) {

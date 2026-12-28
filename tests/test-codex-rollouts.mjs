@@ -55,6 +55,27 @@ test("rollout tool calls and outputs retain the exact native turn", () => {
   assert.equal(parsed.messages[1].turnId, "turn-b");
 });
 
+test("rollout preserves native message roles, phases, and ordering through a steered turn", () => {
+  const message = (id, role, content, phase) => ({
+    type: "response_item", payload: { type: "message", id, role, content, phase },
+  });
+  const rows = [
+    { type: "event_msg", payload: { type: "task_started", turn_id: "native-turn" } },
+    message("prompt", "user", "First request"),
+    message("progress", "assistant", "Checking the fixture", "commentary"),
+    message("steer", "user", "One more condition"),
+    message("final", "assistant", "Finished checking the fixture", "final_answer"),
+    { type: "event_msg", payload: { type: "task_complete", turn_id: "native-turn", last_agent_message: "Finished checking the fixture" } },
+  ];
+  const { messages } = parseCodexRollout(rows.map((row) => JSON.stringify(row)).join("\n"), { path: "rollout.jsonl" });
+  assert.deepEqual(messages.map(({ id, role, phase, turnId }) => [id, role, phase, turnId]), [
+    ["prompt", "user", undefined, "native-turn"],
+    ["progress", "assistant", "commentary", "native-turn"],
+    ["steer", "user", undefined, "native-turn"],
+    ["final", "assistant", "final_answer", "native-turn"],
+  ]);
+});
+
 test("archived SQLite paths can be read through the native ID and Hub alias", async (t) => {
   const { archivedRoot, addThread, codex, stateDir } = await createFixture(t);
   const archivedPath = path.join(archivedRoot, "rollout-archived.jsonl");

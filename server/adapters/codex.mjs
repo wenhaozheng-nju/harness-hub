@@ -814,11 +814,13 @@ export function parseCodexRollout(rawText, fileInfo) {
         const text = sanitizeMessageText(rawText, { role: p.role }).trim();
         if (text) {
           if (p.role === "user" && !title) title = text.slice(0, 72);
+          const phase = p.role === "assistant" ? p.phase : "";
           messages.push({
             id: p.id || `msg_${messages.length + 1}`,
             role: p.role,
             text,
             ...(currentTurnId ? { turnId: currentTurnId } : {}),
+            ...(phase === "commentary" || phase === "final_answer" ? { phase } : {}),
             status: "completed",
             createdAtMs: Number.isFinite(ts) ? ts : updatedAtMs
           });
