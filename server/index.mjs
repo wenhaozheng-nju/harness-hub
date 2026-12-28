@@ -32,6 +32,7 @@ import {
 } from "./lib/cross-harness.mjs";
 import { createInteractionStore } from "./lib/interactions.mjs";
 import { createMediaStore } from "./lib/media-store.mjs";
+import { artifactRoots, serveArtifactFile } from "./lib/artifact-files.mjs";
 import {
   acceptsInputImages,
   COPILOT_IMAGE_ONLY_PROMPT,
@@ -469,6 +470,9 @@ export async function createHubServer(opts = {}) {
     dataDir: config.dataDir,
     allowedRoots: config.allowedRoots,
   });
+  const artifactFileRoots = artifactRoots([
+    ...config.workspaces, path.join(config.dataDir, "assistant-workspace"),
+  ]);
   const userImagesRoot = path.join(config.dataDir, "user-images");
   const inputImageStore = createInputImageStore(userImagesRoot);
   function isUnderUserImagesRoot(candidatePath) {
@@ -2537,6 +2541,14 @@ export async function createHubServer(opts = {}) {
           return;
         }
         mediaStore.sendMediaResponse(req, res, blob);
+        return;
+      }
+
+      if ((method === "GET" || method === "HEAD") && pathname === "/api/media/artifact") {
+        const result = await serveArtifactFile(req, res, url, {
+          roots: artifactFileRoots, excludedRoots: [userImagesRoot],
+        });
+        if (result) sendJson(res, result.status, { ok: false, error: result.error });
         return;
       }
 

@@ -1,3 +1,4 @@
+import { artifactPreviewButton, artifactReference, bindArtifactPreview } from "./artifact-preview.js";
 import {
   initMemoryConsole,
   ensureKbLoaded as ensureUnifiedKbLoaded,
@@ -5539,9 +5540,12 @@ function renderArtifactsDrawerIfNeeded({ force = false } = {}) {
           "</div></details>"
         );
       }
+      const ref = artifactReference(a.path, renderCtx) || artifactReference(a.url, renderCtx);
       const rawExt = a.url || a.externalUrl || a.path || "";
       const extUrl = typeof rawExt === "string" && /^https?:\/\//i.test(rawExt.trim()) ? rawExt.trim() : "";
-      const openLinkHtml = extUrl
+      const openLinkHtml = ref
+        ? " " + artifactPreviewButton(ref, "站内预览", esc, renderCtx)
+        : extUrl
         ? ' <a href="' + esc(extUrl) + '" target="_blank" rel="noopener noreferrer" style="margin-left:8px;color:var(--accent);font-size:12px">打开链接 ↗</a>'
         : "";
       return (
@@ -8031,6 +8035,7 @@ async function verifyAndLoadPage() {
 }
 
 function bindEvents() {
+  bindArtifactPreview();
   const savedTheme = localStorage.getItem(THEME_KEY) || "dark";
   setTheme(savedTheme);
 

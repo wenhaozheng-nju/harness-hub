@@ -1,3 +1,4 @@
+import { artifactFilename, artifactPreviewButton, artifactReference } from "./artifact-preview.js";
 import katex from "./vendor/katex/katex.js";
 
 const MATH_CACHE_MAX = 600;
@@ -1070,7 +1071,13 @@ export function renderMarkdown(md, ctx = {}) {
     let s = String(rawTxt ?? "");
     if (!s) return "";
 
-    s = s.replace(/``([^\n]+?)``|`([^`\n]+?)`/g, (_, c2, c1) => stash("<code>" + escHtml(c2 ?? c1) + "</code>"));
+    s = s.replace(/``([^\n]+?)``|`([^`\n]+?)`/g, (full, c2, c1) => {
+      const code = c2 ?? c1;
+      const ref = !opts.insideLink && String(rawTxt).trim() === full &&
+        artifactReference(code, { ...ctx, bareName: false });
+      if (ref) return stash(artifactPreviewButton(ref, escHtml(artifactFilename(code)), escHtml, ctx));
+      return stash("<code>" + escHtml(code) + "</code>");
+    });
     s = s.replace(/<code\s*>([\s\S]*?)<\/code>/gi, (_, inner) => stash("<code>" + escHtml(inner) + "</code>"));
 
     if (!opts.insideLink) {
@@ -1094,6 +1101,8 @@ export function renderMarkdown(md, ctx = {}) {
       const renderLink = (rawLabel, rawTarget) => {
         const target = String(rawTarget || "").trim();
         const labelHtml = fmtInline(rawLabel, { insideLink: true, tokens: inlineTokens });
+        const ref = artifactReference(target, ctx);
+        if (ref) return stash(artifactPreviewButton(ref, labelHtml, escHtml, ctx));
         if (isLocalFsPath(target)) {
           const { copyPath, displayTarget, lineBadge } = normalizeLocalTarget(target);
           if (isImageFileTarget(copyPath)) {
@@ -1132,8 +1141,10 @@ export function renderMarkdown(md, ctx = {}) {
         if (!safeHref) return stash("<code>" + escHtml(url) + "</code>");
         return stash(`<a href="${escHtml(safeHref)}" target="_blank" rel="noopener noreferrer">${escHtml(safeHref)}</a>`);
       });
-      s = s.replace(/<((?:\/(?:Users|home|Volumes|opt|private|tmp|var|etc|Applications|Library)|~[\\/]|[A-Za-z]:[\\/])[^>\n]+)>/g, (_, p) => {
+      s = s.replace(/<((?:\/(?:Users|home|Volumes|opt|private|tmp|var|etc|Applications|Library|home|mnt)|~[\\/]|[A-Za-z]:[\\/])[^>\n]+)>/g, (_, p) => {
         const { copyPath, displayTarget } = normalizeLocalTarget(p);
+        const ref = artifactReference(p, ctx);
+        if (ref) return stash(artifactPreviewButton(ref, escHtml(artifactFilename(p)), escHtml, ctx));
         const segs = copyPath.split(/[\\/]/).filter(Boolean);
         const shortLabel = segs[segs.length - 1] || copyPath;
         if (isImageFileTarget(copyPath)) {
