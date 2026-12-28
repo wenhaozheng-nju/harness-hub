@@ -803,6 +803,10 @@ export function parseCodexRollout(rawText, fileInfo) {
       const p = obj.payload;
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
         const rawText = extractTextFromContent(p.content);
+        const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
+        if (p.role === "user" && Array.isArray(kinds) && kinds.length === 1 && kinds[0] === "unknown" && rawText.startsWith(
+          "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread."
+        )) continue;
         const questionReplies = p.role === "user" ? parseAsyncQuestionReplies(rawText, questionItemsByCallId) : null;
         if (questionReplies) {
           for (const { question, questionIndex, answer } of questionReplies) {

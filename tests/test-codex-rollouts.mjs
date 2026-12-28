@@ -76,6 +76,26 @@ test("rollout preserves native message roles, phases, and ordering through a ste
   ]);
 });
 
+test("rollout hides the native side-conversation boundary and preserves genuine user messages", () => {
+  const boundary = "Side conversation boundary.\n\nEverything before this boundary is inherited history from the parent thread. Fixture context.";
+  const user = (id, text, kind) => ({
+    type: "response_item",
+    payload: { type: "message", id, role: "user", content: [{ type: "input_text", text }],
+      internal_chat_message_metadata_passthrough: { content_item_kinds: [kind] } },
+  });
+  const rows = [
+    { type: "event_msg", payload: { type: "turn_aborted", turn_id: "parent-turn" } },
+    user("codex-boundary", boundary, "unknown"),
+    { type: "event_msg", payload: { type: "task_started", turn_id: "side-turn" } },
+    user("quoted-boundary", boundary, "user.text"),
+    user("legacy-unknown", "Question from older history", "unknown"),
+    { type: "response_item", payload: { type: "message", id: "side-reply", role: "assistant", content: "Reply to the side conversation" } },
+  ];
+  const { messages } = parseCodexRollout(rows.map((row) => JSON.stringify(row)).join("\n"), { path: "rollout.jsonl" });
+  assert.deepEqual(messages.map((item) => item.id), ["quoted-boundary", "legacy-unknown", "side-reply"]);
+  assert.ok(messages.every((item) => item.turnId === "side-turn"));
+});
+
 test("archived SQLite paths can be read through the native ID and Hub alias", async (t) => {
   const { archivedRoot, addThread, codex, stateDir } = await createFixture(t);
   const archivedPath = path.join(archivedRoot, "rollout-archived.jsonl");
