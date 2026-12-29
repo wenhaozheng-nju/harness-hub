@@ -37,10 +37,44 @@ private final class RefreshURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     func respond(_ json: String, status: Int = 200, contentType: String = "application/json") {
+        begin(status: status, contentType: contentType)
+        push(json)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    func begin(status: Int = 200, contentType: String) {
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": contentType])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+
+    func push(_ json: String) {
         client?.urlProtocol(self, didLoad: Data(json.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    static func queuedRequestCount(_ path: String) -> Int {
+        arrivals.withLock { $0.requests[path]?.count ?? 0 }
+    }
+
+    func jsonRequestBody() -> [String: Any]? {
+        let payload: Data
+        if let body = request.httpBody {
+            payload = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var body = Data()
+            var buffer = [UInt8](repeating: 0, count: 4_096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                guard count >= 0 else { return nil }
+                if count == 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+            payload = body
+        } else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any]
     }
 
     func fail(_ error: Error) { client?.urlProtocol(self, didFailWithError: error) }
@@ -127,10 +161,99 @@ private struct NativeRefreshQA {
         await verifyReopeningSettledTranscript(coordinator)
         await verifyReopeningLiveTranscript(coordinator)
         await verifyReopeningAcrossCompletion(coordinator)
+        await verifySlowDetailSurvivesInvalidations(coordinator)
+        await verifyQuestionResponse(coordinator)
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
         await verifyNavigationAndRouteStability()
         print("Native refresh regression passed")
+    }
+
+    @MainActor
+    private static func verifySlowDetailSurvivesInvalidations(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "claude-mac", sessionId: "slow-detail", title: "Slow detail")
+        let path = "/api/sessions/claude-mac/slow-detail"
+        let opening = Task { await coordinator.openSession(session) }
+        await RefreshURLProtocol.nextRequest(path)
+            .respond(#"{"session":{"harness":"claude-mac","id":"slow-detail"},"messages":[{"id":"earlier","role":"assistant","text":"Earlier reply"}]}"#)
+        await opening.value
+
+        coordinator.startForegroundSSE()
+        defer { coordinator.stopForegroundSSE() }
+        let sse = await RefreshURLProtocol.nextRequest("/api/events")
+        sse.begin(contentType: "text/event-stream")
+        let invalidation = #"data: {"type":"session.transcript_unavailable","harness":"claude-mac","sessionId":"slow-detail"}"# + "\n\n"
+        sse.push(invalidation)
+        let slowFirst = await RefreshURLProtocol.nextRequest(path)
+        for _ in 0..<3 {
+            sse.push(invalidation)
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+        check(RefreshURLProtocol.queuedRequestCount(path) == 0,
+              "Repeated transcript invalidations do not cancel and restart in-flight detail I/O")
+        slowFirst.respond(#"{"session":{"harness":"claude-mac","id":"slow-detail"},"messages":[{"id":"earlier","role":"assistant","text":"Earlier reply"},{"id":"fetched","role":"assistant","text":"Slow first response"}]}"#)
+        let trailing = await RefreshURLProtocol.nextRequest(path)
+        check(coordinator.activeDetail?.messages.last?.id == "fetched",
+              "A slow transcript response is published before fetching the coalesced latest state")
+        let observed = Task {
+            for await detail in coordinator.$activeDetail.values where detail?.messages.last?.id == "latest" {
+                return true
+            }
+            return false
+        }
+        trailing.respond(#"{"session":{"harness":"claude-mac","id":"slow-detail"},"messages":[{"id":"earlier","role":"assistant","text":"Earlier reply"},{"id":"fetched","role":"assistant","text":"Slow first response"},{"id":"latest","role":"assistant","text":"Current reply"}]}"#)
+        let displayed = await observed.value
+        check(displayed && RefreshURLProtocol.queuedRequestCount(path) == 0,
+              "The overlapping wakeups produce one trailing detail fetch and update the native transcript")
+
+        let reopening = Task { await coordinator.openSession(session, fresh: true) }
+        let reopenRequest = await RefreshURLProtocol.nextRequest(path)
+        sse.push(invalidation)
+        try? await Task.sleep(for: .milliseconds(350))
+        check(RefreshURLProtocol.queuedRequestCount(path) == 0,
+              "An explicit reopen and its background invalidation cannot publish detail out of order")
+        reopenRequest.respond(#"{"session":{"harness":"claude-mac","id":"slow-detail"},"messages":[{"id":"latest","role":"assistant","text":"Current reply"}]}"#)
+        await reopening.value
+        let catchUp = await RefreshURLProtocol.nextRequest(path)
+        catchUp.respond(#"{"session":{"harness":"claude-mac","id":"slow-detail"},"messages":[{"id":"latest","role":"assistant","text":"Current reply"},{"id":"after-reopen","role":"assistant","text":"Follow-up after reopen"}]}"#)
+        for await detail in coordinator.$activeDetail.values where detail?.messages.last?.id == "after-reopen" { break }
+        check(coordinator.activeDetail?.messages.last?.id == "after-reopen",
+              "A detail invalidation during reopening is applied once the initial request settles")
+    }
+
+    @MainActor
+    private static func verifyQuestionResponse(_ coordinator: AppCoordinator) async {
+        coordinator.closeActiveSession()
+        let interaction = HubPendingInteraction.fromJSON([
+            "requestId": "question-qa",
+            "harness": "claude-mac",
+            "sessionId": "question-session",
+            "kind": "user_input",
+            "questions": [[
+                "id": "delivery",
+                "question": "Select two delivery options",
+                "multiSelect": true,
+                "options": [
+                    ["label": "Fast", "value": "fast-wire"],
+                    ["label": "Full", "value": "full-wire"]
+                ]
+            ]]
+        ])!
+        coordinator.pendingInteractions = [interaction]
+        let payload = HubInteractionResponsePayload.userInput(answers: ["delivery": ["fast-wire", "full-wire"]])
+        let route = "/api/sessions/claude-mac/question-session/interactions/question-qa/respond"
+        let pending = Task { await coordinator.respondToInteraction(interaction, payload: payload) }
+        let request = await RefreshURLProtocol.nextRequest(route)
+        let answers = request.jsonRequestBody()?["answers"] as? [String: [String: [String]]]
+        check(request.request.httpMethod == "POST" && answers?["delivery"]?["answers"] == ["fast-wire", "full-wire"],
+              "The native coordinator posts both selected option values, instead of their display labels, to the exact session and question")
+        check(coordinator.pendingInteractions.map(\.requestId) == ["question-qa"],
+              "A pending question remains open while the server response is unresolved")
+        request.respond(#"{"ok":true}"#)
+        let acknowledged = await pending.value
+        check(acknowledged && coordinator.pendingInteractions.isEmpty,
+              "The server acknowledgment clears the answered question")
+        coordinator.toastMessage = nil
     }
 
     @MainActor

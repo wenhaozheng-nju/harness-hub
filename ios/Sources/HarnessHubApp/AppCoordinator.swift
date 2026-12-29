@@ -545,6 +545,7 @@ public final class AppCoordinator: ObservableObject {
     private var detailRefreshTask: Task<Void, Never>?
     private var postSendFallbackRefreshTask: Task<Void, Never>?
     private var detailRefreshGeneration: UInt64 = 0
+    private var detailRefreshPending = false
     private var sessionDraftPersistTask: Task<Void, Never>?
     private var assistantDraftPersistTask: Task<Void, Never>?
     private var bootstrapRefreshTask: Task<Void, Never>?
@@ -871,8 +872,7 @@ public final class AppCoordinator: ObservableObject {
     /// without popping open sessions, switching tabs, or clearing unsent drafts.
     private func prepareForTransportRouteSwitch() {
         stopForegroundSSE()
-        detailRefreshTask?.cancel()
-        detailRefreshTask = nil
+        cancelActiveDetailRefresh()
         postSendFallbackRefreshTask?.cancel()
         postSendFallbackRefreshTask = nil
         bootstrapRefreshTask?.cancel()
@@ -883,7 +883,6 @@ public final class AppCoordinator: ObservableObject {
         inFlightAssistantRefreshTask = nil
         inFlightAssistantRefreshKey = nil
         inFlightAssistantRefreshWaiters = 0
-        isDetailRefreshRunning = false
         isBootstrapRefreshRunning = false
         isAssistantRefreshRunning = false
 
@@ -908,8 +907,7 @@ public final class AppCoordinator: ObservableObject {
     private func resetSessionScopedCaches() {
         resumableRelays.removeAll()
         stopForegroundSSE()
-        detailRefreshTask?.cancel()
-        detailRefreshTask = nil
+        cancelActiveDetailRefresh()
         postSendFallbackRefreshTask?.cancel()
         postSendFallbackRefreshTask = nil
         sessionDraftPersistTask?.cancel()
@@ -924,7 +922,6 @@ public final class AppCoordinator: ObservableObject {
         inFlightAssistantRefreshTask = nil
         inFlightAssistantRefreshKey = nil
         inFlightAssistantRefreshWaiters = 0
-        isDetailRefreshRunning = false
         isBootstrapRefreshRunning = false
         isAssistantRefreshRunning = false
         unreadPersistTask?.cancel()
@@ -1523,6 +1520,7 @@ public final class AppCoordinator: ObservableObject {
         guard fresh || openingSessionKey != summary.id else { return }
         let switchingSession = activeDetail?.session.id != summary.id
         if switchingSession { rememberFocusedLiveRun() }
+        cancelActiveDetailRefresh()
         openSessionSeq &+= 1
         let reqSeq = openSessionSeq
         openingSessionKey = summary.id
@@ -1531,6 +1529,7 @@ public final class AppCoordinator: ObservableObject {
             if openSessionSeq == reqSeq {
                 openingSessionKey = nil
                 isLoadingSessionDetail = false
+                drainActiveDetailRefresh()
             }
         }
 
@@ -1668,6 +1667,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func loadFullActiveSessionHistory() async {
         guard authenticated, let current = activeDetail?.session, !isLoadingFullHistory else { return }
+        cancelActiveDetailRefresh()
         let endpoint = activeEndpoint
         let requestedOpenSeq = openSessionSeq
         fullHistorySeq &+= 1
@@ -1676,6 +1676,7 @@ public final class AppCoordinator: ObservableObject {
         defer {
             if fullHistorySeq == reqHistorySeq {
                 isLoadingFullHistory = false
+                drainActiveDetailRefresh()
             }
         }
         do {
@@ -1707,6 +1708,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func closeActiveSession() {
         rememberFocusedLiveRun()
+        cancelActiveDetailRefresh()
         postSendFallbackRefreshTask?.cancel()
         postSendFallbackRefreshTask = nil
         openSessionSeq &+= 1
@@ -2312,6 +2314,7 @@ public final class AppCoordinator: ObservableObject {
         steeringTranscripts.removeValue(forKey: key)
         pausedQueueReasons.removeValue(forKey: key)
         if activeDetail?.session.id == key {
+            cancelActiveDetailRefresh()
             openSessionSeq &+= 1
             openingSessionKey = nil
             isLoadingSessionDetail = false
@@ -4299,22 +4302,46 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    private func cancelActiveDetailRefresh() {
+        detailRefreshGeneration &+= 1
+        detailRefreshTask?.cancel()
+        detailRefreshTask = nil
+        detailRefreshPending = false
+        isDetailRefreshRunning = false
+    }
+
+    private func drainActiveDetailRefresh() {
+        guard detailRefreshPending, !isLoadingSessionDetail, !isLoadingFullHistory else { return }
+        detailRefreshPending = false
+        scheduleActiveDetailRefresh()
+    }
+
     private func scheduleActiveDetailRefresh() {
         postSendFallbackRefreshTask?.cancel()
         postSendFallbackRefreshTask = nil
+        if isLoadingSessionDetail || isLoadingFullHistory {
+            detailRefreshPending = true
+            return
+        }
+        if detailRefreshTask != nil {
+            // Let the current fetch publish its transcript. Remember invalidations
+            // received during I/O so one follow-up can fetch the newer state.
+            if isDetailRefreshRunning { detailRefreshPending = true }
+            return
+        }
         detailRefreshGeneration &+= 1
         let generation = detailRefreshGeneration
-        detailRefreshTask?.cancel()
         detailRefreshTask = Task { [weak self] in
             defer {
-                if self?.detailRefreshGeneration == generation {
-                    self?.detailRefreshTask = nil
+                if let self, self.detailRefreshGeneration == generation {
+                    self.detailRefreshTask = nil
+                    self.isDetailRefreshRunning = false
+                    self.drainActiveDetailRefresh()
                 }
             }
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let self, self.authenticated, let current = self.activeDetail?.session else { return }
             self.isDetailRefreshRunning = true
-            defer { self.isDetailRefreshRunning = false }
             let endpoint = self.activeEndpoint
             let requestedOpenSeq = self.openSessionSeq
             let pendingRevision = self.interactionRevision

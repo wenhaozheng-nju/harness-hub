@@ -4566,7 +4566,7 @@ private struct PendingInteractionDockView: View {
 
 private struct PendingInteractionsSheet: View {
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject var coordinator: AppCoordinator
+    let coordinator: AppCoordinator
     let interactions: [HubPendingInteraction]
 
     var body: some View {
@@ -4593,7 +4593,7 @@ private struct PendingInteractionsSheet: View {
 }
 
 struct PendingInteractionCardView: View {
-    @ObservedObject var coordinator: AppCoordinator
+    let coordinator: AppCoordinator
     let interaction: HubPendingInteraction
     var onResponded: (() -> Void)? = nil
 
@@ -4808,45 +4808,17 @@ struct PendingInteractionCardView: View {
                     }
 
                     if !question.options.isEmpty {
-                        HubFlowLayout(spacing: 6, lineSpacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(question.options) { opt in
-                                let selectedList = selectedOptionsByQ[question.id] ?? []
-                                let isSelected = selectedList.contains(opt.value)
-                                Button {
-                                    coordinator.triggerHaptic(.light)
+                                let isSelected = selectedOptionsByQ[question.id]?.contains(opt.value) == true
+                                interactionChoiceButton(
+                                    opt.label,
+                                    description: opt.description,
+                                    selected: isSelected,
+                                    multiSelect: question.multiSelect
+                                ) {
                                     toggleOption(opt.value, for: question)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: question.multiSelect
-                                                ? (isSelected ? "checkmark.square.fill" : "square")
-                                                : (isSelected ? "largecircle.fill.circle" : "circle"))
-                                                .font(.system(size: 11))
-                                            Text(opt.label)
-                                                .font(.system(size: 12, weight: .semibold))
-                                        }
-                                        if !opt.description.isEmpty {
-                                            Text(opt.description)
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(isSelected ? Color.white.opacity(0.85) : HubTheme.textSecondary)
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    .foregroundStyle(isSelected ? .white : HubTheme.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .fill(isSelected ? HubTheme.accent : HubTheme.surface)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                    .stroke(isSelected ? HubTheme.accent : HubTheme.border, lineWidth: 1)
-                                            )
-                                    )
-                                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
                         }
                     }
@@ -4971,10 +4943,13 @@ struct PendingInteractionCardView: View {
                         .tint(HubTheme.accent)
                     } else if field.isMultiSelect && !field.enumValues.isEmpty {
                         let currentList = multiFormValues[field.name] ?? field.defaultValues
-                        HubFlowLayout(spacing: 6, lineSpacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(field.enumValues, id: \.self) { val in
-                                let selected = currentList.contains(val)
-                                Button {
+                                interactionChoiceButton(
+                                    field.displayTitle(for: val),
+                                    selected: currentList.contains(val),
+                                    multiSelect: true
+                                ) {
                                     var next = multiFormValues[field.name] ?? field.defaultValues
                                     if let idx = next.firstIndex(of: val) {
                                         next.remove(at: idx)
@@ -4982,50 +4957,16 @@ struct PendingInteractionCardView: View {
                                         next.append(val)
                                     }
                                     multiFormValues[field.name] = next
-                                    coordinator.triggerHaptic(.light)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: selected ? "checkmark.square.fill" : "square")
-                                            .font(.system(size: 11))
-                                        Text(field.displayTitle(for: val))
-                                            .font(.system(size: 12, weight: .semibold))
-                                    }
-                                    .foregroundStyle(selected ? .white : HubTheme.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        Capsule()
-                                            .fill(selected ? HubTheme.accent : HubTheme.surface)
-                                            .overlay(Capsule().stroke(selected ? HubTheme.accent : HubTheme.border, lineWidth: 1))
-                                    )
-                                    .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }
                     } else if !field.enumValues.isEmpty {
                         let current = formValues[field.name] ?? field.defaultValue
-                        HubFlowLayout(spacing: 6, lineSpacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(field.enumValues, id: \.self) { val in
-                                let selected = current == val
-                                Button {
+                                interactionChoiceButton(field.displayTitle(for: val), selected: current == val) {
                                     formValues[field.name] = val
-                                    coordinator.triggerHaptic(.light)
-                                } label: {
-                                    Text(field.displayTitle(for: val))
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(selected ? .white : HubTheme.textPrimary)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(
-                                            Capsule()
-                                                .fill(selected ? HubTheme.accent : HubTheme.surface)
-                                                .overlay(Capsule().stroke(selected ? HubTheme.accent : HubTheme.border, lineWidth: 1))
-                                        )
-                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                     } else {
@@ -5126,6 +5067,52 @@ struct PendingInteractionCardView: View {
         }
         .buttonStyle(.plain)
         .disabled(isSubmitting)
+    }
+
+    private func interactionChoiceButton(
+        _ label: String,
+        description: String = "",
+        selected: Bool,
+        multiSelect: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return Button {
+            action()
+            coordinator.triggerHaptic(.light)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: multiSelect
+                    ? (selected ? "checkmark.square.fill" : "square")
+                    : (selected ? "largecircle.fill.circle" : "circle"))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(.subheadline.weight(.semibold))
+                    if !description.isEmpty {
+                        Text(description)
+                            .font(.footnote)
+                            .foregroundStyle(selected ? Color.white.opacity(0.85) : HubTheme.textSecondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(selected ? .white : HubTheme.textPrimary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background {
+                shape.fill(selected ? HubTheme.accent : HubTheme.surface)
+                    .overlay { shape.strokeBorder(selected ? HubTheme.accent : HubTheme.border, lineWidth: 1) }
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isSubmitting)
+        .accessibilityLabel(label)
+        .accessibilityHint(description)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func toggleOption(_ value: String, for question: HubInteractionQuestion) {
