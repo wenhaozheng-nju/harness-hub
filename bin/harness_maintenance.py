@@ -1010,6 +1010,18 @@ def inspect_item(item, cfg, store):
                     alert = {"state": "update_available", "installed": local, "latest": latest}
                     if quarantined and quarantined.get("version") == latest:
                         alert["quarantined"] = True
+                        recorded_at = quarantined.get("at")
+                        if isinstance(recorded_at, str) and recorded_at:
+                            try:
+                                parsed = datetime.fromisoformat(recorded_at)
+                                if parsed.tzinfo is None:
+                                    parsed = parsed.astimezone()
+                                age_hours = round(max(0.0, (datetime.now(parsed.tzinfo) - parsed).total_seconds()) / 3600.0, 1)
+                                alert["quarantinedHours"] = age_hours
+                                if age_hours >= 24.0:
+                                    alert["quarantinedStale"] = True
+                            except ValueError:
+                                pass
                     alerts.append(alert)
         except Exception as exc:
             alerts.append({"state": "upstream_unavailable", "reason": probe_error(exc)})
@@ -1043,22 +1055,59 @@ def inspect(cfg, store, silent=False):
             for row in items for alert in row["alerts"]
         )
         previous = store.read("inspection.json", {})
+        stale_quarantined = sorted({
+            row["id"]
+            for row in items
+            for alert in row["alerts"]
+            if alert.get("quarantinedStale") is True
+        })
+        quarantine_reminder_due = False
+        if stale_quarantined:
+            last_rem = previous.get("lastQuarantineReminderAt")
+            if not isinstance(last_rem, str) or not last_rem:
+                quarantine_reminder_due = True
+            else:
+                try:
+                    parsed_rem = datetime.fromisoformat(last_rem)
+                    if parsed_rem.tzinfo is None:
+                        parsed_rem = parsed_rem.astimezone()
+                    if (datetime.now(parsed_rem.tzinfo) - parsed_rem).total_seconds() >= 24 * 3600:
+                        quarantine_reminder_due = True
+                except ValueError:
+                    quarantine_reminder_due = True
         report = {
             "at": now(),
             "items": items,
             "issues": [json.loads(issue) for issue in issues],
             "notification": "unchanged",
+            **({"lastQuarantineReminderAt": previous["lastQuarantineReminderAt"]} if isinstance(previous.get("lastQuarantineReminderAt"), str) else {}),
         }
+        def _strip_volatile_alert_fields(issue_list):
+            cleaned = []
+            for item_issue in issue_list:
+                copy = dict(item_issue)
+                copy.pop("quarantinedHours", None)
+                cleaned.append(json.dumps(copy, ensure_ascii=False, sort_keys=True))
+            return sorted(cleaned)
         if (
             previous.get("notification") == "unavailable"
-            or issues != [json.dumps(issue, ensure_ascii=False, sort_keys=True) for issue in previous.get("issues", [])]
+            or quarantine_reminder_due
+            or _strip_volatile_alert_fields(report["issues"]) != _strip_volatile_alert_fields(previous.get("issues", []))
         ):
             affected = sorted({json.loads(issue)["id"] for issue in issues})
+            title = "Harness Hub 隔离超期提醒" if quarantine_reminder_due else "Harness Hub 例行巡检"
+            body = (
+                "以下组件隔离已超过 24 小时，请修复升级补丁 · " + "、".join(stale_quarantined)
+                if quarantine_reminder_due
+                else ("请查看巡检记录 · " + "、".join(affected) if affected else "所有组件健康且已无待处理告警")
+            )
             report["notification"] = desktop_alert(
                 cfg,
-                "Harness Hub 例行巡检",
-                "请查看巡检记录 · " + "、".join(affected) if affected else "所有组件健康且已无待处理告警",
+                title,
+                body,
             )
+            if quarantine_reminder_due and report["notification"] != "unavailable":
+                report["lastQuarantineReminderAt"] = report["at"]
         store.write("inspection.json", report)
         history = store.read("inspection-history.json", [])
         store.write("inspection-history.json", [*history[-29:], {

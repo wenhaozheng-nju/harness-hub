@@ -433,6 +433,37 @@ with open(sys.argv[1]) as stream:
             with self.assertRaisesRegex(ValueError, "rollback exited non-zero"):
                 maintenance._run_external_upgrader(cfg, self.store, item, "2.0.0")
 
+    def test_stale_quarantine_re_escalates_every_24h_instead_of_staying_unchanged(self):
+        from datetime import datetime, timedelta, timezone
+        old_at = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+        self.store.write("quarantined.json", {
+            "openclaw": {"version": "2026.12.22", "at": old_at, "reason": "external upgrader exit 1", "deterministic": True}
+        })
+        cfg = {
+            "stateDir": str(self.store.root),
+            "notificationCommand": "/usr/bin/true",
+            "items": [{
+                "id": "openclaw",
+                "npm": "openclaw",
+                "checks": [{"name": "installed-package", "kind": "command", "argv": ["/bin/echo", "2026.12.20"]}],
+            }],
+        }
+        alerts_sent = []
+        def fake_alert(_cfg, title, body):
+            alerts_sent.append((title, body))
+            return "submitted"
+        with patch.object(maintenance, "check", return_value={"version": "2026.12.20"}), \
+                patch.object(maintenance, "resolve_upstream_version", return_value="2026.12.22"), \
+                patch.object(maintenance, "desktop_alert", side_effect=fake_alert):
+            first = maintenance.inspect(cfg, self.store, silent=True)
+            second = maintenance.inspect(cfg, self.store, silent=True)
+        self.assertEqual(first["notification"], "submitted")
+        self.assertTrue(first["issues"][0].get("quarantinedStale"))
+        self.assertIn("隔离超期提醒", alerts_sent[0][0])
+        self.assertIn("openclaw", alerts_sent[0][1])
+        self.assertEqual(second["notification"], "unchanged")
+        self.assertEqual(len(alerts_sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

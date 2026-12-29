@@ -481,7 +481,7 @@ export function createMemoryService(opts = {}) {
     };
     const hasHookMarker = (raw) => {
       const str = typeof raw === "string" ? raw : JSON.stringify(raw || "");
-      return str.includes("pre_edit_kb_hint") || str.includes("harness-memory") || str.includes("claude-desktop-kb");
+      return /pre[-_]edit[-_]kb[-_]hint/i.test(str) || str.includes("harness-memory") || str.includes("claude-desktop-kb");
     };
     if (!demo) {
       try {
@@ -523,7 +523,17 @@ export function createMemoryService(opts = {}) {
       } catch {}
       try {
         const ocCfg = await readJsonIfExists(path.join(homeDir, ".openclaw", "openclaw.json"), {});
-        preEditHooksByHarness.openclaw = hasHookMarker(ocCfg?.hooks || ocCfg?.plugins);
+        let ocHookOk = hasHookMarker(ocCfg?.hooks || ocCfg?.plugins);
+        if (!ocHookOk) {
+          const ocExtIndex = path.join(homeDir, ".openclaw", "extensions", "harness-kb-guard", "index.js");
+          const ocEntries = ocCfg?.plugins?.entries || {};
+          const ocAllow = Array.isArray(ocCfg?.plugins?.allow) ? ocCfg.plugins.allow : [];
+          const enabledInCfg = ocEntries["harness-kb-guard"]?.enabled === true && (!ocAllow.length || ocAllow.includes("harness-kb-guard"));
+          if (enabledInCfg && fs.existsSync(ocExtIndex)) {
+            ocHookOk = hasHookMarker(fs.readFileSync(ocExtIndex, "utf8"));
+          }
+        }
+        preEditHooksByHarness.openclaw = ocHookOk;
       } catch {}
       preEditHookConfigured = Object.values(preEditHooksByHarness).some(Boolean);
       try {
