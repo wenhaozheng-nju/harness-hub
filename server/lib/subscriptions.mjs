@@ -7,8 +7,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { openReadOnlyDb } from "./db-utils.mjs";
 import {
+  antigravityRemainingPercent,
   findAntigravityModelQuota,
   findAntigravityModelQuotaDetail,
+  formatAntigravityReset,
   indexAntigravityQuotaDetails,
   readAntigravityAiCredits,
 } from "./antigravity-quota.mjs";
@@ -213,10 +215,10 @@ export function groupAntigravityModels(configs, nowMs = Date.now(), lang = "zh")
         ? 0
         : null;
     if (remFrac == null) continue;
-    const remPct = clampPct(remFrac * 100);
+    const remPct = antigravityRemainingPercent(remFrac);
     const resetTime = String(q.resetTime || "");
     if (cfg?.id && remPct != null) {
-      modelQuotas[String(cfg.id)] = Math.round(remPct);
+      modelQuotas[String(cfg.id)] = remPct;
     }
     const existing = byModel.get(clean);
     if (!existing || (remPct != null && (existing.remPct == null || remPct < existing.remPct))) {
@@ -285,7 +287,7 @@ function formatAgyGroupLabel(rawName, zh) {
 
 function agyWindowLabel(win, zh) {
   if (win === "weekly") return zh ? "周额度" : "Weekly";
-  if (win === "5h") return zh ? "5h 滚动窗口" : "5h Window";
+  if (win === "5h") return zh ? "5 小时滚动额度" : "5h Rolling Window";
   if (win === "daily") return zh ? "日额度" : "Daily";
   return win || (zh ? "限额窗口" : "Window");
 }
@@ -303,8 +305,7 @@ export function buildAntigravityWindowBars(quotaDetails, nowMs = Date.now(), lan
   let dailyMinPct = null;
   let limitingReset = "";
 
-  const pctOf = (b) =>
-    b && Number.isFinite(b.remainingFraction) ? Math.max(0, Math.min(100, Math.round(b.remainingFraction * 100))) : null;
+  const pctOf = (b) => antigravityRemainingPercent(b?.remainingFraction);
 
   for (const g of groups) {
     const displayName = formatAgyGroupLabel(g.groupName, zh);
@@ -312,6 +313,7 @@ export function buildAntigravityWindowBars(quotaDetails, nowMs = Date.now(), lan
     const fiveHourPct = pctOf(g.fiveHour);
     const dailyPct = pctOf(g.daily);
     const effectivePct = pctOf(g.effective);
+    const groupLimitingReset = g.effective?.remainingFraction < 1 ? g.effective.resetTime : null;
     const modelSummary = Array.isArray(g.models) ? g.models.join(" / ") : "";
 
     windows.push({
@@ -333,10 +335,10 @@ export function buildAntigravityWindowBars(quotaDetails, nowMs = Date.now(), lan
     if (dailyPct != null && (dailyMinPct == null || dailyPct < dailyMinPct)) dailyMinPct = dailyPct;
     if (effectivePct != null && (minPct == null || effectivePct < minPct)) {
       minPct = effectivePct;
-      limitingReset = g.effective?.resetTime || "";
-    } else if (effectivePct != null && effectivePct === minPct && g.effective?.resetTime &&
-        (!limitingReset || Date.parse(g.effective.resetTime) > Date.parse(limitingReset))) {
-      limitingReset = g.effective.resetTime;
+      limitingReset = groupLimitingReset || "";
+    } else if (effectivePct != null && effectivePct === minPct && groupLimitingReset &&
+        (!limitingReset || Date.parse(groupLimitingReset) > Date.parse(limitingReset))) {
+      limitingReset = groupLimitingReset;
     }
 
     const orderedBuckets = [];
@@ -352,11 +354,7 @@ export function buildAntigravityWindowBars(quotaDetails, nowMs = Date.now(), lan
       if (pct == null) continue;
       const winLabel = agyWindowLabel(b.window, zh);
       const isLimiting = Boolean(g.limitingWindow && b.window === g.limitingWindow && pct === effectivePct);
-      const subtext = b.resetTime
-        ? formatResetLabel(b.resetTime, nowMs, lang)
-        : pct === 100
-        ? (zh ? "满额未触发重置" : "Full / unstarted")
-        : "";
+      const subtext = formatAntigravityReset(b, nowMs, lang);
       bars.push({
         label: `${displayName} · ${winLabel}`,
         remainingPct: pct,
@@ -630,7 +628,7 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
       const rawConfigs = us.cascadeModelConfigData?.clientModelConfigs || [];
       const quotaDetails = indexAntigravityQuotaDetails(quotaSummaryRes);
       const indexedQuotas = quotaDetails.quotas;
-      const pctOf = (b) => (b && Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null);
+      const pctOf = (b) => antigravityRemainingPercent(b?.remainingFraction);
 
       const enrichedConfigs = rawConfigs.length
         ? rawConfigs.map((cfg) => {
@@ -654,13 +652,13 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
         const matched = findAntigravityModelQuota(indexedQuotas, m.label || m.name, m.id);
         const detail = findAntigravityModelQuotaDetail(quotaDetails, m.label || m.name, m.id);
         if (matched && Number.isFinite(matched.remainingFraction)) {
-          grouped.modelQuotas[m.id] = Math.round(matched.remainingFraction * 100);
+          grouped.modelQuotas[m.id] = pctOf(matched);
         } else if (Number.isFinite(m.quotaPct) && grouped.modelQuotas[m.id] === undefined) {
-          grouped.modelQuotas[m.id] = Math.round(m.quotaPct);
+          grouped.modelQuotas[m.id] = m.quotaPct;
         }
         if (detail) {
           modelQuotaDetails[m.id] = {
-            effectivePct: Math.round(detail.remainingFraction * 100),
+            effectivePct: pctOf(detail),
             weeklyPct: pctOf(detail.weekly),
             weeklyResetAt: detail.weekly?.resetTime || null,
             fiveHourPct: pctOf(detail.fiveHour),
@@ -675,8 +673,10 @@ async function collectAntigravitySubscription({ homes, models, nowMs, lang }) {
 
       const windowSummary = buildAntigravityWindowBars(quotaDetails, nowMs, lang);
       const effectiveMinPct = windowSummary?.minPct ?? grouped.minPct;
-      const effectiveReset = windowSummary?.limitingReset || grouped.limitingReset;
-      const resetText = formatResetLabel(effectiveReset, nowMs, lang);
+      const effectiveReset = windowSummary ? windowSummary.limitingReset : grouped.limitingReset;
+      const limitingBar = windowSummary?.bars.find((bar) => bar.limitingWindow && bar.window === bar.limitingWindow &&
+        bar.remainingPct === effectiveMinPct && (bar.resetAt || "") === effectiveReset);
+      const resetText = limitingBar ? limitingBar.label + " · " + limitingBar.subtext : formatResetLabel(effectiveReset, nowMs, lang);
       const hasDailyWindow = Boolean(windowSummary?.hasDailyWindow);
       const aiCredits = readAntigravityAiCredits(us);
       return {
@@ -2501,6 +2501,7 @@ export function createSubscriptionsCollector({ config = {}, discovery = null, ad
       return {
         ...buildSkeletonSnapshot({ config: mergedConfig, models: opts?.models || null }),
         cached: false,
+        placeholder: true,
         refreshing: shouldWarm,
       };
     }

@@ -2033,7 +2033,9 @@ function renderSubscriptionsSection() {
 
   if (updatedEl) {
     const ts = subs.checkedAt ? fmtTime(Date.parse(subs.checkedAt)) : "";
-    updatedEl.textContent = (ts ? "更新于 " + ts : "已更新") + (subs.cached ? " · 缓存" : " · 实时");
+    updatedEl.textContent = subs.placeholder
+      ? (subs.refreshing || state.subscriptionsLoading ? "正在采集各端额度…" : "待加载")
+      : (ts ? "更新于 " + ts : "已更新") + (subs.cached ? " · 缓存" : " · 实时");
   }
 
   const s = subs.summary || {};
@@ -2235,6 +2237,9 @@ function renderSubscriptionsSection() {
 
 function shouldApplySubscriptionSnapshot(current, data) {
   if (!Array.isArray(data?.items)) return false;
+  if (current && Boolean(current.placeholder) !== Boolean(data.placeholder)) {
+    return !data.placeholder;
+  }
   const currentAt = Date.parse(current?.checkedAt);
   const nextAt = Date.parse(data.checkedAt);
   if (Number.isFinite(currentAt)) {
@@ -2252,7 +2257,7 @@ function updateSubscriptions(data) {
 
 async function ensureSubscriptionsLoaded({ force = false, silent = false } = {}) {
   if (state.subscriptionsLoading && !force) return state.subscriptions;
-  if (!force && state.subscriptions?.checkedAt) {
+  if (!force && !state.subscriptions?.placeholder && state.subscriptions?.checkedAt) {
     const age = Date.now() - Date.parse(state.subscriptions.checkedAt);
     if (Number.isFinite(age) && age < SUBSCRIPTIONS_FRESH_MS) return state.subscriptions;
   }
@@ -10217,13 +10222,18 @@ function bindEvents() {
   });
   $("btnRefreshOverview").addEventListener("click", async () => {
     const btn = $("btnRefreshOverview");
+    const generation = authGeneration;
     if (btn) btn.disabled = true;
     try {
-      state.overview = await api("/api/overview?fresh=1");
-      updateSubscriptions(state.overview?.subscriptions);
+      const overview = await api("/api/overview?fresh=1");
+      if (generation !== authGeneration || !state.authenticated) return;
+      state.overview = overview;
+      const snapshot = overview.subscriptions;
+      updateSubscriptions(snapshot);
       renderProbeBadges();
       renderRuntimeView();
-      toast("运行状态与订阅额度已刷新");
+      toast(Array.isArray(snapshot?.items) && !snapshot.cached && !snapshot.placeholder
+        ? "运行状态与订阅额度已刷新" : "运行状态已刷新，未取得新的额度快照");
     } catch (err) {
       if (err.message !== "AUTH_REQUIRED") toast("刷新状态失败：" + err.message);
     } finally {

@@ -64,6 +64,42 @@ function pickMoreRestrictive(current, candidate) {
   return current;
 }
 
+export function antigravityRemainingPercent(fraction) {
+  if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return null;
+  return fraction === 1 ? 100 : Math.min(99.9, Math.round(fraction * 1000) / 10);
+}
+
+export function formatAntigravityReset(bucket, nowMs = Date.now(), lang = "zh") {
+  const zh = lang !== "en";
+  const full = bucket.remainingFraction === 1;
+  const resetMs = Date.parse(bucket.resetTime || "");
+  if (!Number.isFinite(resetMs)) {
+    if (full) return zh ? "已满额，无需等待" : "Full, no wait";
+    return zh ? "重置时间暂未返回" : "Reset time unavailable";
+  }
+
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+    hourCycle: "h23", timeZoneName: "shortOffset",
+  }).formatToParts(resetMs);
+  const { year, month, day, hour, minute, timeZoneName } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const time = `${year}-${month}-${day} ${hour}:${minute} ${timeZoneName.replace("GMT", "UTC")}`;
+
+  if (full) {
+    return zh ? `已满额，无需等待 · 上游重置时间 ${time}` : `Full, no wait · Reported reset ${time}`;
+  }
+  if (resetMs <= nowMs) {
+    return zh ? `上游重置时间 ${time} 已过 · 等待额度同步` : `Reported reset ${time} has passed · Awaiting updated quota`;
+  }
+  const totalMinutes = Math.ceil((resetMs - nowMs) / 60_000);
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor(totalMinutes / 60) % 24;
+  const minutes = totalMinutes % 60;
+  const remaining = [days && (zh ? `${days} 天` : `${days}d`), hours && (zh ? `${hours} 小时` : `${hours}h`),
+    minutes && (zh ? `${minutes} 分钟` : `${minutes}m`)].filter(Boolean).join(" ");
+  return zh ? `预计重置 ${time}（约 ${remaining}后）` : `Expected reset ${time} (in ${remaining})`;
+}
+
 // The desktop summary describes group membership and all active windows.
 // A model can use only the quota remaining in its most restrictive window.
 export function indexAntigravityQuotaDetails(payload) {
@@ -131,6 +167,7 @@ export function indexAntigravityQuotaDetails(payload) {
       }
     }
     if (!effective || (!complete && effective.remainingFraction !== 0)) continue;
+    if (effective.remainingFraction === 1) limitingWindow = null;
 
     const quota = { remainingFraction: effective.remainingFraction, resetTime: effective.resetTime };
     groupSummaries.push({
@@ -160,6 +197,7 @@ export function indexAntigravityQuotaDetails(payload) {
     for (const name of models) {
       const key = modelKey(name);
       if (!key) continue;
+      if (pickMoreRestrictive(quotas.get(key), quota) !== quota) continue;
       quotas.set(key, quota);
       modelDetails.set(key, detail);
     }

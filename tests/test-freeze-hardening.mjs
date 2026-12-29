@@ -329,10 +329,8 @@ test("unifiedAssistant.getStateSnapshot({ probe: false }) resolves in <80ms on c
       stateFile: path.join(scratchRoot, "ast-threads-2.json"),
       getRuntimeContext: async () => {
         slowCalls += 1;
-        await new Promise((r) => {
-          const t = setTimeout(r, 400);
-          t.unref?.();
-        });
+        // Keep the mock collector alive while the production timeout is unref'ed.
+        await new Promise((r) => setTimeout(r, 400));
         return { adapters: [], models: {}, workspaces: [] };
       },
       listSessions: async () => [],

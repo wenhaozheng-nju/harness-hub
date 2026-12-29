@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  antigravityRemainingPercent,
   findAntigravityModelQuota,
   findAntigravityModelQuotaDetail,
   readAntigravityQuotaDetails,
@@ -391,7 +392,7 @@ export async function readAntigravityModelCatalog(callRpc) {
 function modelsFromStatus(configs, quotaDetails) {
   const quotas = quotaDetails?.quotas || quotaDetails || new Map();
   const models = new Map();
-  const pct = (b) => (b && Number.isFinite(b.remainingFraction) ? Math.round(b.remainingFraction * 100) : null);
+  const pct = (b) => antigravityRemainingPercent(b?.remainingFraction);
   for (const config of configs) {
     const id = config?.modelId;
     const rawLabel = typeof config.label === "string" ? config.label.trim() : "";
@@ -403,7 +404,7 @@ function modelsFromStatus(configs, quotaDetails) {
       id,
       label,
       provider: "antigravity",
-      quotaPct: quota ? Math.round(quota.remainingFraction * 100) : null,
+      quotaPct: pct(quota),
       ...(hasWindowMeta ? {
         weeklyQuotaPct: pct(detail.weekly),
         fiveHourQuotaPct: pct(detail.fiveHour),
