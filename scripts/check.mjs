@@ -39,6 +39,8 @@ const QUICK_JS_TESTS = [
   "tests/test-copilot-session-status.mjs",
   "tests/test-input-images.mjs",
   "tests/test-freeze-hardening.mjs",
+  "tests/test-memory-recall.mjs",
+  "tests/test-unified-memory.mjs",
   "ios/tests/test-ios-bridge-and-scripts.mjs",
 ];
 
@@ -95,6 +97,11 @@ const SECRET_PATTERNS = [
     allowValue: (_val, relPath) => relPath.startsWith("tests/"),
   },
   { name: "env_secret_value_xml", re: /(?:token|secret|password|api_?key|cookie)<\/key>\s*<string>[^<]{8,}<\/string>/i, multiline: true },
+  {
+    name: "hardcoded_personal_home_path",
+    re: /(\/Users\/(?!your-?name\b|example\b|runner\b|user\b|alice\b|bob\b|test\b|demo\b|username\b|shared\b)[a-z0-9._-]+\/)/i,
+    allowValue: (_val, relPath) => relPath === "scripts/check.mjs" || relPath.startsWith("tests/"),
+  },
 ];
 
 const BINARY_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".zip", ".gz", ".tar", ".pdf", ".ipa"]);

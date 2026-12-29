@@ -39,7 +39,8 @@ test("touch keyboard Enter inserts a newline and Ctrl/Command+Enter sends", () =
 
 test("IME confirmation and composer completion take precedence over submission", () => {
   let completions = 0;
-  const input = fixture({ handleKeyDown(event) {
+  let clock = 1000;
+  const input = fixture({ now: () => clock, handleKeyDown(event) {
     completions++;
     event.preventDefault();
     return true;
@@ -49,6 +50,10 @@ test("IME confirmation and composer completion take precedence over submission",
   input.input.dispatchEvent(new Event("compositionend"));
   assert.equal(input.key({ isComposing: true }), false);
   assert.equal(input.key({ keyCode: 229 }), false);
+  // Trailing Enter within 80ms of compositionend (Safari/macOS Pinyin IME) must not submit
+  assert.equal(input.key(), false);
+  assert.equal(input.sends, 0);
+  clock += 100;
   assert.equal(input.key(), true);
   assert.equal(completions, 1);
   assert.equal(input.sends, 0);

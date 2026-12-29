@@ -514,12 +514,23 @@ function renderHeaderAndKpis() {
 
   const gatesEl = document.getElementById("kbGatesStrip");
   if (gatesEl) {
-    const preEditCls = gates.preEditHookConfigured ? "ok" : "warn";
-    const mcpCls = mcpOk ? "ok" : "";
+    const hookCov = gates.preEditHookCoverage || null;
+    const hookCnt = Number(hookCov?.configuredCount ?? (gates.preEditHookConfigured ? 1 : 0));
+    const hookTotal = Number(hookCov?.totalCount ?? 5);
+    const hookList = Array.isArray(hookCov?.configured) ? hookCov.configured : [];
+    const preEditCls = hookCnt >= 3 ? "ok" : hookCnt > 0 ? "" : "warn";
+    const preEditText = hookCov
+      ? `${hookCnt}/${hookTotal} 端 (${hookList.join("/") || "无"})${hookCnt >= 3 ? " ✓" : ""}`
+      : (gates.preEditHookConfigured ? "已挂载 ✓" : "按需检查");
+    const mcpCov = gates.mcpCoverage || null;
+    const mcpCnt = Number(mcpCov?.configuredCount ?? (mcpOk ? 1 : 0));
+    const mcpTotal = Number(mcpCov?.totalCount ?? 5);
+    const mcpCls = mcpCnt >= 3 ? "ok" : mcpCnt > 0 ? "" : "warn";
+    const mcpText = mcpCov ? `${mcpCnt}/${mcpTotal} 端${mcpCnt >= 3 ? " ✓" : ""}` : (mcpOk ? "已挂载 ✓" : "按需挂载");
     gatesEl.innerHTML = `
       <span class="kb-gates-title">🛡️ 防复发五道机械门禁</span>
-      <span class="kb-gate-chip ${preEditCls}" title="Claude Code PreToolUse 编辑热点文件前自动注入历史约束">
-        1. 编辑前红线钩子 ${gates.preEditHookConfigured ? "已挂载 ✓" : "按需检查"}
+      <span class="kb-gate-chip ${preEditCls}" title="跨端编辑前自动注入热点文件历史约束（已覆盖: ${esc(hookList.join(", ") || "无")}）">
+        1. 编辑前红线钩子 ${esc(preEditText)}
       </span>
       <button type="button" class="kb-gate-chip ok" data-gate-tab="hotspots" title="点击打开高频热点文件反向索引排行榜">
         2. 文件反向索引 ${fileIndexCnt} 文件 · 🔥 ${hotspotCnt} 高频热点
@@ -528,7 +539,7 @@ function renderHeaderAndKpis() {
         3. 未测提案隔离 ${proposedCnt} 条 (${proposedAttCnt} 次尝试)
       </button>
       <button type="button" class="kb-gate-chip ${mcpCls}" data-gate-tab="native" title="点击查看跨端原生记忆与 MCP 挂载状态">
-        4. 跨端 MCP ${mcpOk ? "已挂载 ✓" : "按需挂载"} · 原生探针就绪
+        4. 跨端 MCP ${esc(mcpText)} · 原生探针就绪
       </button>
       <span class="kb-gate-chip ${leakedCnt === 0 ? "ok" : "warn"}" title="按时间序自动扣减后续已修复的 missed_targets，并串联父子演化链">
         5. 已修目标扣减 ${leakedCnt} 残留 · 演化链 ${parentLinkedCnt} 条 ✓

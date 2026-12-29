@@ -385,6 +385,15 @@ export function sanitizeScoringOverrides(raw) {
     if (Object.keys(adj).length) out.modelAdjustments = adj;
   }
 
+  if (Array.isArray(raw.routingPolicy?.unroutable)) {
+    const unroutableModels = [...new Set(
+      raw.routingPolicy.unroutable
+        .map((item) => String(item || "").trim().toLowerCase())
+        .filter((item) => item && !UNSAFE_KEYS.has(item))
+    )];
+    if (unroutableModels.length) out.unroutableModels = unroutableModels;
+  }
+
   return Object.keys(out).length ? out : null;
 }
 
@@ -437,6 +446,7 @@ export function resolveModelScoringConfig({
   }
 
   const modelAdjustments = Object.create(null);
+  const unroutableModels = new Set();
 
   for (const layer of layers) {
     if (typeof layer.quotaBreakerPct === "number") {
@@ -466,6 +476,11 @@ export function resolveModelScoringConfig({
         modelAdjustments[k] = v;
       }
     }
+    if (Array.isArray(layer.unroutableModels)) {
+      for (const m of layer.unroutableModels) {
+        if (m && !UNSAFE_KEYS.has(m)) unroutableModels.add(String(m).trim().toLowerCase());
+      }
+    }
   }
 
   if (tier2 >= tier1) tier2 = Math.max(30, tier1 - 10);
@@ -476,6 +491,7 @@ export function resolveModelScoringConfig({
     weights,
     profiles,
     modelAdjustments,
+    unroutableModels: [...unroutableModels],
     source: {
       configFile: useFile ? configFile : "",
       fileLoaded: Boolean(fileOv),
@@ -815,7 +831,12 @@ export function scoreCatalogModel({
     : key.isGeminiAppPool
     ? GEMINI_APP_UNROUTABLE_HARNESSES
     : null;
-  const unroutable = isMaiModel(key.raw) || isMaiModel(modelObj) || (Array.isArray(effectiveUnroutableHarnesses) &&
+  const rawLower = key.raw.toLowerCase();
+  const policyUnroutable = Array.isArray(cfg.unroutableModels) && cfg.unroutableModels.some((entry) => {
+    if (entry.includes("/")) return rawLower === entry;
+    return !key.isAzurePool && (rawLower === entry || key.canonical === normalizeModelKey(entry).canonical);
+  });
+  const unroutable = isMaiModel(key.raw) || isMaiModel(modelObj) || policyUnroutable || (Array.isArray(effectiveUnroutableHarnesses) &&
     effectiveUnroutableHarnesses.some((h) => String(h || "").trim().toLowerCase() === harnessLower));
 
   const dims = {

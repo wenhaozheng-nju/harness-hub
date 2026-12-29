@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [[ -f "$REPO_ROOT/scripts/check.mjs" ]] && command -v node >/dev/null 2>&1; then
+  exec node "$REPO_ROOT/scripts/check.mjs" --pre-commit
+fi
+
+echo "scripts/check.mjs or node not found; cannot run pre-commit hygiene checks." >&2
+exit 1

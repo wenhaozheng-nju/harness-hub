@@ -106,3 +106,35 @@ test("acceptance evidence distinguishes delivery and citation without including 
   assert.equal(JSON.parse(memoryRecallEvidence(result, "NO_RECALL")).replyContainsFirstRecordIds, false);
   assert.equal(JSON.parse(memoryRecallEvidence(recall("同一个问题又有了"), "NO_RECALL")).recordsAttached, 0);
 });
+
+test("organic fix prompts recall local/macos/domain problems without literal file paths and warn on prior regressions", () => {
+  const entries = [
+    {
+      ...record,
+      id: "harness-hub-claude-mac-reply-duplicate-stream",
+      domain: "harness-hub",
+      scope: "local",
+      problem: "Mac Claude 同轮终稿在 Harness Hub 工作台重复出现，原生记录仅一份",
+      attempts: [
+        attempt("old-bad", "reverted", "regressed", "Deduplicating by raw text dropped identical follow-up turns"),
+        attempt("fixed-block", "active", "confirmed", "Normalized stream and result merge keeps one reply"),
+      ],
+    },
+    {
+      ...record,
+      id: "unified-memory-anti-recurrence-gates",
+      domain: "harness-memory",
+      scope: "shared",
+      problem: "统一记忆防复发门禁与召回机制不完整导致问题反复出现",
+      attempts: [attempt("gates-v2", "active", "confirmed", "Mechanical gates verified")],
+    },
+  ];
+  const dup = recall("修复 Mac Claude 重复回复的问题", "/work/harness-hub", { entries });
+  assert.equal(dup.status, "matched");
+  assert.equal(dup.matches[0].problemId, "harness-hub-claude-mac-reply-duplicate-stream");
+  assert.match(dup.context, /"avoid":"old-bad:/);
+
+  const toolflow = recall("我咋感觉好多问题反反复复犯，反反复复修，是我的整体工具流有问题吗？你理一下并解决", "/work", { entries });
+  assert.equal(toolflow.status, "matched");
+  assert.equal(toolflow.matches[0].problemId, "unified-memory-anti-recurrence-gates");
+});

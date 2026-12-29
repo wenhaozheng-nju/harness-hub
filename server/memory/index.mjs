@@ -465,15 +465,67 @@ export function createMemoryService(opts = {}) {
 
     let preEditHookConfigured = false;
     let mcpConfigured = false;
+    const preEditHooksByHarness = {
+      "claude-code": false,
+      codex: false,
+      copilot: false,
+      antigravity: false,
+      openclaw: false,
+    };
+    const mcpByHarness = {
+      "claude-code": false,
+      codex: false,
+      copilot: false,
+      antigravity: false,
+      openclaw: false,
+    };
+    const hasHookMarker = (raw) => {
+      const str = typeof raw === "string" ? raw : JSON.stringify(raw || "");
+      return str.includes("pre_edit_kb_hint") || str.includes("harness-memory") || str.includes("claude-desktop-kb");
+    };
     if (!demo) {
       try {
         const claudeSettings = await readJsonIfExists(path.join(homeDir, ".claude", "settings.json"), {});
-        const hooksStr = JSON.stringify(claudeSettings?.hooks?.PreToolUse || "");
-        preEditHookConfigured =
-          hooksStr.includes("pre_edit_kb_hint") ||
-          hooksStr.includes("harness-memory") ||
-          hooksStr.includes("claude-desktop-kb");
+        preEditHooksByHarness["claude-code"] = hasHookMarker(claudeSettings?.hooks?.PreToolUse);
       } catch {}
+      try {
+        const codexHooks = await readJsonIfExists(path.join(homeDir, ".codex", "hooks.json"), {});
+        preEditHooksByHarness.codex = hasHookMarker(codexHooks?.hooks?.PreToolUse || codexHooks);
+      } catch {}
+      try {
+        const copilotSettings = await readJsonIfExists(path.join(homeDir, ".copilot", "settings.json"), {});
+        let copilotOk = hasHookMarker(copilotSettings?.hooks);
+        if (!copilotOk) {
+          const copilotHooksDir = path.join(homeDir, ".copilot", "hooks");
+          if (fs.existsSync(copilotHooksDir)) {
+            for (const fn of fs.readdirSync(copilotHooksDir)) {
+              if (!fn.endsWith(".json")) continue;
+              if (hasHookMarker(fs.readFileSync(path.join(copilotHooksDir, fn), "utf8"))) {
+                copilotOk = true;
+                break;
+              }
+            }
+          }
+        }
+        preEditHooksByHarness.copilot = copilotOk;
+      } catch {}
+      try {
+        const agyPluginsDir = path.join(homeDir, ".gemini", "config", "plugins");
+        if (fs.existsSync(agyPluginsDir)) {
+          for (const name of fs.readdirSync(agyPluginsDir)) {
+            const hf = path.join(agyPluginsDir, name, "hooks.json");
+            if (fs.existsSync(hf) && hasHookMarker(fs.readFileSync(hf, "utf8"))) {
+              preEditHooksByHarness.antigravity = true;
+              break;
+            }
+          }
+        }
+      } catch {}
+      try {
+        const ocCfg = await readJsonIfExists(path.join(homeDir, ".openclaw", "openclaw.json"), {});
+        preEditHooksByHarness.openclaw = hasHookMarker(ocCfg?.hooks || ocCfg?.plugins);
+      } catch {}
+      preEditHookConfigured = Object.values(preEditHooksByHarness).some(Boolean);
       try {
         const claudeCliCfg = await readJsonIfExists(path.join(homeDir, ".claude.json"), {});
         const cliServers = claudeCliCfg?.mcpServers || {};
@@ -489,18 +541,61 @@ export function createMemoryService(opts = {}) {
           const desktopServers = desktopCfg?.mcpServers || {};
           mcpConfigured = Boolean(desktopServers["harness-kb"] || desktopServers["harness-memory"]);
         }
+        mcpByHarness["claude-code"] = mcpConfigured;
       } catch {}
+      try {
+        const codexToml = path.join(homeDir, ".codex", "config.toml");
+        if (fs.existsSync(codexToml)) {
+          mcpByHarness.codex = /\[mcp_servers\.(?:"harness-kb"|harness-kb|"harness-memory"|harness-memory)\]/.test(
+            fs.readFileSync(codexToml, "utf8")
+          );
+        }
+      } catch {}
+      try {
+        const copilotMcp = await readJsonIfExists(path.join(homeDir, ".copilot", "mcp-config.json"), {});
+        mcpByHarness.copilot = Boolean(copilotMcp?.mcpServers?.["harness-kb"] || copilotMcp?.mcpServers?.["harness-memory"]);
+      } catch {}
+      try {
+        const agy1 = await readJsonIfExists(path.join(homeDir, ".gemini", "config", "mcp_config.json"), {});
+        const agy2 = await readJsonIfExists(path.join(homeDir, ".gemini", "antigravity", "mcp_config.json"), {});
+        mcpByHarness.antigravity = Boolean(
+          agy1?.mcpServers?.["harness-kb"] || agy1?.mcpServers?.["harness-memory"] ||
+          agy2?.mcpServers?.["harness-kb"] || agy2?.mcpServers?.["harness-memory"]
+        );
+      } catch {}
+      try {
+        const ocCfg = await readJsonIfExists(path.join(homeDir, ".openclaw", "openclaw.json"), {});
+        mcpByHarness.openclaw = Boolean(
+          ocCfg?.mcp?.servers?.["harness-kb"] || ocCfg?.mcp?.servers?.["harness-memory"] ||
+          ocCfg?.mcpServers?.["harness-kb"] || ocCfg?.mcpServers?.["harness-memory"]
+        );
+      } catch {}
+      mcpConfigured = Object.values(mcpByHarness).some(Boolean);
     }
+    const preEditConfiguredList = Object.entries(preEditHooksByHarness).filter(([, ok]) => ok).map(([h]) => h);
+    const mcpConfiguredList = Object.entries(mcpByHarness).filter(([, ok]) => ok).map(([h]) => h);
 
     const codexNd = nativeDetailed?.codex || {};
     const antiRecurrenceGates = {
       preEditHookConfigured,
+      preEditHookCoverage: {
+        configuredCount: preEditConfiguredList.length,
+        totalCount: Object.keys(preEditHooksByHarness).length,
+        configured: preEditConfiguredList,
+        harnesses: preEditHooksByHarness,
+      },
       fileIndexCount: Number(queried.stats?.fileIndexCount ?? 0),
       hotspotCount: Number(queried.stats?.hotspotCount ?? 0),
       proposedEntryCount: Number(queried.stats?.proposedCount ?? 0),
       proposedAttemptCount: Number(queried.stats?.proposedAttemptCount ?? 0),
       parentLinkedCount: Number(queried.stats?.parentLinkedCount ?? 0),
       mcpConfigured,
+      mcpCoverage: {
+        configuredCount: mcpConfiguredList.length,
+        totalCount: Object.keys(mcpByHarness).length,
+        configured: mcpConfiguredList,
+        harnesses: mcpByHarness,
+      },
       macMcpOk: Boolean(platform !== "win32" && mcpConfigured),
       winMcpOk: Boolean(platform === "win32" && mcpConfigured),
       codexNotesSymlinked: Boolean(codexNd.notes_symlinked ?? codexNd.notesSymlinked),

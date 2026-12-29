@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadConfig } from "../server/config.mjs";
-import { scoreModel, summarizeModelScores } from "../server/lib/model-scoring.mjs";
+import { resolveModelScoringConfig, scoreCatalogModel, scoreModel, summarizeModelScores } from "../server/lib/model-scoring.mjs";
 import { buildHeuristicRoutingDecision, validateAndNormalizeRoutingDecision } from "../server/lib/unified-assistant.mjs";
 
 test("capability scores share a scale across families and use task-specific weights", () => {
@@ -72,4 +72,14 @@ test("automatic routing avoids depleted models while retaining unknown quota as 
   });
   assert.equal(route.model, "gemini-4-neon");
   assert.ok(route.guardrailAdjustments.some((entry) => /reported quota/.test(entry)));
+});
+
+test("routingPolicy.unroutable blocks bare models across harnesses while keeping explicit azure/ pool routable", () => {
+  const policyCfg = resolveModelScoringConfig({
+    useFile: false,
+    overrides: { routingPolicy: { unroutable: ["gpt-6.2-astra"] } },
+  });
+  assert.equal(scoreCatalogModel({ harness: "codex", modelId: "gpt-6.2-astra", scoringConfig: policyCfg }).unroutable, true);
+  assert.equal(scoreCatalogModel({ harness: "copilot", modelId: "gpt-6.2-astra", scoringConfig: policyCfg }).unroutable, true);
+  assert.equal(scoreCatalogModel({ harness: "codex", modelId: "azure/gpt-6.2-astra", scoringConfig: policyCfg }).unroutable, false);
 });
