@@ -1900,7 +1900,7 @@ private struct AppendKBAttemptSheet: View {
     private let statuses = ["unmeasured", "confirmed", "partial", "regressed", "paper-only"]
     private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
     private let transferModes = ["", "direct", "recalibrate", "extend", "setting-specific"]
-    private let installStates = ["", "active", "superseded", "reverted", "reference"]
+    private let installStates = ["", "active", "proposed", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {
@@ -2148,7 +2148,7 @@ private struct VerifyKBAttemptSheet: View {
 
     private let statuses = ["confirmed", "partial", "regressed", "unmeasured", "paper-only"]
     private let harnesses = ["codex", "openclaw", "copilot", "antigravity", "claude-code", "muse"]
-    private let installStates = ["", "active", "superseded", "reverted", "reference"]
+    private let installStates = ["", "active", "proposed", "superseded", "reverted", "reference"]
 
     var body: some View {
         NavigationStack {

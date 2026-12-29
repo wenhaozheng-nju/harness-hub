@@ -48,6 +48,14 @@ test("mixed Chinese/English reports match the engine and symptom in older Englis
     ["Claude 的双向同步为什么又没生效？", "claude-desktop-duplex"],
   ];
   for (const [prompt, id] of cases) assert.deepEqual(recall(prompt, "/work", { entries }).matches.map((match) => match.problemId), [id]);
+
+  const hubEntries = [
+    { ...record, id: "harness-hub-intermittent-freeze", domain: "harness-hub", problem: "Harness Hub intermittent UI freeze and stall" },
+  ];
+  assert.deepEqual(
+    recall("为啥 harness hub 反复修还是卡住？", "/work", { entries: hubEntries }).matches.map((m) => m.problemId),
+    ["harness-hub-intermittent-freeze"]
+  );
 });
 
 test("recall respects explicit references, verbatim output, opt-out, and unrelated requests", () => {

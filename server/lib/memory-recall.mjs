@@ -6,11 +6,15 @@ const EXPLICIT_MEMORY = /(?<![\w@./-])@(?:kb|memory):[a-z0-9]/i;
 const FILE_REFERENCE = /(?<![\w./:@-])(?:[a-z]:)?\/?(?:[\w.@-]+\/)+[\w.@-]+\.[a-z0-9]+\b/gi;
 const MEASURED = new Set(["confirmed", "partial", "regressed"]);
 const HARNESS_SCOPES = new Set(["codex", "openclaw", "copilot", "claude-code", "antigravity", "gemini", "muse"]);
-const HARNESS_NAMES = /\b(?:codex|openclaw|copilot|claude|antigravity|gemini|muse)\b/g;
+const HARNESS_NAMES = /\b(?:codex|openclaw|copilot|claude|antigravity|gemini|muse|harness[- ]hub|browseros|asset[- ]?tracker)\b|统一记忆|反重力/g;
 const SYMPTOMS = [
   /插话|\bsteer(?:ing|ed)?\b/i,
   /双向同步|\b(?:bidirectional[- ]sync|duplex)\b/i,
   /权限|\bpermissions?\b/i,
+  /卡住|冻结|\b(?:freeze|stalled?|hang)\b/i,
+  /截断|\btruncat/i,
+  /超时|\btimeout/i,
+  /同步|写入|读取|\b(?:sync|writeback|readback)\b/i,
 ];
 const MAX_MATCHES = 2;
 
@@ -86,7 +90,8 @@ export function buildMemoryRecall(plan, memory, { harness, cwd, scrub = (value) 
   const workspace = normPath(cwd);
   const namedWorkspace = workspace && !workspace.startsWith("__") ? workspace : "";
   const namedIds = new Set(plan.prompt.match(/[a-z0-9]+(?:[-_.][a-z0-9]+)+/g) || []);
-  const harnessNames = plan.repeated ? plan.prompt.match(HARNESS_NAMES) || [] : [];
+  const normAnchor = (raw) => norm(raw).replace(/\s+/g, "-");
+  const harnessNames = plan.repeated ? (plan.prompt.match(HARNESS_NAMES) || []).map(normAnchor) : [];
   const symptoms = harnessNames.length ? SYMPTOMS.filter((pattern) => pattern.test(plan.prompt)) : [];
   for (let id of [...namedIds]) {
     const seen = new Set();
@@ -110,8 +115,8 @@ export function buildMemoryRecall(plan, memory, { harness, cwd, scrub = (value) 
     const pathMatch = pathScore(plan.files, references, namedWorkspace);
     let phrase = plan.repeated ? phraseScore(plan.prompt, entry.problem, entry.entry_kind === "guardrail") : 0;
     if (symptoms.length) {
-      const title = norm(entry.id + " " + entry.problem);
-      const titleHarnesses = title.match(HARNESS_NAMES) || [];
+      const title = norm(entry.id + " " + entry.domain + " " + entry.problem);
+      const titleHarnesses = (title.match(HARNESS_NAMES) || []).map(normAnchor);
       if (harnessNames.some((name) => titleHarnesses.includes(name)) && symptoms.some((pattern) => pattern.test(title))) {
         phrase = Math.max(phrase, 45);
       }
