@@ -49,6 +49,7 @@ const SUITES = [
   { name: "reopen-session-transcript-browser", file: "test-reopen-session-transcript-browser.mjs" },
   { name: "running-session-browser", file: "test-running-session-browser.mjs" },
   { name: "execution-fold-pointer-browser", file: "test-execution-fold-pointer-browser.mjs" },
+  { name: "live-reasoning-render-browser", file: "test-live-reasoning-render-browser.mjs" },
   { name: "cross-harness-return", file: "test-cross-harness-return.mjs" },
   { name: "windows-compat", file: "test-windows-compat.mjs" },
   { name: "freeze-hardening", file: "test-freeze-hardening.mjs" },

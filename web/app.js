@@ -6427,10 +6427,18 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
       const foldId = "__live_reasoning__";
       const manuallyCollapsed = collapsedLiveFoldIds.has(currentSessionKey + ":" + foldId);
       const isOpen = !manuallyCollapsed && (openStepIds.has(foldId) || live.reasoning.length < 4000);
-      const renderReasoning = () => renderMarkdown(live.reasoning, renderCtx);
+      const reasoningText = live.reasoning;
+      const reasoningContext = currentSessionKey + "|" + (live.runId || "") + "|" + renderCtx.cwd;
+      const renderReasoning = () => {
+        const previous = renderedChatState.liveReasoning;
+        if (previous?.context === reasoningContext && previous.text === reasoningText) return previous.html;
+        const html = renderMarkdown(reasoningText, renderCtx);
+        renderedChatState.liveReasoning = { context: reasoningContext, text: reasoningText, html };
+        return html;
+      };
       if (!isOpen) lazyFoldFactories.set(foldId, renderReasoning);
       // Layout a short, stable heading while a long chain of reasoning is collapsed.
-      const preview = isOpen ? "" : fastFoldPreview(live.reasoning.slice(-500), 76);
+      const preview = isOpen ? "" : fastFoldPreview(reasoningText.slice(-500), 76);
       const reasoningBodyHtml = isOpen ? renderReasoning() : "";
       const html =
         '<div class="msg-row msg-row-step has-fold"><details class="msg-fold is-reasoning" data-fold-id="' + foldId +
@@ -6439,7 +6447,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
         (preview ? '<span class="fold-title">' + esc(preview) + '</span>' : "") +
         '</summary><div class="fold-body fold-body-md markdown-body"' +
         (isOpen ? "" : ' data-lazy-fold="' + foldId + '"') + '>' + reasoningBodyHtml + "</div></details></div>";
-      nextRows.push({ key: foldId, sig: "live_reas|" + (isOpen ? live.reasoning : preview), html });
+      nextRows.push({ key: foldId, sig: isOpen ? renderedChatState.liveReasoning : "live_reas|" + preview, html });
     }
     if (live.tools?.length) {
       const foldId = "__live_tools__";

@@ -1898,6 +1898,7 @@ public struct SessionChatDetailView: View {
     @State private var cachedUserMessages: [HubMessageItem] = []
     @State private var cachedPlan: HubPlanSummary? = nil
     @State private var lastTranscriptKey: TranscriptRevisionKey? = nil
+    @State private var lastPlanKey: TranscriptRevisionKey? = nil
     @State private var cachedMediaLoader: (@Sendable (String) async -> Data?)? = nil
 
     // Sheets & alerts
@@ -2011,40 +2012,55 @@ public struct SessionChatDetailView: View {
     }
 
     private func prepareTranscript(for key: TranscriptRevisionKey) async {
-        guard key != lastTranscriptKey, key == transcriptKey else { return }
+        guard !Task.isCancelled, key == transcriptKey, key != lastPlanKey || key != lastTranscriptKey else { return }
         let msgs = visibleTranscriptMessages
-        let work = Task.detached(priority: .userInitiated) {
-            let units = Self.buildTranscriptUnits(from: msgs, isRunning: key.isBusy)
-            let users = msgs.filter { $0.role == "user" }
-            let planTexts = msgs.suffix(60).lazy.filter { $0.role != "user" }.map(\.text)
-            let plan = Task.isCancelled ? nil : PlanChecklistExtractor.extract(fromTexts: Array(planTexts))
-            return (units, users, plan)
-        }
-        let (units, users, plan) = await withTaskCancellationHandler {
-            await work.value
-        } onCancel: {
-            work.cancel()
-        }
-        guard !Task.isCancelled, key == transcriptKey else { return }
-        let previousSteeringID = cachedUserMessages.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
-        let latestSteeringID = users.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
-        if let latestSteeringID, latestSteeringID != previousSteeringID, lastTranscriptKey?.sessionId == key.sessionId {
-            pendingSteeringRevealId = "msg-\(latestSteeringID)"
-        }
-        lastTranscriptKey = key
-        cachedUnits = units
-        // Preserve user expansion when a single expanded step grows into a grouped execution timeline.
-        if !expandedSingleStepIds.isEmpty {
-            for unit in cachedUnits {
-                if case let .stepGroup(groupId, _, steps) = unit,
-                   !expandedStepGroupIds.contains(groupId),
-                   steps.contains(where: { expandedSingleStepIds.contains($0.id) }) {
-                    expandedStepGroupIds.insert(groupId)
+        if key != lastTranscriptKey {
+            let work = Task.detached(priority: .userInitiated) {
+                let units = Self.buildTranscriptUnits(from: msgs, isRunning: key.isBusy)
+                let users = msgs.filter { $0.role == "user" }
+                return (units, users)
+            }
+            let (units, users) = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            guard !Task.isCancelled, key == transcriptKey else { return }
+            let previousSteeringID = cachedUserMessages.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
+            let latestSteeringID = users.last(where: { $0.id.hasPrefix("optimistic-user-") })?.id
+            if lastTranscriptKey?.sessionId != key.sessionId {
+                cachedPlan = nil
+            } else if let latestSteeringID, latestSteeringID != previousSteeringID {
+                pendingSteeringRevealId = "msg-\(latestSteeringID)"
+            }
+            lastTranscriptKey = key
+            cachedUnits = units
+            // Preserve user expansion when a single expanded step grows into a grouped execution timeline.
+            if !expandedSingleStepIds.isEmpty {
+                for unit in units {
+                    if case let .stepGroup(groupId, _, steps) = unit,
+                       !expandedStepGroupIds.contains(groupId),
+                       steps.contains(where: { expandedSingleStepIds.contains($0.id) }) {
+                        expandedStepGroupIds.insert(groupId)
+                    }
                 }
             }
+            cachedUserMessages = users
         }
-        cachedUserMessages = users
+
+        // The transcript is ready to render while optional plan extraction scans the messages.
+        let planWork = Task.detached(priority: .utility) {
+            let planTexts = msgs.suffix(60).lazy.filter { $0.role != "user" }.map(\.text)
+            return Task.isCancelled ? nil : PlanChecklistExtractor.extract(fromTexts: Array(planTexts))
+        }
+        let plan = await withTaskCancellationHandler {
+            await planWork.value
+        } onCancel: {
+            planWork.cancel()
+        }
+        guard !Task.isCancelled, key == transcriptKey else { return }
         cachedPlan = plan
+        lastPlanKey = key
     }
 
     private var subtitleLine: String {
