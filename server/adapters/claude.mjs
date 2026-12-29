@@ -1371,6 +1371,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     return new Promise((resolve, reject) => {
       let stdoutBuf = "";
       let stderrBuf = "";
+      let nativeResultError = "";
       let settled = false;
       let inputError = false;
       let promptSent = !useInteractiveStdio;
@@ -1539,7 +1540,15 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
             }
           }
         } else if (obj.type === "result") {
-          if (typeof obj.result === "string" && !assistantMsg.text) {
+          if (obj.is_error || String(obj.subtype || "").startsWith("error")) {
+            const resultError = typeof obj.result === "string" ? obj.result.trim() : "";
+            const diagnostics = Array.isArray(obj.errors) ? obj.errors.map(String).join("; ") : "";
+            const emptyReply = /\[ede_diagnostic\]\s+result_type=assistant\s+last_content_type=none(?:\s|$)/;
+            nativeResultError = emptyReply.test(diagnostics) || emptyReply.test(resultError)
+              ? ["Claude Code received no model reply. You can continue in the same session with another model.",
+                  resultError, diagnostics].filter(Boolean).join("\n")
+              : resultError || diagnostics || "Claude Code reported a failed turn.";
+          } else if (typeof obj.result === "string" && !nativeResultError && !assistantMsg.text) {
             assistantMsg.text = obj.result;
             emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: obj.result, text: assistantMsg.text });
           }
@@ -1586,8 +1595,8 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
         if (stdoutBuf.trim()) handleLine(stdoutBuf);
         try {
           if (entry.interrupted) resolve(await finish("interrupted"));
-          else if (code !== 0) {
-            await finish("error", scrubSecrets(stderrBuf.trim() || `claude exited with code ${code}`));
+          else if (nativeResultError || code !== 0) {
+            await finish("error", scrubSecrets(nativeResultError || stderrBuf.trim() || `claude exited with code ${code}`));
           } else if (inputError) {
             await finish("error", "Claude Code stopped before reading the image input.");
           } else resolve(await finish("completed"));

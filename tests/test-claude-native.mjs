@@ -15,7 +15,7 @@ import { writeFileAtomic } from "../server/lib/platform.mjs";
 const attachId = "e38e6c45";
 const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
 
-async function fixture(t, { attach = false, config = {}, streamReply = false } = {}) {
+async function fixture(t, { attach = false, config = {}, streamReply = false, terminalResult = { result: "Synthetic response." } } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
   const claudeHome = path.join(tmp, "claude");
   const workDir = path.join(tmp, "work");
@@ -71,7 +71,7 @@ if (args[0] === "agents") {
       stream({ type: "content_block_stop", index: 1 });
       stream({ type: "message_stop" });
     }
-    console.log(JSON.stringify({ type: "result", session_id: chosen, result: "Synthetic response." }));
+    console.log(JSON.stringify({ type: "result", session_id: chosen, ...${JSON.stringify(terminalResult)} }));
   }, 20);
 }
 `, { mode: 0o700 });
@@ -105,6 +105,21 @@ test("Claude print mode emits one reply when a streamed text block arrives again
   const deltas = run.events.filter((event) => event.type === "message.delta" && event.role === "assistant");
   assert.deepEqual(deltas.map((event) => event.delta), ["Synthetic ", "response."]);
   assert.equal(deltas.at(-1).text, "Synthetic response.");
+});
+
+test("Claude print mode reports an empty native result as a failed turn even when the CLI exits normally", async (t) => {
+  const diagnostic = "[ede_diagnostic] result_type=assistant last_content_type=none stop_reason=tool_use";
+  const { adapter, workDir, releaseFile } = await fixture(t, {
+    terminalResult: { subtype: "error_during_execution", is_error: true, errors: [diagnostic] },
+  });
+  const run = waitForStart(adapter, { cwd: workDir, prompt: "Say hello" });
+  await run.started;
+  await fs.writeFile(releaseFile, "");
+  await assert.rejects(run.done, /received no model reply/);
+  const failures = run.events.filter((event) => event.type === "turn.error");
+  assert.equal(failures.length, 1);
+  assert.ok(failures[0].error.includes(diagnostic));
+  assert.equal(run.events.some((event) => event.type === "turn.completed"), false);
 });
 
 test("Claude workbench history keeps native user messages through a long trace", async (t) => {
