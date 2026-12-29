@@ -3161,24 +3161,38 @@ export async function createHubServer(opts = {}) {
         const body = await readJsonBody(req);
         const clientId = String(body.clientId || "").trim();
         const client = clientId ? sseClients.get(clientId) : null;
-        if (client && !client.nodeScope) {
-          const harness = body.harness ? safeHarnessId(String(body.harness)) : "";
-          const sessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : "";
-          if (harness !== client.focus?.harness || sessionId !== client.focus?.sessionId) {
-            client.stopWatching?.();
-            client.focus = { harness, sessionId, updatedAtMs: Date.now() };
-            const focus = client.focus;
-            client.stopWatching = harness && sessionId
-              ? adapters.watchSession?.(harness, sessionId, () => {
-                if (sseClients.get(clientId)?.focus !== focus) return;
-                if (client.consoleFormat) return refreshFocusedTranscript(clientId, focus);
-                const payload = JSON.stringify({ type: "session.native.updated", harness, sessionId });
-                writeSseFrame(clientId, "event: message\ndata: " + payload + "\n\n");
-              })
-              : null;
-          }
+        const revision = body.revision;
+        if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1)) {
+          sendJson(res, 400, { ok: false, error: "Invalid focus revision" });
+          return;
         }
-        sendJson(res, 200, { ok: true });
+        const currentFocus = client?.focus;
+        if (!client || client.nodeScope ||
+            (client.focusRevision !== undefined && !(revision > client.focusRevision))) {
+          const focusKey = currentFocus?.harness && currentFocus.sessionId
+            ? `${currentFocus.harness}:${currentFocus.sessionId}` : "";
+          sendJson(res, 200, { ok: true, updated: false, focusKey });
+          return;
+        }
+
+        const harness = body.harness ? safeHarnessId(String(body.harness)) : "";
+        const sessionId = body.sessionId ? safeSessionId(String(body.sessionId)) : "";
+        client.focusRevision = revision;
+        if (harness !== currentFocus?.harness || sessionId !== currentFocus?.sessionId) {
+          client.stopWatching?.();
+          client.focus = { harness, sessionId, updatedAtMs: Date.now() };
+          const focus = client.focus;
+          client.stopWatching = harness && sessionId
+            ? adapters.watchSession?.(harness, sessionId, () => {
+              if (sseClients.get(clientId)?.focus !== focus) return;
+              if (client.consoleFormat) return refreshFocusedTranscript(clientId, focus);
+              const payload = JSON.stringify({ type: "session.native.updated", harness, sessionId });
+              writeSseFrame(clientId, "event: message\ndata: " + payload + "\n\n");
+            })
+            : null;
+        }
+        const focusKey = harness && sessionId ? `${harness}:${sessionId}` : "";
+        sendJson(res, 200, { ok: true, updated: true, focusKey });
         return;
       }
 

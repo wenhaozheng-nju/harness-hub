@@ -530,6 +530,7 @@ public final class AppCoordinator: ObservableObject {
     private var sseTask: Task<Void, Never>?
     private var sseWatchdogTask: Task<Void, Never>?
     private var sseClientId: String? = nil
+    private var sseFocusRevision = 0
     private var sseLastSeq: Int = 0
     private var lastSSEFrameAt: Date = .distantPast
     private var lastSSEDataAt: Date = .distantPast
@@ -1574,13 +1575,7 @@ public final class AppCoordinator: ObservableObject {
         }
         markSessionRead(summary.id)
 
-        // Inform SSE server of focused session for live transcript streaming
-        if let cid = sseClientId {
-            let ep = activeEndpoint
-            let h = summary.harness
-            let sid = summary.sessionId
-            Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: h, sessionId: sid) }
-        }
+        sendEventFocus(harness: summary.harness, sessionId: summary.sessionId)
 
         // Drafts are hydrated during bootstrap and kept current by every composer edit.
         // A missing in-memory draft can represent a recently sent message.
@@ -1720,9 +1715,19 @@ public final class AppCoordinator: ObservableObject {
         activeDetailIsCachedPreview = false
         transcriptRevision &+= 1
         liveStream.unbind()
-        if let cid = sseClientId {
-            let ep = activeEndpoint
-            Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: "", sessionId: "") }
+        sendEventFocus(harness: "", sessionId: "")
+    }
+
+    private func sendEventFocus(harness: String, sessionId: String) {
+        guard let clientId = sseClientId else { return }
+        // Capture intent on the main actor before independent requests can race.
+        sseFocusRevision += 1
+        let revision = sseFocusRevision
+        let endpoint = activeEndpoint
+        Task {
+            try? await apiClient.setEventFocus(
+                endpoint: endpoint, clientId: clientId, harness: harness, sessionId: sessionId, revision: revision
+            )
         }
     }
 
@@ -3595,9 +3600,11 @@ public final class AppCoordinator: ObservableObject {
                 let seq = await MainActor.run { coord.sseLastSeq }
                 let trimmedBase = endpoint.baseURLString.hasSuffix("/") ? String(endpoint.baseURLString.dropLast()) : endpoint.baseURLString
                 var comps = URLComponents(string: trimmedBase + "/api/events")
+                var query = [URLQueryItem(name: "format", value: "console")]
                 if seq > 0 {
-                    comps?.queryItems = [URLQueryItem(name: "afterSeq", value: String(seq))]
+                    query.append(URLQueryItem(name: "afterSeq", value: String(seq)))
                 }
+                comps?.queryItems = query
                 guard let url = comps?.url else { return }
 
                 var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
@@ -3847,9 +3854,10 @@ public final class AppCoordinator: ObservableObject {
             }
             if let cid = frame.clientId, !cid.isEmpty {
                 sseClientId = cid
-                if let active = activeDetail?.session {
-                    let ep = activeEndpoint
-                    Task { try? await apiClient.setEventFocus(endpoint: ep, clientId: cid, harness: active.harness, sessionId: active.sessionId) }
+                // The live target is bound before detail loading begins, including on a cold open.
+                let target = liveStream.state
+                if let harness = target.targetHarness, let sessionId = target.targetSessionId {
+                    sendEventFocus(harness: harness, sessionId: sessionId)
                 }
             }
             if frame.replayReset || wasReconnect {

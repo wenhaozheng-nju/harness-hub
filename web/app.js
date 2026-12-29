@@ -5116,13 +5116,28 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   renderInteractionDock({ force: !sameSession });
 
   const cachedDetail = !sameSession ? sessionDetailCache.get(nextKey) : null;
+  const hiddenDetail = renderedChatState.hiddenDetail;
+  const reuseVisibleTranscript = Boolean(cachedDetail && renderedChatState.sessionKey === nextKey &&
+    hiddenDetail === cachedDetail);
+  delete renderedChatState.hiddenDetail;
+  if (hiddenDetail && !reuseVisibleTranscript) {
+    for (const id of ["planProgressStrip", "promptJumpRail"]) {
+      const element = $(id);
+      element?.classList.add("hidden");
+      element?.replaceChildren();
+    }
+  }
+
   const preview = !sameSession && !cachedDetail ? loadSessionPreview(nextKey) : null;
   let previewWasScrolled = false;
+  let retainedFirstPaint = null;
   if (!sameSession) {
     renderCopilotDesktopLink();
     diffDrawer?.close?.();
     crossHarnessCtrl?.close?.();
-    renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+    if (!reuseVisibleTranscript) {
+      renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+    }
     lastArtifactsSig = "";
     lastChatSyncReceiptSig = "";
     lastChatMobileMetaSig = "";
@@ -5155,7 +5170,25 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       state.chatDetail = cachedDetail;
       reconcileSessionInteractions(harness, id, cachedDetail, interactionRevision);
       syncLiveStreamFromDetail(harness, id, cachedDetail);
-      renderActiveChat({ scrollToBottom: true });
+      if (reuseVisibleTranscript) {
+        // The mounted transcript can paint immediately. Reconcile its controls
+        // and incoming data after that frame instead of doing both in the click.
+        retainedFirstPaint = new Promise((resolve) => {
+          const finish = () => {
+            clearTimeout(fallback);
+            resolve();
+          };
+          const fallback = setTimeout(finish, 60);
+          requestAnimationFrame(() => requestAnimationFrame(finish));
+        });
+        void retainedFirstPaint.then(() => {
+          if (reqSeq === sessionLoadSeq && state.chatDetail === cachedDetail) {
+            renderActiveChat({ scrollToBottom: true });
+          }
+        });
+      } else {
+        renderActiveChat({ scrollToBottom: true });
+      }
     } else {
       state.chatDetail = null;
       $("chatTitle").textContent = preview?.title ||
@@ -5176,6 +5209,7 @@ async function openSession(harness, id, { syncHash = true } = {}) {
       const incoming = await api("/api/sessions/" + encodeURIComponent(harness) + "/" + encodeURIComponent(id) + "?limit=all", {
         signal: activeSessionAbortCtrl.signal,
       });
+      if (retainedFirstPaint) await retainedFirstPaint;
       if (reqSeq !== sessionLoadSeq || state.activeSession?.harness !== harness || state.activeSession?.id !== id) return;
       const transcriptAdvanced = transcriptSeq !== activeTranscriptSeq;
       const stateAdvanced = stateSeq !== activeSessionStateSeq;
@@ -5331,6 +5365,9 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
     } catch {}
     activeSessionAbortCtrl = null;
   }
+  const keepTranscriptMounted = state.chatDetail?.session?.status === "idle" &&
+    Boolean(state.activeSession && renderedChatState.sessionKey === state.activeSession.harness + ":" + state.activeSession.id);
+  if (keepTranscriptMounted) renderedChatState.hiddenDetail = state.chatDetail;
   sessionLoadSeq += 1;
   state.activeSession = null;
   state.chatDetail = null;
@@ -5361,15 +5398,21 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
     $("chatControlsBar").classList.add("hidden");
     $("chatControlsBar").innerHTML = "";
   }
-  $("planProgressStrip")?.classList.add("hidden");
-  if ($("planProgressStrip")) $("planProgressStrip").innerHTML = "";
+  if (!keepTranscriptMounted) {
+    $("planProgressStrip")?.classList.add("hidden");
+    if ($("planProgressStrip")) $("planProgressStrip").innerHTML = "";
+  }
   $("followupQueueBar")?.classList.add("hidden");
   if ($("followupQueueBar")) $("followupQueueBar").innerHTML = "";
-  $("promptJumpRail")?.classList.add("hidden");
-  if ($("promptJumpRail")) $("promptJumpRail").innerHTML = "";
+  if (!keepTranscriptMounted) {
+    $("promptJumpRail")?.classList.add("hidden");
+    if ($("promptJumpRail")) $("promptJumpRail").innerHTML = "";
+  }
   renderFollowupModeChips();
   composerAssist?.close();
-  renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+  if (!keepTranscriptMounted) {
+    renderedChatState = { sessionKey: "", rows: [], hasUnseenUpdates: false };
+  }
   lastInteractionDockSig = "";
   $("interactionDock")?.classList.add("hidden");
   if ($("interactionDock")) $("interactionDock").innerHTML = "";
@@ -7093,8 +7136,10 @@ function buildHistoricalChatRows({ msgs, currentSessionKey, openStepIds, renderC
   return nextRows;
 }
 
+let sseFocusRevision = 0;
 function sendSseFocus() {
   if (!state.sseClientId) return;
+  const revision = ++sseFocusRevision;
   const csrf = getCsrfToken();
   fetch("/api/events/focus", {
     method: "POST",
@@ -7108,6 +7153,7 @@ function sendSseFocus() {
       clientId: state.sseClientId,
       harness: state.activeSession?.harness || "",
       sessionId: state.activeSession?.id || "",
+      revision,
     }),
   }).catch(() => {});
 }

@@ -1349,17 +1349,17 @@ public actor HubAPIClient {
 
     // MARK: SSE Focus
 
-    public func setEventFocus(endpoint: HubEndpoint, clientId: String, harness: String, sessionId: String) async throws {
+    public func setEventFocus(
+        endpoint: HubEndpoint, clientId: String, harness: String, sessionId: String, revision: Int? = nil
+    ) async throws {
         guard !clientId.isEmpty else { return }
+        var body: [String: Any] = ["clientId": clientId, "harness": harness, "sessionId": sessionId]
+        if let revision { body["revision"] = revision }
         _ = try await performJSON(
             endpoint: endpoint,
             method: "POST",
             path: "/api/events/focus",
-            body: [
-                "clientId": clientId,
-                "harness": harness,
-                "sessionId": sessionId,
-            ],
+            body: body,
             timeout: 10
         )
     }

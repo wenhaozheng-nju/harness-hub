@@ -95,8 +95,11 @@ test("a completed reply survives back to launchpad and reopening before native h
     await page.waitForFunction((title) => document.querySelector("#chatTitle")?.textContent === title, title);
     return payload;
   };
+  const mountedFinal = await final.elementHandle();
   assert.deepEqual((await reopen("Lagging history received")).messages.map(({ id }) => id), ["prompt"]);
   assert.equal(await final.count(), 1, "the completed reply remains visible after the stale read settles");
+  assert.ok(await mountedFinal.evaluate((node) => node.isConnected),
+    "reopening the same saved transcript retains the existing reply DOM node");
   assert.match(await final.innerText(), /Latest native final reply/);
 
   messages = [prompt, reply];

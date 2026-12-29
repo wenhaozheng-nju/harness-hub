@@ -166,7 +166,68 @@ private struct NativeRefreshQA {
         await verifyOtherRefreshes(coordinator)
         await verifyRuntime(coordinator)
         await verifyNavigationAndRouteStability()
+        await verifyFocusIntentDuringColdOpen(apiClient: client, store: store)
         print("Native refresh regression passed")
+    }
+
+    @MainActor
+    private static func verifyFocusIntentDuringColdOpen(apiClient: HubAPIClient, store: OfflineSnapshotStore) async {
+        let coordinator = AppCoordinator(apiClient: apiClient, snapshotStore: store)
+        coordinator.activeEndpoint = HubEndpoint(id: "fixture", name: "Fixture", baseURLString: "https://fixture.test", healthPath: "/api/bridge-health", kind: .custom)
+        coordinator.authenticated = true
+        let first = HubSessionSummary(harness: "codex", sessionId: "focus-first", title: "First")
+        let current = HubSessionSummary(harness: "codex", sessionId: "focus-current", title: "Current")
+        let focusPath = "/api/events/focus"
+        let initialOpen = Task { await coordinator.openSession(first) }
+        let firstDetail = await RefreshURLProtocol.nextRequest("/api/sessions/codex/focus-first")
+        check(coordinator.activeDetail == nil, "Cold open has a live target while its detail response is missing")
+
+        coordinator.startForegroundSSE()
+        defer { coordinator.stopForegroundSSE() }
+        let sse = await RefreshURLProtocol.nextRequest("/api/events")
+        check(sse.request.url?.query == "format=console", "The iOS client requests the Hub's console SSE protocol")
+        sse.begin(contentType: "text/event-stream")
+        sse.push("data: " + #"{"type":"connected","clientId":"focus-stream","pendingInteractions":[]}"# + "\n\n")
+        let firstFocus = await RefreshURLProtocol.nextRequest(focusPath)
+        let firstBody = firstFocus.jsonRequestBody()
+        check(firstBody?["clientId"] as? String == "focus-stream" &&
+              firstBody?["sessionId"] as? String == "focus-first" &&
+              firstBody?["revision"] as? Int == 1, "Connected stream binds the cold-opening session with a numbered focus")
+        firstFocus.respond(#"{"ok":true}"#)
+        firstDetail.respond(#"{"session":{"harness":"codex","id":"focus-first"},"messages":[]}"#)
+        await initialOpen.value
+
+        coordinator.closeActiveSession()
+        let delayedBack = await RefreshURLProtocol.nextRequest(focusPath)
+        let closedBody = delayedBack.jsonRequestBody()
+        check(closedBody?["sessionId"] as? String == "" && closedBody?["revision"] as? Int == 2,
+              "Back captures its own ordered intent before the request can be delayed")
+
+        let currentOpen = Task { await coordinator.openSession(current) }
+        let currentFocus = await RefreshURLProtocol.nextRequest(focusPath)
+        let currentBody = currentFocus.jsonRequestBody()
+        check(currentBody?["clientId"] as? String == "focus-stream" &&
+              currentBody?["harness"] as? String == "codex" &&
+              currentBody?["sessionId"] as? String == "focus-current" &&
+              currentBody?["revision"] as? Int == 3, "The new selection advances focus even with Back still in flight")
+        currentFocus.respond(#"{"ok":true,"updated":true,"focusKey":"codex:focus-current"}"#)
+        delayedBack.respond(#"{"ok":true,"updated":false,"focusKey":"codex:focus-current"}"#)
+        await RefreshURLProtocol.nextRequest("/api/sessions/codex/focus-current")
+            .respond(#"{"session":{"harness":"codex","id":"focus-current","status":"running"},"messages":[],"liveRun":{"runId":"focus-run","turnId":"focus-turn","status":"running","assistantText":"Before reordered focus"}}"#)
+        await currentOpen.value
+
+        let receivesDelta = Task {
+            for await state in coordinator.liveStream.$state.values where state.liveText == "Current reply still streaming" {
+                return
+            }
+        }
+        let delta = #"{"type":"run.delta","harness":"codex","sessionId":"focus-current","runId":"focus-run","turnId":"focus-turn","text":"Current reply still streaming"}"#
+        sse.push("data: " + delta + "\n\n")
+        await receivesDelta.value
+        check(coordinator.liveStream.state.targetSessionId == "focus-current" &&
+              coordinator.liveStream.state.liveText == "Current reply still streaming",
+              "The native transcript receives a new delta after reversed focus responses")
+        sse.client?.urlProtocolDidFinishLoading(sse)
     }
 
     @MainActor
