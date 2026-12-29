@@ -659,6 +659,7 @@ export function resolveModelQuota({
       remainingPct: remainingPct != null ? round1(remainingPct) : null,
       quotaScore: round1(quotaScore),
       quotaPool: "azure_credit",
+      quotaPeriod: "monthly",
       independentPool: true,
       quotaBlocked,
     };
@@ -680,20 +681,24 @@ export function resolveModelQuota({
       remainingPct: blocked && gemini.remainingPct == null ? 0 : gemini.remainingPct,
       quotaScore: blocked ? 0 : gemini.remainingPct == null ? 88 : mapped.quotaScore,
       quotaPool: "gemini_app",
+      quotaPeriod: "hourly",
+      fiveHourRemainingPct: gemini.windows.fiveHour?.remainingPct ?? null,
       independentPool: true,
       quotaBlocked: blocked,
     };
   }
 
   if (harness === "antigravity") {
-    const groups = matchAntigravityGroups(key.canonical, q.antigravityGroups);
+    const quotaGroups = q.antigravityGroups?.length ? q.antigravityGroups :
+      (q.antigravityWindows || []).map((group) => ({ ...group, remainingPct: group.effectivePct }));
+    const groups = matchAntigravityGroups(key.canonical, quotaGroups);
     const shortWindow = [modelObj?.fiveHourQuotaPct, ...groups.map((g) =>
       g.fiveHourPct ?? (g.window === "5h" ? g.remainingPct : null))].filter(Number.isFinite);
     const fiveHourRemainingPct = shortWindow.length ? round1(Math.min(...shortWindow)) : null;
     const known = [modelObj?.quotaPct, modelObj?.weeklyQuotaPct, ...shortWindow,
       ...groups.flatMap((g) => [g.remainingPct, g.weeklyPct, g.dailyPct])].filter(Number.isFinite);
     if (!known.length) {
-      const globalPct = antigravityGlobalQuota(q.antigravityGroups, q.antigravityMinPct, quotaBreakerPct);
+      const globalPct = antigravityGlobalQuota(quotaGroups, q.antigravityMinPct, quotaBreakerPct);
       if (globalPct != null) known.push(globalPct);
     }
     const remainingPct = known.length ? Math.min(...known) : null;
@@ -710,6 +715,7 @@ export function resolveModelQuota({
       remainingPct: remainingPct != null ? round1(remainingPct) : null,
       quotaScore: round1(quotaScore),
       quotaPool: "google_ai_pro",
+      quotaPeriod: "hourly",
       fiveHourRemainingPct,
       independentPool: true,
       quotaBlocked: mapped.quotaBlocked,
@@ -770,6 +776,7 @@ export function resolveModelQuota({
     remainingPct: effectivePct != null ? round1(effectivePct) : null,
     quotaScore: round1(mapped.quotaScore),
     quotaPool: "copilot_enterprise",
+    quotaPeriod: ["codex", "copilot", "claude", "claude-mac", "openclaw"].includes(harness) ? "monthly" : null,
     independentPool: false,
     quotaBlocked: mapped.quotaBlocked,
   };
@@ -902,6 +909,7 @@ export function scoreCatalogModel({
     quotaScore: quotaInfo.quotaScore,
     tier,
     quotaPool: quotaInfo.quotaPool,
+    quotaPeriod: quotaInfo.quotaPeriod ?? null,
     independentPool: quotaInfo.independentPool,
     remainingPct: quotaInfo.remainingPct,
     fiveHourRemainingPct: quotaInfo.fiveHourRemainingPct ?? null,

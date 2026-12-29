@@ -1,3 +1,4 @@
+import { hasExhaustedSubscriptionQuota, pickWorkerForQuotaPeriod } from "./assistant-quota-routing.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -974,10 +975,19 @@ function isConfiguredWorkspace(cwd, workspaces) {
   }
 }
 
+function routingQuotaSnapshot(subscriptions) {
+  const summary = subscriptions?.summary;
+  return summary ? {
+    ...summary,
+    copilotRemainingPct: summary.copilotRemainingPct ?? summary.copilotPremiumRemainingPct ?? null,
+  } : null;
+}
+
 export function extractTelemetrySnapshot({
   usageSummary = null,
   localUsageRollups = null,
   resources = null,
+  subscriptions = null,
   adapters = [],
 } = {}) {
   const byHarness = {};
@@ -1005,6 +1015,7 @@ export function extractTelemetrySnapshot({
     memUsedPct: typeof resources?.memory?.usedPct === "number" ? resources.memory.usedPct : null,
     cpuLoad1m: typeof resources?.cpu?.load1m === "number" ? resources.cpu.load1m : null,
     byHarness,
+    subscriptions: routingQuotaSnapshot(subscriptions),
   };
 }
 
@@ -1247,7 +1258,7 @@ export function validateAndNormalizeRoutingDecision({
       defaultMode: "default",
     }));
   }
-  const useWave3CatalogScoring = Boolean(capabilities || quotaSnapshot || scoringConfig !== undefined);
+  const useWave3CatalogScoring = Boolean(capabilities || effectiveQuotaSnapshot || scoringConfig !== undefined);
   const adjustments = [];
   const profile = inferTaskProfile(prompt);
   const intent = inspectTaskIntent(prompt);
@@ -1508,50 +1519,6 @@ export function validateAndNormalizeRoutingDecision({
     assertDispatchModelAllowed(d.model);
   }
 
-  // Balance away from Antigravity when its 5h / effective quota is low (< 25%) and an alternative engine is healthy
-  if (
-    useWave3CatalogScoring &&
-    !explicitHarness &&
-    !explicitModel &&
-    action === "create_session" &&
-    harness === "antigravity"
-  ) {
-    const agyPick = pickBestModelForHarness("antigravity", capabilities || modelsByHarness, difficulty, {
-      quotaSnapshot: effectiveQuotaSnapshot || {},
-      scoringConfig: resolvedScoringCfg,
-    });
-    const agyShortLow =
-      agyPick.quotaBlocked ||
-      (agyPick.breakdown?.fiveHourRemainingPct != null && agyPick.breakdown.fiveHourRemainingPct < ANTIGRAVITY_LOW_PCT) ||
-      (agyPick.remainingPct != null && agyPick.remainingPct < ANTIGRAVITY_LOW_PCT &&
-        Number.isFinite(effectiveQuotaSnapshot?.copilotRemainingPct) &&
-        effectiveQuotaSnapshot.copilotRemainingPct >= COPILOT_ABUNDANT_PCT);
-    if (agyShortLow) {
-      const altCandidates = (adapters || []).filter(
-        (a) => a && a.available !== false && a.id !== "antigravity" && getHarnessProfile(a.id, a).canEditLocalFiles &&
-          normalizeModelList(modelsByHarness?.[a.id]).some((m) => !isMaiModel(m))
-      );
-      for (const alt of altCandidates) {
-        const altPick = pickBestModelForHarness(alt.id, capabilities || modelsByHarness, difficulty, {
-          quotaSnapshot: effectiveQuotaSnapshot || {},
-          scoringConfig: resolvedScoringCfg,
-        });
-        if (altPick.model && !altPick.quotaBlocked && (altPick.remainingPct == null || altPick.remainingPct >= ANTIGRAVITY_LOW_PCT)) {
-          harness = alt.id;
-          d = { ...d, model: "" };
-          adjustments.push(
-            L(
-              lang,
-              "Antigravity 5h window is low; balanced dispatch to " + harness + ".",
-              "Antigravity 5h 滚动窗口余量偏低，已均衡切换至 " + harness + "。"
-            )
-          );
-          break;
-        }
-      }
-    }
-  }
-
   const rawAvailModels = normalizeModelList(modelsByHarness?.[harness]);
   const availModels = rawAvailModels.filter((m) => !isMaiModel(m));
   const reqModel = safeTrim(d.model ?? targetSession?.model);
@@ -1687,6 +1654,36 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
+  if (useWave3CatalogScoring && action === "create_session" && !explicitModel && !explicitMode) {
+    const baseline = scoreCatalogModel({ harness, modelId: finalModel, modelObj: matchedModel, difficulty,
+      quotaSnapshot: effectiveQuotaSnapshot || {}, scoringConfig: resolvedScoringCfg });
+    if (baseline.quotaPeriod !== "hourly" || baseline.quotaBlocked || baseline.healthBlocked ||
+        baseline.unroutable || !Number.isFinite(baseline.fiveHourRemainingPct)) {
+      const options = {
+        catalogs: modelsByHarness, difficulty, quotaSnapshot: effectiveQuotaSnapshot || {},
+        scoringConfig: resolvedScoringCfg, baseline, needsTools: profile.needsCodeExecution || intent.network,
+        effort: explicitEffort ? normalizeRequestedEffort(d.reasoningEffort ?? d.thinking) : "",
+        harnesses: adapters.filter((adapter) => adapter.available &&
+          (!explicitHarness || adapter.id === explicitHarness) &&
+          (!offlineMode || supportsOfflineWorker(adapter, offlineMode)) &&
+          (!intent.readOnly || adapterSupportsMode(adapter, "read-only")) &&
+          (!(profile.needsCodeExecution || path.isAbsolute(ws.cwd)) || getHarnessProfile(adapter.id, adapter).canEditLocalFiles))
+          .map(({ id }) => id),
+      };
+      const hourly = pickWorkerForQuotaPeriod({ ...options, period: "hourly" });
+      const quotaPick = hourly || ((baseline.quotaBlocked || baseline.healthBlocked) &&
+        baseline.quotaPeriod === "hourly" ? pickWorkerForQuotaPeriod({ ...options, period: "monthly" }) : null);
+      if (quotaPick && (quotaPick.harness !== harness || quotaPick.modelId !== finalModel)) {
+        if (quotaPick.harness !== harness) d = { ...d, mode: "", ...(explicitEffort ? {} : { reasoningEffort: "", thinking: "" }) };
+        harness = quotaPick.harness;
+        finalModel = quotaPick.modelId;
+        matchedModel = quotaPick.modelObj;
+        adjustments.push(hourly ? L(lang, "Used an available hourly subscription first.", "自动首派优先使用可用的小时限额套餐。") :
+          L(lang, "Used a monthly subscription because the hourly quota is unavailable.", "小时限额套餐不可用，改用可用的月限额套餐。"));
+      }
+    }
+  }
+
   const adapterDesc = adapterById.get(harness);
   const requestedEffort = normalizeRequestedEffort(d.reasoningEffort ?? d.thinking);
   const finalEffort = resolveWorkerEffort({
@@ -1818,7 +1815,10 @@ export function validateAndNormalizeRoutingDecision({
     model: finalModel,
     ...(computedModelScore ? { modelScore: computedModelScore } : {}),
     reasoningEffort: finalEffort,
+    ...(explicitModel ? { modelExplicit: true } : {}),
+    ...(explicitEffort && finalEffort ? { effortExplicit: true } : {}),
     mode,
+    ...(explicitMode ? { modeExplicit: true } : {}),
     ...(networkAccess !== undefined ? { networkAccess } : {}),
     targetSessionId: action === "continue_session" ? targetSession?.sessionId || "" : "",
     targetSessionTitle: action === "continue_session" ? targetSession?.title || "" : "",
@@ -3353,6 +3353,7 @@ export function createUnifiedAssistantManager({
         projectName: routing.projectName || "",
         cwd: routing.projectCwd || "",
         model: routing.model || "",
+        quotaPeriod: routing.modelScore?.quotaPeriod || null,
         reasoningEffort: routing.reasoningEffort || "",
         runId: "",
         status: "error",
@@ -3362,6 +3363,9 @@ export function createUnifiedAssistantManager({
         replyPreview: "",
         errorText: err?.message || String(err),
         requiresNativeReview: err?.requiresNativeReview === true,
+        ...(err?.code ? { errorCode: String(err.code) } : {}),
+        ...(err?.statusCode ? { launchStatusCode: Number(err.statusCode) } : {}),
+        ...(err?.submissionNotStarted === true ? { submissionNotStarted: true } : {}),
         acceptance: null,
       };
       turn.dispatches.push(failedDispatch);
@@ -3410,6 +3414,7 @@ export function createUnifiedAssistantManager({
       projectName: routing.projectName || "",
       cwd: routing.projectCwd || "",
       model: runRecord?.model || routing.model || "",
+      quotaPeriod: routing.modelScore?.quotaPeriod || null,
       reasoningEffort: runRecord?.reasoningEffort ?? routing.reasoningEffort ?? "",
       runId,
       ...(runRecord?.turnId ? { nativeTurnId: runRecord.turnId } : {}),
@@ -3667,6 +3672,7 @@ export function createUnifiedAssistantManager({
       previous.harness === dispatch.harness && samePath(previous.cwd, dispatch.cwd) && previous.sessionId === dispatch.sessionId
       ? previous : null;
     let continueRepair = false;
+    let quotaContinuationGap = false;
     let repairContinuationPrompt = "";
     turn.status = "verifying";
     turn.updatedAtMs = nowMs();
@@ -3713,7 +3719,62 @@ export function createUnifiedAssistantManager({
         modelHealth.recordSuccess({ harness: dispatch.harness, modelId: dispatch.model });
       }
     }
-    const backup = buildDefaultEscalationBackup({
+    const quotaSnapshot = routingQuotaSnapshot(ctx.subscriptions) || {};
+    const currentModel = matchModelInCatalog(dispatch.model, normalizeModelList(ctx.models?.[dispatch.harness]));
+    const scoreSourceQuota = (snapshot) => scoreCatalogModel({
+      harness: dispatch.harness, modelId: dispatch.model, modelObj: currentModel,
+      quotaSnapshot: snapshot, scoringConfig: assistantConfig.modelScoring,
+    });
+    const sourceQuota = scoreSourceQuota(quotaSnapshot);
+    const hourlyPool = sourceQuota.quotaPeriod === "hourly";
+    const hourlyRateLimited = hourlyPool && dispatch.status === "error" &&
+      (dispatch.launchStatusCode === 429 || dispatch.errorCode === "RATE_LIMIT_EXCEEDED" ||
+        /rate[ _-]?limit|too many requests|\b429\b|resource_exhausted/i.test(dispatch.errorText));
+    let quotaForHandoff = quotaSnapshot;
+    let hourlyQuotaUnavailable = hourlyPool && sourceQuota.quotaBlocked;
+    const quotaHandoffAuthorized = (turn.dispatchMode === "auto" || turn.dispatchConfirmed === true) &&
+      !intent.readOnly && !intent.planOnly && !["read-only", "plan"].includes(dispatch.workerPolicy?.mode || turn.routing?.mode) &&
+      !requestsExactOutput(taskScopePrompt(turn)) && !turn.repairSourcePrompt &&
+      ![turn.userPrompt, dispatch.handoffUserPrompt].some(refusesContextRollover) &&
+      turn.routing?.modelExplicit !== true && !detectRequestedModel(taskScopePrompt(turn), normalizeModelList(ctx.models?.[dispatch.harness]));
+    const terminalKnown = !dispatch.requiresNativeReview && (dispatch.runId || dispatch.submissionNotStarted);
+    if (hourlyPool && dispatch.status === "error") {
+      if (hasExhaustedSubscriptionQuota(dispatch)) {
+        hourlyQuotaUnavailable = true;
+      } else if (!hourlyQuotaUnavailable && quotaHandoffAuthorized && terminalKnown && hourlyRateLimited) {
+        const fresh = await getRuntimeContext({ fresh: true }).catch(() => null);
+        const snapshot = routingQuotaSnapshot(fresh?.subscriptions);
+        if (snapshot) {
+          quotaForHandoff = snapshot;
+          hourlyQuotaUnavailable = scoreSourceQuota(snapshot).quotaBlocked;
+        }
+      }
+    }
+    const exhaustedHourlyQuota = hourlyPool && hourlyQuotaUnavailable;
+    const pinnedHarness = turn.requestedHarness || (turn.routing?.modeExplicit ? dispatch.harness : "");
+    const difficulty = turn.routing?.difficulty || "hard";
+    const health = modelHealth.snapshot().models;
+    const quotaPick = (exhaustedHourlyQuota || hourlyRateLimited) && quotaHandoffAuthorized && terminalKnown &&
+      !(exhaustedHourlyQuota && turn.dispatches.some((entry) => entry.infraRecoveryReason === "hourly_quota_exhausted"))
+      ? pickWorkerForQuotaPeriod({
+          period: exhaustedHourlyQuota ? "monthly" : "hourly", catalogs: ctx.models || {}, quotaSnapshot: quotaForHandoff,
+          scoringConfig: assistantConfig.modelScoring, difficulty,
+          effort: turn.routing?.effortExplicit ? dispatch.reasoningEffort : "",
+          needsTools: inferTaskProfile(taskScopePrompt(turn)).needsCodeExecution || intent.network || Boolean(turn.images?.length),
+          harnesses: compatibleAdapters.filter((adapter) => adapter.available &&
+            (!pinnedHarness || adapter.id === pinnedHarness) &&
+            (!path.isAbsolute(dispatch.cwd || "") || getHarnessProfile(adapter.id, adapter).canEditLocalFiles)).map(({ id }) => id),
+          excludeModels: [dispatch.model, ...Object.values(health).filter((entry) => entry.cooldownBlocked).map((entry) => entry.modelId)],
+        }) : null;
+    const monthlyPick = quotaPick?.quotaPeriod === "monthly" ? quotaPick : null;
+    const quotaHandoffReason = L(lang, "The hourly subscription is exhausted. Continue the unfinished task using a monthly subscription.",
+      "小时限额套餐已无法继续，使用月限额套餐接力未完成的任务。");
+    const backup = exhaustedHourlyQuota || hourlyRateLimited ? (quotaPick && {
+      harness: quotaPick.harness, model: quotaPick.modelId,
+      reason: monthlyPick ? quotaHandoffReason :
+        L(lang, "The provider is rate limiting this model. Continue with an available hourly model.", "上游暂时限流，切换到另一个可用的小时限额模型接力。"),
+      reasoningEffort: turn.routing?.effortExplicit ? dispatch.reasoningEffort : desiredEffortForDifficulty(difficulty, quotaPick.harness),
+    }) : buildDefaultEscalationBackup({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
       currentEffort: dispatch.reasoningEffort,
@@ -3732,11 +3793,11 @@ export function createUnifiedAssistantManager({
       );
       return {
         harness: backup.harness,
-        projectCwd: ws.cwd,
+        projectCwd: quotaPick && dispatch.cwd ? dispatch.cwd : ws.cwd,
         projectName: ws.projectName,
         model: backup.model,
         reasoningEffort: backup.reasoningEffort || "",
-        reason: reason || backup.reason,
+        reason: quotaPick ? backup.reason : reason || backup.reason,
         handoffPrompt: handoffPrompt ? workerPromptWithLinks(handoffPrompt, taskScopePrompt(turn), lang, {
           appendMissing: false,
         }) : retryInstruction(lang),
@@ -3884,6 +3945,9 @@ export function createUnifiedAssistantManager({
             : manualChecksDeferred ? "passed" : rawVerdict;
           const externalBlocker = reportedGaps.some((gap) => explicitManualVerificationGate(gap, userPrompt)) ||
             requireRelated && [...reportedGaps, safeTrim(remainingSummary, 420)].some((gap) => EXTERNAL_COMPLETION_BLOCKER_RE.test(gap));
+          quotaContinuationGap = dispatch.status === "completed" && !previewOnly && !hasTruncationMarker(workerReply) &&
+            !isEmptyCompleted && !brokenToolBridge && ["partial", "failed"].includes(verdict) &&
+            [...reportedGaps, ...repairGaps].some((gap) => !EXTERNAL_COMPLETION_BLOCKER_RE.test(gap)) && !externalBlocker;
           const unattendedRelatedGap = requireRelated && verdict === "partial" &&
             reportedGaps.every((gap) => RELATED_COMPLETION_GAP_RE.test(gap)) &&
             repairGaps.length === 1 && !repairEvidence.related &&
@@ -4066,7 +4130,7 @@ export function createUnifiedAssistantManager({
     const canContinueAttempt = requireRelated
       ? dispatch.attempt <= MAX_SAME_SESSION_COMPLETIONS && madeProgress
       : dispatch.attempt === 1;
-    if (continueRepair && allowRepairContinuation && !previewOnly &&
+    if (continueRepair && !exhaustedHourlyQuota && allowRepairContinuation && !previewOnly &&
         (turn.dispatchMode === "auto" || requireRelated && turn.dispatchConfirmed === true) &&
         dispatch.status === "completed" && canContinueAttempt && dispatch.sessionId &&
         !dispatch.requiresNativeReview && getThread(th.id) === th &&
@@ -4091,12 +4155,22 @@ export function createUnifiedAssistantManager({
       }
     }
 
+    const quotaPlan = monthlyPick && (dispatch.status === "error" ||
+      quotaContinuationGap) && !previewOnly
+      ? buildEscalationPlan(quotaHandoffReason, retryInstruction(lang)) : null;
+    if (quotaPlan) {
+      dispatch.acceptance.escalationPlan = quotaPlan;
+      dispatch.acceptance.shouldEscalate = true;
+    }
+    const canHandoffQuota = quotaPlan && allowAutoEscalate && getThread(th.id) === th &&
+      th.turns.at(-1) === turn && turn.dispatches.at(-1) === dispatch;
     const canRollOver = contextRolloverPlan && allowAutoEscalate && allowRepairContinuation &&
       !previewOnly && !dispatch.requiresNativeReview && getThread(th.id) === th &&
       th.turns.at(-1) === turn && turn.dispatches.at(-1) === dispatch;
     const canAutoEscalate =
       allowAutoEscalate &&
       !contextOverflowContinuation &&
+      !exhaustedHourlyQuota &&
       !turn.repairSourcePrompt &&
       !previewOnly &&
       !dispatch.requiresNativeReview &&
@@ -4110,7 +4184,7 @@ export function createUnifiedAssistantManager({
         adapter.id === dispatch.acceptance.escalationPlan.harness)) &&
       dispatch.attempt <= MAX_AUTO_ESCALATIONS;
 
-    if (canRollOver || canAutoEscalate) {
+    if (canHandoffQuota || canRollOver || canAutoEscalate) {
       const plan = dispatch.acceptance.escalationPlan;
       const crossHarness = Boolean(
         plan.harness && turn.routing?.harness && plan.harness !== turn.routing.harness
@@ -4127,11 +4201,13 @@ export function createUnifiedAssistantManager({
         projectCwd: plan.projectCwd,
         projectName: plan.projectName,
         model: plan.model,
+        ...(canHandoffQuota ? { modelScore: monthlyPick } : {}),
         reasoningEffort: canRollOver ? plan.reasoningEffort : resolveWorkerEffort({
           requested: plan.reasoningEffort,
           model: normalizeModelList(ctx.models?.[plan.harness]).find(({ id }) => id === plan.model),
           adapter: compatibleAdapters.find(({ id }) => id === plan.harness),
           difficulty: turn.routing?.difficulty || "hard",
+          explicit: Boolean(canHandoffQuota && turn.routing?.effortExplicit),
           lang,
         }),
         mode: nextMode,
@@ -4156,7 +4232,8 @@ export function createUnifiedAssistantManager({
           actionOverride: "create_session",
           escalatedFromAttempt: dispatch.attempt,
           escalationReason: plan.reason,
-          ...(canRollOver ? { infraRecoveryReason: "context_overflow_rollover" } : {}),
+          ...(canHandoffQuota ? { infraRecoveryReason: "hourly_quota_exhausted" } :
+            canRollOver ? { infraRecoveryReason: "context_overflow_rollover" } : {}),
         });
         return;
       } catch (err) {
@@ -4992,7 +5069,7 @@ export function createUnifiedAssistantManager({
     return allCatalogScores({
       capabilities: capabilitiesMap,
       harnessOnline: harnessOnlineMap,
-      quotaSnapshot: ctx.subscriptions || {},
+      quotaSnapshot: routingQuotaSnapshot(ctx.subscriptions) || {},
       scoringConfig: resolvedCfg,
       modelHealth,
     });

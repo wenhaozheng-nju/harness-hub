@@ -67,5 +67,6 @@ test("Antigravity separates the 5h groups and never selects a cheaper model behi
     rawDecision: { action: "create_session", harness: "antigravity", model: "gemini-4-carbon", difficulty: "hard" },
     prompt: "排查样例项目并发根因并验证多个模块。", capabilities, quotaSnapshot: quotas(12, 12), scoringConfig,
   });
-  assert.notEqual(cross.harness, "antigravity");
+  assert.equal(cross.harness, "antigravity");
+  assert.equal(cross.modelScore.fiveHourRemainingPct, 12);
 });
