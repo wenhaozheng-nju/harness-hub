@@ -15,7 +15,7 @@ import { writeFileAtomic } from "../server/lib/platform.mjs";
 const attachId = "e38e6c45";
 const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
 
-async function fixture(t, { attach = false, config = {} } = {}) {
+async function fixture(t, { attach = false, config = {}, streamReply = false } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
   const claudeHome = path.join(tmp, "claude");
   const workDir = path.join(tmp, "work");
@@ -57,6 +57,20 @@ if (args[0] === "agents") {
   const interval = setInterval(() => {
     if (!fs.existsSync(release)) return;
     clearInterval(interval);
+    if (${JSON.stringify(streamReply)}) {
+      const write = (event) => console.log(JSON.stringify({ session_id: chosen, ...event }));
+      const messageId = "fixture-message";
+      const stream = (event) => write({ type: "stream_event", api_message_id: messageId, event });
+      stream({ type: "message_start", message: { id: messageId, content: [] } });
+      stream({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+      stream({ type: "content_block_stop", index: 0 });
+      stream({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+      stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Synthetic " } });
+      stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "response." } });
+      write({ type: "assistant", message: { id: messageId, content: [{ type: "text", text: "Synthetic response." }] } });
+      stream({ type: "content_block_stop", index: 1 });
+      stream({ type: "message_stop" });
+    }
     console.log(JSON.stringify({ type: "result", session_id: chosen, result: "Synthetic response." }));
   }, 20);
 }
@@ -81,6 +95,17 @@ function waitForStart(adapter, params) {
     done.then(() => { throw new Error("Claude run ended before emitting turn.started"); }),
   ]), done, events };
 }
+
+test("Claude print mode emits one reply when a streamed text block arrives again as a singleton", async (t) => {
+  const { adapter, workDir, releaseFile } = await fixture(t, { streamReply: true });
+  const run = waitForStart(adapter, { cwd: workDir, prompt: "Say hello" });
+  await run.started;
+  await fs.writeFile(releaseFile, "");
+  await run.done;
+  const deltas = run.events.filter((event) => event.type === "message.delta" && event.role === "assistant");
+  assert.deepEqual(deltas.map((event) => event.delta), ["Synthetic ", "response."]);
+  assert.equal(deltas.at(-1).text, "Synthetic response.");
+});
 
 test("Claude workbench history keeps native user messages through a long trace", async (t) => {
   const f = await fixture(t);
