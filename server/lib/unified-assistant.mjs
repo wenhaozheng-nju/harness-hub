@@ -1519,6 +1519,50 @@ export function validateAndNormalizeRoutingDecision({
     assertDispatchModelAllowed(d.model);
   }
 
+  // Legacy effective-quota balancing applies when the provider did not report the short window.
+  if (
+    useWave3CatalogScoring &&
+    !explicitHarness &&
+    !explicitModel &&
+    action === "create_session" &&
+    harness === "antigravity"
+  ) {
+    const agyPick = pickBestModelForHarness("antigravity", capabilities || modelsByHarness, difficulty, {
+      quotaSnapshot: effectiveQuotaSnapshot || {},
+      scoringConfig: resolvedScoringCfg,
+    });
+    const agyShortLow =
+      agyPick.breakdown?.fiveHourRemainingPct == null &&
+      (agyPick.quotaBlocked ||
+      (agyPick.remainingPct != null && agyPick.remainingPct < ANTIGRAVITY_LOW_PCT &&
+        Number.isFinite(effectiveQuotaSnapshot?.copilotRemainingPct) &&
+        effectiveQuotaSnapshot.copilotRemainingPct >= COPILOT_ABUNDANT_PCT));
+    if (agyShortLow) {
+      const altCandidates = (adapters || []).filter(
+        (a) => a && a.available !== false && a.id !== "antigravity" && getHarnessProfile(a.id, a).canEditLocalFiles &&
+          normalizeModelList(modelsByHarness?.[a.id]).some((m) => !isMaiModel(m))
+      );
+      for (const alt of altCandidates) {
+        const altPick = pickBestModelForHarness(alt.id, capabilities || modelsByHarness, difficulty, {
+          quotaSnapshot: effectiveQuotaSnapshot || {},
+          scoringConfig: resolvedScoringCfg,
+        });
+        if (altPick.model && !altPick.quotaBlocked && (altPick.remainingPct == null || altPick.remainingPct >= ANTIGRAVITY_LOW_PCT)) {
+          harness = alt.id;
+          d = { ...d, model: "" };
+          adjustments.push(
+            L(
+              lang,
+              "Antigravity 5h window is low; balanced dispatch to " + harness + ".",
+              "Antigravity 5h 滚动窗口余量偏低，已均衡切换至 " + harness + "。"
+            )
+          );
+          break;
+        }
+      }
+    }
+  }
+
   const rawAvailModels = normalizeModelList(modelsByHarness?.[harness]);
   const availModels = rawAvailModels.filter((m) => !isMaiModel(m));
   const reqModel = safeTrim(d.model ?? targetSession?.model);
