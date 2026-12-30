@@ -2422,13 +2422,15 @@ public actor HubAPIClient {
     public func transcribeVoiceAudio(
         endpoint: HubEndpoint,
         audioData: Data,
-        mimeType: String = "audio/mp4",
-        locale: String = "auto"
+        mimeType: String = "audio/wav",
+        locale: String = "auto",
+        preferredLang: String = Locale.preferredLanguages.first ?? "zh-CN"
     ) async throws -> HubVoiceTranscribeResponse {
         let body: [String: Any] = [
             "audioBase64": audioData.base64EncodedString(),
             "mimeType": mimeType,
             "locale": locale,
+            "preferredLang": preferredLang,
         ]
         let data = try await performJSON(
             endpoint: endpoint,

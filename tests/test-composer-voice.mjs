@@ -230,3 +230,90 @@ test("mountComposerVoice notifies gracefully when browser lacks SpeechRecognitio
   assert.equal(toasts.length, 1);
   assert.match(toasts[0], /HTTPS|iOS App/);
 });
+
+test("mountComposerVoice Whisper MediaRecorder mode requests voice audio constraints and forwards preferredLang", async () => {
+  let capturedConstraints = null;
+  let capturedRecorderOpts = null;
+  let capturedPayload = null;
+
+  class FakeFileReader {
+    readAsDataURL() {
+      this.result = "data:audio/webm;base64,UklGRg==";
+      this.onload?.();
+    }
+  }
+  const prevFileReader = globalThis.FileReader;
+  globalThis.FileReader = FakeFileReader;
+
+  try {
+    class FakeMediaRecorder {
+      static isTypeSupported(mime) {
+        return mime === "audio/webm;codecs=opus";
+      }
+      constructor(stream, opts) {
+        this.stream = stream;
+        this.mimeType = opts?.mimeType || "audio/webm";
+        this.state = "inactive";
+        capturedRecorderOpts = opts;
+      }
+      start() {
+        this.state = "recording";
+        this.ondataavailable?.({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }) });
+      }
+      stop() {
+        this.state = "inactive";
+        return this.onstop?.();
+      }
+    }
+
+    const doc = createFakeDoc();
+    const btn = doc.createElement("button");
+    const status = doc.createElement("div");
+    const ta = doc.createElement("textarea");
+    ta.value = "先看一下";
+    let stoppedTracks = 0;
+
+    const ctrl = mountComposerVoice({
+      button: btn,
+      statusEl: status,
+      textarea: ta,
+      transcribeAudio: async (payload) => {
+        capturedPayload = payload;
+        return { ok: true, text: "语音功能的修复结果" };
+      },
+      win: {
+        isSecureContext: true,
+        MediaRecorder: FakeMediaRecorder,
+        localStorage: { getItem: () => null, setItem: () => {} },
+      },
+      nav: {
+        language: "zh-CN",
+        mediaDevices: {
+          async getUserMedia(constraints) {
+            capturedConstraints = constraints;
+            return {
+              getTracks: () => [{ stop: () => { stoppedTracks += 1; } }],
+            };
+          },
+        },
+      },
+    });
+
+    btn.click();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ctrl.isListening(), true);
+    assert.equal(capturedConstraints?.audio?.noiseSuppression, true);
+    assert.equal(capturedConstraints?.audio?.autoGainControl, true);
+    assert.equal(capturedRecorderOpts?.audioBitsPerSecond, 64000);
+
+    ctrl.stop();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(ctrl.isListening(), false);
+    assert.equal(stoppedTracks, 1);
+    assert.equal(capturedPayload?.preferredLang, "zh-CN");
+    assert.equal(capturedPayload?.locale, "auto");
+    assert.equal(ta.value, "先看一下语音功能的修复结果");
+  } finally {
+    globalThis.FileReader = prevFileReader;
+  }
+});

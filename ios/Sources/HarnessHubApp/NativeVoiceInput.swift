@@ -123,7 +123,7 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
 }
 
 /// Thread-safe AVAudioRecorder wrapper for high-accuracy Mac Whisper transcription.
-/// Captures crisp 16kHz mono AAC (.m4a) with iOS hardware AGC and noise suppression enabled.
+/// Captures lossless 16kHz 16-bit mono Linear PCM (.wav) without AAC frame priming or low-bitrate sibilant smearing.
 private final class VoiceFileRecorderBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var recorder: AVAudioRecorder?
@@ -134,20 +134,22 @@ private final class VoiceFileRecorderBridge: @unchecked Sendable {
 
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
-            .playAndRecord,
+            .record,
             mode: .default,
-            options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
+            options: [.allowBluetooth]
         )
+        try? session.setPreferredSampleRate(16_000)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
 
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hh-voice-\(UUID().uuidString).m4a")
+            .appendingPathComponent("hh-voice-\(UUID().uuidString).wav")
         let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: 16_000.0,
             AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            AVEncoderBitRateKey: 32_000,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
         ]
         let rec = try AVAudioRecorder(url: url, settings: settings)
         rec.isMeteringEnabled = true
@@ -682,7 +684,7 @@ public final class HubVoiceInputController: Observable {
         transcribeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result = try await transcribeHandler(audioData, "audio/mp4", selectedLocale)
+                let result = try await transcribeHandler(audioData, "audio/wav", selectedLocale)
                 guard !Task.isCancelled, self.sessionToken == token else { return }
                 let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.state = .idle

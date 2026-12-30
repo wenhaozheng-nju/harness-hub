@@ -2480,7 +2480,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func transcribeVoiceAudio(
         audioData: Data,
-        mimeType: String = "audio/mp4",
+        mimeType: String = "audio/wav",
         locale: String = "auto"
     ) async throws -> HubVoiceTranscribeResponse {
         try await apiClient.transcribeVoiceAudio(

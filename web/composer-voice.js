@@ -302,12 +302,43 @@ export function mountComposerVoice({
     onStateChange?.(false);
   }
 
+  async function acquireVoiceMediaStream() {
+    const preferredConstraints = {
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
+        sampleRate: 16000,
+      },
+    };
+    try {
+      return await nav.mediaDevices.getUserMedia(preferredConstraints);
+    } catch (err) {
+      const name = String(err?.name || "").toLowerCase();
+      if (name.includes("notallowed") || name.includes("permission") || name.includes("notfound")) {
+        throw err;
+      }
+      return await nav.mediaDevices.getUserMedia({ audio: true });
+    }
+  }
+
+  function createHighClarityRecorder(stream, mime) {
+    if (mime) {
+      try {
+        return new win.MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64000 });
+      } catch {}
+      return new win.MediaRecorder(stream, { mimeType: mime });
+    }
+    return new win.MediaRecorder(stream);
+  }
+
   async function startWhisperRecording() {
     const isSecure = win?.isSecureContext !== false;
     try {
-      const stream = await nav.mediaDevices.getUserMedia({ audio: true });
+      const stream = await acquireVoiceMediaStream();
       const mime = pickRecorderMimeType(win.MediaRecorder);
-      const recorder = mime ? new win.MediaRecorder(stream, { mimeType: mime }) : new win.MediaRecorder(stream);
+      const recorder = createHighClarityRecorder(stream, mime);
 
       mediaStream = stream;
       mediaRecorder = recorder;
@@ -359,6 +390,7 @@ export function mountComposerVoice({
             audioBase64,
             mimeType: mimeToSend,
             locale: localeId,
+            preferredLang: String(nav?.language || ""),
           });
           if (cancelRequested) {
             applyTextareaValue(baseText);

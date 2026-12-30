@@ -2827,6 +2827,8 @@ export async function createHubServer(opts = {}) {
           available: rt.available,
           backend: rt.backend,
           model: rt.modelName,
+          vad: Boolean(rt.vadModelPath),
+          vadModel: rt.vadModelName || undefined,
           reason: rt.reason || undefined,
         });
         return;
@@ -2835,10 +2837,12 @@ export async function createHubServer(opts = {}) {
       if (method === "POST" && pathname === "/api/voice/transcribe") {
         try {
           const body = await readJsonBody(req, MAX_VOICE_REQUEST_BYTES, 60_000);
+          const acceptLang = String(req.headers["accept-language"] || "").split(",")[0].trim();
           const result = await transcribeVoiceAudio({
             audioBase64: body.audioBase64 || body.audio || "",
             mimeType: body.mimeType || "audio/mp4",
             locale: body.locale || "auto",
+            preferredLang: body.preferredLang || acceptLang || "",
             prompt: body.prompt || "",
           });
           sendJson(res, 200, result);

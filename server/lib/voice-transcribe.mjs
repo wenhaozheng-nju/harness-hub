@@ -27,15 +27,27 @@ const AUDIO_EXT_BY_MIME = new Map([
 ]);
 
 const DEFAULT_PROMPT_ZH =
-  "以下是简体中文与英文技术术语混合的语音指令。常用术语：Harness Hub, Codex, Copilot, Antigravity, OpenClaw, Claude, Gemini, Muse, Whisper, iOS, IPA, iCloud, NAS, Mac, Windows, Git, Docker, Swift, Python, Node, API, Diff, SSE。";
+  "嗯，帮我在 Harness Hub 里排查一下 Codex、Copilot API、Antigravity、OpenClaw、Claude 和 Gemini 的 bug，看一下最新 git diff 和报错日志，测试语音输入功能的准确率，然后把 iOS 的 IPA 同步到 iCloud 和 NAS Bridge 服务。";
 
 const DEFAULT_PROMPT_EN =
-  "Developer voice prompt with technical terms: Harness Hub, Codex, Copilot, Antigravity, OpenClaw, Claude, Gemini, Muse, Whisper, iOS, IPA, iCloud, NAS, Mac, Windows, Git, Docker, Swift, Python, Node, API, Diff, SSE.";
+  "Developer voice prompt: Please check the latest git diff, Copilot API logs, Codex, Antigravity, OpenClaw, Claude, Gemini, Whisper, iOS IPA, iCloud, and NAS Bridge in Harness Hub.";
 
 const DEFAULT_PROMPT_YUE =
-  "以下係粵語同英文技術術語混合嘅語音指令。常用詞：Harness Hub, Codex, Copilot, Antigravity, OpenClaw, Claude, Gemini, Muse, Whisper, iOS, IPA, iCloud, NAS, Git, Docker, Swift, API。";
+  "唔該幫我喺 Harness Hub 入面檢查一下 Codex、Copilot API、Antigravity、OpenClaw、Claude 同 Gemini 嘅 bug，睇下最新 git diff 同日誌，再將 iOS 嘅 IPA 同步去 iCloud 同 NAS Bridge。";
 
-const SILENCE_HALLUCINATION_RE = /^(?:谢谢观看|謝謝觀看|感谢观看|感謝觀看|感谢收看|請不吝點贊訂閱轉發打賞支持明鏡與點點欄目|请不吝点赞订阅转发打赏支持明镜与点点栏目|字幕由\s*Amara\.org.*|Thank you for watching\.?|Thanks for watching\.?|Subtitles by .*|MBC 뉴스 .*|ご視聴ありがとうございました。?)$/i;
+const WATERMARK_HALLUCINATION_GLOBAL_RE =
+  /(?:请不吝点赞订阅转发打赏支持明镜与点点栏目|請不吝點贊訂閱轉發打賞支持明鏡與點點欄目|优优独播剧场[—\-–\s]*YoYo Television Series Exclusive|字幕由\s*Amara\.org[^\n。！？.!?]*|Subtitles by the Amara\.org community\.?|Thank you for watching[.!]*|Thanks for watching[.!]*|MBC\s*뉴스[^\n.!?]*|ご視聴ありがとうございました。?)/gi;
+
+const SILENCE_HALLUCINATION_RE =
+  /^(?:谢谢观看|謝謝觀看|感谢观看|感謝觀看|感谢收看|感謝收看|谢谢收看|謝謝收看|谢谢大家|謝謝大家|请不吝点赞订阅转发打赏支持明镜与点点栏目|請不吝點贊訂閱轉發打賞支持明鏡與點點欄目|字幕由\s*Amara\.org.*|Subtitles by .*|Thank you for watching\.?|Thanks for watching\.?|Please subscribe\.?|MBC 뉴스 .*|ご視聴ありがとうございました。?)$/i;
+
+const BARE_OUTRO_HALLUCINATION_RE =
+  /^(?:thank\s+you(?:\s+(?:very|so)\s+much)?|thanks(?:\s+a\s+lot)?|bye(?:-?bye)?|goodbye|see\s+you(?:\s+next\s+time)?|you)[.!?。！？]*$/i;
+
+const TRAILING_OUTRO_SUFFIX_RE =
+  /(?<=[\u3400-\u9FFF。！？!?])\s*(?:thank\s+you(?:\s+(?:very|so)\s+much)?|thanks(?:\s+a\s+lot)?|谢谢观看|謝謝觀看|感谢观看|感謝觀看|感谢收看|感謝收看)[.!?。！？]*$/i;
+
+const VAD_FILENAME_RE = /(?:^|[-_.])(silero|vad)(?:[-_.]|$)/i;
 
 function isExecutable(filePath) {
   if (!filePath) return false;
@@ -63,17 +75,38 @@ function findExecutable(candidates = []) {
   return "";
 }
 
+function quantizationBonus(lowerName) {
+  if (lowerName.includes("q4_")) return 1;
+  if (lowerName.includes("q5_0")) return 2;
+  if (lowerName.includes("q5_1") || lowerName.includes("q6_")) return 3;
+  if (lowerName.includes("q8_")) return 4;
+  if (lowerName.includes("f16") || lowerName.includes("fp16") || !/q[2-8]_/i.test(lowerName)) return 5;
+  return 0;
+}
+
 function modelQualityRank(fileName) {
   const lower = String(fileName || "").toLowerCase();
-  if (lower.includes("large-v3-turbo")) return 100;
-  if (lower.includes("large-v3")) return 95;
-  if (lower.includes("large-v2")) return 90;
-  if (lower.includes("large")) return 85;
-  if (lower.includes("medium")) return 70;
-  if (lower.includes("small")) return 50;
-  if (lower.includes("base")) return 30;
-  if (lower.includes("tiny")) return 10;
+  const qBonus = quantizationBonus(lower);
+  if (lower.includes("large-v3-turbo")) return 100 + qBonus;
+  if (lower.includes("large-v3")) return 95 + qBonus;
+  if (lower.includes("large-v2")) return 88 + qBonus;
+  if (lower.includes("large")) return 82 + qBonus;
+  if (lower.includes("medium")) return 70 + qBonus;
+  if (lower.includes("small")) return 50 + qBonus;
+  if (lower.includes("base")) return 30 + qBonus;
+  if (lower.includes("tiny")) return 10 + qBonus;
   return 20;
+}
+
+function candidateModelDirs(env = process.env) {
+  const home = env.HOME || os.homedir();
+  return [
+    path.join(home, ".local", "share", "harness-hub", "models"),
+    path.join(home, ".local", "share", "tv-gemini", "models"),
+    path.join(home, ".cache", "whisper"),
+    "/opt/homebrew/share/whisper-cpp",
+    "/usr/local/share/whisper-cpp",
+  ];
 }
 
 export function discoverWhisperModel(env = process.env) {
@@ -81,20 +114,13 @@ export function discoverWhisperModel(env = process.env) {
   if (explicit && fs.existsSync(explicit) && fs.statSync(explicit).isFile()) {
     return explicit;
   }
-  const home = env.HOME || os.homedir();
-  const dirs = [
-    path.join(home, ".local", "share", "harness-hub", "models"),
-    path.join(home, ".local", "share", "tv-gemini", "models"),
-    path.join(home, ".cache", "whisper"),
-    "/opt/homebrew/share/whisper-cpp",
-    "/usr/local/share/whisper-cpp",
-  ];
   const found = [];
-  for (const dir of dirs) {
+  for (const dir of candidateModelDirs(env)) {
     try {
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir)) {
         if (!/^ggml-.*\.bin$/i.test(entry)) continue;
+        if (VAD_FILENAME_RE.test(entry)) continue;
         const full = path.join(dir, entry);
         const st = fs.statSync(full);
         if (!st.isFile() || st.size < 1024 * 1024) continue;
@@ -108,6 +134,30 @@ export function discoverWhisperModel(env = process.env) {
   return found[0]?.path || "";
 }
 
+export function discoverWhisperVadModel(env = process.env) {
+  const explicit = String(env.HARNESS_HUB_WHISPER_VAD_MODEL || "").trim();
+  if (explicit && fs.existsSync(explicit) && fs.statSync(explicit).isFile()) {
+    return explicit;
+  }
+  const found = [];
+  for (const dir of candidateModelDirs(env)) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir)) {
+        if (!/^ggml-.*(?:silero|vad).*\.bin$/i.test(entry)) continue;
+        const full = path.join(dir, entry);
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size < 64 * 1024) continue;
+        found.push({ path: full, name: entry, size: st.size });
+      }
+    } catch {
+      // Ignore inaccessible candidate directory
+    }
+  }
+  found.sort((a, b) => b.name.localeCompare(a.name) || b.size - a.size);
+  return found[0]?.path || "";
+}
+
 export function resolveVoiceRuntime(env = process.env) {
   const whisperServerUrl = String(env.HARNESS_HUB_WHISPER_SERVER_URL || "").trim().replace(/\/+$/, "");
   const whisperBin = findExecutable([
@@ -117,6 +167,8 @@ export function resolveVoiceRuntime(env = process.env) {
     "whisper-cli",
   ]);
   const modelPath = discoverWhisperModel(env);
+  const vadModelPath = discoverWhisperVadModel(env);
+  const vadModelName = vadModelPath ? path.basename(vadModelPath) : "";
   const ffmpegBin = findExecutable([
     String(env.HARNESS_HUB_FFMPEG_BIN || "").trim(),
     "/opt/homebrew/bin/ffmpeg",
@@ -132,6 +184,8 @@ export function resolveVoiceRuntime(env = process.env) {
       whisperBin,
       modelPath,
       modelName: modelPath ? path.basename(modelPath) : "whisper-server",
+      vadModelPath,
+      vadModelName,
       ffmpegBin,
       reason: "",
     };
@@ -144,6 +198,8 @@ export function resolveVoiceRuntime(env = process.env) {
       whisperBin,
       modelPath,
       modelName: path.basename(modelPath),
+      vadModelPath,
+      vadModelName,
       ffmpegBin,
       reason: "",
     };
@@ -158,6 +214,8 @@ export function resolveVoiceRuntime(env = process.env) {
     whisperBin,
     modelPath,
     modelName: "",
+    vadModelPath,
+    vadModelName,
     ffmpegBin,
     reason: `服务端未检测到 ${missing.join(" 与 ")}，请在 Mac 安装 whisper-cpp 并放置 ggml 模型（或配置 HARNESS_HUB_WHISPER_MODEL）`,
   };
@@ -173,18 +231,240 @@ export function mapVoiceLocaleToWhisperLang(locale) {
   return /^[a-z]{2,3}$/.test(primary) ? primary : "auto";
 }
 
-export function buildWhisperPrompt(locale, customPrompt = "") {
-  const lang = mapVoiceLocaleToWhisperLang(locale);
-  const base = lang === "en" ? DEFAULT_PROMPT_EN : lang === "yue" ? DEFAULT_PROMPT_YUE : DEFAULT_PROMPT_ZH;
+export function buildWhisperPrompt(locale, customPrompt = "", { preferredLang = "" } = {}) {
+  const explicitLang = mapVoiceLocaleToWhisperLang(locale);
+  const hintLang = explicitLang === "auto" ? mapVoiceLocaleToWhisperLang(preferredLang) : explicitLang;
+  const base =
+    hintLang === "en"
+      ? DEFAULT_PROMPT_EN
+      : hintLang === "yue"
+        ? DEFAULT_PROMPT_YUE
+        : DEFAULT_PROMPT_ZH;
   const extra = String(customPrompt || "").replace(/\s+/g, " ").trim().slice(0, 240);
   return extra ? `${base} ${extra}` : base;
 }
 
-export function cleanWhisperTranscript(rawText) {
-  const stripped = String(rawText || "")
+function percentile(sortedValues, p) {
+  if (!sortedValues.length) return -96;
+  const idx = Math.min(
+    sortedValues.length - 1,
+    Math.max(0, Math.floor((sortedValues.length - 1) * p))
+  );
+  return sortedValues[idx];
+}
+
+function writeMonoPcm16Wav(filePath, samples, sampleRate) {
+  const dataBytes = samples.length * 2;
+  const out = Buffer.allocUnsafe(44 + dataBytes);
+  out.write("RIFF", 0, "ascii");
+  out.writeUInt32LE(36 + dataBytes, 4);
+  out.write("WAVE", 8, "ascii");
+  out.write("fmt ", 12, "ascii");
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20); // PCM
+  out.writeUInt16LE(1, 22); // Mono
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * 2, 28);
+  out.writeUInt16LE(2, 32);
+  out.writeUInt16LE(16, 34);
+  out.write("data", 36, "ascii");
+  out.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    out.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+  }
+  fs.writeFileSync(filePath, out);
+}
+
+/**
+ * Parses a 16-bit mono RIFF WAV file, rejects pure silence / ambient hum / short button-tap clicks
+ * before Whisper can hallucinate ("Thank you.", "好", "嗯", "。"), trims dead air, normalizes speech
+ * peak toward -3 dBFS (up to +20 dB boost for quiet mics), and adds clean zero-padding at edges.
+ */
+export function analyzeAndPrepareSpeechWav(wavPath) {
+  let buf;
+  try {
+    buf = fs.readFileSync(wavPath);
+  } catch {
+    return { validWav: false, hasSpeech: false, reason: "unreadable" };
+  }
+  if (buf.length <= 44) {
+    return { validWav: false, hasSpeech: false, reason: "empty" };
+  }
+  if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    // Non-RIFF synthetic test stub buffer: allow mock test runners to proceed unchanged.
+    return { validWav: false, hasSpeech: true, reason: "non_riff_passthrough" };
+  }
+
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 16000;
+  let bitsPerSample = 16;
+  let dataOffset = -1;
+  let dataSize = 0;
+  let offset = 12;
+
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString("ascii", offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    if (chunkId === "fmt " && chunkSize >= 16 && bodyStart + 16 <= buf.length) {
+      audioFormat = buf.readUInt16LE(bodyStart);
+      numChannels = buf.readUInt16LE(bodyStart + 2);
+      sampleRate = buf.readUInt32LE(bodyStart + 4) || 16000;
+      bitsPerSample = buf.readUInt16LE(bodyStart + 14);
+    } else if (chunkId === "data") {
+      dataOffset = bodyStart;
+      dataSize = Math.min(chunkSize, buf.length - bodyStart);
+      break;
+    }
+    offset = bodyStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (dataOffset < 0 || audioFormat !== 1 || bitsPerSample !== 16 || numChannels !== 1) {
+    return { validWav: false, hasSpeech: true, reason: "unsupported_wav_layout" };
+  }
+
+  const sampleCount = Math.floor(dataSize / 2);
+  const frameLen = Math.max(160, Math.round(sampleRate * 0.02)); // 20 ms frames
+  const nFrames = Math.floor(sampleCount / frameLen);
+  if (nFrames < 6) {
+    return { validWav: true, hasSpeech: false, reason: "too_short", voicedFrames: 0 };
+  }
+
+  const pcm = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    pcm[i] = buf.readInt16LE(dataOffset + i * 2) / 32768.0;
+  }
+
+  const frameDb = new Float64Array(nFrames);
+  for (let f = 0; f < nFrames; f += 1) {
+    const base = f * frameLen;
+    let sumSq = 0;
+    for (let j = 0; j < frameLen; j += 1) {
+      const s = pcm[base + j];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / frameLen + 1e-12);
+    frameDb[f] = 20 * Math.log10(rms);
+  }
+
+  const allSorted = Array.from(frameDb).sort((a, b) => a - b);
+  const coreSlice = nFrames > 10 ? Array.from(frameDb.subarray(3, nFrames - 3)) : Array.from(frameDb);
+  coreSlice.sort((a, b) => a - b);
+
+  const noiseFloorDb = percentile(allSorted, 0.2);
+  const corePeakDb = percentile(coreSlice, 0.95);
+  const threshDb = Math.max(-45.0, noiseFloorDb + 8.0);
+
+  const rawVoiced = new Uint8Array(nFrames);
+  for (let f = 0; f < nFrames; f += 1) {
+    if (frameDb[f] > threshDb) rawVoiced[f] = 1;
+  }
+
+  // 5-frame majority smoothing rejects isolated 20-40ms finger-tap clicks on start/stop buttons.
+  const smoothVoiced = new Uint8Array(nFrames);
+  let voicedFrames = 0;
+  let firstVoiced = -1;
+  let lastVoiced = -1;
+  for (let f = 0; f < nFrames; f += 1) {
+    const lo = Math.max(0, f - 2);
+    const hi = Math.min(nFrames, f + 3);
+    let count = 0;
+    for (let k = lo; k < hi; k += 1) count += rawVoiced[k];
+    if (count >= 3) {
+      smoothVoiced[f] = 1;
+      voicedFrames += 1;
+      if (firstVoiced < 0) firstVoiced = f;
+      lastVoiced = f;
+    }
+  }
+
+  if (voicedFrames < 6 || corePeakDb < -44.0 || firstVoiced < 0) {
+    return {
+      validWav: true,
+      hasSpeech: false,
+      reason: "silence_or_noise",
+      voicedFrames,
+      corePeakDb,
+      noiseFloorDb,
+    };
+  }
+
+  const startSample = Math.max(0, (firstVoiced - 10) * frameLen);
+  const endSample = Math.min(sampleCount, (lastVoiced + 14) * frameLen);
+  const trimmedLen = Math.max(0, endSample - startSample);
+  if (trimmedLen < frameLen * 4) {
+    return { validWav: true, hasSpeech: false, reason: "too_short_after_trim", voicedFrames };
+  }
+
+  let peakAbs = 0;
+  for (let i = startSample; i < endSample; i += 1) {
+    const a = Math.abs(pcm[i]);
+    if (a > peakAbs) peakAbs = a;
+  }
+  const gain = peakAbs > 1e-4 ? Math.min(10.0, Math.max(0.85, 0.707 / peakAbs)) : 1.0;
+
+  const leadPad = Math.round(sampleRate * 0.14);
+  const tailPad = Math.round(sampleRate * 0.20);
+  const normalized = new Float32Array(leadPad + trimmedLen + tailPad);
+  for (let i = 0; i < trimmedLen; i += 1) {
+    normalized[leadPad + i] = Math.max(-0.98, Math.min(0.98, pcm[startSample + i] * gain));
+  }
+
+  writeMonoPcm16Wav(wavPath, normalized, sampleRate);
+  return {
+    validWav: true,
+    hasSpeech: true,
+    voicedFrames,
+    corePeakDb,
+    noiseFloorDb,
+    gainDb: 20 * Math.log10(gain),
+    durationSec: normalized.length / sampleRate,
+  };
+}
+
+function isPromptEchoHallucination(text) {
+  const compact = text.replace(/[\s,，、。！？.!?]/g, "").toLowerCase();
+  if (compact.length < 18) return false;
+  for (const candidate of [DEFAULT_PROMPT_ZH, DEFAULT_PROMPT_EN, DEFAULT_PROMPT_YUE]) {
+    const ref = candidate.replace(/[\s,，、。！？.!?]/g, "").toLowerCase();
+    if (compact === ref || (compact.length >= 28 && ref.includes(compact))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collapseRepetitionLoops(text) {
+  // Collapse pathological >=5x consecutive identical short token/clause loops from Whisper decoding.
+  return text.replace(/(.{1,16}?)(?:\s*\1){4,}/gi, "$1");
+}
+
+function polishDeveloperTermsAndPunctuation(text) {
+  let out = text
+    .replace(/\bCo-?Pilots?\b/gi, "Copilot")
+    .replace(/\bA[、.\s]+P[、.\s]+I\b/g, "API")
+    .replace(/\bHarness\s+hub\b/gi, "Harness Hub")
+    .replace(/\bOpen\s*claw\b/gi, "OpenClaw")
+    .replace(/\bAnti-?gravity\b/gi, "Antigravity")
+    .replace(/\bi\s*cloud\b/gi, "iCloud");
+
+  // Normalize ASCII commas wedged inside Chinese clauses into full-width Chinese commas.
+  out = out.replace(/([\u3400-\u9FFF]),\s*(?=[\u3400-\u9FFFA-Za-z0-9])/g, "$1，");
+  // Strip dangling trailing commas at the very end of an utterance.
+  out = out.replace(/[，,]+$/g, "").trim();
+  return out;
+}
+
+export function cleanWhisperTranscript(rawText, { locale = "auto", preferredLang = "", noSpeechProb = 0 } = {}) {
+  let stripped = String(rawText || "")
+    .replace(/\uFFFD+/g, "")
     .replace(/\r\n/g, "\n")
-    .replace(/\[(?:BLANK_AUDIO|Silence|Music|Applause|Laughter|音乐|掌声|笑声|静音|空白音频)\]/gi, " ")
-    .replace(/\((?:音乐|掌声|笑声|Music|Silence|字幕[^)]*)\)/gi, " ")
+    .replace(/♪[^♪]*♪/g, " ")
+    .replace(/\[(?:BLANK_AUDIO|Silence|Music|Applause|Laughter|音乐|音樂|掌声|掌聲|笑声|笑聲|静音|靜音|空白音频)\]/gi, " ")
+    .replace(/\((?:音乐|音樂|掌声|掌聲|笑声|笑聲|Music|Silence|Applause|Laughter|字幕[^)]*)\)/gi, " ")
+    .replace(WATERMARK_HALLUCINATION_GLOBAL_RE, " ")
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
@@ -193,8 +473,62 @@ export function cleanWhisperTranscript(rawText) {
     .trim();
 
   if (!stripped) return "";
+  if (!/[\p{L}\p{N}]/u.test(stripped)) return "";
   if (SILENCE_HALLUCINATION_RE.test(stripped)) return "";
+
+  const effectiveLang = mapVoiceLocaleToWhisperLang(locale);
+  const hintLang = effectiveLang === "auto" ? mapVoiceLocaleToWhisperLang(preferredLang) : effectiveLang;
+  if (BARE_OUTRO_HALLUCINATION_RE.test(stripped)) {
+    if (effectiveLang !== "en" || hintLang !== "en" || Number(noSpeechProb) >= 0.2) {
+      return "";
+    }
+  }
+
+  stripped = stripped.replace(TRAILING_OUTRO_SUFFIX_RE, "").trim();
+  if (!stripped || !/[\p{L}\p{N}]/u.test(stripped)) return "";
+  if (SILENCE_HALLUCINATION_RE.test(stripped)) return "";
+  if (isPromptEchoHallucination(stripped)) return "";
+
+  stripped = collapseRepetitionLoops(stripped);
+  stripped = polishDeveloperTermsAndPunctuation(stripped);
+  if (!stripped || !/[\p{L}\p{N}]/u.test(stripped)) return "";
   return stripped;
+}
+
+export function extractWhisperJsonTranscript(payload, { locale = "auto", preferredLang = "" } = {}) {
+  if (!payload || typeof payload !== "object") return "";
+  const rawSegments = Array.isArray(payload.segments)
+    ? payload.segments
+    : Array.isArray(payload.transcription)
+      ? payload.transcription
+      : null;
+
+  if (!rawSegments || rawSegments.length === 0) {
+    return cleanWhisperTranscript(payload.text || "", { locale, preferredLang });
+  }
+
+  const kept = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    const segText = String(seg?.text ?? "").replace(/\uFFFD+/g, "").trim();
+    if (!segText) continue;
+    const noSpeechProb = Number(seg?.no_speech_prob ?? 0);
+    const avgLogprob = Number(seg?.avg_logprob ?? 0);
+    if (Number.isFinite(noSpeechProb) && noSpeechProb >= 0.68) continue;
+    if (
+      BARE_OUTRO_HALLUCINATION_RE.test(segText) &&
+      (kept.length > 0 || noSpeechProb >= 0.15 || avgLogprob <= -0.55 || mapVoiceLocaleToWhisperLang(locale) !== "en")
+    ) {
+      continue;
+    }
+    const cleanedSeg = cleanWhisperTranscript(segText, { locale, preferredLang, noSpeechProb });
+    if (cleanedSeg) kept.push(cleanedSeg);
+  }
+
+  if (kept.length > 1 && BARE_OUTRO_HALLUCINATION_RE.test(kept[kept.length - 1])) {
+    kept.pop();
+  }
+  return cleanWhisperTranscript(kept.join(" "), { locale, preferredLang });
 }
 
 function runExecFile(bin, args, timeoutMs) {
@@ -214,8 +548,13 @@ function normalizeAudioMimeType(raw) {
   return String(raw || "audio/mp4").trim().toLowerCase().split(";", 1)[0];
 }
 
+function optimalWhisperThreads() {
+  const cpuCount = typeof os.cpus === "function" ? os.cpus().length : 4;
+  return String(Math.min(8, Math.max(4, Math.floor(cpuCount * 0.6))));
+}
+
 export async function transcribeVoiceAudio(
-  { audioBase64, mimeType = "audio/mp4", locale = "auto", prompt = "" } = {},
+  { audioBase64, mimeType = "audio/mp4", locale = "auto", preferredLang = "", prompt = "" } = {},
   { env = process.env, execRunner = runExecFile, fetchImpl = globalThis.fetch } = {}
 ) {
   const runtime = resolveVoiceRuntime(env);
@@ -255,7 +594,23 @@ export async function transcribeVoiceAudio(
     if (runtime.ffmpegBin) {
       await execRunner(
         runtime.ffmpegBin,
-        ["-y", "-loglevel", "error", "-i", inputPath, "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wavPath],
+        [
+          "-y",
+          "-loglevel",
+          "error",
+          "-i",
+          inputPath,
+          "-vn",
+          "-af",
+          "highpass=f=70,lowpass=f=7600",
+          "-ar",
+          "16000",
+          "-ac",
+          "1",
+          "-c:a",
+          "pcm_s16le",
+          wavPath,
+        ],
         20_000
       );
       audioForWhisper = wavPath;
@@ -275,8 +630,21 @@ export async function transcribeVoiceAudio(
       };
     }
 
+    const vadCheck = analyzeAndPrepareSpeechWav(audioForWhisper);
+    if (vadCheck.validWav && !vadCheck.hasSpeech) {
+      return {
+        ok: true,
+        text: "",
+        engine: runtime.backend,
+        model: runtime.modelName,
+        language: mapVoiceLocaleToWhisperLang(locale),
+        vadRejected: true,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
     const lang = mapVoiceLocaleToWhisperLang(locale);
-    const whisperPrompt = buildWhisperPrompt(locale, prompt);
+    const whisperPrompt = buildWhisperPrompt(locale, prompt, { preferredLang });
 
     if (runtime.backend === "whisper-server" && runtime.whisperServerUrl && typeof fetchImpl === "function") {
       const form = new FormData();
@@ -284,7 +652,9 @@ export async function transcribeVoiceAudio(
       form.append("file", new Blob([wavData], { type: "audio/wav" }), "audio.wav");
       form.append("language", lang);
       form.append("prompt", whisperPrompt);
-      form.append("response_format", "json");
+      form.append("temperature", "0.0");
+      form.append("temperature_inc", "0.2");
+      form.append("response_format", "verbose_json");
       const resp = await fetchImpl(`${runtime.whisperServerUrl}/inference`, {
         method: "POST",
         body: form,
@@ -295,7 +665,7 @@ export async function transcribeVoiceAudio(
         throw Object.assign(new Error(`whisper-server HTTP ${resp.status}: ${errBody.slice(0, 160)}`), { statusCode: 502 });
       }
       const json = await resp.json();
-      const text = cleanWhisperTranscript(json?.text || "");
+      const text = extractWhisperJsonTranscript(json, { locale, preferredLang });
       return {
         ok: true,
         text,
@@ -311,17 +681,43 @@ export async function transcribeVoiceAudio(
       "-m", runtime.modelPath,
       "-f", audioForWhisper,
       "-l", lang,
+      "-t", optimalWhisperThreads(),
+      "-bs", "5",
+      "-bo", "5",
+      "-tp", "0.0",
+      "-tpi", "0.2",
+      "-nth", "0.50",
+      "-lpt", "-0.85",
+      "-et", "2.40",
       "--no-timestamps",
       "-np",
       "-sns",
+      "-oj",
       "-otxt",
       "-of", outPrefix,
       "--prompt", whisperPrompt,
     ];
+    if (runtime.vadModelPath) {
+      args.push("--vad", "-vm", runtime.vadModelPath, "-vt", "0.45", "-vp", "140", "-vsd", "250");
+    }
+
     const result = await execRunner(runtime.whisperBin, args, 60_000);
+    const jsonPath = `${outPrefix}.json`;
     const txtPath = `${outPrefix}.txt`;
-    const rawOut = fs.existsSync(txtPath) ? fs.readFileSync(txtPath, "utf8") : result.stdout;
-    const text = cleanWhisperTranscript(rawOut);
+    let text = "";
+    if (fs.existsSync(jsonPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+        text = extractWhisperJsonTranscript(parsed, { locale, preferredLang });
+      } catch {
+        text = "";
+      }
+    }
+    if (!text && fs.existsSync(txtPath)) {
+      text = cleanWhisperTranscript(fs.readFileSync(txtPath, "utf8"), { locale, preferredLang });
+    } else if (!text && !fs.existsSync(jsonPath) && result.stdout) {
+      text = cleanWhisperTranscript(result.stdout, { locale, preferredLang });
+    }
 
     return {
       ok: true,

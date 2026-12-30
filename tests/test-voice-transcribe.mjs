@@ -5,12 +5,38 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
+  analyzeAndPrepareSpeechWav,
   buildWhisperPrompt,
   cleanWhisperTranscript,
+  discoverWhisperModel,
+  discoverWhisperVadModel,
+  extractWhisperJsonTranscript,
   mapVoiceLocaleToWhisperLang,
   resolveVoiceRuntime,
   transcribeVoiceAudio,
 } from "../server/lib/voice-transcribe.mjs";
+
+function writeSyntheticWav(filePath, samplesInt16, sampleRate = 16000) {
+  const dataBytes = samplesInt16.length * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "ascii");
+  buf.write("fmt ", 12, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < samplesInt16.length; i += 1) {
+    buf.writeInt16LE(samplesInt16[i], 44 + i * 2);
+  }
+  fs.writeFileSync(filePath, buf);
+}
 
 test("voice-transcribe locale mapping, domain prompts, and hallucination filtering", () => {
   assert.equal(mapVoiceLocaleToWhisperLang("auto"), "auto");
@@ -20,24 +46,121 @@ test("voice-transcribe locale mapping, domain prompts, and hallucination filteri
 
   assert.match(buildWhisperPrompt("auto"), /Harness Hub/);
   assert.match(buildWhisperPrompt("en-US"), /Developer voice prompt/);
+  assert.match(buildWhisperPrompt("auto", "", { preferredLang: "en-US" }), /Developer voice prompt/);
   assert.match(buildWhisperPrompt("zh-CN", "补充上下文"), /补充上下文/);
 
   assert.equal(cleanWhisperTranscript("  [BLANK_AUDIO]  "), "");
   assert.equal(cleanWhisperTranscript("谢谢观看"), "");
+  assert.equal(cleanWhisperTranscript("Thank you."), "");
+  assert.equal(cleanWhisperTranscript("Thank you!"), "");
+  assert.equal(cleanWhisperTranscript("Thank you very much."), "");
+  assert.equal(cleanWhisperTranscript("Thanks."), "");
+  assert.equal(cleanWhisperTranscript("Bye-bye."), "");
+  assert.equal(cleanWhisperTranscript("。"), "");
   assert.equal(cleanWhisperTranscript("请不吝点赞订阅转发打赏支持明镜与点点栏目"), "");
+  assert.equal(
+    cleanWhisperTranscript("帮我重启一下 Bridge 服务。 Thank you."),
+    "帮我重启一下 Bridge 服务。"
+  );
+  assert.equal(
+    cleanWhisperTranscript("语音输入还经常出现 thank you 啥的,简直 bug 太多。"),
+    "语音输入还经常出现 thank you 啥的，简直 bug 太多。"
+  );
+  assert.equal(
+    cleanWhisperTranscript("嗯，Harness Hub 的语音功能实在太垃圾了，准确率太差了，能不能修复\uFFFD,"),
+    "嗯，Harness Hub 的语音功能实在太垃圾了，准确率太差了，能不能修复"
+  );
+  assert.equal(
+    cleanWhisperTranscript("检查一下 Open claw 和 Co-Pilots A、P、I 为什么报 429 超时"),
+    "检查一下 OpenClaw 和 Copilot API 为什么报 429 超时"
+  );
   assert.equal(
     cleanWhisperTranscript("  [音乐] 帮我排查 Harness Hub 的 Codex 报错 \n (笑声)  "),
     "帮我排查 Harness Hub 的 Codex 报错"
   );
+
+  // Segment-level JSON extraction strips trailing/low-confidence "Thank you." while keeping real speech
+  const jsonPayload = {
+    segments: [
+      { text: "帮我看一下 Codex 的最新 diff。", no_speech_prob: 0.02, avg_logprob: -0.11 },
+      { text: "Thank you.", no_speech_prob: 0.45, avg_logprob: -0.68 },
+    ],
+  };
+  assert.equal(extractWhisperJsonTranscript(jsonPayload, { locale: "auto" }), "帮我看一下 Codex 的最新 diff。");
 });
 
-test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli, and cleans temp files", async () => {
+test("discoverWhisperModel ranks q8_0 above q5_0 and excludes Silero VAD models", () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-models-"));
+  try {
+    const modelsDir = path.join(tmpHome, ".local", "share", "harness-hub", "models");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    const q5 = path.join(modelsDir, "ggml-large-v3-turbo-q5_0.bin");
+    const q8 = path.join(modelsDir, "ggml-large-v3-turbo-q8_0.bin");
+    const vad = path.join(modelsDir, "ggml-silero-v6.2.0.bin");
+    fs.writeFileSync(q5, Buffer.alloc(1024 * 1024 + 128, 1));
+    fs.writeFileSync(q8, Buffer.alloc(1024 * 1024 + 64, 1));
+    fs.writeFileSync(vad, Buffer.alloc(2 * 1024 * 1024, 1));
+
+    const env = { HOME: tmpHome, HARNESS_HUB_WHISPER_MODEL: "", HARNESS_HUB_WHISPER_VAD_MODEL: "" };
+    assert.equal(discoverWhisperModel(env), q8);
+    assert.equal(discoverWhisperVadModel(env), vad);
+
+    fs.unlinkSync(q5);
+    fs.unlinkSync(q8);
+    assert.equal(discoverWhisperModel(env), "", "VAD model must never be selected as Whisper ASR model");
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("analyzeAndPrepareSpeechWav rejects silence/tap noise and normalizes quiet speech", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-vad-"));
+  try {
+    const sr = 16000;
+    // 1. 2.0s room floor + sharp 25ms button tap spikes at start and end -> must reject
+    const tapSamples = new Int16Array(sr * 2);
+    for (let i = 0; i < tapSamples.length; i += 1) {
+      let v = Math.round(Math.sin(i * 0.13) * 28);
+      if (i >= 400 && i < 800) v += Math.round(4500 * Math.sin(i * 0.3));
+      if (i >= 31000 && i < 31400) v += Math.round(4200 * Math.sin(i * 0.27));
+      tapSamples[i] = Math.max(-32767, Math.min(32767, v));
+    }
+    const tapWav = path.join(tmpDir, "tap.wav");
+    writeSyntheticWav(tapWav, tapSamples, sr);
+    const tapRes = analyzeAndPrepareSpeechWav(tapWav);
+    assert.equal(tapRes.validWav, true);
+    assert.equal(tapRes.hasSpeech, false);
+
+    // 2. Quiet voiced speech (-28 dBFS, amplitude ~1300) for 0.8s surrounded by 1s silence -> must accept & boost
+    const speechSamples = new Int16Array(sr * 3);
+    for (let i = 0; i < speechSamples.length; i += 1) {
+      if (i >= sr && i < Math.floor(sr * 1.8)) {
+        speechSamples[i] = Math.round(1300 * Math.sin((2 * Math.PI * 220 * i) / sr));
+      } else {
+        speechSamples[i] = Math.round(20 * Math.sin(i * 0.07));
+      }
+    }
+    const quietWav = path.join(tmpDir, "quiet.wav");
+    writeSyntheticWav(quietWav, speechSamples, sr);
+    const speechRes = analyzeAndPrepareSpeechWav(quietWav);
+    assert.equal(speechRes.validWav, true);
+    assert.equal(speechRes.hasSpeech, true);
+    assert.ok(speechRes.gainDb > 10, `expected >10dB boost for quiet speech, got ${speechRes.gainDb}`);
+    assert.ok(speechRes.durationSec < 2.2, "excess leading/trailing silence trimmed cleanly");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli with VAD, and cleans temp files", async () => {
   const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-unit-"));
   try {
-    const fakeModel = path.join(fakeDir, "ggml-large-v3-turbo-q5_0.bin");
+    const fakeModel = path.join(fakeDir, "ggml-large-v3-turbo-q8_0.bin");
+    const fakeVad = path.join(fakeDir, "ggml-silero-v6.2.0.bin");
     const fakeWhisper = path.join(fakeDir, "whisper-cli");
     const fakeFfmpeg = path.join(fakeDir, "ffmpeg");
     fs.writeFileSync(fakeModel, Buffer.alloc(16, 1));
+    fs.writeFileSync(fakeVad, Buffer.alloc(16, 1));
     fs.writeFileSync(fakeWhisper, "#!/bin/sh\n", { mode: 0o755 });
     fs.writeFileSync(fakeFfmpeg, "#!/bin/sh\n", { mode: 0o755 });
 
@@ -45,6 +168,7 @@ test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli, and cl
       ...process.env,
       HARNESS_HUB_WHISPER_BIN: fakeWhisper,
       HARNESS_HUB_WHISPER_MODEL: fakeModel,
+      HARNESS_HUB_WHISPER_VAD_MODEL: fakeVad,
       HARNESS_HUB_FFMPEG_BIN: fakeFfmpeg,
     };
 
@@ -73,13 +197,15 @@ test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli, and cl
 
     assert.equal(res.ok, true);
     assert.equal(res.engine, "whisper-cli");
-    assert.equal(res.model, "ggml-large-v3-turbo-q5_0.bin");
+    assert.equal(res.model, "ggml-large-v3-turbo-q8_0.bin");
     assert.equal(res.language, "zh");
     assert.equal(res.text, "帮我在 Harness Hub 中查看 Codex 日志");
     assert.equal(calls.length, 2);
     assert.equal(calls[0].bin, fakeFfmpeg);
     assert.equal(calls[1].bin, fakeWhisper);
     assert.ok(calls[1].args.includes("-sns"));
+    assert.ok(calls[1].args.includes("--vad"));
+    assert.ok(calls[1].args.includes(fakeVad));
     assert.ok(calls[1].args.includes("-otxt"));
 
     await assert.rejects(
@@ -91,7 +217,7 @@ test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli, and cl
   }
 });
 
-test("real local Whisper Large v3 Turbo end-to-end transcription on macOS", async (t) => {
+test("real local Whisper Large v3 Turbo end-to-end accuracy and anti-hallucination on macOS", async (t) => {
   const runtime = resolveVoiceRuntime();
   if (!runtime.available || runtime.backend !== "whisper-cli" || !runtime.ffmpegBin || process.platform !== "darwin") {
     t.skip("Local whisper-cli + model + ffmpeg not available in this environment");
@@ -99,25 +225,65 @@ test("real local Whisper Large v3 Turbo end-to-end transcription on macOS", asyn
   }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-real-"));
   try {
+    // 1. Ambient low-level room noise must NOT hallucinate "Thank you."
+    const silenceWav = path.join(tmpDir, "ambient.wav");
+    const ambient = new Int16Array(16000 * 2);
+    for (let i = 0; i < ambient.length; i += 1) {
+      ambient[i] = Math.round(18 * Math.sin(i * 0.19));
+    }
+    writeSyntheticWav(silenceWav, ambient, 16000);
+    const silenceRes = await transcribeVoiceAudio({
+      audioBase64: fs.readFileSync(silenceWav).toString("base64"),
+      mimeType: "audio/wav",
+      locale: "auto",
+    });
+    assert.equal(silenceRes.ok, true);
+    assert.equal(silenceRes.text, "", "Ambient silence must never hallucinate Thank you or stray punctuation");
+
+    // 2. Real mixed Mandarin + English developer speech with quiet gain & trailing silence
     const aiffPath = path.join(tmpDir, "speech.aiff");
-    const m4aPath = path.join(tmpDir, "speech.m4a");
-    execFileSync("say", ["-v", "Tingting", "-o", aiffPath, "帮我在 Harness Hub 里排查一下 Codex 的报错"], {
-      stdio: "pipe",
-      timeout: 15_000,
-    });
-    execFileSync(runtime.ffmpegBin, ["-y", "-loglevel", "error", "-i", aiffPath, "-c:a", "aac", "-ar", "16000", "-ac", "1", m4aPath], {
-      stdio: "pipe",
-      timeout: 15_000,
-    });
-    const audioBase64 = fs.readFileSync(m4aPath).toString("base64");
+    const wavPath = path.join(tmpDir, "speech.wav");
+    execFileSync(
+      "say",
+      ["-v", "Tingting", "-o", aiffPath, "嗯，帮我看一下 Harness Hub 和 Codex 的语音功能准确率，不要再出现 thank you 的 bug。"],
+      { stdio: "pipe", timeout: 15_000 }
+    );
+    execFileSync(
+      runtime.ffmpegBin,
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        aiffPath,
+        "-i",
+        silenceWav,
+        "-filter_complex",
+        "[0:a]volume=0.25[a0];[a0][1:a]concat=n=2:v=0:a=1[out]",
+        "-map",
+        "[out]",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        wavPath,
+      ],
+      { stdio: "pipe", timeout: 15_000 }
+    );
+    const audioBase64 = fs.readFileSync(wavPath).toString("base64");
     const res = await transcribeVoiceAudio({
       audioBase64,
-      mimeType: "audio/mp4",
+      mimeType: "audio/wav",
       locale: "auto",
+      preferredLang: "zh-CN",
     });
     assert.equal(res.ok, true);
     assert.match(res.text, /Harness Hub/i);
     assert.match(res.text, /Codex/i);
+    assert.match(res.text, /语音/);
+    assert.match(res.text, /准确率/);
+    assert.match(res.text, /thank you/i);
+    assert.match(res.text, /bug/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
