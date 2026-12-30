@@ -1695,7 +1695,7 @@ function renderTurnHtml(turn, latestActiveDispatchBySession = null) {
     bodyParts.push(
       '<div class="ast-routing-busy"><span class="ast-dot pulse"></span><span>主 Agent（' +
         esc(masterLabel) +
-        "）正在评估任务难度、实时配额与已有会话上下文，生成派活决策…</span></div>"
+        "）正在狂扫上下文、配额和难度，秒出派活方案…</span></div>"
     );
   }
 
@@ -2121,8 +2121,8 @@ function renderWelcomeHtml() {
   return (
     '<div class="ast-welcome">' +
     '  <div class="ast-welcome-hero">' +
-    "    <h2>统一助手 · 智能派活与结果验收</h2>" +
-    "    <p>直接说清你要解决的事。主调度 Agent 会先检索已有会话上下文，再结合任务难度、七端工具能力与当前实时配额，选出最能一次性解决问题的 Harness、项目、模型和推理深度。子会话结束后自动验收，未达标一键升级重试。</p>" +
+    "    <h2>统一助手 · 高能派活与硬核验收</h2>" +
+    "    <p>别墨迹，直接把要干的事甩过来。主调度 Agent 会秒扫历史上下文、七端工具能力和实时配额，直接把最能一把通关的 Harness、项目、模型和推理档拉满开冲；干完自动硬核验收，敢糊弄直接升级重派。</p>" +
     '    <div class="ast-engine-pills">' +
     pills +
     "</div>" +

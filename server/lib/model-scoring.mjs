@@ -96,6 +96,9 @@ export const DEFAULT_MODEL_PROFILES = Object.freeze({
   "gpt-6.1-terra": Object.freeze({ family: "openai", coding: 85, reasoning: 86, longContext: 86, speed: 83 }),
   "gpt-6-astra": Object.freeze({ family: "openai", coding: 85, reasoning: 86, longContext: 85, speed: 81 }),
   "gpt-6-sol": Object.freeze({ family: "openai", coding: 84, reasoning: 83, longContext: 84, speed: 84 }),
+  "gemini-helium": Object.freeze({ family: "gemini", coding: 88, reasoning: 89, longContext: 92, speed: 94 }),
+  "gemini-4-helium": Object.freeze({ family: "gemini", coding: 88, reasoning: 89, longContext: 92, speed: 94 }),
+  "gemini-app-helium": Object.freeze({ family: "gemini", coding: 86, reasoning: 87, longContext: 90, speed: 94, unroutableHarnesses: GEMINI_APP_UNROUTABLE_HARNESSES }),
   "gemini-4-hydrogen": Object.freeze({ family: "gemini", coding: 82, reasoning: 82, longContext: 88, speed: 95 }),
   "gemini-app-hydrogen": Object.freeze({ family: "gemini", coding: 80, reasoning: 81, longContext: 86, speed: 95, unroutableHarnesses: GEMINI_APP_UNROUTABLE_HARNESSES }),
   "grok-4.6": Object.freeze({ family: "xai", coding: 81, reasoning: 82, longContext: 83, speed: 86 }),
@@ -131,6 +134,8 @@ const PROFILES = {
   "gpt-6.2-sol": [95, 93, 90, 80],
   "gemini-4-carbon": [95, 95, 97, 78],
   "gemini-4-neon": [92, 93, 95, 75],
+  "gemini-helium": [88, 89, 92, 94],
+  "gemini-4-helium": [88, 89, 92, 94],
   "gemini-4-hydrogen": [82, 82, 88, 95],
   "gpt-5-codex": [94, 91, 88, 76],
   "gpt-5": [92, 92, 88, 76],
@@ -315,6 +320,9 @@ function inferFallbackProfile(canonicalId, harness = "") {
   }
   if (/grok-4\.7|mai-code-2|gemini-pro|gemini-thinking/.test(id)) {
     return { family: inferFamily(id), coding: 88, reasoning: 89, longContext: 88, speed: 81 };
+  }
+  if (/helium/.test(id)) {
+    return { family: inferFamily(id), coding: 88, reasoning: 89, longContext: 92, speed: 94 };
   }
   if (/sonnet|gpt-6\.1|gpt-6|hydrogen|grok-4\.6|deepseek-v4-pro|kimi-k3/.test(id)) {
     return { family: inferFamily(id), coding: 84, reasoning: 84, longContext: 85, speed: 85 };

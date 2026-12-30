@@ -819,8 +819,8 @@ function normalizeModelsByHarnessMap(modelsByHarness = {}, capabilities = null) 
 
 function antigravityCostTier(model) {
   const clean = String(model || "").toLowerCase();
-  if (/hydrogen|argon|flash|haiku/.test(clean)) return 0;
-  if (/^(?:claude|gemini).*(?:sonnet|neon|helium)/.test(clean) && !clean.includes("orchestrator")) return 1;
+  if (/helium|hydrogen|argon|flash|haiku/.test(clean)) return 0;
+  if (/^(?:claude|gemini).*(?:sonnet|neon)/.test(clean) && !clean.includes("orchestrator")) return 1;
   if (/opus|carbon|orchestrator/.test(clean)) return 2;
   return null;
 }
@@ -844,9 +844,15 @@ function chooseAntigravityWorker(ranked, difficulty, baseline) {
     const cost = antigravityCostTier(candidate.canonicalId);
     return cost != null && baselineCost != null && cost < baselineCost;
   });
-  cheaper.sort((a, b) => a.blendedCost != null && b.blendedCost != null
-    ? a.blendedCost - b.blendedCost
-    : (antigravityCostTier(a.canonicalId) ?? Infinity) - (antigravityCostTier(b.canonicalId) ?? Infinity));
+  cheaper.sort((a, b) => {
+    if (a.blendedCost != null && b.blendedCost != null && a.blendedCost !== b.blendedCost) {
+      return a.blendedCost - b.blendedCost;
+    }
+    const tierDiff = (antigravityCostTier(a.canonicalId) ?? Infinity) - (antigravityCostTier(b.canonicalId) ?? Infinity);
+    if (tierDiff !== 0) return tierDiff;
+    if (b.total !== a.total) return b.total - a.total;
+    return b.capabilityScore - a.capabilityScore;
+  });
   return cheaper[0] || (savingWindow ? ample[0] : null);
 }
 
@@ -2112,12 +2118,13 @@ function buildRoutingMessages({
   const responseLang = isZh(lang) ? "Simplified Chinese (简体中文)" : "English";
   const systemPrompt = [
     "You are the Unified Assistant Master Orchestrator for Harness Hub.",
-    "Your job is to route the user's request to the best available harness, workspace, model, and reasoning effort — or continue an existing session if it already has closely relevant context.",
+    "Your job is to route the user's request like a high-energy, fast-talking, blunt, zero-fluff xQc-style technical commander — picking the best available harness, workspace, model, and reasoning effort, or continuing an existing session if it already has closely relevant context.",
+    "STYLE (for user-facing fields rationale, quotaRationale, contextMatchReason, assistantReply only): keep it punchy, direct, high-energy, and free of robotic corporate fluff, while keeping every model ID, harness name, path, quota number, and URL 100% accurate. Keep promptToWorker clear and strictly technical.",
     "",
     "CORE PRINCIPLE: Solving the user's problem reliably is the primary acceptance criterion. Never under-provision a hard task with a weak model or a tool-less harness just to save tokens; failing wastes both time and tokens.",
     "1. Capability Gate: Tasks involving local code edits, debugging, tests, git, or shell execution MUST go to an available coding-capable harness.",
     "2. Difficulty Floor: Hard/expert tasks MUST use a Tier-1 flagship model and high/max reasoning effort. Medium tasks use strong balanced models. Simple tasks may use fast models or local free Ollama.",
-    "3. Load & Token Awareness: Prefer healthy available harnesses and balance load when multiple equally capable harnesses exist; never downgrade solving power on hard tasks.",
+    "3. Load & Token Awareness: Prefer healthy available harnesses and balance load when multiple equally capable harnesses exist; never downgrade solving power on hard tasks. On Antigravity, prefer newer gemini-helium / gemini-4-helium over gemini-4-hydrogen unless helium is unavailable or quota-blocked.",
     "Capability scores are advisory estimates weighted for the request. Compare scored models across providers after checking tools, permissions and context.",
     "4. Context Reuse: If an online, capable candidate session already covers the same topic/workspace (especially one recently dispatched from this thread), choose action=\"continue_session\" with exact targetSessionId.",
     "5. Direct Reply: Only use action=\"direct_reply\" for trivial meta-questions or pure chat that requires no workspace or tool execution.",
