@@ -1232,6 +1232,12 @@ struct HarnessHubVerifyMain {
         t.check(smoothedUp > 0.4 && smoothedDown > 0.6, "Audio meter uses faster attack than decay")
         let bars = HubVoiceAudioMeter.barHeights(level: 0.8, barCount: 5)
         t.check(bars.count == 5 && bars.allSatisfy { $0 >= 0.18 && $0 <= 1.0 }, "Audio waveform bars stay within visual bounds")
+        t.check(HubVoiceAudioMeter.normalizedDecibels(-60) == 0 && HubVoiceAudioMeter.normalizedDecibels(-6) == 1.0, "Decibel audio meter maps [-54, -6] dB cleanly")
+        t.check(HubVoiceEngineMode.whisper.rawValue == "whisper" && HubVoiceEngineMode.system.rawValue == "system", "Voice engine mode supports Whisper and system dictation")
+        t.check(HubVoicePermissionResolution.evaluateMicrophoneOnly(.authorized) == .ready, "Whisper mode requires microphone permission only")
+        t.check(HubVoicePermissionResolution.evaluateMicrophoneOnly(.notDetermined) == .needsRequest(speech: false, microphone: true), "Whisper mode does not demand SFSpeechRecognizer permission")
+        let transcribed = HubVoiceTranscribeResponse.fromJSON(["text": " 帮我排查 Codex 报错 ", "engine": "whisper-cli", "model": "ggml-large-v3-turbo-q5_0.bin", "language": "zh", "elapsedMs": 1240])
+        t.check(transcribed.text == "帮我排查 Codex 报错" && transcribed.engine == "whisper-cli" && transcribed.elapsedMs == 1240, "HubVoiceTranscribeResponse decodes Whisper API payload accurately")
 
         print("\nSummary: \(t.passed) passed, \(t.failed) failed")
         if t.failed > 0 {

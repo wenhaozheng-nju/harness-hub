@@ -2476,7 +2476,20 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    // MARK: Quick Commands, Assist & Media
+    // MARK: Quick Commands, Assist, Voice & Media
+
+    public func transcribeVoiceAudio(
+        audioData: Data,
+        mimeType: String = "audio/mp4",
+        locale: String = "auto"
+    ) async throws -> HubVoiceTranscribeResponse {
+        try await apiClient.transcribeVoiceAudio(
+            endpoint: activeEndpoint,
+            audioData: audioData,
+            mimeType: mimeType,
+            locale: locale
+        )
+    }
 
     public func saveQuickCommand(id: String? = nil, label: String, prompt: String, scope: String, cwd: String, harness: String) async {
         do {

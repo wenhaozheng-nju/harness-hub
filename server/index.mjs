@@ -72,6 +72,11 @@ import { summarizeModelScores } from "./lib/model-scoring.mjs";
 import { createUnifiedAssistantManager } from "./lib/unified-assistant.mjs";
 import { createMaintenanceGate, isDirectLoopbackRequest } from "./lib/maintenance-gate.mjs";
 import { versionWebCodeUrls } from "./lib/web-code-urls.mjs";
+import {
+  MAX_VOICE_REQUEST_BYTES,
+  resolveVoiceRuntime,
+  transcribeVoiceAudio,
+} from "./lib/voice-transcribe.mjs";
 
 const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_EVENT_BUFFER = 500;
@@ -2812,6 +2817,38 @@ export async function createHubServer(opts = {}) {
           return;
         }
         mediaStore.sendMediaResponse(req, res, blob);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/voice/status") {
+        const rt = resolveVoiceRuntime();
+        sendJson(res, 200, {
+          ok: true,
+          available: rt.available,
+          backend: rt.backend,
+          model: rt.modelName,
+          reason: rt.reason || undefined,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/voice/transcribe") {
+        try {
+          const body = await readJsonBody(req, MAX_VOICE_REQUEST_BYTES, 60_000);
+          const result = await transcribeVoiceAudio({
+            audioBase64: body.audioBase64 || body.audio || "",
+            mimeType: body.mimeType || "audio/mp4",
+            locale: body.locale || "auto",
+            prompt: body.prompt || "",
+          });
+          sendJson(res, 200, result);
+        } catch (err) {
+          const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+          sendJson(res, status, {
+            ok: false,
+            error: err?.message || "语音转写失败",
+          });
+        }
         return;
       }
 

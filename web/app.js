@@ -8908,6 +8908,7 @@ function bindEvents() {
     button: $("btnLaunchVoice"),
     statusEl: $("launchVoiceStatus"),
     textarea: $("inputPrompt"),
+    transcribeAudio: (payload) => api("/api/voice/transcribe", { method: "POST", body: JSON.stringify(payload) }),
     notify: toast,
   }) : null;
   followupImages = mountComposerImages({
@@ -8936,6 +8937,7 @@ function bindEvents() {
     button: $("btnFollowupVoice"),
     statusEl: $("followupVoiceStatus"),
     textarea: $("followupInput"),
+    transcribeAudio: (payload) => api("/api/voice/transcribe", { method: "POST", body: JSON.stringify(payload) }),
     notify: toast,
   }) : null;
   followupQuotes = mountComposerQuotes({

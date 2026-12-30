@@ -10,7 +10,7 @@ import SwiftUI
 import UIKit
 
 /// Owns the CoreAudio tap and AVAudioEngine off the MainActor so the realtime audio
-/// callback never triggers Swift 6 MainActor queue assertions.
+/// callback never triggers Swift 6 MainActor queue assertions (used in optional iOS system dictation mode).
 private final class VoiceAudioTapBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
@@ -27,7 +27,7 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
             .playAndRecord,
-            mode: .measurement,
+            mode: .default,
             options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
         )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -122,6 +122,102 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
     }
 }
 
+/// Thread-safe AVAudioRecorder wrapper for high-accuracy Mac Whisper transcription.
+/// Captures crisp 16kHz mono AAC (.m4a) with iOS hardware AGC and noise suppression enabled.
+private final class VoiceFileRecorderBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorder: AVAudioRecorder?
+    private var fileURL: URL?
+
+    func start() throws -> URL {
+        _ = stopAndDiscard()
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
+        )
+        try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hh-voice-\(UUID().uuidString).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            AVEncoderBitRateKey: 32_000,
+        ]
+        let rec = try AVAudioRecorder(url: url, settings: settings)
+        rec.isMeteringEnabled = true
+        guard rec.prepareToRecord(), rec.record() else {
+            try? FileManager.default.removeItem(at: url)
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw NSError(
+                domain: "HubVoiceInput",
+                code: -11,
+                userInfo: [NSLocalizedDescriptionKey: "无法启动麦克风录音"]
+            )
+        }
+
+        lock.lock()
+        recorder = rec
+        fileURL = url
+        lock.unlock()
+        return url
+    }
+
+    func sampleNormalizedLevel() -> Float {
+        lock.lock()
+        let rec = recorder
+        lock.unlock()
+        guard let rec, rec.isRecording else { return 0 }
+        rec.updateMeters()
+        return HubVoiceAudioMeter.normalizedDecibels(rec.averagePower(forChannel: 0))
+    }
+
+    func stopAndReadData() -> Data? {
+        lock.lock()
+        let rec = recorder
+        let url = fileURL
+        recorder = nil
+        fileURL = nil
+        lock.unlock()
+
+        if let rec, rec.isRecording {
+            rec.stop()
+        }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+
+        guard let url else { return nil }
+        defer { try? FileManager.default.removeItem(at: url) }
+        return try? Data(contentsOf: url)
+    }
+
+    @discardableResult
+    func stopAndDiscard() -> Bool {
+        lock.lock()
+        let rec = recorder
+        let url = fileURL
+        recorder = nil
+        fileURL = nil
+        lock.unlock()
+
+        let wasRecording = rec?.isRecording ?? false
+        if let rec, rec.isRecording {
+            rec.stop()
+        }
+        if let url {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if rec != nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        return wasRecording
+    }
+}
+
 /// Thread-safe teardown box so nonisolated `deinit` on a `@MainActor` controller can
 /// safely cancel recognition tasks and remove NotificationCenter observers under Swift 6.
 private final class VoiceCleanupBox: @unchecked Sendable {
@@ -172,12 +268,15 @@ private final class VoiceCleanupBox: @unchecked Sendable {
 /// dictation updates only invalidate the local voice bar / button and never rebuild transcripts.
 @MainActor
 public final class HubVoiceInputController: Observable {
+    public typealias TranscribeHandler = @MainActor (Data, String, String) async throws -> HubVoiceTranscribeResponse
+
     private let observation = ObservationRegistrar()
 
     private var _state: HubVoiceInputState = .idle
     private var _audioLevel: Float = 0
     private var _elapsedSeconds: Int = 0
     private var _locale: HubVoiceLocale
+    private var _engineMode: HubVoiceEngineMode
     private var _permissionAlertTitle: String?
     private var _permissionAlertMessage: String?
     private var _permissionCanOpenSettings: Bool = false
@@ -226,6 +325,17 @@ public final class HubVoiceInputController: Observable {
         }
     }
 
+    public var engineMode: HubVoiceEngineMode {
+        get {
+            observation.access(self, keyPath: \.engineMode)
+            return _engineMode
+        }
+        set {
+            guard _engineMode != newValue else { return }
+            observation.withMutation(of: self, keyPath: \.engineMode) { _engineMode = newValue }
+        }
+    }
+
     public var permissionAlertTitle: String? {
         get {
             observation.access(self, keyPath: \.permissionAlertTitle)
@@ -261,27 +371,41 @@ public final class HubVoiceInputController: Observable {
 
     private var draftComposer = HubVoiceDraftComposer()
     private let audioBridge = VoiceAudioTapBridge()
+    private let fileRecorder = VoiceFileRecorderBridge()
     private let cleanupBox = VoiceCleanupBox()
     private var speechRecognizer: SFSpeechRecognizer?
+    private var activeSessionMode: HubVoiceEngineMode = .whisper
     private var sessionToken = UUID()
     private var elapsedTask: Task<Void, Never>?
+    private var meterTask: Task<Void, Never>?
+    private var transcribeTask: Task<Void, Never>?
     private var onTextUpdate: ((String) -> Void)?
     private var onCommitComplete: ((String) -> Void)?
     private var onNotify: ((String, Bool) -> Void)?
+    private var transcribeHandler: TranscribeHandler?
 
     public init() {
-        let saved = UserDefaults.standard.string(forKey: HubVoiceLocale.storageKey)
-        self._locale = saved.flatMap(HubVoiceLocale.init(rawValue:)) ?? .auto
+        let savedLocale = UserDefaults.standard.string(forKey: HubVoiceLocale.storageKey)
+        self._locale = savedLocale.flatMap(HubVoiceLocale.init(rawValue:)) ?? .auto
+        let savedEngine = UserDefaults.standard.string(forKey: HubVoiceEngineMode.storageKey)
+        self._engineMode = savedEngine.flatMap(HubVoiceEngineMode.init(rawValue:)) ?? .whisper
     }
 
     deinit {
         audioBridge.stop()
+        fileRecorder.stopAndDiscard()
         cleanupBox.teardownAll()
         elapsedTask?.cancel()
+        meterTask?.cancel()
+        transcribeTask?.cancel()
     }
 
     public var isRecording: Bool {
         state.isRecording
+    }
+
+    public var isTranscribing: Bool {
+        state.isTranscribing
     }
 
     public var isActive: Bool {
@@ -304,21 +428,48 @@ public final class HubVoiceInputController: Observable {
         permissionCanOpenSettings = false
     }
 
+    public func setEngineMode(_ nextMode: HubVoiceEngineMode) {
+        guard engineMode != nextMode else { return }
+        engineMode = nextMode
+        UserDefaults.standard.set(nextMode.rawValue, forKey: HubVoiceEngineMode.storageKey)
+        if state == .listening {
+            let base = draftComposer.composedText
+            let updateHandler = onTextUpdate
+            let commitHandler = onCommitComplete
+            let notifyHandler = onNotify
+            let trans = transcribeHandler
+            stopInternal(restoreOriginal: false)
+            if let updateHandler {
+                Task {
+                    await start(
+                        currentText: base,
+                        transcribe: trans,
+                        onTextUpdate: updateHandler,
+                        onCommitComplete: commitHandler,
+                        onNotify: notifyHandler
+                    )
+                }
+            }
+        }
+    }
+
     public func setLocale(_ nextLocale: HubVoiceLocale, restartIfRecording: Bool = true) {
         guard locale != nextLocale else { return }
         locale = nextLocale
         UserDefaults.standard.set(nextLocale.rawValue, forKey: HubVoiceLocale.storageKey)
-        if restartIfRecording && state == .listening {
+        if restartIfRecording && state == .listening && activeSessionMode == .system {
             let latestText = draftComposer.finish()
             let updateHandler = onTextUpdate
             let commitHandler = onCommitComplete
             let notifyHandler = onNotify
-            stopInternal(restoreOriginal: false, invokeCommit: false)
+            let trans = transcribeHandler
+            stopInternal(restoreOriginal: false)
             updateHandler?(latestText)
             if let updateHandler {
                 Task {
                     await start(
                         currentText: latestText,
+                        transcribe: trans,
                         onTextUpdate: updateHandler,
                         onCommitComplete: commitHandler,
                         onNotify: notifyHandler
@@ -330,16 +481,21 @@ public final class HubVoiceInputController: Observable {
 
     public func toggle(
         currentText: String,
+        transcribe: TranscribeHandler? = nil,
         onTextUpdate: @escaping (String) -> Void,
         onCommitComplete: ((String) -> Void)? = nil,
         onNotify: ((String, Bool) -> Void)? = nil
     ) {
+        if state == .transcribing {
+            return
+        }
         if state.isActive {
             finishAndCommit()
         } else {
             Task {
                 await start(
                     currentText: currentText,
+                    transcribe: transcribe,
                     onTextUpdate: onTextUpdate,
                     onCommitComplete: onCommitComplete,
                     onNotify: onNotify
@@ -350,6 +506,7 @@ public final class HubVoiceInputController: Observable {
 
     public func start(
         currentText: String,
+        transcribe: TranscribeHandler? = nil,
         onTextUpdate: @escaping (String) -> Void,
         onCommitComplete: ((String) -> Void)? = nil,
         onNotify: ((String, Bool) -> Void)? = nil
@@ -359,15 +516,51 @@ public final class HubVoiceInputController: Observable {
         self.onTextUpdate = onTextUpdate
         self.onCommitComplete = onCommitComplete
         self.onNotify = onNotify
+        self.transcribeHandler = transcribe
 
+        let desiredMode: HubVoiceEngineMode = (engineMode == .whisper && transcribe != nil) ? .whisper : .system
+        activeSessionMode = desiredMode
         state = .requestingPermission
 
-        let allowed = await ensurePermissions()
-        guard allowed else {
-            state = .idle
-            return
+        if desiredMode == .whisper {
+            let allowed = await ensureMicrophoneOnlyPermission()
+            guard allowed else {
+                state = .idle
+                return
+            }
+            startWhisperRecording(currentText: currentText)
+        } else {
+            let allowed = await ensureSystemSpeechPermissions()
+            guard allowed else {
+                state = .idle
+                return
+            }
+            startSystemDictation(currentText: currentText)
         }
+    }
 
+    private func startWhisperRecording(currentText: String) {
+        let token = UUID()
+        sessionToken = token
+        draftComposer.begin(baseText: currentText)
+        audioLevel = 0
+        elapsedSeconds = 0
+        installLifecycleObservers()
+
+        do {
+            _ = try fileRecorder.start()
+            state = .listening
+            startElapsedTimer(token: token, maxSeconds: 180)
+            startFileMeterPolling(token: token)
+        } catch {
+            stopInternal(restoreOriginal: false)
+            let msg = "无法启动麦克风录音：\(error.localizedDescription)"
+            state = .error(msg)
+            onNotify?(msg, true)
+        }
+    }
+
+    private func startSystemDictation(currentText: String) {
         let resolvedId = locale.resolvedLocaleIdentifier()
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: resolvedId)) ?? SFSpeechRecognizer()
         guard let recognizer else {
@@ -377,7 +570,7 @@ public final class HubVoiceInputController: Observable {
             return
         }
         guard recognizer.isAvailable else {
-            let msg = "系统语音识别服务暂不可用，请检查网络或稍后重试"
+            let msg = "系统语音识别服务暂不可用，请切换到 Whisper 高精度模式"
             state = .error(msg)
             onNotify?(msg, true)
             return
@@ -411,18 +604,17 @@ public final class HubVoiceInputController: Observable {
                     self.onTextUpdate?(merged)
                 }
                 if isFinal {
-                    self.finishAndCommit()
+                    self.finishSystemDictation()
                     return
                 }
                 if let errorMessage {
-                    // Ignore benign cancellation codes triggered when the user taps Done / Cancel.
                     if errorDomain == "kAFAssistantErrorDomain" && (errorCode == 216 || errorCode == 203 || errorCode == 1110) {
                         if self.state.isRecording {
-                            self.finishAndCommit()
+                            self.finishSystemDictation()
                         }
                         return
                     }
-                    self.handleRecognitionFailure(errorMessage)
+                    self.handleSystemRecognitionFailure(errorMessage)
                 }
             }
         }
@@ -436,9 +628,9 @@ public final class HubVoiceInputController: Observable {
                 }
             }
             state = .listening
-            startElapsedTimer(token: token)
+            startElapsedTimer(token: token, maxSeconds: 55)
         } catch {
-            stopInternal(restoreOriginal: false, invokeCommit: false)
+            stopInternal(restoreOriginal: false)
             let msg = "无法启动麦克风：\(error.localizedDescription)"
             state = .error(msg)
             onNotify?(msg, true)
@@ -448,10 +640,75 @@ public final class HubVoiceInputController: Observable {
     @discardableResult
     public func finishAndCommit() -> String {
         guard state.isActive else { return draftComposer.composedText }
+        if activeSessionMode == .whisper {
+            finishWhisperAndTranscribe()
+            return draftComposer.composedText
+        }
+        return finishSystemDictation()
+    }
+
+    private func finishWhisperAndTranscribe() {
+        guard state == .listening || state == .requestingPermission else { return }
+        let token = sessionToken
+        elapsedTask?.cancel()
+        elapsedTask = nil
+        meterTask?.cancel()
+        meterTask = nil
+        removeLifecycleObservers()
+
+        let audioData = fileRecorder.stopAndReadData()
+        audioLevel = 0
+
+        guard let audioData, audioData.count > 256 else {
+            state = .idle
+            elapsedSeconds = 0
+            onNotify?("录音时间太短，未捕获到语音", false)
+            return
+        }
+        guard let transcribeHandler else {
+            state = .idle
+            elapsedSeconds = 0
+            onNotify?("当前未连接 Mac Whisper 服务，请切换到「系统」听写模式", true)
+            return
+        }
+
+        let selectedLocale = locale.rawValue
+        let updateHandler = onTextUpdate
+        let commitHandler = onCommitComplete
+        let notifyHandler = onNotify
+        state = .transcribing
+
+        transcribeTask?.cancel()
+        transcribeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await transcribeHandler(audioData, "audio/mp4", selectedLocale)
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.state = .idle
+                self.elapsedSeconds = 0
+                if text.isEmpty {
+                    notifyHandler?("未识别到清晰语音，请靠近麦克风重试", false)
+                    return
+                }
+                let merged = self.draftComposer.updateTranscript(text, isFinal: true)
+                updateHandler?(merged)
+                commitHandler?(merged)
+            } catch {
+                guard !Task.isCancelled, self.sessionToken == token else { return }
+                self.state = .error(error.localizedDescription)
+                self.elapsedSeconds = 0
+                notifyHandler?("Whisper 转写失败：\(error.localizedDescription)", true)
+            }
+        }
+    }
+
+    @discardableResult
+    private func finishSystemDictation() -> String {
         let finalText = draftComposer.finish()
         let updateHandler = onTextUpdate
         let commitHandler = onCommitComplete
-        stopInternal(restoreOriginal: false, invokeCommit: false)
+        stopInternal(restoreOriginal: false)
         updateHandler?(finalText)
         commitHandler?(finalText)
         return finalText
@@ -461,22 +718,26 @@ public final class HubVoiceInputController: Observable {
         guard state.isActive else { return }
         let restored = draftComposer.cancel()
         let updateHandler = onTextUpdate
-        stopInternal(restoreOriginal: true, invokeCommit: false)
+        stopInternal(restoreOriginal: true)
         updateHandler?(restored)
     }
 
     public func stopSilentlyIfNeeded() {
         guard state.isActive else { return }
-        _ = finishAndCommit()
+        if activeSessionMode == .whisper {
+            stopInternal(restoreOriginal: false)
+        } else {
+            _ = finishSystemDictation()
+        }
     }
 
-    private func handleRecognitionFailure(_ message: String) {
+    private func handleSystemRecognitionFailure(_ message: String) {
         let hadSpoken = draftComposer.hasSpokenContent
         let finalText = draftComposer.finish()
         let updateHandler = onTextUpdate
         let commitHandler = onCommitComplete
         let notifyHandler = onNotify
-        stopInternal(restoreOriginal: false, invokeCommit: false)
+        stopInternal(restoreOriginal: false)
         if hadSpoken {
             updateHandler?(finalText)
             commitHandler?(finalText)
@@ -485,27 +746,40 @@ public final class HubVoiceInputController: Observable {
         notifyHandler?("语音识别中断：\(message)", true)
     }
 
-    private func stopInternal(restoreOriginal: Bool, invokeCommit: Bool) {
+    private func stopInternal(restoreOriginal: Bool) {
         sessionToken = UUID()
         elapsedTask?.cancel()
         elapsedTask = nil
+        meterTask?.cancel()
+        meterTask = nil
+        transcribeTask?.cancel()
+        transcribeTask = nil
         removeLifecycleObservers()
 
         audioBridge.stop()
+        fileRecorder.stopAndDiscard()
         cleanupBox.finishOrCancelRecognitionTask(cancel: restoreOriginal)
         speechRecognizer = nil
         audioLevel = 0
         elapsedSeconds = 0
         state = .idle
+    }
 
-        if invokeCommit {
-            let finalText = draftComposer.finish()
-            onTextUpdate?(finalText)
-            onCommitComplete?(finalText)
+    private func startFileMeterPolling(token: UUID) {
+        meterTask?.cancel()
+        meterTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(75))
+                guard let self, !Task.isCancelled, self.sessionToken == token, self.state == .listening else {
+                    return
+                }
+                let next = self.fileRecorder.sampleNormalizedLevel()
+                self.audioLevel = HubVoiceAudioMeter.smoothed(current: self.audioLevel, target: next)
+            }
         }
     }
 
-    private func startElapsedTimer(token: UUID) {
+    private func startElapsedTimer(token: UUID, maxSeconds: Int) {
         elapsedTask?.cancel()
         elapsedTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -514,9 +788,8 @@ public final class HubVoiceInputController: Observable {
                     return
                 }
                 self.elapsedSeconds += 1
-                // Apple SFSpeechRecognizer sessions have ~60s limit; commit gracefully at 55s.
-                if self.elapsedSeconds >= 55 {
-                    self.onNotify?("已达到单次语音识别时长上限，已自动保存转写内容", false)
+                if self.elapsedSeconds >= maxSeconds {
+                    self.onNotify?("已达到单次录音时长上限，正在自动转写", false)
                     self.finishAndCommit()
                     return
                 }
@@ -533,7 +806,7 @@ public final class HubVoiceInputController: Observable {
             let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if typeRaw == AVAudioSession.InterruptionType.began.rawValue {
                 Task { @MainActor [weak self] in
-                    self?.stopSilentlyIfNeeded()
+                    self?.finishAndCommit()
                 }
             }
         }
@@ -553,7 +826,30 @@ public final class HubVoiceInputController: Observable {
         cleanupBox.clearObservers()
     }
 
-    private func ensurePermissions() async -> Bool {
+    private func ensureMicrophoneOnlyPermission() async -> Bool {
+        var micStatus = Self.mapMicStatus(AVAudioApplication.shared.recordPermission)
+        let initial = HubVoicePermissionResolution.evaluateMicrophoneOnly(micStatus)
+        switch initial {
+        case .ready:
+            return true
+        case .denied(let title, let message, let openSettings):
+            presentPermissionDenied(title: title, message: message, openSettings: openSettings)
+            return false
+        case .needsRequest:
+            let granted = await AVAudioApplication.requestRecordPermission()
+            micStatus = granted ? .authorized : .denied
+            let after = HubVoicePermissionResolution.evaluateMicrophoneOnly(micStatus)
+            if case .ready = after {
+                return true
+            }
+            if case .denied(let title, let message, let openSettings) = after {
+                presentPermissionDenied(title: title, message: message, openSettings: openSettings)
+            }
+            return false
+        }
+    }
+
+    private func ensureSystemSpeechPermissions() async -> Bool {
         var speechStatus = Self.mapSpeechStatus(SFSpeechRecognizer.authorizationStatus())
         var micStatus = Self.mapMicStatus(AVAudioApplication.shared.recordPermission)
 
@@ -654,16 +950,16 @@ public struct HubVoiceInputButton: View {
 
     public var body: some View {
         let recording = controller.isRecording
-        let requesting = controller.state == .requestingPermission
+        let busy = controller.state == .requestingPermission || controller.isTranscribing
         Button(action: action) {
             switch style {
             case .compactTool:
                 Group {
-                    if requesting {
+                    if busy {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Image(systemName: recording ? "waveform.circle.fill" : "mic.fill")
-                            .font(.system(size: recording ? 14 : 12.5, weight: .semibold))
+                        Image(systemName: recording ? "stop.fill" : "mic.fill")
+                            .font(.system(size: recording ? 11.5 : 12.5, weight: .semibold))
                             .foregroundStyle(recording ? Color.white : HubTheme.textPrimary)
                     }
                 }
@@ -675,7 +971,7 @@ public struct HubVoiceInputButton: View {
 
             case .circleInput:
                 Group {
-                    if requesting {
+                    if busy {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: recording ? "stop.fill" : "mic.fill")
@@ -690,13 +986,13 @@ public struct HubVoiceInputButton: View {
 
             case .pillLabel:
                 HStack(spacing: 4) {
-                    if requesting {
+                    if busy {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: recording ? "stop.circle.fill" : "mic.fill")
                             .font(.system(size: 12, weight: .semibold))
                     }
-                    Text(recording ? "完成语音" : "语音")
+                    Text(controller.isTranscribing ? "识别中…" : (recording ? "完成语音" : "语音"))
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .foregroundStyle(recording ? Color.white : HubTheme.textPrimary)
@@ -706,8 +1002,8 @@ public struct HubVoiceInputButton: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isDisabled && !controller.isActive)
-        .accessibilityLabel(recording ? "停止并完成语音输入" : "开始语音输入")
+        .disabled((isDisabled && !controller.isActive) || controller.isTranscribing)
+        .accessibilityLabel(recording ? "停止并转写语音" : "开始语音输入")
     }
 }
 
@@ -725,43 +1021,74 @@ public struct HubVoiceRecordingBar: View {
             if controller.isActive {
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
-                        Circle()
-                            .fill(HubTheme.danger)
-                            .frame(width: 8, height: 8)
+                        if controller.isTranscribing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(HubTheme.accent)
+                            Text("Whisper 高精度识别中…")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(HubTheme.textPrimary)
+                                .lineLimit(1)
+                        } else {
+                            Circle()
+                                .fill(HubTheme.danger)
+                                .frame(width: 8, height: 8)
 
-                        VoiceMeterWaveformView(level: controller.audioLevel, active: controller.isRecording)
+                            VoiceMeterWaveformView(level: controller.audioLevel, active: controller.isRecording)
 
-                        Text(controller.state == .requestingPermission ? "请求权限…" : "正在聆听 \(controller.formattedElapsed)")
+                            Text(
+                                controller.state == .requestingPermission
+                                    ? "请求权限…"
+                                    : "\(controller.engineMode.shortLabel) \(controller.formattedElapsed)"
+                            )
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(HubTheme.textPrimary)
                             .lineLimit(1)
+                        }
                     }
 
                     Spacer(minLength: 4)
 
-                    Menu {
-                        ForEach(HubVoiceLocale.allCases) { option in
-                            Button {
-                                controller.setLocale(option)
-                            } label: {
-                                if controller.locale == option {
-                                    Label(option.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(option.displayName)
+                    if !controller.isTranscribing {
+                        Menu {
+                            Section("识别引擎") {
+                                ForEach(HubVoiceEngineMode.allCases) { mode in
+                                    Button {
+                                        controller.setEngineMode(mode)
+                                    } label: {
+                                        if controller.engineMode == mode {
+                                            Label(mode.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(mode.displayName)
+                                        }
+                                    }
                                 }
                             }
+                            Section("语音语言") {
+                                ForEach(HubVoiceLocale.allCases) { option in
+                                    Button {
+                                        controller.setLocale(option)
+                                    } label: {
+                                        if controller.locale == option {
+                                            Label(option.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(option.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "waveform.badge.mic")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(controller.locale.shortLabel)
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(HubTheme.textSecondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(HubTheme.surfaceSubtle))
                         }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(controller.locale.shortLabel)
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(HubTheme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(HubTheme.surfaceSubtle))
                     }
 
                     Button {
@@ -776,26 +1103,28 @@ public struct HubVoiceRecordingBar: View {
                     }
                     .buttonStyle(.plain)
 
-                    Button {
-                        _ = controller.finishAndCommit()
-                    } label: {
-                        Text("完成")
-                            .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(HubTheme.danger))
+                    if !controller.isTranscribing {
+                        Button {
+                            _ = controller.finishAndCommit()
+                        } label: {
+                            Text("完成")
+                                .font(.system(size: 11.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(HubTheme.danger))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(HubTheme.danger.opacity(0.11))
+                        .fill((controller.isTranscribing ? HubTheme.accent : HubTheme.danger).opacity(0.11))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(HubTheme.danger.opacity(0.32), lineWidth: 1)
+                                .stroke((controller.isTranscribing ? HubTheme.accent : HubTheme.danger).opacity(0.32), lineWidth: 1)
                         )
                 )
                 .transition(.opacity.combined(with: .move(edge: .bottom)))

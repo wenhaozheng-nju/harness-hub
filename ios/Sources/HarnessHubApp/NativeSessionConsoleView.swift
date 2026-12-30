@@ -3610,6 +3610,9 @@ private struct SessionComposerDockView: View {
         coordinator.triggerHaptic(.light)
         voiceController.toggle(
             currentText: composer.text,
+            transcribe: { audioData, mimeType, locale in
+                try await coordinator.transcribeVoiceAudio(audioData: audioData, mimeType: mimeType, locale: locale)
+            },
             onTextUpdate: { next in
                 composer.text = next
                 coordinator.persistSessionDraftDebounced()

@@ -1,5 +1,28 @@
 import Foundation
 
+public enum HubVoiceEngineMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case whisper = "whisper"
+    case system = "system"
+
+    public static let storageKey = "hh.voice.engine"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .whisper: return "Mac Whisper 高精度（推荐）"
+        case .system: return "iOS 系统实时听写"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .whisper: return "Whisper"
+        case .system: return "系统"
+        }
+    }
+}
+
 public enum HubVoiceLocale: String, CaseIterable, Identifiable, Codable, Sendable {
     case auto = "auto"
     case zhCN = "zh-CN"
@@ -12,7 +35,7 @@ public enum HubVoiceLocale: String, CaseIterable, Identifiable, Codable, Sendabl
 
     public var displayName: String {
         switch self {
-        case .auto: return "自动（跟随系统）"
+        case .auto: return "自动（中英混说）"
         case .zhCN: return "中文（普通话）"
         case .enUS: return "English (US)"
         case .zhHK: return "粤语（香港）"
@@ -63,6 +86,32 @@ public enum HubVoiceLocale: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
+public struct HubVoiceTranscribeResponse: Equatable, Sendable {
+    public let text: String
+    public let engine: String
+    public let model: String
+    public let language: String
+    public let elapsedMs: Int
+
+    public init(text: String, engine: String = "", model: String = "", language: String = "", elapsedMs: Int = 0) {
+        self.text = text
+        self.engine = engine
+        self.model = model
+        self.language = language
+        self.elapsedMs = elapsedMs
+    }
+
+    public static func fromJSON(_ obj: [String: Any]) -> HubVoiceTranscribeResponse {
+        HubVoiceTranscribeResponse(
+            text: HubJSON.str(obj, "text").trimmingCharacters(in: .whitespacesAndNewlines),
+            engine: HubJSON.str(obj, "engine"),
+            model: HubJSON.str(obj, "model"),
+            language: HubJSON.str(obj, "language"),
+            elapsedMs: HubJSON.optInt(obj, "elapsedMs") ?? 0
+        )
+    }
+}
+
 public enum HubVoicePermissionStatus: String, Equatable, Sendable {
     case notDetermined
     case authorized
@@ -74,6 +123,27 @@ public enum HubVoicePermissionResolution: Equatable, Sendable {
     case ready
     case needsRequest(speech: Bool, microphone: Bool)
     case denied(title: String, message: String, openSettings: Bool)
+
+    public static func evaluateMicrophoneOnly(_ microphone: HubVoicePermissionStatus) -> HubVoicePermissionResolution {
+        switch microphone {
+        case .authorized:
+            return .ready
+        case .notDetermined:
+            return .needsRequest(speech: false, microphone: true)
+        case .restricted:
+            return .denied(
+                title: "系统限制麦克风访问",
+                message: "当前设备的系统策略或屏幕使用时间限制了麦克风权限。",
+                openSettings: false
+            )
+        case .denied:
+            return .denied(
+                title: "未开启麦克风权限",
+                message: "请在 iOS 设置 → Harness Hub 中开启麦克风权限后再使用语音输入。",
+                openSettings: true
+            )
+        }
+    }
 
     public static func evaluate(
         speech: HubVoicePermissionStatus,
@@ -120,6 +190,7 @@ public enum HubVoiceInputState: Equatable, Sendable {
     case idle
     case requestingPermission
     case listening
+    case transcribing
     case finishing
     case error(String)
 
@@ -132,9 +203,13 @@ public enum HubVoiceInputState: Equatable, Sendable {
         }
     }
 
+    public var isTranscribing: Bool {
+        self == .transcribing
+    }
+
     public var isActive: Bool {
         switch self {
-        case .requestingPermission, .listening, .finishing:
+        case .requestingPermission, .listening, .transcribing, .finishing:
             return true
         default:
             return false
@@ -292,14 +367,18 @@ public struct HubVoiceDraftComposer: Equatable, Sendable {
 }
 
 public enum HubVoiceAudioMeter {
-    public static func normalizedLevel(rms: Float) -> Float {
-        guard rms.isFinite, rms > 0 else { return 0 }
-        let decibels = 20.0 * log10(rms)
+    public static func normalizedDecibels(_ decibels: Float) -> Float {
         guard decibels.isFinite else { return 0 }
         let minDb: Float = -54.0
         let maxDb: Float = -6.0
         let clamped = min(max(decibels, minDb), maxDb)
         return (clamped - minDb) / (maxDb - minDb)
+    }
+
+    public static func normalizedLevel(rms: Float) -> Float {
+        guard rms.isFinite, rms > 0 else { return 0 }
+        let decibels = 20.0 * log10(rms)
+        return normalizedDecibels(decibels)
     }
 
     public static func smoothed(current: Float, target: Float) -> Float {

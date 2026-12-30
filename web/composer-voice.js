@@ -57,6 +57,18 @@ export function detectSpeechRecognitionConstructor(win = typeof window !== "unde
   return typeof ctor === "function" ? ctor : null;
 }
 
+export function detectMediaRecorderSupport(
+  win = typeof window !== "undefined" ? window : null,
+  nav = typeof navigator !== "undefined" ? navigator : null
+) {
+  return Boolean(
+    win &&
+      typeof win.MediaRecorder === "function" &&
+      nav?.mediaDevices &&
+      typeof nav.mediaDevices.getUserMedia === "function"
+  );
+}
+
 export function resolveVoiceLang(preferredLocaleId, nav = typeof navigator !== "undefined" ? navigator : null) {
   const id = String(preferredLocaleId || "auto").trim();
   const matched = VOICE_LOCALES.find((item) => item.id === id);
@@ -75,21 +87,23 @@ export function formatVoiceError(errorCode, { isSecureContext = true } = {}) {
   switch (String(errorCode || "").toLowerCase()) {
     case "not-allowed":
     case "service-not-allowed":
+    case "notallowederror":
       if (!isSecureContext) {
-        return "当前为非 HTTPS 页面，浏览器禁止麦克风语音识别；请改用 HTTPS 入口或 iOS App 版语音输入";
+        return "当前为非 HTTPS 页面，浏览器禁止麦克风访问；请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入";
       }
       return "麦克风或语音识别权限已被拒绝，请在浏览器地址栏权限设置中开启";
     case "audio-capture":
+    case "notfounderror":
       return "未检测到可用麦克风设备，请检查系统音频输入设置";
     case "no-speech":
       return "未检测到语音输入，请靠近麦克风重试";
     case "network":
-      return "浏览器语音识别服务网络不可达，请检查网络或使用 iOS App 版原生语音输入";
+      return "浏览器语音识别服务网络不可达，请检查网络或使用 iOS App 版 Whisper 语音输入";
     case "aborted":
       return "";
     default:
       if (!isSecureContext) {
-        return "网页语音输入需要 HTTPS 或 localhost 安全上下文，也可直接使用 iOS App 版语音输入";
+        return "网页语音输入需要 HTTPS 或 localhost 安全上下文，也可直接使用 iOS App 版 Whisper 语音输入";
       }
       return errorCode ? `语音识别出错（${errorCode}）` : "语音识别暂不可用";
   }
@@ -109,10 +123,38 @@ function saveLocale(win, localeId) {
   } catch {}
 }
 
+function pickRecorderMimeType(MediaRecorderCtor) {
+  const candidates = [
+    "audio/webm;codecs=opus",
+    "audio/webm",
+    "audio/mp4",
+    "audio/ogg;codecs=opus",
+  ];
+  if (typeof MediaRecorderCtor?.isTypeSupported !== "function") return "";
+  for (const mime of candidates) {
+    if (MediaRecorderCtor.isTypeSupported(mime)) return mime;
+  }
+  return "";
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const comma = dataUrl.indexOf(",");
+      resolve(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(reader.error || new Error("读取录音失败"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function mountComposerVoice({
   button,
   statusEl,
   textarea,
+  transcribeAudio,
   notify,
   onInput,
   onStateChange,
@@ -130,7 +172,13 @@ export function mountComposerVoice({
 
   const doc = button.ownerDocument || (typeof document !== "undefined" ? document : null);
   let recognition = null;
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let mediaChunks = [];
+  let mediaMimeType = "audio/webm";
   let listening = false;
+  let transcribing = false;
+  let activeMode = "";
   let cancelRequested = false;
   let baseText = "";
   let committedText = "";
@@ -146,16 +194,29 @@ export function mountComposerVoice({
     onInput?.(nextValue);
   }
 
+  function releaseMediaStream() {
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks?.() || []) {
+        try {
+          track.stop();
+        } catch {}
+      }
+      mediaStream = null;
+    }
+  }
+
   function renderStatus() {
     button.classList.toggle("is-listening", listening);
     button.setAttribute("aria-pressed", String(listening));
-    const title = listening ? "停止并完成语音输入" : "语音输入";
+    button.disabled = transcribing;
+    const title = transcribing ? "Whisper 识别中…" : listening ? "停止并完成语音输入" : "语音输入";
     button.title = title;
     button.setAttribute("aria-label", title);
 
     if (!statusEl) return;
-    statusEl.hidden = !listening;
-    if (!listening) {
+    const visible = listening || transcribing;
+    statusEl.hidden = !visible;
+    if (!visible) {
       statusEl.replaceChildren?.();
       return;
     }
@@ -170,53 +231,70 @@ export function mountComposerVoice({
     dot.className = "composer-voice-dot";
     const label = doc.createElement("span");
     label.className = "composer-voice-label";
-    label.textContent = interimText ? `识别中：${interimText}` : "正在聆听，请开始说话…";
+    if (transcribing) {
+      label.textContent = "Whisper 高精度识别中…";
+    } else if (activeMode === "whisper") {
+      label.textContent = "Whisper 录音中，说完点「完成」转写…";
+    } else {
+      label.textContent = interimText ? `识别中：${interimText}` : "正在聆听，请开始说话…";
+    }
     indicator.append(dot, label);
 
     const actions = doc.createElement("span");
     actions.className = "composer-voice-actions";
 
-    const langBtn = doc.createElement("button");
-    langBtn.type = "button";
-    langBtn.className = "composer-voice-chip";
-    const currentLoc = VOICE_LOCALES.find((item) => item.id === localeId) || VOICE_LOCALES[0];
-    langBtn.textContent = currentLoc.label;
-    langBtn.title = "切换语音识别语言";
-    langBtn.addEventListener("click", () => {
-      const idx = VOICE_LOCALES.findIndex((item) => item.id === localeId);
-      const next = VOICE_LOCALES[(idx + 1) % VOICE_LOCALES.length];
-      localeId = next.id;
-      saveLocale(win, localeId);
-      if (listening) {
-        const snapshot = textarea.value;
-        stop({ silent: true });
-        textarea.value = snapshot;
-        start();
-      } else {
-        renderStatus();
-      }
-    });
+    if (!transcribing) {
+      const langBtn = doc.createElement("button");
+      langBtn.type = "button";
+      langBtn.className = "composer-voice-chip";
+      const currentLoc = VOICE_LOCALES.find((item) => item.id === localeId) || VOICE_LOCALES[0];
+      langBtn.textContent = currentLoc.label;
+      langBtn.title = "切换语音识别语言";
+      langBtn.addEventListener("click", () => {
+        const idx = VOICE_LOCALES.findIndex((item) => item.id === localeId);
+        const next = VOICE_LOCALES[(idx + 1) % VOICE_LOCALES.length];
+        localeId = next.id;
+        saveLocale(win, localeId);
+        if (listening && activeMode === "speech") {
+          const snapshot = textarea.value;
+          stop({ silent: true });
+          textarea.value = snapshot;
+          start();
+        } else {
+          renderStatus();
+        }
+      });
+      actions.append(langBtn);
+    }
 
     const cancelBtn = doc.createElement("button");
     cancelBtn.type = "button";
     cancelBtn.className = "composer-voice-chip";
     cancelBtn.textContent = "取消";
     cancelBtn.addEventListener("click", () => cancel());
+    actions.append(cancelBtn);
 
-    const doneBtn = doc.createElement("button");
-    doneBtn.type = "button";
-    doneBtn.className = "composer-voice-chip is-primary";
-    doneBtn.textContent = "完成";
-    doneBtn.addEventListener("click", () => stop());
+    if (!transcribing) {
+      const doneBtn = doc.createElement("button");
+      doneBtn.type = "button";
+      doneBtn.className = "composer-voice-chip is-primary";
+      doneBtn.textContent = "完成";
+      doneBtn.addEventListener("click", () => stop());
+      actions.append(doneBtn);
+    }
 
-    actions.append(langBtn, cancelBtn, doneBtn);
     row.append(indicator, actions);
     statusEl.replaceChildren(row);
   }
 
   function finishSession() {
     listening = false;
+    transcribing = false;
+    activeMode = "";
     recognition = null;
+    mediaRecorder = null;
+    mediaChunks = [];
+    releaseMediaStream();
     if (activeVoiceController === controller) {
       activeVoiceController = null;
     }
@@ -224,24 +302,108 @@ export function mountComposerVoice({
     onStateChange?.(false);
   }
 
-  function start() {
-    if (listening) return true;
+  async function startWhisperRecording() {
+    const isSecure = win?.isSecureContext !== false;
+    try {
+      const stream = await nav.mediaDevices.getUserMedia({ audio: true });
+      const mime = pickRecorderMimeType(win.MediaRecorder);
+      const recorder = mime ? new win.MediaRecorder(stream, { mimeType: mime }) : new win.MediaRecorder(stream);
+
+      mediaStream = stream;
+      mediaRecorder = recorder;
+      mediaChunks = [];
+      mediaMimeType = (recorder.mimeType || mime || "audio/webm").split(";", 1)[0];
+      baseText = String(textarea.value || "");
+      committedText = "";
+      interimText = "";
+      cancelRequested = false;
+      activeMode = "whisper";
+      listening = true;
+      activeVoiceController = controller;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev?.data && ev.data.size > 0) mediaChunks.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        const wasCancelled = cancelRequested;
+        const chunks = [...mediaChunks];
+        const mimeToSend = mediaMimeType;
+        releaseMediaStream();
+        mediaRecorder = null;
+        mediaChunks = [];
+        listening = false;
+
+        if (wasCancelled) {
+          applyTextareaValue(baseText);
+          finishSession();
+          return;
+        }
+        if (!chunks.length) {
+          notify?.("录音时间太短，未捕获到语音");
+          finishSession();
+          return;
+        }
+
+        transcribing = true;
+        renderStatus();
+        try {
+          const blob = new Blob(chunks, { type: mimeToSend });
+          const audioBase64 = await blobToBase64(blob);
+          if (cancelRequested) {
+            applyTextareaValue(baseText);
+            finishSession();
+            return;
+          }
+          const result = await transcribeAudio({
+            audioBase64,
+            mimeType: mimeToSend,
+            locale: localeId,
+          });
+          if (cancelRequested) {
+            applyTextareaValue(baseText);
+            finishSession();
+            return;
+          }
+          const text = String(result?.text || "").trim();
+          if (!text) {
+            notify?.("未识别到清晰语音，请靠近麦克风重试");
+          } else {
+            applyTextareaValue(joinVoiceText(baseText, text));
+          }
+        } catch (err) {
+          notify?.(`Whisper 转写失败：${err?.message || err}`);
+        } finally {
+          finishSession();
+        }
+      };
+
+      renderStatus();
+      onStateChange?.(true);
+      recorder.start(250);
+      textarea.focus?.();
+      return true;
+    } catch (err) {
+      finishSession();
+      const msg = formatVoiceError(err?.name || err?.message, { isSecureContext: isSecure });
+      notify?.(msg || `无法启动麦克风：${err?.message || err}`);
+      return false;
+    }
+  }
+
+  function startSpeechRecognition() {
     const SpeechRecognitionCtor = detectSpeechRecognitionConstructor(win);
     const isSecure = win?.isSecureContext !== false;
     if (!SpeechRecognitionCtor) {
       notify?.(
         isSecure
-          ? "当前浏览器不支持 Web 语音识别，建议使用 Chrome / Safari 或 iOS App 版语音输入"
-          : "当前浏览器或非 HTTPS 页面不支持网页语音识别，请改用 HTTPS 入口或 iOS App 版语音输入"
+          ? "当前浏览器不支持语音输入，建议使用 Chrome / Safari 或 iOS App 版 Whisper 语音输入"
+          : "非 HTTPS 页面下浏览器禁止麦克风访问，请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入"
       );
       return false;
     }
     if (!isSecure) {
       notify?.("非 HTTPS 页面下浏览器可能拦截麦克风权限，若无法识别请改用 HTTPS 入口或 iOS App 版");
-    }
-
-    if (activeVoiceController && activeVoiceController !== controller) {
-      activeVoiceController.stop();
     }
 
     const instance = new SpeechRecognitionCtor();
@@ -253,6 +415,7 @@ export function mountComposerVoice({
     committedText = "";
     interimText = "";
     cancelRequested = false;
+    activeMode = "speech";
 
     instance.onresult = (event) => {
       if (recognition !== instance || cancelRequested) return;
@@ -312,8 +475,32 @@ export function mountComposerVoice({
     }
   }
 
+  function start() {
+    if (listening || transcribing) return true;
+    if (activeVoiceController && activeVoiceController !== controller) {
+      activeVoiceController.stop({ silent: true });
+    }
+    if (typeof transcribeAudio === "function" && detectMediaRecorderSupport(win, nav)) {
+      startWhisperRecording();
+      return true;
+    }
+    return startSpeechRecognition();
+  }
+
   function stop({ silent = false } = {}) {
-    if (!listening || !recognition) return;
+    if (!listening) return;
+    if (activeMode === "whisper" && mediaRecorder) {
+      cancelRequested = Boolean(silent);
+      try {
+        if (mediaRecorder.state !== "inactive") mediaRecorder.stop();
+        else finishSession();
+      } catch (err) {
+        finishSession();
+        if (!silent) notify?.(`停止录音失败：${err?.message || err}`);
+      }
+      return;
+    }
+    if (!recognition) return;
     cancelRequested = false;
     const active = recognition;
     const finalMerged = mergeVoiceTranscript(baseText, committedText, interimText);
@@ -327,23 +514,39 @@ export function mountComposerVoice({
   }
 
   function cancel() {
-    if (!listening || !recognition) return;
+    if (!listening && !transcribing) return;
     cancelRequested = true;
+    if (activeMode === "whisper") {
+      const rec = mediaRecorder;
+      applyTextareaValue(baseText);
+      if (rec && rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch {
+          finishSession();
+        }
+      } else {
+        finishSession();
+      }
+      return;
+    }
     const active = recognition;
     applyTextareaValue(baseText);
     finishSession();
     try {
-      active.abort ? active.abort() : active.stop();
+      active?.abort ? active.abort() : active?.stop?.();
     } catch {}
   }
 
   button.addEventListener("click", () => {
+    if (transcribing) return;
     if (listening) stop();
     else start();
   });
 
   const controller = {
     isListening: () => listening,
+    isTranscribing: () => transcribing,
     start,
     stop,
     cancel,

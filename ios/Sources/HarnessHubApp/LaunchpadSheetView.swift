@@ -994,6 +994,9 @@ public struct LaunchpadSheetView: View {
                     coordinator.triggerHaptic(.light)
                     voiceController.toggle(
                         currentText: promptComposer.text,
+                        transcribe: { audioData, mimeType, locale in
+                            try await coordinator.transcribeVoiceAudio(audioData: audioData, mimeType: mimeType, locale: locale)
+                        },
                         onTextUpdate: { next in
                             promptComposer.text = next
                         },

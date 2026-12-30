@@ -2417,6 +2417,30 @@ public actor HubAPIClient {
         return HubJSON.dict(obj, "thread").flatMap(AssistantThreadDetail.fromJSON)
     }
 
+    // MARK: Voice Transcription (Mac Whisper)
+
+    public func transcribeVoiceAudio(
+        endpoint: HubEndpoint,
+        audioData: Data,
+        mimeType: String = "audio/mp4",
+        locale: String = "auto"
+    ) async throws -> HubVoiceTranscribeResponse {
+        let body: [String: Any] = [
+            "audioBase64": audioData.base64EncodedString(),
+            "mimeType": mimeType,
+            "locale": locale,
+        ]
+        let data = try await performJSON(
+            endpoint: endpoint,
+            method: "POST",
+            path: "/api/voice/transcribe",
+            body: body,
+            timeout: 65
+        )
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        return HubVoiceTranscribeResponse.fromJSON(obj)
+    }
+
     // MARK: Cross-Harness
 
     public func fetchCrossHarnessLinks(

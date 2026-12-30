@@ -776,6 +776,7 @@ function bindStaticEvents() {
     button: document.getElementById("astBtnVoice"),
     statusEl: document.getElementById("astVoiceStatus"),
     textarea: ta,
+    transcribeAudio: (payload) => ast.deps.api("/api/voice/transcribe", { method: "POST", body: JSON.stringify(payload) }),
     notify: (message) => ast.deps.toast?.(message),
   }) : null;
   ast.composerQuotes = mountComposerQuotes({
