@@ -40,6 +40,41 @@ function transcript(text) {
   }) + "\n";
 }
 
+test("concurrent cold directory and detail requests share native rollout reads", async (t) => {
+  const { archivedRoot, codex } = await createFixture(t);
+  const sessions = path.join(archivedRoot, "..", "sessions");
+  await fs.mkdir(sessions);
+  const firstPath = path.join(sessions, "rollout-first.jsonl");
+  const secondPath = path.join(sessions, "rollout-second.jsonl");
+  await fs.writeFile(firstPath, transcript("first reply"));
+  await fs.writeFile(secondPath, transcript("second reply"));
+  const [firstReadPath, secondReadPath] = await Promise.all([fs.realpath(firstPath), fs.realpath(secondPath)]);
+
+  const open = fs.open;
+  const reads = new Map();
+  t.mock.method(fs, "open", (file, ...args) => {
+    reads.set(file, (reads.get(file) || 0) + 1);
+    return open(file, ...args);
+  });
+  const [directory, first, second] = await Promise.all([
+    codex.listSessions(),
+    codex.getSessionDetail("first"),
+    codex.getSessionDetail("second"),
+  ]);
+  assert.deepEqual(new Set(directory.map(({ id }) => id)), new Set(["first", "second"]));
+  assert.equal(first.messages.at(-1)?.text, "first reply");
+  assert.equal(second.messages.at(-1)?.text, "second reply");
+  assert.equal(reads.get(firstReadPath), 1);
+  assert.equal(reads.get(secondReadPath), 1);
+
+  await fs.writeFile(firstPath, transcript("fresh reply after reopening"));
+  const [refreshed, reopened] = await Promise.all([codex.listSessions(), codex.getSessionDetail("first")]);
+  assert.equal(refreshed.find(({ id }) => id === "first")?.preview, "fresh reply after reopening");
+  assert.equal(reopened.messages.at(-1)?.text, "fresh reply after reopening");
+  assert.equal(reads.get(firstReadPath), 2);
+  assert.equal(reads.get(secondReadPath), 1);
+});
+
 test("rollout tool calls and outputs retain the exact native turn", () => {
   const rows = [
     { type: "event_msg", payload: { type: "task_started", turn_id: "turn-a" } },

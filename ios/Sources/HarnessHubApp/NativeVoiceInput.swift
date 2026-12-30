@@ -16,6 +16,7 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var tapInstalled = false
+    private var ownsAudioSession = false
     private var lastMeterSentUptime: TimeInterval = 0
 
     func start(
@@ -31,6 +32,17 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
             options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
         )
         try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+        lock.lock()
+        ownsAudioSession = true
+        lock.unlock()
+
+        var started = false
+        defer {
+            if !started {
+                stop()
+            }
+        }
 
         let audioEngine = AVAudioEngine()
         let inputNode = audioEngine.inputNode
@@ -78,6 +90,7 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
 
         audioEngine.prepare()
         try audioEngine.start()
+        started = true
     }
 
     func stop() {
@@ -85,9 +98,11 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
         let activeEngine = engine
         let activeRequest = request
         let hadTap = tapInstalled
+        let shouldDeactivate = ownsAudioSession
         engine = nil
         request = nil
         tapInstalled = false
+        ownsAudioSession = false
         lock.unlock()
 
         if let activeEngine {
@@ -100,7 +115,9 @@ private final class VoiceAudioTapBridge: @unchecked Sendable {
         }
         activeRequest?.endAudio()
 
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if shouldDeactivate {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private static func computeRMS(buffer: AVAudioPCMBuffer) -> Float {
@@ -143,6 +160,13 @@ private final class VoiceFileRecorderBridge: @unchecked Sendable {
 
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("hh-voice-\(UUID().uuidString).wav")
+        var started = false
+        defer {
+            if !started {
+                try? FileManager.default.removeItem(at: url)
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: 16_000.0,
@@ -154,8 +178,6 @@ private final class VoiceFileRecorderBridge: @unchecked Sendable {
         let rec = try AVAudioRecorder(url: url, settings: settings)
         rec.isMeteringEnabled = true
         guard rec.prepareToRecord(), rec.record() else {
-            try? FileManager.default.removeItem(at: url)
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw NSError(
                 domain: "HubVoiceInput",
                 code: -11,
@@ -167,6 +189,7 @@ private final class VoiceFileRecorderBridge: @unchecked Sendable {
         recorder = rec
         fileURL = url
         lock.unlock()
+        started = true
         return url
     }
 
@@ -190,7 +213,9 @@ private final class VoiceFileRecorderBridge: @unchecked Sendable {
         if let rec, rec.isRecording {
             rec.stop()
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if rec != nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
 
         guard let url else { return nil }
         defer { try? FileManager.default.removeItem(at: url) }

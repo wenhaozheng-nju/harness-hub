@@ -128,6 +128,15 @@ function parseNativeModelCatalog(items) {
     .filter((model) => model?.id);
 }
 
+function rolloutFileInfo(filePath, stat) {
+  return {
+    path: filePath,
+    mtimeMs: Number(stat.mtimeNs) / 1e6,
+    birthtimeMs: Number(stat.birthtimeNs || stat.mtimeNs) / 1e6,
+    signature: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+  };
+}
+
 function rolloutTail(buffer, truncated) {
   const text = buffer.toString("utf8");
   if (!truncated) return text;
@@ -192,16 +201,7 @@ async function walkJsonlFiles(rootDir, out = [], depth = 0) {
       await walkJsonlFiles(full, out, depth + 1);
     } else if (entry.isFile() && /\.jsonl(?:\.zst)?$/i.test(entry.name)) {
       try {
-        const stat = statSync(full, { bigint: true });
-        const mtimeMs = Number(stat.mtimeNs) / 1e6;
-        const birthtimeMs = Number(stat.birthtimeNs || stat.mtimeNs) / 1e6;
-        out.push({
-          path: full,
-          mtimeMs,
-          mtimeNs: stat.mtimeNs,
-          size: Number(stat.size),
-          birthtimeMs: birthtimeMs || mtimeMs
-        });
+        out.push(rolloutFileInfo(full, statSync(full, { bigint: true })));
       } catch {
         // ignore disappearing files
       }
@@ -1021,6 +1021,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
   const allowedRoots = [codexHome, codexSessionsDir, hubStoreDir];
   const activeProcs = new Map();
   const compressedCache = new Map();
+  const pendingRolloutReads = new Map();
   const rolloutSummaryCache = new Map();
   const hubFileCache = new Map();
   let sqliteThreadsCache = { sig: "", entries: [] };
@@ -1588,6 +1589,25 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     return dbMap;
   };
 
+  const readParsedRollout = async (confinedPath, fileInfo) => {
+    const { signature } = fileInfo;
+    let pending = pendingRolloutReads.get(confinedPath);
+    if (pending?.signature !== signature) {
+      const read = readBoundedText(confinedPath, compressedCache).then((text) => (
+        text ? parseCodexRollout(text, fileInfo) : null
+      ));
+      pending = { signature, read };
+      pendingRolloutReads.set(confinedPath, pending);
+      const cleanup = () => {
+        if (pendingRolloutReads.get(confinedPath) === pending) pendingRolloutReads.delete(confinedPath);
+      };
+      read.then(cleanup, cleanup);
+    }
+    const parsed = await pending.read;
+    // SQLite and Hub metadata are applied separately by each caller.
+    return parsed && { ...parsed, session: { ...parsed.session } };
+  };
+
   const readRolloutFromPath = async (rolloutPath, dbSession = null) => {
     const cleanRolloutPath = stripWinVerbatimPrefix(String(rolloutPath || "").trim());
     if (!/\.jsonl(?:\.zst)?$/i.test(cleanRolloutPath)) return null;
@@ -1597,15 +1617,10 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     for (const candidate of [cleanRolloutPath, alternatePath]) {
       try {
         const confinedRollout = assertPathUnderRoots(candidate, [codexSessionsDir, codexHome]);
-        const stat = await fs.stat(confinedRollout);
+        const stat = await fs.stat(confinedRollout, { bigint: true });
         if (!stat.isFile()) continue;
-        const text = await readBoundedText(confinedRollout, compressedCache);
-        if (!text) continue;
-        const parsed = parseCodexRollout(text, {
-          path: confinedRollout,
-          mtimeMs: stat.mtimeMs,
-          birthtimeMs: stat.birthtimeMs || stat.mtimeMs
-        });
+        const parsed = await readParsedRollout(confinedRollout, rolloutFileInfo(confinedRollout, stat));
+        if (!parsed) continue;
         // SQLite supplies the original identity and session metadata even if
         // the bounded rollout tail no longer includes its opening metadata.
         if (dbSession) {
@@ -1699,12 +1714,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
         const cachedSummary = rolloutSummaryCache.get(confined);
         let parsed = null;
         let hydrated = false;
-        if (
-          cachedSummary &&
-          cachedSummary.mtimeMs === fileInfo.mtimeMs &&
-          cachedSummary.size === fileInfo.size &&
-          cachedSummary.mtimeNs === fileInfo.mtimeNs
-        ) {
+        if (cachedSummary?.signature === fileInfo.signature) {
           rolloutSummaryCache.delete(confined);
           rolloutSummaryCache.set(confined, cachedSummary);
           parsed = {
@@ -1714,13 +1724,10 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
             dialogueCount: cachedSummary.summary.dialogueCount
           };
         } else {
-          const text = await readBoundedText(confined, compressedCache);
-          if (!text) continue;
-          const fullParsed = parseCodexRollout(text, fileInfo);
+          const fullParsed = await readParsedRollout(confined, fileInfo);
+          if (!fullParsed) continue;
           const summaryEntry = {
-            mtimeMs: fileInfo.mtimeMs,
-            mtimeNs: fileInfo.mtimeNs,
-            size: fileInfo.size,
+            signature: fileInfo.signature,
             summary: {
               session: { ...fullParsed.session },
               messageCount: fullParsed.messages.length,

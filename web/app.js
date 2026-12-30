@@ -445,6 +445,9 @@ function clearSensitiveUiAndCache() {
   if ($("messagesViewport")) $("messagesViewport").innerHTML = "";
   setChatHeaderExpanded(false);
   $("chatStage")?.classList.add("hidden");
+  $("chatStage")?.classList.remove("retain-transcript-layout");
+  $("chatStage")?.setAttribute("inert", "");
+  $("chatStage")?.setAttribute("aria-hidden", "true");
   $("heroStage")?.classList.remove("hidden");
 }
 
@@ -5116,7 +5119,10 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   }
   document.documentElement.setAttribute("data-accent", harness);
   $("heroStage").classList.add("hidden");
-  $("chatStage").classList.remove("hidden");
+  const chatStage = $("chatStage");
+  chatStage.classList.remove("hidden", "retain-transcript-layout");
+  chatStage.removeAttribute("inert");
+  chatStage.removeAttribute("aria-hidden");
   $("sessionRail").classList.remove("is-open");
   $("drawerBackdrop").classList.remove("is-open");
   renderSessionRail({ selectionOnly: true });
@@ -5374,8 +5380,8 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
     } catch {}
     activeSessionAbortCtrl = null;
   }
-  const keepTranscriptMounted = state.chatDetail?.session?.status === "idle" &&
-    Boolean(state.activeSession && renderedChatState.sessionKey === state.activeSession.harness + ":" + state.activeSession.id);
+  const keepTranscriptMounted = Boolean(state.chatDetail?.session && state.activeSession &&
+    renderedChatState.sessionKey === state.activeSession.harness + ":" + state.activeSession.id);
   if (keepTranscriptMounted) renderedChatState.hiddenDetail = state.chatDetail;
   sessionLoadSeq += 1;
   state.activeSession = null;
@@ -5428,7 +5434,11 @@ function showHeroLaunchpad({ syncHash = true } = {}) {
   lastInteractionDockSig = "";
   $("jumpBottomWrap")?.classList.add("hidden");
   document.documentElement.setAttribute("data-accent", state.selectedHarness);
-  $("chatStage").classList.add("hidden");
+  const chatStage = $("chatStage");
+  chatStage.classList.toggle("retain-transcript-layout", Boolean(keepTranscriptMounted));
+  chatStage.setAttribute("inert", "");
+  chatStage.setAttribute("aria-hidden", "true");
+  chatStage.classList.add("hidden");
   $("heroStage").classList.remove("hidden");
   if (syncHash && state.activeView === "launchpad") {
     syncHashRoute({ view: "launchpad" });

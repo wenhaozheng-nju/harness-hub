@@ -87,8 +87,9 @@ test("a completed reply survives back to launchpad and reopening before native h
 
   const reopen = async (title) => {
     session.title = title;
-    await page.locator("#btnBrandHome").click();
-    await page.locator("#heroStage").waitFor({ state: "visible" });
+    const hero = page.locator("#heroStage");
+    if (!await hero.isVisible()) await page.locator("#btnBrandHome").click();
+    await hero.waitFor({ state: "visible" });
     const read = page.waitForResponse((res) => res.url().includes("/api/sessions/codex/history") && res.ok());
     await card.click();
     const payload = await (await read).json();
@@ -96,6 +97,14 @@ test("a completed reply survives back to launchpad and reopening before native h
     return payload;
   };
   const mountedFinal = await final.elementHandle();
+  await page.locator("#btnBrandHome").click();
+  await page.locator("#heroStage").waitFor({ state: "visible" });
+  const retainedLayout = await mountedFinal.evaluate((node) => {
+    const stage = node.closest("#chatStage");
+    return { laidOut: node.getBoundingClientRect().width > 0, hidden: getComputedStyle(node).visibility === "hidden",
+      inert: stage.inert, ariaHidden: stage.getAttribute("aria-hidden") };
+  });
+  assert.deepEqual(retainedLayout, { laidOut: true, hidden: true, inert: true, ariaHidden: "true" });
   assert.deepEqual((await reopen("Lagging history received")).messages.map(({ id }) => id), ["prompt"]);
   assert.equal(await final.count(), 1, "the completed reply remains visible after the stale read settles");
   assert.ok(await mountedFinal.evaluate((node) => node.isConnected),
@@ -121,6 +130,14 @@ test("a completed reply survives back to launchpad and reopening before native h
   emit({ type: "run.delta", runId: "run-c", turnId: "turn-c", text: streamedText });
   const streamed = transcript.getByText(streamedText, { exact: true });
   await streamed.waitFor();
+  const runningPrompt = await transcript.getByText(currentPrompt.text, { exact: true }).elementHandle();
+  await page.locator("#btnBrandHome").click();
+  assert.ok(await runningPrompt.evaluate((node) => node.isConnected && node.getBoundingClientRect().width > 0),
+    "a running transcript keeps its layout while the launchpad is visible");
+  await card.click();
+  await streamed.waitFor({ state: "visible" });
+  assert.ok(await runningPrompt.evaluate((node) => node.isConnected),
+    "returning to the running session preserves its existing message node");
   await page.locator("#btnBrandHome").click();
   await page.locator("#heroStage").waitFor({ state: "visible" });
   emit({ type: "run.completed", runId: "run-c", turnId: "turn-c", text: streamedText });
