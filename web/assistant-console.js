@@ -772,12 +772,12 @@ function bindStaticEvents() {
     unsupportedMessage: () => "当前没有可接收图片的在线执行引擎",
     notify: (message) => ast.deps.toast?.(message),
   });
-  ast.composerVoice = mountComposerVoice({
+  ast.composerVoice = typeof mountComposerVoice === "function" ? mountComposerVoice({
     button: document.getElementById("astBtnVoice"),
     statusEl: document.getElementById("astVoiceStatus"),
     textarea: ta,
     notify: (message) => ast.deps.toast?.(message),
-  });
+  }) : null;
   ast.composerQuotes = mountComposerQuotes({
     previews: document.getElementById("astQuotePreviews"),
     textarea: ta,

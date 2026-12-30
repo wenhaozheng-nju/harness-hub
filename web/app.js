@@ -389,8 +389,8 @@ function clearSensitiveUiAndCache() {
   state.activeSession = null;
   launchImages?.clearAll();
   followupImages?.clearAll();
-  launchVoice?.stop({ silent: true });
-  followupVoice?.stop({ silent: true });
+  if (typeof launchVoice !== "undefined") launchVoice?.stop({ silent: true });
+  if (typeof followupVoice !== "undefined") followupVoice?.stop({ silent: true });
   followupQuotes?.clearAll?.();
   selectionQuotePopover?.hide?.();
   followupQueue?.clearImages();
@@ -5086,8 +5086,8 @@ async function openSession(harness, id, { syncHash = true } = {}) {
     return activeSessionLoadInFlight.promise;
   }
   if (!sameSession) {
-    followupVoice?.stop({ silent: true });
-    launchVoice?.stop({ silent: true });
+    if (typeof followupVoice !== "undefined") followupVoice?.stop({ silent: true });
+    if (typeof launchVoice !== "undefined") launchVoice?.stop({ silent: true });
   }
   if (!sameSession) flushPreviewPersist();
   if (!sameSession && prevKey && $("followupInput")) {
@@ -8904,12 +8904,12 @@ function bindEvents() {
     getSupport: () => state.capabilities?.[state.selectedHarness]?.supportsImageInput === true,
     notify: toast,
   });
-  launchVoice = mountComposerVoice({
+  launchVoice = typeof mountComposerVoice === "function" ? mountComposerVoice({
     button: $("btnLaunchVoice"),
     statusEl: $("launchVoiceStatus"),
     textarea: $("inputPrompt"),
     notify: toast,
-  });
+  }) : null;
   followupImages = mountComposerImages({
     button: $("btnFollowupImage"),
     input: $("followupImageInput"),
@@ -8932,12 +8932,12 @@ function bindEvents() {
     },
     notify: toast,
   });
-  followupVoice = mountComposerVoice({
+  followupVoice = typeof mountComposerVoice === "function" ? mountComposerVoice({
     button: $("btnFollowupVoice"),
     statusEl: $("followupVoiceStatus"),
     textarea: $("followupInput"),
     notify: toast,
-  });
+  }) : null;
   followupQuotes = mountComposerQuotes({
     previews: $("followupQuotePreviews"),
     textarea: $("followupInput"),
@@ -8997,7 +8997,7 @@ function bindEvents() {
 
   $("launchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    launchVoice?.stop({ silent: true });
+    if (typeof launchVoice !== "undefined") launchVoice?.stop({ silent: true });
     const input = $("inputPrompt");
     const draft = input.value;
     const prompt = draft.trim();
@@ -9362,7 +9362,7 @@ function bindEvents() {
 
   $("followupForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    followupVoice?.stop({ silent: true });
+    if (typeof followupVoice !== "undefined") followupVoice?.stop({ silent: true });
     const btn = $("btnFollowupSend");
     const queueBtn = $("btnFollowupQueue");
     const steerBtn = $("btnFollowupSteer");
