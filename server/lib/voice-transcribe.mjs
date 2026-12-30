@@ -35,6 +35,16 @@ const DEFAULT_PROMPT_EN =
 const DEFAULT_PROMPT_YUE =
   "唔該幫我喺 Harness Hub 入面檢查一下 Codex、Copilot API、Antigravity、OpenClaw、Claude 同 Gemini 嘅 bug，睇下最新 git diff 同日誌，再將 iOS 嘅 IPA 同步去 iCloud 同 NAS Bridge。";
 
+const DEFAULT_REMOTE_HOTWORDS =
+  "Harness Hub, Codex, Copilot API, Antigravity, OpenClaw, Claude, Gemini, Whisper, Qwen, git diff, PR, CI, Playwright, SSE, nginx, iOS, IPA, iCloud, NAS Bridge, Windows, Mac";
+
+const REMOTE_HEALTH_TTL_OK_MS = 10_000;
+const REMOTE_HEALTH_TTL_FAIL_MS = 15_000;
+const REMOTE_HEALTH_TIMEOUT_MS = 2_000;
+const DEFAULT_REMOTE_TIMEOUT_MS = 35_000;
+
+const remoteHealthCache = new Map();
+
 const WATERMARK_HALLUCINATION_GLOBAL_RE =
   /(?:请不吝点赞订阅转发打赏支持明镜与点点栏目|請不吝點贊訂閱轉發打賞支持明鏡與點點欄目|优优独播剧场[—\-–\s]*YoYo Television Series Exclusive|字幕由\s*Amara\.org[^\n。！？.!?]*|Subtitles by the Amara\.org community\.?|Thank you for watching[.!]*|Thanks for watching[.!]*|MBC\s*뉴스[^\n.!?]*|ご視聴ありがとうございました。?)/gi;
 
@@ -159,7 +169,19 @@ export function discoverWhisperVadModel(env = process.env) {
 }
 
 export function resolveVoiceRuntime(env = process.env) {
-  const whisperServerUrl = String(env.HARNESS_HUB_WHISPER_SERVER_URL || "").trim().replace(/\/+$/, "");
+  const rawServerUrls = String(
+    env.HARNESS_HUB_VOICE_SERVER_URL || env.HARNESS_HUB_WHISPER_SERVER_URL || ""
+  ).trim();
+  const remoteServerUrls = Array.from(
+    new Set(
+      rawServerUrls
+        .split(",")
+        .map((item) => item.trim().replace(/\/+$/, ""))
+        .filter((item) => /^https?:\/\//i.test(item))
+    )
+  );
+  const whisperServerUrl = remoteServerUrls[0] || "";
+  const remoteModelHint = String(env.HARNESS_HUB_VOICE_SERVER_MODEL || "").trim();
   const whisperBin = findExecutable([
     String(env.HARNESS_HUB_WHISPER_BIN || "").trim(),
     "/opt/homebrew/bin/whisper-cli",
@@ -175,26 +197,36 @@ export function resolveVoiceRuntime(env = process.env) {
     "/usr/local/bin/ffmpeg",
     "ffmpeg",
   ]);
+  const hasLocalFallback = Boolean(whisperBin && modelPath);
+  const fallbackModelName = hasLocalFallback ? path.basename(modelPath) : "";
 
   if (whisperServerUrl) {
     return {
       available: true,
-      backend: "whisper-server",
+      backend: "remote-asr",
       whisperServerUrl,
+      remoteServerUrls,
+      remoteModelHint,
+      hasLocalFallback,
+      fallbackModelName,
       whisperBin,
       modelPath,
-      modelName: modelPath ? path.basename(modelPath) : "whisper-server",
+      modelName: remoteModelHint || "remote-asr",
       vadModelPath,
       vadModelName,
       ffmpegBin,
       reason: "",
     };
   }
-  if (whisperBin && modelPath) {
+  if (hasLocalFallback) {
     return {
       available: true,
       backend: "whisper-cli",
       whisperServerUrl: "",
+      remoteServerUrls: [],
+      remoteModelHint: "",
+      hasLocalFallback: true,
+      fallbackModelName,
       whisperBin,
       modelPath,
       modelName: path.basename(modelPath),
@@ -211,14 +243,155 @@ export function resolveVoiceRuntime(env = process.env) {
     available: false,
     backend: "none",
     whisperServerUrl: "",
+    remoteServerUrls: [],
+    remoteModelHint: "",
+    hasLocalFallback: false,
+    fallbackModelName: "",
     whisperBin,
     modelPath,
     modelName: "",
     vadModelPath,
     vadModelName,
     ffmpegBin,
-    reason: `服务端未检测到 ${missing.join(" 与 ")}，请在 Mac 安装 whisper-cpp 并放置 ggml 模型（或配置 HARNESS_HUB_WHISPER_MODEL）`,
+    reason: `服务端未检测到 ${missing.join(" 与 ")}，请配置远程语音服务（HARNESS_HUB_VOICE_SERVER_URL）或在本机安装 whisper-cpp 并放置 ggml 模型`,
   };
+}
+
+export function clearVoiceProbeCache() {
+  remoteHealthCache.clear();
+}
+
+async function probeRemoteServerList(
+  urls,
+  { fetchImpl = globalThis.fetch, forceRefresh = false, timeoutMs = REMOTE_HEALTH_TIMEOUT_MS } = {}
+) {
+  if (!urls.length || typeof fetchImpl !== "function") {
+    return { healthy: false, url: "", engine: "", model: "", device: "", reason: "no_remote_server" };
+  }
+  const useCache = fetchImpl === globalThis.fetch;
+  const cacheKey = urls.join(",");
+  const now = Date.now();
+  if (useCache && !forceRefresh) {
+    const cached = remoteHealthCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.result;
+    }
+  }
+
+  let lastReason = "remote_unreachable";
+  for (const url of urls) {
+    try {
+      const resp = await fetchImpl(`${url}/health`, {
+        method: "GET",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        if (data && data.ok === false) {
+          lastReason = String(data.status || data.error || "remote_not_ready");
+          continue;
+        }
+        const result = {
+          healthy: true,
+          url,
+          engine: String(data?.engine || "remote-asr").trim() || "remote-asr",
+          model: String(data?.model || "").trim(),
+          device: String(data?.device || "").trim(),
+          reason: "",
+        };
+        if (useCache) {
+          remoteHealthCache.set(cacheKey, { result, expiresAt: now + REMOTE_HEALTH_TTL_OK_MS });
+        }
+        return result;
+      }
+      if (resp.status === 404) {
+        const result = {
+          healthy: true,
+          url,
+          engine: "whisper-server",
+          model: "",
+          device: "",
+          reason: "",
+        };
+        if (useCache) {
+          remoteHealthCache.set(cacheKey, { result, expiresAt: now + REMOTE_HEALTH_TTL_OK_MS });
+        }
+        return result;
+      }
+      lastReason = `HTTP ${resp.status}`;
+    } catch (err) {
+      lastReason = String(err?.message || err || "remote_unreachable").slice(0, 140);
+    }
+  }
+
+  const failed = { healthy: false, url: "", engine: "", model: "", device: "", reason: lastReason };
+  if (useCache) {
+    remoteHealthCache.set(cacheKey, { result: failed, expiresAt: now + REMOTE_HEALTH_TTL_FAIL_MS });
+  }
+  return failed;
+}
+
+export async function probeVoiceRuntime({
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  forceRefresh = false,
+} = {}) {
+  const rt = resolveVoiceRuntime(env);
+  if (!rt.remoteServerUrls.length) {
+    return {
+      ...rt,
+      remoteHealthy: false,
+      fallbackActive: false,
+      fallbackAvailable: rt.hasLocalFallback,
+      device: "",
+    };
+  }
+  const health = await probeRemoteServerList(rt.remoteServerUrls, { fetchImpl, forceRefresh });
+  if (health.healthy) {
+    return {
+      ...rt,
+      available: true,
+      backend: health.engine || "remote-asr",
+      whisperServerUrl: health.url || rt.whisperServerUrl,
+      modelName: health.model || rt.remoteModelHint || rt.modelName,
+      device: health.device || "",
+      remoteHealthy: true,
+      fallbackActive: false,
+      fallbackAvailable: rt.hasLocalFallback,
+      reason: "",
+    };
+  }
+  if (rt.hasLocalFallback) {
+    return {
+      ...rt,
+      available: true,
+      backend: "whisper-cli",
+      modelName: rt.fallbackModelName,
+      device: "",
+      remoteHealthy: false,
+      fallbackActive: true,
+      fallbackAvailable: true,
+      reason: `远程高精度语音服务暂不可达（${health.reason}），已自动回退本机 ${rt.fallbackModelName}`,
+    };
+  }
+  return {
+    ...rt,
+    available: false,
+    device: "",
+    remoteHealthy: false,
+    fallbackActive: false,
+    fallbackAvailable: false,
+    reason: `远程高精度语音服务不可达（${health.reason}），且本机未配置本地 Whisper 回退模型`,
+  };
+}
+
+export function buildVoiceHotwordContext(customPrompt = "", env = process.env) {
+  const envExtra = String(env.HARNESS_HUB_VOICE_HOTWORDS || "").replace(/\s+/g, " ").trim();
+  const userExtra = String(customPrompt || "").replace(/\s+/g, " ").trim();
+  const parts = [DEFAULT_REMOTE_HOTWORDS];
+  if (envExtra) parts.push(envExtra);
+  if (userExtra) parts.push(userExtra);
+  return parts.join(", ").slice(0, 560);
 }
 
 export function mapVoiceLocaleToWhisperLang(locale) {
@@ -645,35 +818,94 @@ export async function transcribeVoiceAudio(
 
     const lang = mapVoiceLocaleToWhisperLang(locale);
     const whisperPrompt = buildWhisperPrompt(locale, prompt, { preferredLang });
+    const hotwordContext = buildVoiceHotwordContext(prompt, env);
+    let fallbackReason = "";
 
-    if (runtime.backend === "whisper-server" && runtime.whisperServerUrl && typeof fetchImpl === "function") {
-      const form = new FormData();
-      const wavData = fs.readFileSync(audioForWhisper);
-      form.append("file", new Blob([wavData], { type: "audio/wav" }), "audio.wav");
-      form.append("language", lang);
-      form.append("prompt", whisperPrompt);
-      form.append("temperature", "0.0");
-      form.append("temperature_inc", "0.2");
-      form.append("response_format", "verbose_json");
-      const resp = await fetchImpl(`${runtime.whisperServerUrl}/inference`, {
-        method: "POST",
-        body: form,
-        signal: AbortSignal.timeout(45_000),
-      });
-      if (!resp.ok) {
-        const errBody = await resp.text().catch(() => "");
-        throw Object.assign(new Error(`whisper-server HTTP ${resp.status}: ${errBody.slice(0, 160)}`), { statusCode: 502 });
+    if (runtime.remoteServerUrls.length > 0 && typeof fetchImpl === "function") {
+      const remoteTimeoutRaw = Number(env.HARNESS_HUB_VOICE_SERVER_TIMEOUT_MS);
+      const remoteTimeoutMs =
+        Number.isFinite(remoteTimeoutRaw) && remoteTimeoutRaw >= 3_000
+          ? Math.min(120_000, Math.round(remoteTimeoutRaw))
+          : DEFAULT_REMOTE_TIMEOUT_MS;
+
+      const probe = await probeRemoteServerList(runtime.remoteServerUrls, { fetchImpl });
+      const targetUrls = probe.healthy && probe.url
+        ? [probe.url, ...runtime.remoteServerUrls.filter((u) => u !== probe.url)]
+        : runtime.hasLocalFallback
+          ? []
+          : runtime.remoteServerUrls;
+
+      if (!targetUrls.length) {
+        fallbackReason = probe.reason || "remote_unreachable";
+      } else {
+        const wavData = fs.readFileSync(audioForWhisper);
+        let lastRemoteError = null;
+        for (const targetUrl of targetUrls) {
+          try {
+            const form = new FormData();
+            form.append("file", new Blob([wavData], { type: "audio/wav" }), "audio.wav");
+            form.append("language", lang);
+            form.append("prompt", hotwordContext);
+            form.append("context", hotwordContext);
+            form.append("temperature", "0.0");
+            form.append("temperature_inc", "0.2");
+            form.append("response_format", "verbose_json");
+            const resp = await fetchImpl(`${targetUrl}/inference`, {
+              method: "POST",
+              body: form,
+              signal: AbortSignal.timeout(remoteTimeoutMs),
+            });
+            if (!resp.ok) {
+              const errBody = await resp.text().catch(() => "");
+              throw Object.assign(
+                new Error(`remote-asr HTTP ${resp.status}: ${errBody.slice(0, 160)}`),
+                { statusCode: 502 }
+              );
+            }
+            const json = await resp.json();
+            const text = extractWhisperJsonTranscript(json, { locale, preferredLang });
+            const remoteEngine = String(json?.engine || probe.engine || "remote-asr").trim() || "remote-asr";
+            const remoteModel = String(json?.model || probe.model || runtime.modelName || "remote-asr").trim();
+            const remoteDevice = String(json?.device || probe.device || "").trim();
+            return {
+              ok: true,
+              text,
+              engine: remoteEngine,
+              model: remoteModel,
+              ...(remoteDevice ? { device: remoteDevice } : {}),
+              remote: true,
+              language: lang,
+              elapsedMs: Date.now() - startedAt,
+            };
+          } catch (err) {
+            lastRemoteError = err;
+          }
+        }
+        if (fetchImpl === globalThis.fetch) {
+          remoteHealthCache.set(runtime.remoteServerUrls.join(","), {
+            result: {
+              healthy: false,
+              url: "",
+              engine: "",
+              model: "",
+              device: "",
+              reason: String(lastRemoteError?.message || "remote_failed").slice(0, 140),
+            },
+            expiresAt: Date.now() + REMOTE_HEALTH_TTL_FAIL_MS,
+          });
+        }
+        if (!runtime.hasLocalFallback) {
+          throw Object.assign(
+            new Error(lastRemoteError?.message || "远程高精度语音服务转写失败"),
+            { statusCode: Number.isInteger(lastRemoteError?.statusCode) ? lastRemoteError.statusCode : 502 }
+          );
+        }
+        fallbackReason = String(lastRemoteError?.message || "remote_failed").slice(0, 140);
       }
-      const json = await resp.json();
-      const text = extractWhisperJsonTranscript(json, { locale, preferredLang });
-      return {
-        ok: true,
-        text,
-        engine: "whisper-server",
-        model: runtime.modelName,
-        language: lang,
-        elapsedMs: Date.now() - startedAt,
-      };
+    }
+
+    if (!runtime.hasLocalFallback) {
+      throw Object.assign(new Error("语音转写后端不可用"), { statusCode: 503 });
     }
 
     const outPrefix = path.join(tempDir, "transcript");
@@ -723,8 +955,9 @@ export async function transcribeVoiceAudio(
       ok: true,
       text,
       engine: "whisper-cli",
-      model: runtime.modelName,
+      model: runtime.fallbackModelName || path.basename(runtime.modelPath),
       language: lang,
+      ...(fallbackReason ? { fallbackFrom: "remote-asr", fallbackReason } : {}),
       elapsedMs: Date.now() - startedAt,
     };
   } finally {

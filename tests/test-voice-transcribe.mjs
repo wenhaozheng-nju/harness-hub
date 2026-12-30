@@ -6,12 +6,15 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
   analyzeAndPrepareSpeechWav,
+  buildVoiceHotwordContext,
   buildWhisperPrompt,
   cleanWhisperTranscript,
+  clearVoiceProbeCache,
   discoverWhisperModel,
   discoverWhisperVadModel,
   extractWhisperJsonTranscript,
   mapVoiceLocaleToWhisperLang,
+  probeVoiceRuntime,
   resolveVoiceRuntime,
   transcribeVoiceAudio,
 } from "../server/lib/voice-transcribe.mjs";
@@ -213,6 +216,152 @@ test("transcribeVoiceAudio validates input, invokes ffmpeg + whisper-cli with VA
       (err) => err.statusCode === 400
     );
   } finally {
+    fs.rmSync(fakeDir, { recursive: true, force: true });
+  }
+});
+
+test("remote ASR runtime probing, hotword context, inference, and automatic local fallback", async () => {
+  const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-remote-"));
+  try {
+    clearVoiceProbeCache();
+    const fakeModel = path.join(fakeDir, "ggml-large-v3-turbo-q8_0.bin");
+    const fakeVad = path.join(fakeDir, "ggml-silero-v6.2.0.bin");
+    const fakeWhisper = path.join(fakeDir, "whisper-cli");
+    const fakeFfmpeg = path.join(fakeDir, "ffmpeg");
+    fs.writeFileSync(fakeModel, Buffer.alloc(16, 1));
+    fs.writeFileSync(fakeVad, Buffer.alloc(16, 1));
+    fs.writeFileSync(fakeWhisper, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(fakeFfmpeg, "#!/bin/sh\n", { mode: 0o755 });
+
+    const env = {
+      ...process.env,
+      HARNESS_HUB_VOICE_SERVER_URL: "http://10.0.0.5:18795/, http://asr.local:18795",
+      HARNESS_HUB_VOICE_HOTWORDS: "Dockerfile, Kubernetes",
+      HARNESS_HUB_WHISPER_BIN: fakeWhisper,
+      HARNESS_HUB_WHISPER_MODEL: fakeModel,
+      HARNESS_HUB_WHISPER_VAD_MODEL: fakeVad,
+      HARNESS_HUB_FFMPEG_BIN: fakeFfmpeg,
+    };
+
+    const rt = resolveVoiceRuntime(env);
+    assert.equal(rt.available, true);
+    assert.equal(rt.backend, "remote-asr");
+    assert.deepEqual(rt.remoteServerUrls, ["http://10.0.0.5:18795", "http://asr.local:18795"]);
+    assert.equal(rt.hasLocalFallback, true);
+
+    const ctx = buildVoiceHotwordContext("自定义热词", env);
+    assert.match(ctx, /Harness Hub/);
+    assert.match(ctx, /Dockerfile/);
+    assert.match(ctx, /自定义热词/);
+
+    // 1. Healthy remote GPU ASR (primary URL fails health, secondary succeeds)
+    const seenCalls = [];
+    const healthyFetch = async (url, init = {}) => {
+      seenCalls.push({ url, method: init.method || "GET" });
+      if (url === "http://10.0.0.5:18795/health") {
+        throw new Error("connect ETIMEDOUT");
+      }
+      if (url === "http://asr.local:18795/health") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            engine: "qwen3-asr",
+            model: "Qwen/Qwen3-ASR-1.7B",
+            device: "AMD Radeon RX 7900 XT",
+          }),
+        };
+      }
+      if (url === "http://asr.local:18795/inference") {
+        assert.equal(init.method, "POST");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            engine: "qwen3-asr",
+            model: "Qwen/Qwen3-ASR-1.7B",
+            device: "AMD Radeon RX 7900 XT",
+            text: "排查 Open Claw 和 Dockerfile 的问题",
+            segments: [{ text: "排查 Open Claw 和 Dockerfile 的问题", no_speech_prob: 0.0 }],
+          }),
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    };
+
+    const probedOk = await probeVoiceRuntime({ env, fetchImpl: healthyFetch });
+    assert.equal(probedOk.available, true);
+    assert.equal(probedOk.backend, "qwen3-asr");
+    assert.equal(probedOk.modelName, "Qwen/Qwen3-ASR-1.7B");
+    assert.equal(probedOk.device, "AMD Radeon RX 7900 XT");
+    assert.equal(probedOk.remoteHealthy, true);
+    assert.equal(probedOk.fallbackActive, false);
+
+    const execCalls = [];
+    const execRunner = async (bin, args) => {
+      execCalls.push({ bin, args });
+      if (bin === fakeFfmpeg) {
+        fs.writeFileSync(args[args.length - 1], Buffer.alloc(512, 0));
+      } else if (bin === fakeWhisper) {
+        const prefix = args[args.indexOf("-of") + 1];
+        fs.writeFileSync(`${prefix}.txt`, "本地回退转写成功\n");
+      }
+      return { stdout: "", stderr: "" };
+    };
+
+    const remoteRes = await transcribeVoiceAudio(
+      { audioBase64: Buffer.from("mock-wav").toString("base64"), mimeType: "audio/wav", locale: "zh-CN" },
+      { env, execRunner, fetchImpl: healthyFetch }
+    );
+    assert.equal(remoteRes.ok, true);
+    assert.equal(remoteRes.remote, true);
+    assert.equal(remoteRes.engine, "qwen3-asr");
+    assert.equal(remoteRes.model, "Qwen/Qwen3-ASR-1.7B");
+    assert.equal(remoteRes.device, "AMD Radeon RX 7900 XT");
+    assert.equal(remoteRes.text, "排查 OpenClaw 和 Dockerfile 的问题");
+    assert.equal(execCalls.filter((c) => c.bin === fakeWhisper).length, 0);
+
+    // 2. Remote unreachable -> probe reports fallbackActive, transcribe seamlessly falls back to local whisper-cli
+    const offlineFetch = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    const probedFallback = await probeVoiceRuntime({ env, fetchImpl: offlineFetch });
+    assert.equal(probedFallback.available, true);
+    assert.equal(probedFallback.backend, "whisper-cli");
+    assert.equal(probedFallback.modelName, "ggml-large-v3-turbo-q8_0.bin");
+    assert.equal(probedFallback.remoteHealthy, false);
+    assert.equal(probedFallback.fallbackActive, true);
+
+    const fallbackRes = await transcribeVoiceAudio(
+      { audioBase64: Buffer.from("mock-wav").toString("base64"), mimeType: "audio/wav", locale: "zh-CN" },
+      { env, execRunner, fetchImpl: offlineFetch }
+    );
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.engine, "whisper-cli");
+    assert.equal(fallbackRes.model, "ggml-large-v3-turbo-q8_0.bin");
+    assert.equal(fallbackRes.fallbackFrom, "remote-asr");
+    assert.equal(fallbackRes.text, "本地回退转写成功");
+    assert.equal(execCalls.filter((c) => c.bin === fakeWhisper).length, 1);
+
+    // 3. Remote /health succeeds, then /inference returns HTTP 502 -> falls back cleanly to local whisper-cli
+    const flakyFetch = async (url) => {
+      if (url.endsWith("/health")) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, engine: "qwen3-asr", model: "Qwen/Qwen3-ASR-1.7B" }) };
+      }
+      return { ok: false, status: 502, text: async () => "GPU busy" };
+    };
+    const flakyRes = await transcribeVoiceAudio(
+      { audioBase64: Buffer.from("mock-wav").toString("base64"), mimeType: "audio/wav", locale: "zh-CN" },
+      { env, execRunner, fetchImpl: flakyFetch }
+    );
+    assert.equal(flakyRes.ok, true);
+    assert.equal(flakyRes.engine, "whisper-cli");
+    assert.equal(flakyRes.fallbackFrom, "remote-asr");
+    assert.match(flakyRes.fallbackReason || "", /502/);
+  } finally {
+    clearVoiceProbeCache();
     fs.rmSync(fakeDir, { recursive: true, force: true });
   }
 });

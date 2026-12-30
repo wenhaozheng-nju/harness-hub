@@ -209,7 +209,7 @@ export function mountComposerVoice({
     button.classList.toggle("is-listening", listening);
     button.setAttribute("aria-pressed", String(listening));
     button.disabled = transcribing;
-    const title = transcribing ? "Whisper 识别中…" : listening ? "停止并完成语音输入" : "语音输入";
+    const title = transcribing ? "高精度语音识别中…" : listening ? "停止并完成语音输入" : "语音输入";
     button.title = title;
     button.setAttribute("aria-label", title);
 
@@ -232,9 +232,9 @@ export function mountComposerVoice({
     const label = doc.createElement("span");
     label.className = "composer-voice-label";
     if (transcribing) {
-      label.textContent = "Whisper 高精度识别中…";
+      label.textContent = "高精度语音识别中…";
     } else if (activeMode === "whisper") {
-      label.textContent = "Whisper 录音中，说完点「完成」转写…";
+      label.textContent = "高精度语音录音中，说完点「完成」转写…";
     } else {
       label.textContent = interimText ? `识别中：${interimText}` : "正在聆听，请开始说话…";
     }

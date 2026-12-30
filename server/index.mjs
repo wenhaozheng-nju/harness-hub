@@ -74,7 +74,7 @@ import { createMaintenanceGate, isDirectLoopbackRequest } from "./lib/maintenanc
 import { versionWebCodeUrls } from "./lib/web-code-urls.mjs";
 import {
   MAX_VOICE_REQUEST_BYTES,
-  resolveVoiceRuntime,
+  probeVoiceRuntime,
   transcribeVoiceAudio,
 } from "./lib/voice-transcribe.mjs";
 
@@ -2821,12 +2821,16 @@ export async function createHubServer(opts = {}) {
       }
 
       if (method === "GET" && pathname === "/api/voice/status") {
-        const rt = resolveVoiceRuntime();
+        const rt = await probeVoiceRuntime();
         sendJson(res, 200, {
           ok: true,
           available: rt.available,
           backend: rt.backend,
           model: rt.modelName,
+          device: rt.device || undefined,
+          remoteHealthy: rt.remoteServerUrls?.length ? Boolean(rt.remoteHealthy) : undefined,
+          fallbackAvailable: Boolean(rt.fallbackAvailable),
+          fallbackActive: rt.fallbackActive ? true : undefined,
           vad: Boolean(rt.vadModelPath),
           vadModel: rt.vadModelName || undefined,
           reason: rt.reason || undefined,
