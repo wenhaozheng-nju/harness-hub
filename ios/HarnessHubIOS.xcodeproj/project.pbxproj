@@ -8,6 +8,8 @@
 
 /* Begin PBXBuildFile section */
 		AA0000320000000000000001 /* MarkdownMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000320000000000000001 /* MarkdownMath.swift */; };
+		AA0000350000000000000001 /* VoiceInputModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000350000000000000001 /* VoiceInputModels.swift */; };
+		AA0000360000000000000001 /* NativeVoiceInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000360000000000000001 /* NativeVoiceInput.swift */; };
 		AA0000330000000000000001 /* SwiftMath in Frameworks */ = {isa = PBXBuildFile; productRef = EE0000330000000000000001 /* SwiftMath */; };
 		AA0000340000000000000001 /* SwiftMath-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = BB0000340000000000000001 /* SwiftMath-LICENSE.txt */; };
 		AA0000010000000000000001 /* HubEndpointModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0000010000000000000001 /* HubEndpointModels.swift */; };
@@ -41,6 +43,8 @@
 
 /* Begin PBXFileReference section */
 		BB0000320000000000000001 /* MarkdownMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMath.swift; sourceTree = "<group>"; };
+		BB0000350000000000000001 /* VoiceInputModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceInputModels.swift; sourceTree = "<group>"; };
+		BB0000360000000000000001 /* NativeVoiceInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeVoiceInput.swift; sourceTree = "<group>"; };
 		BB0000340000000000000001 /* SwiftMath-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "SwiftMath-LICENSE.txt"; sourceTree = "<group>"; };
 		BB0000300000000000000001 /* AppVersion.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AppVersion.xcconfig; sourceTree = "<group>"; };
 		BB0000000000000000000001 /* HarnessHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = HarnessHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -119,6 +123,7 @@
 				BB0000080000000000000001 /* ProvisioningProfileInspector.swift */,
 				BB0000090000000000000001 /* BackgroundRunDiffEngine.swift */,
 				BB0000190000000000000001 /* MarkdownAndDiffModels.swift */,
+				BB0000350000000000000001 /* VoiceInputModels.swift */,
 			);
 			path = HarnessHubCore;
 			sourceTree = "<group>";
@@ -134,6 +139,7 @@
 				BB0000150000000000000001 /* ControlAndOfflineSheets.swift */,
 				BB0000160000000000000001 /* HarnessHubIOSApp.swift */,
 				BB0000280000000000000001 /* NativePhotoPickerSheet.swift */,
+				BB0000360000000000000001 /* NativeVoiceInput.swift */,
 				BB0000210000000000000001 /* AppTheme.swift */,
 				BB0000220000000000000001 /* LaunchpadSheetView.swift */,
 				BB0000230000000000000001 /* AssistantModelScoresSheet.swift */,
@@ -268,6 +274,8 @@
 				AA0000160000000000000001 /* HarnessHubIOSApp.swift in Sources */,
 				AA0000180000000000000001 /* MarkdownAndDiffModels.swift in Sources */,
 				AA0000190000000000000001 /* UnifiedAssistantAndDiffViews.swift in Sources */,
+				AA0000350000000000000001 /* VoiceInputModels.swift in Sources */,
+				AA0000360000000000000001 /* NativeVoiceInput.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

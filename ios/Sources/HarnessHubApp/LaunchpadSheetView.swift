@@ -34,6 +34,7 @@ public struct LaunchpadSheetView: View {
     @State private var showSlashAssist = false
     @State private var showMentionAssist = false
     @State private var didSeedInitialHarness = false
+    @State private var voiceController = HubVoiceInputController()
 
     private let curatedStarters: [String: [String]] = [
         "codex": [
@@ -206,6 +207,9 @@ public struct LaunchpadSheetView: View {
                     selectedHarness = HubSessionDisplayHelper.allHarnesses.contains(initial) ? initial : "codex"
                     applyDefaults(for: selectedHarness)
                 }
+            }
+            .onDisappear {
+                voiceController.stopSilentlyIfNeeded()
             }
             .task(id: selectedHarness) {
                 await coordinator.ensureModelsLoaded(for: selectedHarness)
@@ -981,6 +985,27 @@ public struct LaunchpadSheetView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(HubTheme.textSecondary)
                 Spacer()
+                HubVoiceInputButton(
+                    controller: voiceController,
+                    style: .pillLabel,
+                    isDisabled: coordinator.isSendingTurn
+                ) {
+                    NativeComposerTextView.flushActiveMarkedText()
+                    coordinator.triggerHaptic(.light)
+                    voiceController.toggle(
+                        currentText: promptComposer.text,
+                        onTextUpdate: { next in
+                            promptComposer.text = next
+                        },
+                        onCommitComplete: { _ in
+                            coordinator.triggerHaptic(.light)
+                        },
+                        onNotify: { msg, isError in
+                            coordinator.showToast(msg, isError: isError)
+                        }
+                    )
+                }
+
                 if supportsImageInput {
                     let imageCount = images.count
                     let remaining = max(0, HubComposerImageProcessor.maxImages - imageCount)
@@ -1047,6 +1072,10 @@ public struct LaunchpadSheetView: View {
                         }
                     }
                 }
+            }
+
+            if voiceController.isActive || voiceController.hasPermissionAlert {
+                HubVoiceRecordingBar(controller: voiceController)
             }
 
             NativeObservedAssistedComposer(
@@ -1177,6 +1206,7 @@ public struct LaunchpadSheetView: View {
     }
 
     private func submitLaunch() async {
+        voiceController.stopSilentlyIfNeeded()
         NativeComposerTextView.flushActiveMarkedText()
         promptFocused = false
         let cleanPrompt = promptComposer.text.trimmingCharacters(in: .whitespacesAndNewlines)

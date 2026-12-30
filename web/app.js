@@ -36,6 +36,7 @@ import { scrollTranscriptToBottom } from "./transcript-scroll.js";
 import { cacheCompletedTranscriptReply, clearTranscriptPreview, readTranscriptPreview, refreshSections, retainObservedTranscriptTail, saveTranscriptPreview } from "./refresh-content.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
+import { mountComposerVoice } from "./composer-voice.js";
 import {
   shouldAutoFocusPickerSearch,
   triggerHaptic,
@@ -314,6 +315,8 @@ let lastActiveSessionEventAt = 0;
 let composerAssist = null;
 let launchImages = null;
 let followupImages = null;
+let launchVoice = null;
+let followupVoice = null;
 let followupQuotes = null;
 let selectionQuotePopover = null;
 let attentionTracker = null;
@@ -386,6 +389,8 @@ function clearSensitiveUiAndCache() {
   state.activeSession = null;
   launchImages?.clearAll();
   followupImages?.clearAll();
+  launchVoice?.stop({ silent: true });
+  followupVoice?.stop({ silent: true });
   followupQuotes?.clearAll?.();
   selectionQuotePopover?.hide?.();
   followupQueue?.clearImages();
@@ -5080,6 +5085,10 @@ async function openSession(harness, id, { syncHash = true } = {}) {
   if (sameSession && activeSessionLoadInFlight.key === nextKey && activeSessionLoadInFlight.promise) {
     return activeSessionLoadInFlight.promise;
   }
+  if (!sameSession) {
+    followupVoice?.stop({ silent: true });
+    launchVoice?.stop({ silent: true });
+  }
   if (!sameSession) flushPreviewPersist();
   if (!sameSession && prevKey && $("followupInput")) {
     draftHistoryStore?.saveDraft?.(prevKey, $("followupInput").value || "");
@@ -8895,6 +8904,12 @@ function bindEvents() {
     getSupport: () => state.capabilities?.[state.selectedHarness]?.supportsImageInput === true,
     notify: toast,
   });
+  launchVoice = mountComposerVoice({
+    button: $("btnLaunchVoice"),
+    statusEl: $("launchVoiceStatus"),
+    textarea: $("inputPrompt"),
+    notify: toast,
+  });
   followupImages = mountComposerImages({
     button: $("btnFollowupImage"),
     input: $("followupImageInput"),
@@ -8915,6 +8930,12 @@ function bindEvents() {
       }
       return "当前引擎暂不支持发送图片";
     },
+    notify: toast,
+  });
+  followupVoice = mountComposerVoice({
+    button: $("btnFollowupVoice"),
+    statusEl: $("followupVoiceStatus"),
+    textarea: $("followupInput"),
     notify: toast,
   });
   followupQuotes = mountComposerQuotes({
@@ -8976,6 +8997,7 @@ function bindEvents() {
 
   $("launchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    launchVoice?.stop({ silent: true });
     const input = $("inputPrompt");
     const draft = input.value;
     const prompt = draft.trim();
@@ -9340,6 +9362,7 @@ function bindEvents() {
 
   $("followupForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    followupVoice?.stop({ silent: true });
     const btn = $("btnFollowupSend");
     const queueBtn = $("btnFollowupQueue");
     const steerBtn = $("btnFollowupSteer");

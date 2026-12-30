@@ -3603,6 +3603,26 @@ private struct SessionComposerDockView: View {
 
     @State private var composerFocused: Bool = false
     @State private var streamStatus = HubLiveStreamState.ComposerStatus()
+    @State private var voiceController = HubVoiceInputController()
+
+    private func toggleVoiceInput() {
+        NativeComposerTextView.flushActiveMarkedText()
+        coordinator.triggerHaptic(.light)
+        voiceController.toggle(
+            currentText: composer.text,
+            onTextUpdate: { next in
+                composer.text = next
+                coordinator.persistSessionDraftDebounced()
+            },
+            onCommitComplete: { _ in
+                coordinator.triggerHaptic(.light)
+                coordinator.persistSessionDraftDebounced()
+            },
+            onNotify: { msg, isError in
+                coordinator.showToast(msg, isError: isError)
+            }
+        )
+    }
 
     private var hasComposerPayload: Bool {
         composer.hasText
@@ -3774,6 +3794,14 @@ private struct SessionComposerDockView: View {
                     Spacer(minLength: 4)
 
                     HStack(spacing: 6) {
+                        HubVoiceInputButton(
+                            controller: voiceController,
+                            style: .compactTool,
+                            isDisabled: isSendingTurn
+                        ) {
+                            toggleVoiceInput()
+                        }
+
                         if supportsImageInput {
                             let remainingImages = max(0, HubComposerImageProcessor.maxImages - sessionImages.count)
                             Button {
@@ -3853,6 +3881,11 @@ private struct SessionComposerDockView: View {
                 }
             }
 
+            if voiceController.isActive || voiceController.hasPermissionAlert {
+                HubVoiceRecordingBar(controller: voiceController)
+                    .padding(.horizontal, 12)
+            }
+
             HStack(alignment: .bottom, spacing: 8) {
                 NativeObservedAssistedComposer(
                     coordinator: coordinator,
@@ -3875,6 +3908,7 @@ private struct SessionComposerDockView: View {
                         return liveHasPayload && !coordinator.isSendingTurn
                     },
                     onSubmit: {
+                        voiceController.stopSilentlyIfNeeded()
                         composerFocused = false
                         let steerNow = isSessionBusy && canSteer
                         Task { await onSend(steerNow) }
@@ -3903,6 +3937,7 @@ private struct SessionComposerDockView: View {
                     runningSubmitControls
                 } else {
                     Button {
+                        voiceController.stopSilentlyIfNeeded()
                         NativeComposerTextView.flushActiveMarkedText()
                         composerFocused = false
                         Task { await onSend(false) }
@@ -3941,6 +3976,12 @@ private struct SessionComposerDockView: View {
         .onReceive(liveStream.composerStatus(harness: session.harness, sessionId: session.sessionId)) { status in
             if streamStatus != status { streamStatus = status }
         }
+        .onChange(of: session.id) { _, _ in
+            voiceController.stopSilentlyIfNeeded()
+        }
+        .onDisappear {
+            voiceController.stopSilentlyIfNeeded()
+        }
     }
 
     private var runningSubmitControls: some View {
@@ -3948,6 +3989,7 @@ private struct SessionComposerDockView: View {
         return HStack(spacing: 6) {
             if canSteer {
                 Button {
+                    voiceController.stopSilentlyIfNeeded()
                     NativeComposerTextView.flushActiveMarkedText()
                     composerFocused = false
                     Task { await onSend(true) }
@@ -3978,6 +4020,7 @@ private struct SessionComposerDockView: View {
                 if hasComposerPayload {
                     Menu {
                         Button {
+                            voiceController.stopSilentlyIfNeeded()
                             NativeComposerTextView.flushActiveMarkedText()
                             composerFocused = false
                             coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
@@ -3985,6 +4028,7 @@ private struct SessionComposerDockView: View {
                             Label("加入队尾排队", systemImage: "text.append")
                         }
                         Button {
+                            voiceController.stopSilentlyIfNeeded()
                             NativeComposerTextView.flushActiveMarkedText()
                             composerFocused = false
                             coordinator.enqueueCurrentComposer(toFront: true, permission: selectedPermission, mode: selectedMode)
@@ -4007,6 +4051,7 @@ private struct SessionComposerDockView: View {
                                 .overlay(Capsule().stroke(HubTheme.border, lineWidth: 1))
                         )
                     } primaryAction: {
+                        voiceController.stopSilentlyIfNeeded()
                         NativeComposerTextView.flushActiveMarkedText()
                         composerFocused = false
                         coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
@@ -4015,6 +4060,7 @@ private struct SessionComposerDockView: View {
             } else {
                 Menu {
                     Button {
+                        voiceController.stopSilentlyIfNeeded()
                         NativeComposerTextView.flushActiveMarkedText()
                         composerFocused = false
                         coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)
@@ -4022,6 +4068,7 @@ private struct SessionComposerDockView: View {
                         Label("加入队尾排队", systemImage: "text.append")
                     }
                     Button {
+                        voiceController.stopSilentlyIfNeeded()
                         NativeComposerTextView.flushActiveMarkedText()
                         composerFocused = false
                         coordinator.enqueueCurrentComposer(toFront: true, permission: selectedPermission, mode: selectedMode)
@@ -4042,6 +4089,7 @@ private struct SessionComposerDockView: View {
                         Capsule().fill(ready ? HubTheme.accent : HubTheme.textTertiary.opacity(0.35))
                     )
                 } primaryAction: {
+                    voiceController.stopSilentlyIfNeeded()
                     NativeComposerTextView.flushActiveMarkedText()
                     composerFocused = false
                     coordinator.enqueueCurrentComposer(toFront: false, permission: selectedPermission, mode: selectedMode)

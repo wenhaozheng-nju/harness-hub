@@ -1415,7 +1415,7 @@ html[data-theme="light"] .ast-accept-card.verdict-partial {
 
   .ast-composer-box {
     display: grid;
-    grid-template-columns: auto auto auto 1fr auto;
+    grid-template-columns: auto auto auto auto 1fr auto;
     align-items: center;
     gap: 6px 8px;
     padding: 8px 10px;
@@ -1439,7 +1439,7 @@ html[data-theme="light"] .ast-accept-card.verdict-partial {
   }
 
   .ast-composer-box > .ast-send-btn {
-    grid-column: 5;
+    grid-column: 6;
     justify-self: end;
     min-height: 36px;
     height: 36px;

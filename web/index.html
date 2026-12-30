@@ -261,10 +261,14 @@
             <div class="composer-body">
               <textarea id="inputPrompt" rows="3" enterkeyhint="send" placeholder="输入任务… 输入 / 切换模式或调用技能，输入 @ 引用项目文件、Agent 与统一记忆"></textarea>
               <div id="launchPermissionNotice" class="composer-permission-notice" aria-live="polite" hidden></div>
+              <div id="launchVoiceStatus" class="composer-voice-status" aria-live="polite" hidden></div>
               <div id="launchImagePreviews" class="composer-image-previews" hidden></div>
               <input id="launchImageInput" type="file" multiple hidden />
               <div class="composer-assist-strip">
                 <div class="ca-quick-triggers">
+                  <button type="button" class="ca-trigger-pill composer-voice-button" id="btnLaunchVoice" title="语音输入" aria-label="语音输入" aria-pressed="false">
+                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                  </button>
                   <button type="button" class="ca-trigger-pill composer-image-button" id="btnLaunchImage" title="添加图片" aria-label="添加图片">
                     <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
                   </button>
@@ -332,11 +336,15 @@
             <div class="chat-controls-bar hidden" id="chatControlsBar"></div>
             <div class="followup-mode-chips hidden" id="followupModeChips"></div>
             <div id="followupPermissionNotice" class="composer-permission-notice" aria-live="polite" hidden></div>
+            <div id="followupVoiceStatus" class="composer-voice-status" aria-live="polite" hidden></div>
             <div id="followupQuotePreviews" class="composer-quote-previews" hidden></div>
             <div id="followupImagePreviews" class="composer-image-previews" hidden></div>
             <input id="followupImageInput" type="file" multiple hidden />
             <div class="followup-input-row">
               <div class="followup-trigger-btns">
+                <button type="button" class="ca-mini-trigger composer-voice-button" id="btnFollowupVoice" title="语音输入" aria-label="语音输入" aria-pressed="false">
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                </button>
                 <button type="button" class="ca-mini-trigger composer-image-button" id="btnFollowupImage" title="添加图片" aria-label="添加图片">
                   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>
                 </button>

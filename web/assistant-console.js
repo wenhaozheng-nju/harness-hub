@@ -1,6 +1,7 @@
 import { bindComposerEnter } from "./composer-enter.js";
 import { scrollTranscriptToBottom } from "./transcript-scroll.js";
 import { mountComposerImages } from "./composer-images.js";
+import { mountComposerVoice } from "./composer-voice.js";
 import { mountComposerQuotes } from "./quote-reply.js";
 import { renderMessageImagesHtml, renderUserMessageContent, buildClampedUserHtml } from "./rich-render.js";
 import { formatAssistantAcceptance, getAssistantDispatchOutcome, getAssistantRepairEvidence, getAssistantThreadStatus } from "./assistant-status.js";
@@ -75,6 +76,7 @@ const ast = {
   activeThread: null,
   threadSelection: 0,
   composerImages: null,
+  composerVoice: null,
   composerQuotes: null,
   composerDrafts: new Map(),
   pendingMessage: null,
@@ -513,6 +515,7 @@ function selectAssistantThread(threadId, thread) {
     ast.pendingLiveThreadUpdates?.clear?.();
     ast.overrideDrafts.clear();
     ast.selectingPointer = null;
+    ast.composerVoice?.stop({ silent: true });
     ast.deps?.composerAssist?.closeFor(document.getElementById("astComposerInput"));
     const stream = document.getElementById("astStream");
     if (hasConversationSelection(stream)) document.getSelection?.()?.removeAllRanges?.();
@@ -531,6 +534,7 @@ export function clearAssistantComposerDrafts() {
   ast.threadSelection += 1;
   ast.composerDrafts.clear();
   ast.composerImages?.clearAll();
+  ast.composerVoice?.stop({ silent: true });
   ast.composerQuotes?.clearAll?.();
   renderComposerDraft();
 }
@@ -587,10 +591,14 @@ function mountScaffold() {
     '  </div>',
     '  <div class="ast-composer-wrap">',
     '    <form class="ast-composer-form" id="astComposerForm">',
+    '      <div class="composer-voice-status" id="astVoiceStatus" aria-live="polite" hidden></div>',
     '      <div class="composer-quote-previews" id="astQuotePreviews" hidden></div>',
     '      <div class="composer-image-previews" id="astImagePreviews" hidden></div>',
     '      <input type="file" id="astImageInput" multiple hidden>',
     '      <div class="ast-composer-box">',
+    '        <button type="button" class="ast-image-btn composer-voice-button" id="astBtnVoice" title="语音输入" aria-label="语音输入" aria-pressed="false">',
+    '          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    '        </button>',
     '        <button type="button" class="ast-image-btn composer-image-button" id="astBtnImage" title="添加图片" aria-label="添加图片">',
     '          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="9" r="1"/><path d="m3 17 5-4 3 2 4-5 6 6"/></svg>',
     '        </button>',
@@ -764,6 +772,12 @@ function bindStaticEvents() {
     unsupportedMessage: () => "当前没有可接收图片的在线执行引擎",
     notify: (message) => ast.deps.toast?.(message),
   });
+  ast.composerVoice = mountComposerVoice({
+    button: document.getElementById("astBtnVoice"),
+    statusEl: document.getElementById("astVoiceStatus"),
+    textarea: ta,
+    notify: (message) => ast.deps.toast?.(message),
+  });
   ast.composerQuotes = mountComposerQuotes({
     previews: document.getElementById("astQuotePreviews"),
     textarea: ta,
@@ -831,6 +845,7 @@ function bindStaticEvents() {
 
   form?.addEventListener("submit", async (e) => {
     e.preventDefault();
+    ast.composerVoice?.stop({ silent: true });
     await submitComposerPrompt();
   });
 

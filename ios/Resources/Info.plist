@@ -112,10 +112,14 @@
 	<string>使用 Face ID 保护您的 NAS Harness Hub 会话控制台。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>用于在家庭局域网与 Tailscale 内高速连接 NAS 上的 Harness Hub 服务。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Harness Hub requires Microphone access to dictate prompts and chat messages by voice.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Harness Hub requires Photo Library add permission to save generated images.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Harness Hub requires Photo Library access to attach images to AI harness sessions.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Harness Hub requires Speech Recognition to transcribe your voice into text input.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

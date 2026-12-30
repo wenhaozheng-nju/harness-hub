@@ -1391,6 +1391,7 @@ private struct AssistantComposerInputRowView: View {
     let onWillSend: () -> Void
 
     @State private var composerFocused: Bool = false
+    @State private var voiceController = HubVoiceInputController()
 
     private var hasComposerContent: Bool {
         composer.hasText
@@ -1398,7 +1399,27 @@ private struct AssistantComposerInputRowView: View {
             || imagesCount > 0
     }
 
+    private func toggleVoiceInput() {
+        NativeComposerTextView.flushActiveMarkedText()
+        coordinator.triggerHaptic(.light)
+        voiceController.toggle(
+            currentText: composer.text,
+            onTextUpdate: { next in
+                composer.text = next
+                coordinator.persistAssistantDraftDebounced()
+            },
+            onCommitComplete: { _ in
+                coordinator.triggerHaptic(.light)
+                coordinator.persistAssistantDraftDebounced()
+            },
+            onNotify: { msg, isError in
+                coordinator.showToast(msg, isError: isError)
+            }
+        )
+    }
+
     private func submitMessage() {
+        voiceController.stopSilentlyIfNeeded()
         NativeComposerTextView.flushActiveMarkedText()
         let liveHasContent = composer.hasText || !coordinator.assistantQuotes.isEmpty || !coordinator.assistantImages.isEmpty
         guard !coordinator.isSendingAssistant, !isEncodingImages, liveHasContent else { return }
@@ -1410,25 +1431,39 @@ private struct AssistantComposerInputRowView: View {
     }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            let remainingSlots = max(0, AssistantImageEncoder.maxImages - imagesCount)
-            Button {
-                coordinator.triggerHaptic(.light)
-                onOpenPhotoPicker()
-            } label: {
-                Image(systemName: "photo.badge.plus")
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(
-                        remainingSlots == 0 || !hasOnlineImageHarness
-                            ? HubTheme.textTertiary
-                            : HubTheme.textSecondary
-                    )
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(HubTheme.surfaceSubtle))
+        VStack(spacing: 6) {
+            if voiceController.isActive || voiceController.hasPermissionAlert {
+                HubVoiceRecordingBar(controller: voiceController)
+                    .padding(.horizontal, 10)
             }
-            .buttonStyle(.plain)
-            .disabled(remainingSlots == 0 || isEncodingImages || isSendingAssistant)
-            .accessibilityLabel("添加图片")
+
+            HStack(alignment: .bottom, spacing: 8) {
+                let remainingSlots = max(0, AssistantImageEncoder.maxImages - imagesCount)
+                Button {
+                    coordinator.triggerHaptic(.light)
+                    onOpenPhotoPicker()
+                } label: {
+                    Image(systemName: "photo.badge.plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(
+                            remainingSlots == 0 || !hasOnlineImageHarness
+                                ? HubTheme.textTertiary
+                                : HubTheme.textSecondary
+                        )
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(HubTheme.surfaceSubtle))
+                }
+                .buttonStyle(.plain)
+                .disabled(remainingSlots == 0 || isEncodingImages || isSendingAssistant)
+                .accessibilityLabel("添加图片")
+
+                HubVoiceInputButton(
+                    controller: voiceController,
+                    style: .circleInput,
+                    isDisabled: isSendingAssistant
+                ) {
+                    toggleVoiceInput()
+                }
 
             NativeObservedAssistedComposer(
                 coordinator: coordinator,
@@ -1502,6 +1537,13 @@ private struct AssistantComposerInputRowView: View {
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
+        }
+        .onChange(of: coordinator.assistantState.activeThread?.id ?? "") { _, _ in
+            voiceController.stopSilentlyIfNeeded()
+        }
+        .onDisappear {
+            voiceController.stopSilentlyIfNeeded()
+        }
     }
 }
 

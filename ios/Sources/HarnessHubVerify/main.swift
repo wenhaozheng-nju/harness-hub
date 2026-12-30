@@ -1187,6 +1187,52 @@ struct HarnessHubVerifyMain {
             t.check(frame.x >= 0 && frame.x + frame.width <= flowMaxWidth + 0.001, "HubFlowLayoutMath item[\(i)] right edge (\(frame.x + frame.width)) stays inside \(flowMaxWidth)pt border")
         }
 
+        print("=== 6. Native Voice Input Models (Locale, Permissions, Draft Composer, Audio Meter) ===")
+        t.check(HubVoiceLocale.auto.resolvedLocaleIdentifier(preferredLanguages: ["zh-Hans-CN"]) == "zh-CN", "Auto voice locale maps zh-Hans-CN to zh-CN")
+        t.check(HubVoiceLocale.auto.resolvedLocaleIdentifier(preferredLanguages: ["zh-Hant-HK"]) == "zh-TW" || HubVoiceLocale.auto.resolvedLocaleIdentifier(preferredLanguages: ["zh-HK"]) == "zh-HK", "Auto voice locale handles zh-HK")
+        t.check(HubVoiceLocale.auto.resolvedLocaleIdentifier(preferredLanguages: ["en-GB"]) == "en-US", "Auto voice locale maps English to en-US")
+        t.check(HubVoiceLocale.enUS.resolvedLocaleIdentifier(preferredLanguages: ["zh-Hans-CN"]) == "en-US", "Explicit English voice locale overrides system language")
+        t.check(HubVoiceLocale.zhHK.resolvedLocaleIdentifier(preferredLanguages: ["en-US"]) == "zh-HK", "Explicit Cantonese voice locale overrides system language")
+
+        t.check(HubVoicePermissionResolution.evaluate(speech: .authorized, microphone: .authorized) == .ready, "Authorized speech+mic evaluates to ready")
+        t.check(HubVoicePermissionResolution.evaluate(speech: .notDetermined, microphone: .notDetermined) == .needsRequest(speech: true, microphone: true), "Undetermined speech+mic requests both permissions")
+        if case .denied(_, _, let openSettings) = HubVoicePermissionResolution.evaluate(speech: .authorized, microphone: .denied) {
+            t.check(openSettings == true, "Denied microphone offers Settings deep link")
+        } else {
+            t.check(false, "Expected denied resolution for microphone")
+        }
+        if case .denied(_, _, let openSettings) = HubVoicePermissionResolution.evaluate(speech: .restricted, microphone: .authorized) {
+            t.check(openSettings == false, "Restricted speech does not claim Settings toggle")
+        } else {
+            t.check(false, "Expected restricted resolution for speech")
+        }
+
+        var voiceDraft = HubVoiceDraftComposer()
+        voiceDraft.begin(baseText: "请帮我")
+        t.check(voiceDraft.updateTranscript("检查一下日志", isFinal: false) == "请帮我检查一下日志", "CJK+CJK voice transcript merges without extra space")
+        t.check(voiceDraft.updateTranscript("检查一下日志，", isFinal: true) == "请帮我检查一下日志，", "Finalized voice segment commits cleanly")
+        t.check(voiceDraft.updateTranscript("README.md", isFinal: false) == "请帮我检查一下日志，README.md", "No space inserted after CJK punctuation")
+        t.check(voiceDraft.finish() == "请帮我检查一下日志，README.md", "Finishing voice dictation commits partial transcript")
+
+        var asciiDraft = HubVoiceDraftComposer()
+        asciiDraft.begin(baseText: "Check")
+        t.check(asciiDraft.updateTranscript("status", isFinal: false) == "Check status", "ASCII+ASCII voice dictation inserts single boundary space")
+        t.check(asciiDraft.cancel() == "Check", "Cancelling voice dictation restores original baseText")
+
+        t.check(HubVoiceDraftComposer.join(base: "查看", spoken: "PR 123") == "查看 PR 123", "CJK+ASCII inserts clean boundary space")
+        t.check(HubVoiceDraftComposer.join(base: "Fix bug", spoken: "，马上验证") == "Fix bug，马上验证", "Leading punctuation never gets a preceding space")
+        t.check(HubVoiceDraftComposer.join(base: "第一行\n", spoken: "第二行") == "第一行\n第二行", "Trailing newline preserved without extra space")
+
+        t.check(HubVoiceAudioMeter.normalizedLevel(rms: 0) == 0 && HubVoiceAudioMeter.normalizedLevel(rms: .nan) == 0, "Audio meter safely clamps zero and NaN")
+        let quietLevel = HubVoiceAudioMeter.normalizedLevel(rms: 0.005)
+        let loudLevel = HubVoiceAudioMeter.normalizedLevel(rms: 0.4)
+        t.check(loudLevel > quietLevel && loudLevel <= 1.0 && quietLevel >= 0.0, "Audio meter increases monotonically with RMS")
+        let smoothedUp = HubVoiceAudioMeter.smoothed(current: 0.1, target: 0.9)
+        let smoothedDown = HubVoiceAudioMeter.smoothed(current: 0.9, target: 0.1)
+        t.check(smoothedUp > 0.4 && smoothedDown > 0.6, "Audio meter uses faster attack than decay")
+        let bars = HubVoiceAudioMeter.barHeights(level: 0.8, barCount: 5)
+        t.check(bars.count == 5 && bars.allSatisfy { $0 >= 0.18 && $0 <= 1.0 }, "Audio waveform bars stay within visual bounds")
+
         print("\nSummary: \(t.passed) passed, \(t.failed) failed")
         if t.failed > 0 {
             Foundation.exit(1)

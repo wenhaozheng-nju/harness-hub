@@ -36,6 +36,23 @@ test("Pure native iOS architecture enforces zero WKWebView / WebWorkbenchView re
   }
 });
 
+test("iOS voice input Info.plist permissions and Xcode project registration are complete", () => {
+  const plist = fs.readFileSync(path.join(IOS_DIR, "Resources", "Info.plist"), "utf8");
+  assert.match(plist, /<key>NSMicrophoneUsageDescription<\/key>\s*<string>[^<]+<\/string>/);
+  assert.match(plist, /<key>NSSpeechRecognitionUsageDescription<\/key>\s*<string>[^<]+<\/string>/);
+
+  const pbxproj = fs.readFileSync(path.join(IOS_DIR, "HarnessHubIOS.xcodeproj", "project.pbxproj"), "utf8");
+  assert.ok(pbxproj.includes("VoiceInputModels.swift"), "project.pbxproj must include VoiceInputModels.swift");
+  assert.ok(pbxproj.includes("NativeVoiceInput.swift"), "project.pbxproj must include NativeVoiceInput.swift");
+
+  const sessionView = fs.readFileSync(path.join(IOS_DIR, "Sources", "HarnessHubApp", "NativeSessionConsoleView.swift"), "utf8");
+  const assistantView = fs.readFileSync(path.join(IOS_DIR, "Sources", "HarnessHubApp", "UnifiedAssistantAndDiffViews.swift"), "utf8");
+  const launchpadView = fs.readFileSync(path.join(IOS_DIR, "Sources", "HarnessHubApp", "LaunchpadSheetView.swift"), "utf8");
+  assert.ok(sessionView.includes("HubVoiceInputController"), "Session composer must wire HubVoiceInputController");
+  assert.ok(assistantView.includes("HubVoiceInputController"), "Assistant composer must wire HubVoiceInputController");
+  assert.ok(launchpadView.includes("HubVoiceInputController"), "Launchpad composer must wire HubVoiceInputController");
+});
+
 test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-end sandboxed verification", () => {
   const artifactBase = path.join(
     os.homedir(),
