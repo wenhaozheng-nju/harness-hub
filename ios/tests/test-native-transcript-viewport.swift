@@ -26,6 +26,15 @@ private final class TranscriptFixture: ObservableObject {
     @Published var isLoading = false
     @Published var navPath: [String] = []
     @Published var followBottomIntent = true
+    @Published var usesHistoryPages = false
+    @Published var historyWindow = NativeTranscriptHistoryWindow()
+    @Published var scrollTarget: NativeTranscriptHistoryWindow.ScrollTarget?
+
+    struct HistoryRow: Identifiable { let id: String }
+
+    var historyRows: [HistoryRow] {
+        (0..<count).map { HistoryRow(id: "history-\($0 + 1)") }
+    }
     var nearBottom: Bool?
     let activity = NativeTranscriptScrollActivity()
     var pushedNearBottom: Bool?
@@ -105,7 +114,7 @@ private struct TranscriptFixtureView: View {
                 scrollActivity: fixture.activity,
                 onProximityChange: { isNear in
                     fixture.nearBottom = isNear
-                    if !isNear && !fixture.activity.isUserScrolling && fixture.followBottomIntent {
+                    if !fixture.historyWindow.isReviewing && !isNear && !fixture.activity.isUserScrolling && fixture.followBottomIntent {
                         fixture.activity.requestFollow {
                             proxy.scrollTo("end", anchor: .bottom)
                         }
@@ -114,6 +123,12 @@ private struct TranscriptFixtureView: View {
             ) {
                 if fixture.count == 0 {
                     FixtureRow(label: "loading").frame(height: 60)
+                } else if fixture.usesHistoryPages {
+                    let rows = fixture.historyRows
+                    ForEach(rows[fixture.historyWindow.range(in: rows)]) { row in
+                        DynamicMarkdownFixtureRow(id: row.id, lineCount: 6)
+                            .id(row.id)
+                    }
                 } else if fixture.tallLastLines > 0 {
                     ForEach(1...fixture.count, id: \.self) { row in
                         let lines = (row == fixture.count) ? fixture.tallLastLines : (row.isMultiple(of: 4) ? 18 : 3)
@@ -129,6 +144,13 @@ private struct TranscriptFixtureView: View {
                 }
             }
             .refreshable { }
+            .task(id: fixture.scrollTarget) {
+                guard let target = fixture.scrollTarget else { return }
+                await Task.yield()
+                guard !Task.isCancelled, fixture.scrollTarget == target else { return }
+                proxy.scrollTo(target.id, anchor: target.anchor)
+                fixture.scrollTarget = nil
+            }
             .onChange(of: fixture.jump) { _, row in
                 guard let row else { return }
                 fixture.followBottomIntent = false
@@ -308,7 +330,68 @@ final class TranscriptTestScene: UIResponder, UIWindowSceneDelegate {
             self.visibleHeight(of: "ipad-one-1", root: root) >= 30 && fixture.nearBottom == true
         }
 
+        try await verifyPaginatedHistory(fixture, root: root)
         try await verifyAutomaticFollow()
+    }
+
+    private func verifyPaginatedHistory(_ fixture: TranscriptFixture, root: UIView) async throws {
+        fixture.usesHistoryPages = true
+        for width: CGFloat in [390, 830] {
+            fixture.id = "paginated-\(width)"
+            fixture.width = width
+            fixture.count = 1_000
+            fixture.historyWindow.showLatest()
+            fixture.followBottomIntent = true
+            try await until("\(width) pt, a 1,000-row open only mounts the latest \(NativeTranscriptHistoryWindow.recentCount) rows", root: root) {
+                self.nativeHistoryRowCount(in: root) == NativeTranscriptHistoryWindow.recentCount &&
+                    self.visibleHeight(of: "history-1000", root: root) > 40
+            }
+
+            fixture.scrollTarget = fixture.historyWindow.jump(to: "history-500", in: fixture.historyRows)
+            try await until("\(width) pt, jump to row 500 mounts only its \(NativeTranscriptHistoryWindow.pageCount)-row page", root: root) {
+                self.nativeHistoryRowCount(in: root) == NativeTranscriptHistoryWindow.pageCount &&
+                    self.visibleHeight(of: "history-500", root: root) > 40
+            }
+
+            let before = fixture.activity.scrollView?.contentOffset.y
+            fixture.count += 10
+            try await pauseForLayout(root)
+            guard let before, let after = fixture.activity.scrollView?.contentOffset.y, abs(before - after) < 1,
+                  visibleHeight(of: "history-500", root: root) > 40,
+                  nativeHistoryRowCount(in: root) == NativeTranscriptHistoryWindow.pageCount else {
+                throw Failure(description: "\(width) pt, appending must leave the historical row and viewport stable")
+            }
+            print("PASS \(width) pt, appending ten rows preserves the historical scroll offset")
+
+            let older = fixture.historyWindow.move(.older, in: fixture.historyRows)
+            fixture.scrollTarget = older
+            try await until("\(width) pt, paging older retains overlap", root: root) {
+                older.map { self.visibleHeight(of: $0.id, root: root) > 1 } ?? false
+            }
+            let newer = fixture.historyWindow.move(.newer, in: fixture.historyRows)
+            fixture.scrollTarget = newer
+            try await until("\(width) pt, paging newer restores the next overlapping range", root: root) {
+                newer.map { self.visibleHeight(of: $0.id, root: root) > 1 } ?? false
+            }
+            fixture.scrollTarget = fixture.historyWindow.move(.earliest, in: fixture.historyRows)
+            try await until("\(width) pt, the first message is reachable without an unbounded expand", root: root) {
+                self.visibleHeight(of: "history-1", root: root) > 40 &&
+                    self.nativeHistoryRowCount(in: root) == NativeTranscriptHistoryWindow.pageCount
+            }
+
+            fixture.historyWindow.showLatest()
+            fixture.scrollTarget = .init(id: "end", anchor: .bottom)
+            try await until("\(width) pt, return to latest shows appended row 1,010", root: root) {
+                self.nativeHistoryRowCount(in: root) == NativeTranscriptHistoryWindow.recentCount &&
+                    self.visibleHeight(of: "history-1010", root: root) > 40
+            }
+        }
+    }
+
+    private func nativeHistoryRowCount(in root: UIView) -> Int {
+        guard !root.isHidden else { return 0 }
+        let local = root is UILabel && root.accessibilityIdentifier?.hasPrefix("history-") == true ? 1 : 0
+        return local + root.subviews.reduce(0) { $0 + nativeHistoryRowCount(in: $1) }
     }
 
     private func verifyAutomaticFollow() async throws {

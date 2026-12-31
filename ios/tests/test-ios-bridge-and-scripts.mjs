@@ -53,6 +53,27 @@ test("iOS voice input Info.plist permissions and Xcode project registration are 
   assert.ok(launchpadView.includes("HubVoiceInputController"), "Launchpad composer must wire HubVoiceInputController");
 });
 
+test("an application build stops before packaging when the native release regression fails", () => {
+  const tree = fs.mkdtempSync(path.join(os.tmpdir(), "hh-ios-release-regression-"));
+  try {
+    const scripts = path.join(tree, "scripts");
+    const artifacts = path.join(tree, "artifacts");
+    fs.mkdirSync(scripts);
+    fs.copyFileSync(path.join(IOS_DIR, "AppVersion.xcconfig"), path.join(tree, "AppVersion.xcconfig"));
+    const exporter = path.join(scripts, "export-ipa.sh");
+    fs.copyFileSync(path.join(IOS_DIR, "scripts", "export-ipa.sh"), exporter);
+    fs.writeFileSync(path.join(scripts, "verify-native-release.sh"), 'echo "fixture-native-regression-failed"; exit 42\n');
+
+    assert.throws(() => execFileSync("/bin/bash", [exporter, "--artifact-dir", artifacts], { stdio: "pipe" }),
+      (error) => error.status === 42 && String(error.stdout).includes("fixture-native-regression-failed"));
+    assert.deepEqual(fs.readdirSync(path.join(artifacts, "out")), []);
+    const [log] = fs.readdirSync(path.join(artifacts, "logs"));
+    assert.match(fs.readFileSync(path.join(artifacts, "logs", log), "utf8"), /fixture-native-regression-failed/);
+  } finally {
+    fs.rmSync(tree, { recursive: true, force: true });
+  }
+});
+
 test("export-ipa.sh + renew-personal-team.sh + install-renew-launchd.sh end-to-end sandboxed verification", () => {
   const artifactBase = path.join(
     os.homedir(),
@@ -191,10 +212,22 @@ echo "bin" > "\${APP}/HarnessHub"
     );
 
     const stateDir = path.join(artifactBase, "renew-state");
+    const renewRoot = path.join(artifactBase, "renew-fixture");
+    const renewScripts = path.join(renewRoot, "scripts");
+    fs.mkdirSync(renewScripts, { recursive: true });
+    for (const script of ["renew-personal-team.sh", "export-ipa.sh"]) {
+      fs.copyFileSync(path.join(IOS_DIR, "scripts", script), path.join(renewScripts, script), fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(path.join(renewScripts, script), 0o755);
+    }
+    fs.copyFileSync(path.join(IOS_DIR, "AppVersion.xcconfig"), path.join(renewRoot, "AppVersion.xcconfig"));
+    fs.cpSync(path.join(IOS_DIR, "Resources"), path.join(renewRoot, "Resources"), { recursive: true });
+    // The signing tests use a mock compiler. The native source-build failure is covered separately.
+    fs.writeFileSync(path.join(renewScripts, "verify-native-release.sh"), 'echo "Mock native release verification passed"\n');
+    const renewScript = path.join(renewScripts, "renew-personal-team.sh");
     const lockedOut = execFileSync(
       "/bin/bash",
       [
-        path.join(IOS_DIR, "scripts", "renew-personal-team.sh"),
+        renewScript,
         "--team-id", "TEAM123456",
         "--device-udid", "00008130-0011223344556677",
         "--state-dir", stateDir,
@@ -210,7 +243,7 @@ echo "bin" > "\${APP}/HarnessHub"
     const unlockedOut = execFileSync(
       "/bin/bash",
       [
-        path.join(IOS_DIR, "scripts", "renew-personal-team.sh"),
+        renewScript,
         "--team-id", "TEAM123456",
         "--device-udid", "00008130-0011223344556677",
         "--state-dir", stateDir,
@@ -227,7 +260,7 @@ echo "bin" > "\${APP}/HarnessHub"
     const skipOut = execFileSync(
       "/bin/bash",
       [
-        path.join(IOS_DIR, "scripts", "renew-personal-team.sh"),
+        renewScript,
         "--team-id", "TEAM123456",
         "--device-udid", "00008130-0011223344556677",
         "--state-dir", stateDir,

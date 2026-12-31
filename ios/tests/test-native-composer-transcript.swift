@@ -24,6 +24,10 @@ final class ComposerTranscriptTestApp: UIResponder, UIApplicationDelegate {
 final class AppCoordinator {
     var mentionQueries: [String] = []
     var catalogLoads = 0
+    private(set) var hasMarkedText = false
+
+    func noteUserComposerEdit(hasMarkedText: Bool) { self.hasMarkedText = hasMarkedText }
+    func clearMarkedTextComposition() { hasMarkedText = false }
 
     func fetchAssistMentions(harness: String, cwd: String, query: String) async -> [HubMentionItem] {
         mentionQueries.append(query)

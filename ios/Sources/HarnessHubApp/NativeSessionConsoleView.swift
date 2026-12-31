@@ -175,6 +175,80 @@ private struct InitialTranscriptAnchor: ViewModifier {
     }
 }
 
+/// Projects an eager transcript onto a recent tail or a fixed historical page.
+/// The identity keeps the same page anchored when a refresh prepends rows.
+struct NativeTranscriptHistoryWindow: Equatable {
+    enum Direction { case older, newer, earliest }
+    struct ScrollTarget: Equatable {
+        let id: String
+        let anchor: UnitPoint
+    }
+
+    static let recentCount = 16
+    static let pageCount = 40
+    private static let overlap = 8
+    private var page: Page?
+
+    private struct Page: Equatable {
+        let firstId: String
+        let indexHint: Int
+        let count: Int
+        let isHeldTail: Bool
+    }
+
+    var isReviewing: Bool { page != nil }
+    var isHoldingTail: Bool { page?.isHeldTail == true }
+
+    func range<Row: Identifiable>(in rows: [Row]) -> Range<Int> where Row.ID == String {
+        if let page {
+            let start = rows.indices.contains(page.indexHint) && rows[page.indexHint].id == page.firstId
+                ? page.indexHint : rows.firstIndex { $0.id == page.firstId }
+            if let start { return start..<min(rows.count, start + page.count) }
+        }
+        return max(0, rows.count - Self.recentCount)..<rows.count
+    }
+
+    mutating func holdPosition<Row: Identifiable>(in rows: [Row]) where Row.ID == String {
+        guard page == nil else { return }
+        let visible = range(in: rows)
+        guard !visible.isEmpty else { return }
+        page = Page(firstId: rows[visible.lowerBound].id, indexHint: visible.lowerBound,
+                    count: visible.count, isHeldTail: true)
+    }
+
+    mutating func showLatest() { page = nil }
+
+    mutating func jump<Row: Identifiable>(to id: String, in rows: [Row]) -> ScrollTarget? where Row.ID == String {
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return nil }
+        setPage(start: max(0, index - Self.overlap), in: rows)
+        return ScrollTarget(id: id, anchor: .top)
+    }
+
+    mutating func move<Row: Identifiable>(_ direction: Direction, in rows: [Row]) -> ScrollTarget? where Row.ID == String {
+        let visible = range(in: rows)
+        guard !visible.isEmpty else { return nil }
+        switch direction {
+        case .earliest:
+            guard visible.lowerBound > 0 else { return nil }
+            setPage(start: 0, in: rows)
+            return ScrollTarget(id: rows[0].id, anchor: .top)
+        case .older:
+            guard visible.lowerBound > 0 else { return nil }
+            setPage(start: max(0, visible.lowerBound - (Self.pageCount - Self.overlap)), in: rows)
+            return ScrollTarget(id: rows[visible.lowerBound].id, anchor: .bottom)
+        case .newer:
+            guard visible.upperBound < rows.count else { return nil }
+            let start = max(visible.lowerBound + 1, visible.upperBound - Self.overlap)
+            setPage(start: start, in: rows)
+            return ScrollTarget(id: rows[start].id, anchor: .top)
+        }
+    }
+
+    private mutating func setPage<Row: Identifiable>(start: Int, in rows: [Row]) where Row.ID == String {
+        page = Page(firstId: rows[start].id, indexHint: start, count: Self.pageCount, isHeldTail: false)
+    }
+}
+
 // MARK: - Shared Internal Helpers
 
 internal enum HubSessionDisplayHelper {
@@ -1865,9 +1939,6 @@ private struct TranscriptRevisionKey: Equatable, Sendable {
 }
 
 public struct SessionChatDetailView: View {
-    private static let initialVisibleUnitWindow = 16
-    private static let expandUnitWindowStep = 24
-
     @ObservedObject var coordinator: AppCoordinator
     public let initialSummary: HubSessionSummary
     public let embeddedInIPadSplit: Bool
@@ -1889,11 +1960,11 @@ public struct SessionChatDetailView: View {
     @State private var isNearBottom: Bool = true
     @State private var hasNewProgressBelow: Bool = false
     @State private var transcriptScrollActivity = NativeTranscriptScrollActivity()
-    @State private var pendingScrollTargetId: String? = nil
+    @State private var pendingTranscriptScroll: NativeTranscriptHistoryWindow.ScrollTarget? = nil
     @State private var pendingSteeringRevealId: String?
 
     // Memoized & windowed transcript state (prevents main-thread stalls on large sessions / IME strokes)
-    @State private var visibleUnitLimit: Int = Self.initialVisibleUnitWindow
+    @State private var transcriptWindow = NativeTranscriptHistoryWindow()
     @State private var cachedUnits: [TranscriptDisplayUnit] = []
     @State private var cachedUserMessages: [HubMessageItem] = []
     @State private var cachedPlan: HubPlanSummary? = nil
@@ -2328,7 +2399,8 @@ public struct SessionChatDetailView: View {
             if cachedMediaLoader == nil {
                 cachedMediaLoader = Self.makeMediaLoader(coordinator)
             }
-            visibleUnitLimit = Self.initialVisibleUnitWindow
+            transcriptWindow.showLatest()
+            pendingTranscriptScroll = nil
             interactiveSelectionMessageId = nil
             selectedModel = initialSummary.model
             selectedEffort = initialSummary.reasoningEffort
@@ -2422,7 +2494,9 @@ public struct SessionChatDetailView: View {
         .sheet(isPresented: $showPromptJumpSheet) {
             PromptJumpRailSheet(messages: userMessages) { msgId in
                 showPromptJumpSheet = false
-                pendingScrollTargetId = "msg-\(msgId)"
+                if let target = transcriptWindow.jump(to: "msg-\(msgId)", in: cachedUnits) {
+                    showTranscriptHistory(target)
+                }
             }
         }
         .sheet(isPresented: $showQuickCommandsSheet) {
@@ -2587,10 +2661,10 @@ public struct SessionChatDetailView: View {
     // MARK: Smart Native Transcript
 
     private var transcriptSection: some View {
-        let hiddenUnitCount = max(0, cachedUnits.count - visibleUnitLimit)
-        let displayedUnits: ArraySlice<TranscriptDisplayUnit> = hiddenUnitCount > 0
-            ? cachedUnits.suffix(visibleUnitLimit)
-            : cachedUnits[...]
+        let visibleRange = transcriptWindow.range(in: cachedUnits)
+        let hiddenUnitCount = visibleRange.lowerBound
+        let newerUnitCount = cachedUnits.count - visibleRange.upperBound
+        let displayedUnits = cachedUnits[visibleRange]
         let lastUnitId = displayedUnits.last?.id
 
         return ScrollViewReader { proxy in
@@ -2603,7 +2677,15 @@ public struct SessionChatDetailView: View {
                     bottomPadding: 18,
                     scrollActivity: transcriptScrollActivity,
                     onProximityChange: { isNear in
-                        if isNear {
+                        if isNear && transcriptWindow.isHoldingTail && newerUnitCount == 0 {
+                            transcriptWindow.showLatest()
+                            transcriptScrollActivity.markNearBottom()
+                            isNearBottom = true
+                            followBottomIntent = true
+                        } else if transcriptWindow.isReviewing {
+                            // The bottom of a history page is still a historical position.
+                            if isNearBottom { isNearBottom = false }
+                        } else if isNear {
                             transcriptScrollActivity.markNearBottom()
                             if !isNearBottom { isNearBottom = true }
                             if !followBottomIntent { followBottomIntent = true }
@@ -2611,6 +2693,7 @@ public struct SessionChatDetailView: View {
                         } else if transcriptScrollActivity.isUserScrolling {
                             if isNearBottom { isNearBottom = false }
                             if followBottomIntent { followBottomIntent = false }
+                            transcriptWindow.holdPosition(in: cachedUnits)
                             transcriptScrollActivity.cancelFollow()
                         } else if !followBottomIntent {
                             if isNearBottom { isNearBottom = false }
@@ -2625,7 +2708,8 @@ public struct SessionChatDetailView: View {
                         }
                     }
                 ) {
-                    transcriptBodyRows(hiddenUnitCount: hiddenUnitCount, displayedUnits: displayedUnits, proxy: proxy)
+                    transcriptBodyRows(hiddenUnitCount: hiddenUnitCount, newerUnitCount: newerUnitCount,
+                                       displayedUnits: displayedUnits, proxy: proxy)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
@@ -2637,6 +2721,11 @@ public struct SessionChatDetailView: View {
                 }
                 .task(id: pendingSteeringRevealId) {
                     guard let target = pendingSteeringRevealId else { return }
+                    if transcriptWindow.isReviewing {
+                        hasNewProgressBelow = true
+                        pendingSteeringRevealId = nil
+                        return
+                    }
                     transcriptScrollActivity.cancelFollow()
                     await Task.yield()
                     guard !Task.isCancelled, pendingSteeringRevealId == target,
@@ -2645,31 +2734,24 @@ public struct SessionChatDetailView: View {
                     proxy.scrollTo(target, anchor: .bottom)
                     pendingSteeringRevealId = nil
                 }
-                .onChange(of: pendingScrollTargetId) { _, target in
-                    guard let target else { return }
-                    transcriptScrollActivity.cancelFollow()
-                    pendingScrollTargetId = nil
-                    if cachedUnits.count > visibleUnitLimit {
-                        visibleUnitLimit = cachedUnits.count + 50
-                    }
-                    DispatchQueue.main.async {
-                        guard coordinator.activeDetail?.session.id == initialSummary.id else { return }
-                        withAnimation(.easeInOut(duration: 0.28)) {
-                            proxy.scrollTo(target, anchor: .top)
-                        }
-                    }
+                .task(id: pendingTranscriptScroll) {
+                    guard let target = pendingTranscriptScroll else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, pendingTranscriptScroll == target,
+                          coordinator.activeDetail?.session.id == initialSummary.id else { return }
+                    proxy.scrollTo(target.id, anchor: target.anchor)
+                    pendingTranscriptScroll = nil
                 }
 
                 if selectedTranscriptMessageId == nil && (!isNearBottom || hasNewProgressBelow) {
                     Button {
                         transcriptScrollActivity.cancelFollow()
                         coordinator.triggerHaptic(.light)
+                        transcriptWindow.showLatest()
                         followBottomIntent = true
                         isNearBottom = true
                         hasNewProgressBelow = false
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-                        }
+                        pendingTranscriptScroll = .init(id: "transcript-bottom", anchor: .bottom)
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.down")
@@ -2701,19 +2783,32 @@ public struct SessionChatDetailView: View {
         }
     }
 
+    private func showTranscriptHistory(_ target: NativeTranscriptHistoryWindow.ScrollTarget) {
+        transcriptScrollActivity.cancelFollow()
+        followBottomIntent = false
+        isNearBottom = false
+        pendingTranscriptScroll = target
+    }
+
+    private func moveTranscriptHistory(_ direction: NativeTranscriptHistoryWindow.Direction) {
+        guard let target = transcriptWindow.move(direction, in: cachedUnits) else { return }
+        coordinator.triggerHaptic(.light)
+        showTranscriptHistory(target)
+    }
+
     private func requestAutomaticFollow(_ proxy: ScrollViewProxy, fromNonNearProximity: Bool = false) {
         if !fromNonNearProximity {
             transcriptScrollActivity.resetFollowBackoff()
         }
-        guard pendingScrollTargetId == nil, pendingSteeringRevealId == nil else { return }
-        guard (isNearBottom || followBottomIntent), selectedTranscriptMessageId == nil,
+        guard pendingTranscriptScroll == nil, pendingSteeringRevealId == nil else { return }
+        guard !transcriptWindow.isReviewing, (isNearBottom || followBottomIntent), selectedTranscriptMessageId == nil,
               !transcriptScrollActivity.isUserScrolling else {
             if !hasNewProgressBelow { hasNewProgressBelow = true }
             return
         }
         transcriptScrollActivity.requestFollow(fromNonNearProximity: fromNonNearProximity) {
             guard coordinator.activeDetail?.session.id == initialSummary.id,
-                  selectedTranscriptMessageId == nil, pendingScrollTargetId == nil,
+                  !transcriptWindow.isReviewing, selectedTranscriptMessageId == nil, pendingTranscriptScroll == nil,
                   pendingSteeringRevealId == nil else { return }
             proxy.scrollTo("transcript-bottom", anchor: .bottom)
         }
@@ -2722,6 +2817,7 @@ public struct SessionChatDetailView: View {
     @ViewBuilder
     private func transcriptBodyRows(
         hiddenUnitCount: Int,
+        newerUnitCount: Int,
         displayedUnits: ArraySlice<TranscriptDisplayUnit>,
         proxy: ScrollViewProxy
     ) -> some View {
@@ -2782,8 +2878,7 @@ public struct SessionChatDetailView: View {
                             if hiddenUnitCount > 0 {
                                 HStack(spacing: 8) {
                                     Button {
-                                        coordinator.triggerHaptic(.light)
-                                        visibleUnitLimit += Self.expandUnitWindowStep
+                                        moveTranscriptHistory(.older)
                                     } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: "clock.arrow.circlepath")
@@ -2802,12 +2897,11 @@ public struct SessionChatDetailView: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    if hiddenUnitCount > Self.expandUnitWindowStep {
+                                    if hiddenUnitCount > NativeTranscriptHistoryWindow.pageCount {
                                         Button {
-                                            coordinator.triggerHaptic(.light)
-                                            visibleUnitLimit = cachedUnits.count + 100
+                                            moveTranscriptHistory(.earliest)
                                         } label: {
-                                            Text("全部展开")
+                                            Text("跳到最早消息")
                                                 .font(.system(size: 11.5, weight: .medium))
                                                 .foregroundStyle(HubTheme.textSecondary)
                                                 .padding(.horizontal, 9)
@@ -2826,19 +2920,34 @@ public struct SessionChatDetailView: View {
                                     .id(unit.id)
                             }
 
-                            SessionLiveStreamContainerView(
-                                liveStream: coordinator.liveStream,
-                                session: session,
-                                persistedMessages: activeDetail?.messages ?? [],
-                                showReasoning: $showLiveReasoning,
-                                showRecentSteps: $showLiveRecentSteps,
-                                loadImage: loadMediaClosure,
-                                onSelectionChange: updateTranscriptSelection,
-                                onQuoteReply: { item in
-                                    coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
-                                },
-                                onProgressTick: { requestAutomaticFollow(proxy) }
-                            )
+                            if newerUnitCount > 0 {
+                                Button {
+                                    moveTranscriptHistory(.newer)
+                                } label: {
+                                    Label("显示较新消息（剩余 \(newerUnitCount) 组）", systemImage: "arrow.down")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(HubTheme.accent)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Capsule().fill(HubTheme.surfaceElevated))
+                                }
+                                .buttonStyle(.plain)
+                                .frame(maxWidth: .infinity)
+                            } else if !transcriptWindow.isReviewing || transcriptWindow.isHoldingTail {
+                                SessionLiveStreamContainerView(
+                                    liveStream: coordinator.liveStream,
+                                    session: session,
+                                    persistedMessages: activeDetail?.messages ?? [],
+                                    showReasoning: $showLiveReasoning,
+                                    showRecentSteps: $showLiveRecentSteps,
+                                    loadImage: loadMediaClosure,
+                                    onSelectionChange: updateTranscriptSelection,
+                                    onQuoteReply: { item in
+                                        coordinator.appendSessionQuote(roleLabel: item.sourceLabel, text: item.selectedText)
+                                    },
+                                    onProgressTick: { requestAutomaticFollow(proxy) }
+                                )
+                            }
                         }
 
     }

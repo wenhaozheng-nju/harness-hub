@@ -15,10 +15,12 @@
 ## 打包与 iCloud 无线更新
 
 ```bash
-swift run harness-hub-ios-verify
+bash scripts/verify-native-release.sh
 node --test tests/test-ios-bridge-and-scripts.mjs
 bash scripts/export-ipa.sh
 ```
+
+从源码构建 IPA 时，导出脚本会自动执行 `verify-native-release.sh`。它用 Swift 和 Mac Catalyst 检查长历史重开、实时转录、选项提交、Markdown 清理、原生滚动、流式输出期间的输入和拼音，以及慢请求期间的标签页切换。用例失败时，导出脚本会保留 iCloud 上的发布物，并把原生测试日志写入本机构建目录的 `logs/`。手机和平板的实际触控和滚动可在安装后复测。
 
 发版时在 `AppVersion.xcconfig` 更新版本号并递增构建号。Xcode 和命令行打包共用该文件，导出时核对 IPA 内的版本并写入安装清单。在 App 内打开「连接与控制中心」的「关于」查看当前安装版本。
 

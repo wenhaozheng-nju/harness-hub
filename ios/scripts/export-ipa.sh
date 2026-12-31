@@ -109,7 +109,23 @@ if [[ ! "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! "${APP_BUILD}" =~ ^[1-
   exit 2
 fi
 
+CAN_USE_XCODE=0
+if [[ -z "${EXISTING_APP_BUNDLE}" ]]; then
+  if /usr/bin/xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 || [[ "${XCODEBUILD_BIN}" != "/usr/bin/xcodebuild" ]]; then
+    CAN_USE_XCODE=1
+  elif [[ "${MODE}" == "personal-team" ]]; then
+    echo "错误: --mode personal-team 需要完整 Xcode.app 及 iphoneos SDK 以进行 Personal Team 自动签名，当前环境未检测到 iphoneos SDK；若只需供 SideStore/AltStore 自签的包，请改用 --mode unsigned。" >&2
+    exit 3
+  fi
+fi
+
 mkdir -p "${ARTIFACT_ROOT}/logs" "${ARTIFACT_ROOT}/out"
+if [[ -z "${EXISTING_APP_BUNDLE}" ]]; then
+  NATIVE_QA_LOG="${ARTIFACT_ROOT}/logs/native-release-${APP_VERSION}-${APP_BUILD}-$$.log"
+  echo "==> 原生回归验收日志: ${NATIVE_QA_LOG}"
+  HARNESS_HUB_MATH_TEST_CACHE="${HARNESS_HUB_MATH_TEST_CACHE:-${ARTIFACT_ROOT}/NativeQA/SwiftMath}" \
+    bash "${SCRIPT_DIR}/verify-native-release.sh" 2>&1 | tee "${NATIVE_QA_LOG}"
+fi
 DERIVED_DATA_DIR="${ARTIFACT_ROOT}/DerivedData"
 STAGING_DIR="${ARTIFACT_ROOT}/staging-$$"
 trap 'rm -rf "${STAGING_DIR}"' EXIT
@@ -151,7 +167,7 @@ if [[ -n "${EXISTING_APP_BUNDLE}" ]]; then
     exit 1
   fi
   APP_PATH="${EXISTING_APP_BUNDLE}"
-elif /usr/bin/xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1 || [[ "${XCODEBUILD_BIN}" != "/usr/bin/xcodebuild" ]]; then
+elif [[ "${CAN_USE_XCODE}" -eq 1 ]]; then
   BUILD_LOG="${ARTIFACT_ROOT}/logs/xcodebuild-${MODE}-$(date +%H%M%S).log"
   echo "==> 正在通过 xcodebuild 编译 HarnessHubIOS (mode=${MODE}, bundleId=${BUNDLE_ID})..."
   if [[ "${MODE}" == "unsigned" ]]; then

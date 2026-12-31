@@ -27,16 +27,6 @@ mkdir -p "$app/Contents/MacOS"
         | sed -e '$d' -e 's/@State /@SwiftUICatalystState /'
 } > "$work_dir/NativeComposer.swift"
 
-{
-    printf 'import Foundation\n'
-    awk '/^(public )?enum HubJSON / { copying=1; json=1 }
-         json && /^}/ { print; copying=0; json=0; foundJSON=1; next }
-         /^public struct HubComposerTrigger/ { copying=1 }
-         /^\/\/ MARK: - 6\. Unified Assistant/ { found=1; exit }
-         copying { print }
-         END { if (!found || !foundJSON) exit 1 }' "$source_dir/HarnessHubCore/HubSecondaryModels.swift"
-} > "$work_dir/ComposerModels.swift"
-
 awk '/^\/\/ MARK: - Shared Internal Helpers/ { print "#endif"; found=1; exit }
      !/^public typealias NativeSessionConsoleView/ { print }
      END { if (!found) exit 1 }' \
@@ -66,9 +56,10 @@ xcrun swiftc -sdk "$sdk" -target "$(uname -m)-apple-ios17.0-macabi" \
     -F "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L "$sdk/System/iOSSupport/usr/lib/swift" -parse-as-library \
     ${compiler_flags[@]+"${compiler_flags[@]}"} \
+    "$source_dir"/HarnessHubCore/*.swift \
     "$source_dir/HarnessHubApp/AppTheme.swift" \
     "$work_dir/HubComposerState.swift" "$work_dir/NativeComposer.swift" \
-    "$work_dir/ComposerModels.swift" "$work_dir/NativeTranscriptViewport.swift" \
+    "$work_dir/NativeTranscriptViewport.swift" \
     "$ios_dir/tests/test-native-composer-transcript.swift" \
     -o "$app/Contents/MacOS/ComposerTranscriptQA"
 codesign -f -s - "$app"
