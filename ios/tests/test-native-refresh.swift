@@ -161,6 +161,7 @@ private struct NativeRefreshQA {
         await verifyReopeningSettledTranscript(coordinator)
         await verifyReopeningLiveTranscript(coordinator)
         await verifyReopeningAcrossCompletion(coordinator)
+        await verifyDefaultHistoryWindow(coordinator)
         await verifySlowDetailSurvivesInvalidations(coordinator)
         await verifyQuestionResponse(coordinator)
         await verifyOtherRefreshes(coordinator)
@@ -231,6 +232,72 @@ private struct NativeRefreshQA {
     }
 
     @MainActor
+    private static func verifyDefaultHistoryWindow(_ coordinator: AppCoordinator) async {
+        let session = HubSessionSummary(harness: "codex", sessionId: "history-window", title: "History window")
+        let path = "/api/sessions/codex/history-window"
+        func limit(_ request: RefreshURLProtocol) -> String? {
+            guard let url = request.request.url else { return nil }
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "limit" })?.value
+        }
+        let summary = ["harness": session.harness, "id": session.sessionId]
+        let messages = (1...161).map { ["id": "message-\($0)", "role": "assistant", "text": "Message \($0)"] }
+        func detail(_ page: [[String: String]], total: Int) -> String {
+            let payload: [String: Any] = [
+                "session": summary, "messages": page,
+                "totalMessageCount": total, "hasMoreMessages": page.count < total,
+            ]
+            return String(decoding: try! JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        }
+
+        let first = Task { await coordinator.openSession(session) }
+        let firstRequest = await RefreshURLProtocol.nextRequest(path)
+        check(limit(firstRequest) == "160", "The initial native open requests only the transcript window")
+        firstRequest.respond(detail(Array(messages.prefix(1)), total: 1))
+        await first.value
+        coordinator.closeActiveSession()
+
+        let reopened = Task { await coordinator.openSession(session) }
+        let reopenRequest = await RefreshURLProtocol.nextRequest(path)
+        check(limit(reopenRequest) == "160", "An earlier complete short transcript does not make ordinary opens unbounded")
+        reopenRequest.respond(detail(Array(messages.suffix(160)), total: messages.count))
+        await reopened.value
+        check(coordinator.activeDetail?.messages.count == 160 && coordinator.activeDetail?.hasMoreMessages == true,
+              "After the session grows, the window shows recent messages and older history remains available")
+
+        let full = Task { await coordinator.loadFullActiveSessionHistory() }
+        let fullRequest = await RefreshURLProtocol.nextRequest(path)
+        check(limit(fullRequest) == "all", "The explicit history action requests the entire transcript")
+        fullRequest.respond(detail(messages, total: messages.count))
+        await full.value
+        check(coordinator.activeDetail?.messages.first?.id == "message-1" && coordinator.activeDetail?.hasMoreMessages == false,
+              "Explicit history loading still exposes the earliest message")
+
+        coordinator.closeActiveSession()
+        let cachedReopen = Task { await coordinator.openSession(session) }
+        let cachedRequest = await RefreshURLProtocol.nextRequest(path)
+        check(limit(cachedRequest) == "160", "A previously expanded history also reopens with a bounded request")
+        let newest = ["id": "message-162", "role": "assistant", "text": "Message 162"]
+        let updated = messages + [newest]
+        cachedRequest.respond(detail(Array(updated.suffix(160)), total: updated.count))
+        await cachedReopen.value
+        check(coordinator.activeDetail?.messages.first?.id == "message-1" &&
+              coordinator.activeDetail?.messages.last?.id == "message-162" &&
+              coordinator.activeDetail?.hasMoreMessages == false,
+              "Reopen retains the full cached prefix and shows the new reply after an overlapping tail")
+
+        coordinator.closeActiveSession()
+        let gapOpen = Task { await coordinator.openSession(session) }
+        let gapRequest = await RefreshURLProtocol.nextRequest(path)
+        let later = (340...499).map { ["id": "message-\($0)", "role": "assistant", "text": "Message \($0)"] }
+        gapRequest.respond(detail(later, total: 499))
+        await gapOpen.value
+        check(coordinator.activeDetail?.messages.first?.id == "message-340" &&
+              coordinator.activeDetail?.hasMoreMessages == true,
+              "A gap leaves the fresh tail visible and earlier history available for explicit loading")
+    }
+
+    @MainActor
     private static func verifySlowDetailSurvivesInvalidations(_ coordinator: AppCoordinator) async {
         let session = HubSessionSummary(harness: "claude-mac", sessionId: "slow-detail", title: "Slow detail")
         let path = "/api/sessions/claude-mac/slow-detail"
@@ -285,9 +352,17 @@ private struct NativeRefreshQA {
     @MainActor
     private static func verifyQuestionResponse(_ coordinator: AppCoordinator) async {
         coordinator.closeActiveSession()
+        for harness in ["claude-mac", "claude", "codex", "copilot", "openclaw", "antigravity", "gemini", "muse", "ollama"] {
+            await verifyQuestionResponse(coordinator, harness: harness)
+        }
+        coordinator.toastMessage = nil
+    }
+
+    @MainActor
+    private static func verifyQuestionResponse(_ coordinator: AppCoordinator, harness: String) async {
         let interaction = HubPendingInteraction.fromJSON([
             "requestId": "question-qa",
-            "harness": "claude-mac",
+            "harness": harness,
             "sessionId": "question-session",
             "kind": "user_input",
             "questions": [[
@@ -302,19 +377,18 @@ private struct NativeRefreshQA {
         ])!
         coordinator.pendingInteractions = [interaction]
         let payload = HubInteractionResponsePayload.userInput(answers: ["delivery": ["fast-wire", "full-wire"]])
-        let route = "/api/sessions/claude-mac/question-session/interactions/question-qa/respond"
+        let route = "/api/sessions/\(harness)/question-session/interactions/question-qa/respond"
         let pending = Task { await coordinator.respondToInteraction(interaction, payload: payload) }
         let request = await RefreshURLProtocol.nextRequest(route)
         let answers = request.jsonRequestBody()?["answers"] as? [String: [String: [String]]]
         check(request.request.httpMethod == "POST" && answers?["delivery"]?["answers"] == ["fast-wire", "full-wire"],
-              "The native coordinator posts both selected option values, instead of their display labels, to the exact session and question")
+              "The native coordinator posts both raw option values to the exact \(harness) session and question")
         check(coordinator.pendingInteractions.map(\.requestId) == ["question-qa"],
               "A pending question remains open while the server response is unresolved")
         request.respond(#"{"ok":true}"#)
         let acknowledged = await pending.value
         check(acknowledged && coordinator.pendingInteractions.isEmpty,
               "The server acknowledgment clears the answered question")
-        coordinator.toastMessage = nil
     }
 
     @MainActor

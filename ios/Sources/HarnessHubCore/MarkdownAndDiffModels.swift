@@ -111,10 +111,12 @@ private final class PrecompiledMarkdownRegexes: @unchecked Sendable {
     let protectedCodeSlot: NSRegularExpression?
     let sidecarLink: NSRegularExpression?
     let responseAnnotations: NSRegularExpression?
-    let pairedTags: [(regex: NSRegularExpression, tagCheck: String)]
+    let responseAnnotationsClose: NSRegularExpression?
+    let pairedTags: [(regex: NSRegularExpression, close: NSRegularExpression, tagCheck: String)]
     let danglingTags: NSRegularExpression?
     let promptData: NSRegularExpression?
     let userRequest: NSRegularExpression?
+    let userRequestClose: NSRegularExpression?
     let shellId: NSRegularExpression?
     let codeComment: NSRegularExpression?
     let writingBlock: NSRegularExpression?
@@ -138,15 +140,19 @@ private final class PrecompiledMarkdownRegexes: @unchecked Sendable {
             pattern: #"(?:^[ \t]*#[ \t]*Response annotations:[ \t]*\n)?<response-annotations(?:\s[^>]*)?>[\s\S]*?<\/response-annotations\s*>(?:\s*##[ \t]*My request:[ \t]*\n?)?"#,
             options: [.caseInsensitive, .anchorsMatchLines]
         )
+        responseAnnotationsClose = try? NSRegularExpression(
+            pattern: #"</response-annotations\s*>(?:\s*##[ \t]*My request:[ \t]*\n?)?"#,
+            options: [.caseInsensitive]
+        )
         pairedTags = MarkdownBlockParser.pairedNoiseTagList.compactMap { tag in
             let escaped = NSRegularExpression.escapedPattern(for: tag)
             guard let re = try? NSRegularExpression(
                 pattern: "<\(escaped)(?:\\s[^>]*)?>[\\s\\S]*?<\\/\(escaped)\\s*>",
                 options: [.caseInsensitive]
-            ) else {
+            ), let close = try? NSRegularExpression(pattern: "</\(escaped)\\s*>", options: [.caseInsensitive]) else {
                 return nil
             }
-            return (re, "<" + tag.lowercased())
+            return (re, close, "<" + tag.lowercased())
         }
         let danglingUnion = MarkdownBlockParser.danglingNoiseTagList
             .map { NSRegularExpression.escapedPattern(for: $0) }
@@ -160,6 +166,7 @@ private final class PrecompiledMarkdownRegexes: @unchecked Sendable {
             pattern: #"<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>"#,
             options: [.caseInsensitive]
         )
+        userRequestClose = try? NSRegularExpression(pattern: #"</USER_REQUEST>"#, options: [.caseInsensitive])
         shellId = try? NSRegularExpression(pattern: #"<shellId:\s*\d+[^>]*>"#, options: [.caseInsensitive])
         codeComment = try? NSRegularExpression(pattern: #"::code-comment\{[^\n]*\}"#)
         writingBlock = try? NSRegularExpression(pattern: #":::writing\{[^\n]*\}\n([\s\S]*?)\n:::"#)
@@ -411,16 +418,20 @@ public enum MarkdownBlockParser {
 
         if working.contains("<") {
             let loweredWorking = working.lowercased()
-            if loweredWorking.contains("response-annotations") {
-                working = applyRegex(working, regex: re.responseAnnotations, template: "")
+            if loweredWorking.contains("</response-annotations") {
+                working = applyPairedRegex(working, regex: re.responseAnnotations, close: re.responseAnnotationsClose, template: "")
             }
-            for entry in re.pairedTags where loweredWorking.contains(entry.tagCheck) {
-                working = applyRegex(working, regex: entry.regex, template: "")
+            if loweredWorking.contains("</") {
+                for entry in re.pairedTags where loweredWorking.contains(entry.tagCheck) {
+                    working = applyPairedRegex(working, regex: entry.regex, close: entry.close, template: "")
+                }
             }
             if working.contains("<") {
                 working = applyRegex(working, regex: re.danglingTags, template: "")
                 working = applyRegex(working, regex: re.promptData, template: "")
-                working = applyRegex(working, regex: re.userRequest, template: "$1")
+                if loweredWorking.contains("</user_request") {
+                    working = applyPairedRegex(working, regex: re.userRequest, close: re.userRequestClose, template: "$1")
+                }
                 working = applyRegex(working, regex: re.shellId, template: "")
             }
         }
@@ -1061,6 +1072,22 @@ public enum MarkdownBlockParser {
         guard let regex else { return input }
         let range = NSRange(location: 0, length: (input as NSString).length)
         return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
+    }
+
+    private static func applyPairedRegex(
+        _ input: String, regex: NSRegularExpression?, close: NSRegularExpression?, template: String
+    ) -> String {
+        guard let regex, let close else { return input }
+        let fullRange = NSRange(location: 0, length: input.utf16.count)
+        var end = 0
+        close.enumerateMatches(in: input, range: fullRange) { match, _, _ in
+            if let match { end = NSMaxRange(match.range) }
+        }
+        guard end > 0 else { return input }
+        // A streaming suffix may contain thousands of unclosed opening tags. Leave it
+        // for the dangling-tag pass so each opener cannot scan to the end of the reply.
+        return regex.stringByReplacingMatches(in: input, options: [],
+            range: NSRange(location: 0, length: end), withTemplate: template)
     }
 
     private static func parseFenceOpen(_ line: String) -> (marker: Character, count: Int, language: String)? {

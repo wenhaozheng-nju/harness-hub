@@ -298,6 +298,18 @@ struct HarnessHubVerifyMain {
         t.check(strippedTranscript == [inlineCode, fence, malformed, "`artifact`"].joined(separator: "\n\n"),
                 "Long streaming Markdown preserves inline code, fences and incomplete labels while cleaning sidecar links")
         t.check(strippingStarted.duration(to: .now) < .seconds(1), "Long streaming Markdown cleans without repeated full-text scans")
+        let openTags = String(repeating: "<environment_context>", count: 4_000)
+        let openAnnotations = String(repeating: "<response-annotations>", count: 4_000)
+        let openOnlyStarted = ContinuousClock.now
+        let annotationPrefix = "# Response annotations:\n<response-annotations>hidden</response-annotations>\n## My request:\n"
+        let openWithClosedEarlier = "先保留\n<environment_context>hidden</environment_context \t>\n" + openTags
+        t.check(MarkdownBlockParser.stripProtocolNoise(openWithClosedEarlier, cacheable: false) == "先保留",
+                "A closed protocol pair and a long dangling suffix preserve preceding content")
+        t.check(MarkdownBlockParser.stripProtocolNoise(annotationPrefix + "真实回复\n" + openAnnotations, cacheable: false) == "真实回复",
+                "Closed annotation headings stay hidden and dangling annotations leave visible prose intact")
+        t.check(MarkdownBlockParser.stripProtocolNoise(openAnnotations, cacheable: false).isEmpty,
+                "A streaming message that contains only unclosed annotations remains hidden")
+        t.check(openOnlyStarted.duration(to: .now) < .seconds(1), "Repeated unclosed protocol tags have bounded cleanup time")
         t.check(mdBlocks.contains(where: { if case .heading(1, _) = $0.kind { return true }; return false }), "Markdown H1 heading parsed")
         t.check(mdBlocks.contains(where: { if case .table(let h, let rows) = $0.kind { return h.count == 2 && rows.count == 1 }; return false }), "Markdown GFM table parsed")
         let brTableMd = "| 列A | 列B |\n| --- | --- |\n| 第一行<br>第二行 | 值1 | 扩展列 |\n| 短行 |"

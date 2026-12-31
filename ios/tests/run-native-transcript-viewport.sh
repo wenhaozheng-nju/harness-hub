@@ -31,6 +31,7 @@ EOF
 xcrun swiftc -sdk "$sdk" -target "$(uname -m)-apple-ios17.0-macabi" \
     -F "$sdk/System/iOSSupport/System/Library/Frameworks" \
     -L "$sdk/System/iOSSupport/usr/lib/swift" -parse-as-library \
+    "$ios_dir"/Sources/HarnessHubCore/*.swift \
     "$work_dir/NativeTranscriptViewport.swift" \
     "$ios_dir/tests/test-native-transcript-viewport.swift" \
     -o "$app/Contents/MacOS/TranscriptViewportQA"

@@ -1590,17 +1590,13 @@ public final class AppCoordinator: ObservableObject {
             transcriptRevision &+= 1
         }
 
-        let requestedLimit = fullHistoryLoadedSessionKeys.contains(summary.id)
-            ? 0
-            : Self.initialSessionMessageWindow
-
         do {
             let pendingRevision = interactionRevision
             var detail = try await apiClient.fetchSessionDetail(
                 endpoint: endpoint,
                 harness: summary.harness,
                 sessionId: summary.sessionId,
-                limit: requestedLimit,
+                limit: Self.initialSessionMessageWindow,
                 fresh: fresh
             )
             guard !Task.isCancelled, authenticated, endpoint == activeEndpoint, openSessionSeq == reqSeq else { return }
@@ -1612,9 +1608,18 @@ public final class AppCoordinator: ObservableObject {
                 detail.messages = cached.messages
                 detail.hasMoreMessages = detail.totalMessageCount > cached.messages.count
             }
-            if !detail.hasMoreMessages {
-                fullHistoryLoadedSessionKeys.insert(summary.id)
+            if fullHistoryLoadedSessionKeys.contains(summary.id), detail.hasMoreMessages,
+               let cached = activeDetail, cached.session.id == summary.id, !cached.hasMoreMessages,
+               !detail.messages.isEmpty {
+                let merged = Self.mergePrefixWithTailMessages(existing: cached.messages, incomingTail: detail.messages)
+                // Reuse a complete cached prefix only when the new tail overlaps it and
+                // the merged ranges cover the server's reported transcript.
+                if merged.count == detail.totalMessageCount {
+                    detail.messages = merged
+                    detail.hasMoreMessages = false
+                }
             }
+            if detail.hasMoreMessages { fullHistoryLoadedSessionKeys.remove(summary.id) }
             liveStream.syncDetail(&detail, previous: activeDetail)
             cacheInMemoryTranscript(detail)
             activeDetailIsCachedPreview = false
