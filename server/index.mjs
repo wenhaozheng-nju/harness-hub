@@ -1493,7 +1493,9 @@ export async function createHubServer(opts = {}) {
           const admission = maintenanceGate.admit({ method: "POST", pathname: `/api/sessions/${harness}/send` });
           if (!admission.allowed) throw makeHttpError(admission.payload.error, admission.status);
           try {
-            await runAdapterTurn(harness, { sessionId, prompt }, {
+            const originRun = activeRuns.get(requestId.slice("hub-choice:".length));
+            await runAdapterTurn(harness, { sessionId, prompt, model: originRun?.model,
+              reasoningEffort: originRun?.reasoningEffort }, {
               allowTextQuestions: true, fromHubChoice: true, skipMemoryMentions: true, memoryPrompt: "",
             });
           } finally {
@@ -1752,6 +1754,8 @@ export async function createHubServer(opts = {}) {
       startedAtMs: Date.now(),
       reply: "",
       terminalEmitted: false,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
       ...(recall ? { memoryRecall } : {}),
     };
     activeRuns.set(runId, runRecord);
