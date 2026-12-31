@@ -10,12 +10,13 @@ import { test } from "node:test";
 import { createClaudeAdapter } from "../server/adapters/claude.mjs";
 import { createAdapterRegistry } from "../server/adapters/registry.mjs";
 import { createHubServer } from "../server/index.mjs";
+import { createInteractionStore } from "../server/lib/interactions.mjs";
 import { writeFileAtomic } from "../server/lib/platform.mjs";
 
 const attachId = "e38e6c45";
 const nativeId = attachId + "-43ca-483a-ae82-8a50da6bb042";
 
-async function fixture(t, { attach = false, config = {}, streamReply = false, terminalResult = { result: "Synthetic response." } } = {}) {
+async function fixture(t, { attach = false, config = {}, streamReply = false, terminalResult = { result: "Synthetic response." }, interactions } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "hub-claude-native-"));
   const claudeHome = path.join(tmp, "claude");
   const workDir = path.join(tmp, "work");
@@ -75,7 +76,7 @@ if (args[0] === "agents") {
   }, 20);
 }
 `, { mode: 0o700 });
-  const adapter = createClaudeAdapter({ config: {
+  const adapter = createClaudeAdapter({ interactions, config: {
     stateDir: path.join(tmp, "state"), claudeHome, claudeBin: cli,
     claudeNativeAttach: attach, claudeNativePollMs: 20, ...config,
   } });
@@ -293,7 +294,8 @@ test("Hub shutdown detaches its monitor without stopping the native agent", asyn
 test("The local Claude adapter continues and steers a verified Claude Desktop session", {
   skip: process.platform !== "darwin", timeout: 12000,
 }, async (t) => {
-  const f = await fixture(t);
+  const interactions = createInteractionStore();
+  const f = await fixture(t, { interactions });
   const registry = path.join(f.claudeHome, "sessions");
   await fs.mkdir(registry, { mode: 0o700 });
   const socketDir = await fs.mkdtemp("/tmp/hh-ccd-");
@@ -376,6 +378,37 @@ test("The local Claude adapter continues and steers a verified Claude Desktop se
   const result = await f.adapter.steerTurn({ sessionId: nativeId, expectedTurnId: active.activeTurnId, prompt: "Insert text" });
   assert.equal(result.delivery, "pending");
   assert.deepEqual(observed.map(frame => frame.message.content), [input, "Insert text"]);
+
+  const questionsSocket = path.join(socketDir, "questions.sock");
+  const previous = process.env.HARNESS_HUB_CLAUDE_QUESTIONS_SOCKET;
+  process.env.HARNESS_HUB_CLAUDE_QUESTIONS_SOCKET = questionsSocket;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HARNESS_HUB_CLAUDE_QUESTIONS_SOCKET;
+    else process.env.HARNESS_HUB_CLAUDE_QUESTIONS_SOCKET = previous;
+  });
+  f.adapter.startObserver({ hasSessionViewer: (harness, id) => harness === "claude" && id === synced.session.id });
+  const events = [];
+  const requested = new Promise((resolve) => interactions.subscribe((event) => {
+    events.push(event);
+    if (event.type === "interaction.requested") resolve(event.interaction);
+  }));
+  const hook = spawn(process.execPath, [new URL("../scripts/claude-desktop-question-hook.mjs", import.meta.url).pathname, questionsSocket]);
+  const finished = once(hook, "close");
+  let hookReply = "";
+  hook.stdout.on("data", (data) => { hookReply += data; });
+  const questionInput = { questions: [{ question: "Pick one", options: [{ label: "Cobalt", value: "cobalt-id" }] }] };
+  hook.stdin.end(JSON.stringify({ session_id: nativeId, tool_use_id: "public-question",
+    hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: questionInput }));
+  const card = await requested;
+  assert.equal(card.sessionId, synced.session.id);
+  assert.equal(card.runId, "");
+  const options = { requestId: card.requestId, body: { answers: { q1: { answers: ["cobalt-id"] } } } };
+  assert.equal((await f.adapter.respondToInteraction({ ...options, sessionId: randomUUID() })).notFound, true);
+  assert.equal((await f.adapter.respondToInteraction({ ...options, sessionId: card.sessionId })).ok, true);
+  assert.deepEqual(await finished, [0, null]);
+  assert.deepEqual(JSON.parse(hookReply).hookSpecificOutput, { hookEventName: "PreToolUse", permissionDecision: "allow",
+    updatedInput: { ...questionInput, answers: { "Pick one": "cobalt-id" } } });
+  assert.equal(events.at(-1).type, "interaction.resolved");
 });
 
 test("Claude mergeHubWithNative preserves newer Hub replies over longer older native transcripts", async (t) => {

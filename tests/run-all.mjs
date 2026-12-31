@@ -36,6 +36,7 @@ const SUITES = [
   { name: "assistant-interruption", file: "test-assistant-interruption.mjs" },
   { name: "assistant-status", file: "test-assistant-status.mjs" },
   { name: "interactions", file: "test-interactions.mjs" },
+  { name: "hub-choice-questions", file: "test-hub-choice-questions.mjs" },
   { name: "interactions-frontend", file: "test-interactions-frontend.mjs" },
   { name: "copilot-interactions", file: "test-copilot-interactions.mjs" },
   { name: "claude-openclaw-interactions", file: "test-claude-openclaw-interactions.mjs" },

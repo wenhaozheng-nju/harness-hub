@@ -32,10 +32,10 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
     questions: [
       {
         question: "Which outputs should be included?",
-        isMultiSelect: true,
+      multiSelect: true,
         options: [
-          { id: "summary-id", text: "Summary" },
-          { id: "table-id", text: "Table" },
+        { id: "summary-id", value: "summary-wire", text: "Summary" },
+        { value: "table-id", title: "Table" },
         ],
       },
     ],
@@ -148,6 +148,7 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
   const [question, form] = adapter.listPendingInteractions();
   assert.equal(question.kind, "user_input");
   assert.equal(question.questions[0].isMultiSelect, true);
+  assert.equal(question.questions[0].options[0].value, "summary-id");
   assert.equal(question.questions[0].options[1].id, "table-id");
   assert.equal(form.kind, "form_elicitation");
   assert.deepEqual(form.schema.properties.label, { type: "string" });
@@ -167,7 +168,7 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
   const response = await adapter.respondToInteraction({
     requestId: question.requestId,
     sessionId,
-    body: { answers: { q1: ["summary-id", "Table"] } },
+    body: { answers: { q1: ["summary-wire", "Table"] } },
   });
   assert.equal(response.ok, true);
   assert.equal(replies[0].interaction.trajectoryId, trajectoryId);
@@ -180,6 +181,8 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
     "summary-id",
     "table-id",
   ]);
+  assert.equal(replies[0].interaction.askQuestion.responses[0].isMultiSelect, true);
+  assert.equal(replies[0].interaction.askQuestion.responses[0].writeInResponse, "");
 
   await adapter.ensureObservingThread(sessionId);
   assert.deepEqual(
@@ -281,7 +284,7 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
 
   adapter.stopObserver();
 
-  // End-to-end Hub server SSE + REST /api/interactions/:id/respond check
+  // End-to-end Hub server SSE and session-scoped workbench response route.
   steps = [...earlier, step(66, { requestedInteraction: { askQuestion } })];
   const hubStateDir = path.join(tmp, "hub-state");
   fs.mkdirSync(hubStateDir, { recursive: true });
@@ -352,12 +355,13 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
     );
     assert.equal(pendingResp.interactions[0].requestId, reqEvent.interaction.requestId);
 
+    const answers = pendingResp.interactions[0].questions[0].options.map((option) => option.value);
     const answerResp = await fetch(
-      `${base}/api/interactions/${encodeURIComponent(reqEvent.interaction.requestId)}/respond`,
+      `${base}/api/sessions/antigravity/${sessionId}/interactions/${encodeURIComponent(reqEvent.interaction.requestId)}/respond`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json", Origin: base },
-        body: JSON.stringify({ answers: { q1: { answers: ["table-id"] } } }),
+        body: JSON.stringify({ answers: { q1: { answers } } }),
       }
     );
     assert.equal(answerResp.status, 200, await answerResp.clone().text());
@@ -365,6 +369,7 @@ test("Antigravity observes parked desktop requests, handles permissions, and rep
     assert.equal(resolvedEvent.requestId, reqEvent.interaction.requestId);
     assert.equal(replies.at(-1).interaction.stepIndex, 66);
     assert.deepEqual(replies.at(-1).interaction.askQuestion.responses[0].selectedOptionIds, [
+      "summary-id",
       "table-id",
     ]);
 

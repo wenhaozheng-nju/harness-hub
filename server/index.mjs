@@ -31,6 +31,7 @@ import {
   verifyRelayBearer,
 } from "./lib/cross-harness.mjs";
 import { createInteractionStore } from "./lib/interactions.mjs";
+import { HUB_CHOICE_INSTRUCTION, buildHubChoiceFollowup, parseHubChoiceQuestions } from "./lib/hub-choice-questions.mjs";
 import { createMediaStore } from "./lib/media-store.mjs";
 import { artifactRoots, serveArtifactFile } from "./lib/artifact-files.mjs";
 import {
@@ -88,6 +89,7 @@ const MAX_SSE_CLIENT_BYTES = 2 * 1024 * 1024;
 const SSE_RUNAWAY_BACKPRESSURE_BYTES = 8 * 1024 * 1024;
 const SSE_TRANSCRIPT_MAX_BYTES = 256 * 1024;
 const SSE_TRANSCRIPT_LIMIT = 80;
+const HUB_CHOICE_METHOD = "harness-hub/choice";
 const MAX_RUN_RECEIPTS = 200;
 const MAX_RUN_JOURNAL_BYTES = 256 * 1024;
 const RECOVERY_CHECK_MS = 30_000;
@@ -1480,6 +1482,28 @@ export async function createHubServer(opts = {}) {
 
     interactionReplies.add(requestId);
     try {
+      if (existing.method === HUB_CHOICE_METHOD) {
+        const { harness, sessionId } = existing;
+        if (body.action !== "dismiss") {
+          const prompt = buildHubChoiceFollowup(existing.questions, body);
+          if (!prompt) throw makeHttpError("Choose a valid option for each question", 400);
+          if ([...activeRuns.values()].some((run) => run.harness === harness && run.sessionId === sessionId && run.status === "running")) {
+            throw makeHttpError("This conversation already has a newer turn", 409);
+          }
+          const admission = maintenanceGate.admit({ method: "POST", pathname: `/api/sessions/${harness}/send` });
+          if (!admission.allowed) throw makeHttpError(admission.payload.error, admission.status);
+          try {
+            await runAdapterTurn(harness, { sessionId, prompt }, {
+              allowTextQuestions: true, fromHubChoice: true, skipMemoryMentions: true, memoryPrompt: "",
+            });
+          } finally {
+            admission.release?.();
+          }
+        }
+        handleAdapterInteractionEvent({ ...existing, type: "interaction.resolved", reason: "responded" });
+        sendJson(res, 200, { ok: true, requestId, harness, sessionId, pendingInteractionsSeq: eventSeq });
+        return;
+      }
       if (interactions.hasResponder(requestId)) {
         let resolved;
         try {
@@ -1619,7 +1643,8 @@ export async function createHubServer(opts = {}) {
   async function runAdapterTurn(
     harness,
     body,
-    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt } = {}
+    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt,
+      allowTextQuestions = false, fromHubChoice = false } = {}
   ) {
     const cleanHarness = safeHarnessId(harness);
     const baseHarness = parseRemoteHarnessId(cleanHarness)?.remoteHarness || cleanHarness;
@@ -1634,7 +1659,7 @@ export async function createHubServer(opts = {}) {
     if (!rawPrompt && !decodedImages.length) throw makeHttpError("Prompt is required", 400);
 
     // Assistant and forwarded node turns already have structured options, not composer commands.
-    const parsedDirectives = fromAssistant || localOnly
+    const parsedDirectives = fromAssistant || localOnly || fromHubChoice
       ? { prompt: rawPrompt }
       : parseInlineSlashDirectives(baseHarness, rawPrompt);
     let effectivePrompt = parsedDirectives.prompt;
@@ -1699,7 +1724,7 @@ export async function createHubServer(opts = {}) {
     }
 
     // Expand @session:<harness>:<id> inline references if present
-    const expanded = await expandSessionMentions(effectivePrompt, {
+    const expanded = fromHubChoice ? { prompt: effectivePrompt, cited: [] } : await expandSessionMentions(effectivePrompt, {
       fetchSessionDetail: async (refHarness, refId) =>
         adapters.getSessionDetail(safeHarnessId(refHarness), safeSessionId(refId), { limit: 30 }),
     });
@@ -1709,6 +1734,11 @@ export async function createHubServer(opts = {}) {
       : null;
     const { context: recallContext, ...memoryRecall } = recall || {};
     if (recallContext) effectivePrompt += "\n\n" + recallContext;
+    const textQuestions = allowTextQuestions && !remoteTarget && (baseHarness === "gemini" || baseHarness === "ollama" ||
+      (baseHarness === "muse" && (body.museMode || body.mode || "chat") === "chat"));
+    if (textQuestions) effectivePrompt += "\n\n" + HUB_CHOICE_INSTRUCTION;
+    const earlierChoices = cleanSessionId ? interactions.list({ harness: cleanHarness, sessionId: cleanSessionId })
+      .filter(({ method }) => method === HUB_CHOICE_METHOD) : [];
     if (closed) throw makeHttpError("Hub is shutting down", 503);
 
     const runId = "run_" + crypto.randomBytes(6).toString("hex");
@@ -1761,6 +1791,16 @@ export async function createHubServer(opts = {}) {
         nativeText: !rawPrompt && (cleanHarness === "copilot" || cleanHarness === "codex") ? COPILOT_IMAGE_ONLY_PROMPT : undefined,
         createdAtMs: runRecord.startedAtMs,
       });
+    };
+    const offerTextQuestion = () => {
+      if (!textQuestions || !runRecord.sessionId) return;
+      const question = parseHubChoiceQuestions(runRecord.reply);
+      if (!question) return;
+      handleAdapterInteractionEvent({ type: "interaction.requested", interaction: {
+        requestId: "hub-choice:" + runId, harness: cleanHarness, sessionId: runRecord.sessionId,
+        method: HUB_CHOICE_METHOD, kind: "user_input", title: "Choose options to continue",
+        questions: question.questions, source: "hub",
+      } });
     };
     const onEvent = (evt) => {
       if (!evt || typeof evt !== "object") return;
@@ -1833,6 +1873,7 @@ export async function createHubServer(opts = {}) {
         harness: cleanHarness,
         sessionId: evt.sessionId || runRecord.sessionId,
       });
+      if (terminalStatus === "completed") offerTextQuestion();
 
       if (evtType === "turn.started" && runRecord.sessionId) {
         if (typeof evt.nativeInputId === "string") runRecord.nativeInputId = evt.nativeInputId;
@@ -1924,6 +1965,7 @@ export async function createHubServer(opts = {}) {
             turnId: finalTurnId || null,
             reply: finalReply,
           });
+          offerTextQuestion();
         }
       },
       (err) => {
@@ -1954,6 +1996,9 @@ export async function createHubServer(opts = {}) {
     );
 
     const started = await startedPromise;
+    for (const choice of earlierChoices) {
+      handleAdapterInteractionEvent({ ...choice, type: "interaction.resolved", reason: "continued" });
+    }
     const sessionTitle = runRecord.nativeTitle && !providedTitle
       ? runRecord.nativeTitle
       : seedSessionTitle(cleanHarness, started.sessionId, {
@@ -3042,7 +3087,7 @@ export async function createHubServer(opts = {}) {
               });
             }
             releaseAdmission = admission.release;
-            const { started, images } = await runAdapterTurn(harness, body, { decodedImages });
+            const { started, images } = await runAdapterTurn(harness, body, { decodedImages, allowTextQuestions: !isRelayCli });
             return { ok: true, ...started, ...(images ? { images } : {}) };
           }
           if (harness === "copilot" || harness === "claude" || harness === "antigravity") {
@@ -4186,6 +4231,8 @@ export async function createHubServer(opts = {}) {
     try {
       adapters.startObservers({
         shouldPoll: () => sseClients.size > 0 || countActiveRuns() > 0 || interactions.list().length > 0,
+        hasSessionViewer: (harness, id) => [...sseClients.values()].some(
+          (client) => client.focus?.harness === harness && client.focus.sessionId === id),
         onEvent: broadcastEvent,
       });
     } catch {}

@@ -35,6 +35,7 @@ import {
   observeClaudeDesktopReply, readClaudeDesktopPeer, readClaudeDesktopPeerInput,
   stopClaudeDesktopReceiptListeners, submitClaudeDesktopText,
 } from "./claude-desktop-peer.mjs";
+import { startClaudeDesktopQuestions } from "./claude-desktop-questions.mjs";
 import { mergeHubAndNativeMessages, sliceMessagesPreservingTurns } from "./transcript.mjs";
 
 const SAFE_MODES = Object.freeze(["plan", "default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]);
@@ -548,6 +549,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   const desktopSends = new Set();
   const sessionsDir = path.join(claudeHome, "sessions");
   const desktopEnabled = process.platform === "darwin" && (config.mode !== "node" || Boolean(config.nodeToken));
+  let desktopQuestions;
   const probeInputFormatFlag = createCliFlagProbe([], "--input-format");
   const probePermissionModeFlag = createCliFlagProbe([], "--permission-mode");
   const probePermissionPromptsFlag = createCliFlagProbe([], "--permission-prompts");
@@ -1648,6 +1650,8 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   };
 
   const respondToInteraction = async ({ runId = "", sessionId = "", requestId = "", interaction = null, body = {} } = {}) => {
+    const desktopAnswer = await desktopQuestions?.respond({ sessionId, requestId, body });
+    if (desktopAnswer) return desktopAnswer;
     const targetRunId = String(runId || interaction?.runId || "").trim();
     let entry = targetRunId ? activeProcs.get(targetRunId) : null;
     if (!entry && !runId && requestId) {
@@ -1672,6 +1676,28 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       body,
     });
   };
+
+  function startObserver({ hasSessionViewer }) {
+    const socketPath = process.env.HARNESS_HUB_CLAUDE_QUESTIONS_SOCKET;
+    if (!socketPath || desktopQuestions || !interactions || !hasSessionViewer) return;
+    desktopQuestions = startClaudeDesktopQuestions({ socketPath,
+      createChannel: createClaudeInteractionChannel,
+      hasViewer: (id) => hasSessionViewer("claude", id),
+      onEvent: interactions.emit,
+      async findOwner(nativeId) {
+        const owner = desktopOwner(await listNativeOwners(nativeId));
+        if (!owner) return null;
+        const found = await findLocalSession(nativeId);
+        return { ...owner, hubSessionId: found?.data.session.id || nativeId };
+      },
+    });
+  }
+
+  function stopObserver() {
+    desktopQuestions?.close();
+    desktopQuestions = null;
+    stopClaudeDesktopReceiptListeners();
+  }
 
   const isSessionIdle = async (sessionId) => {
     let cleanId;
@@ -1709,7 +1735,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
     listSessions,
     getSessionDetail,
     startTurn,
-    ...(desktopEnabled ? { steerTurn, watchSession, stopObserver: stopClaudeDesktopReceiptListeners } : {}),
+    ...(desktopEnabled ? { steerTurn, watchSession, startObserver, stopObserver } : {}),
     interruptTurn,
     respondToInteraction,
     listPendingInteractions,

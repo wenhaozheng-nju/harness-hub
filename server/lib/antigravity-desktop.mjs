@@ -491,6 +491,16 @@ const CONFIRM_INTERACTION_VARIANTS = Object.freeze([
   "sendCommandInput",
 ]);
 
+function antigravityQuestionOption(option, index) {
+  const id = String(option?.id ?? option?.value ?? index);
+  return {
+    id,
+    value: id,
+    label: String(typeof option === "string" ? option : option?.text || option?.label || option?.title || option?.value || "").trim(),
+    description: String(option?.description || ""),
+  };
+}
+
 export function extractStepInteraction(
   conversationId,
   trajectoryId,
@@ -534,20 +544,9 @@ export function extractStepInteraction(
   if (req.askQuestion && typeof req.askQuestion === "object") {
     const rawQs = Array.isArray(req.askQuestion.questions) ? req.askQuestion.questions : [];
     const rawQuestions = rawQs.map((q, idx) => {
-      const multiSelect = Boolean(q?.isMultiSelect || q?.multiSelect);
+      const multiSelect = Boolean(q?.isMultiSelect ?? q?.multiSelect);
       const options = Array.isArray(q?.options)
-        ? q.options
-            .map((o, optionIndex) => {
-              const id = String(typeof o === "object" ? o?.id ?? o?.value ?? optionIndex : optionIndex);
-              const label = String(typeof o === "string" ? o : o?.text || o?.label || "").trim();
-              return {
-                id,
-                value: id,
-                label,
-                description: String(typeof o === "object" ? o?.description || "" : ""),
-              };
-            })
-            .filter((o) => o.label)
+        ? q.options.map(antigravityQuestionOption).filter((o) => o.label)
         : [];
       return {
         id: "q" + (idx + 1),
@@ -912,7 +911,7 @@ export function buildCascadeUserInteractionPayload(meta, interaction, body = {})
       const responses = rawQs.map((q, idx) => {
         const qId = interaction?.questions?.[idx]?.id || `q${idx + 1}`;
         const ansList = [...new Set(extractAnswerListForQuestion(rawAnswers, qId, idx))];
-        const multiSelect = Boolean(q?.isMultiSelect || q?.multiSelect);
+        const multiSelect = Boolean(q?.isMultiSelect ?? q?.multiSelect);
         if (!multiSelect && ansList.length > 1) {
           throw Object.assign(
             new Error("Only one option or freeform response can be submitted for this question."),
@@ -920,23 +919,21 @@ export function buildCascadeUserInteractionPayload(meta, interaction, body = {})
           );
         }
         const opts = Array.isArray(q?.options) ? q.options : [];
+        const options = opts.map(antigravityQuestionOption);
         const selectedOptionIds = [];
         const writeIns = [];
         for (const a of ansList) {
-          const byId = opts.findIndex((o, optionIndex) => String(typeof o === "object" ? o?.id ?? optionIndex : optionIndex) === a);
-          const matchedIdx =
-            byId >= 0
-              ? byId
-              : opts.findIndex((o) => String(typeof o === "string" ? o : o?.text || o?.label || "") === a);
-          if (matchedIdx >= 0) {
-            const matchedOpt = opts[matchedIdx];
-            selectedOptionIds.push(String(typeof matchedOpt === "object" ? matchedOpt?.id ?? matchedIdx : matchedIdx));
+          // A loaded client may still submit the earlier value alias or label.
+          const option = options.find((opt) => opt.id === a) ||
+            options.find((opt, index) => String(opts[index]?.value ?? "") === a || opt.label === a);
+          if (option) {
+            selectedOptionIds.push(option.id);
           } else {
             writeIns.push(a);
           }
         }
         return {
-          question: String(q?.question || ""),
+          question: String(q?.question || q?.title || ""),
           options: opts,
           isMultiSelect: multiSelect,
           selectedOptionIds: [...new Set(selectedOptionIds)],
