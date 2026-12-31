@@ -1240,6 +1240,11 @@ const CLAUDE_DESKTOP_MODEL_ALIASES = {
   "claude-gk-4-7": "grok-4.7[1m]",
   "claude-oa-6-2-sol": "gpt-6.2-sol[1m]",
   "claude-oa-6-1-sol": "gpt-6.1-sol[1m]",
+  "claude-oa-6-1-terra": "gpt-6.1-terra[1m]",
+  "claude-oa-6-sol": "gpt-6-sol[1m]",
+  "claude-oa-6-luna": "gpt-6-luna[1m]",
+  "claude-oa-5-6-sol": "gpt-5.6-sol[1m]",
+  "claude-oa-5-6-luna": "gpt-5.6-luna[1m]",
   "claude-cx-5-3": "gpt-5.3-codex[1m]",
 };
 

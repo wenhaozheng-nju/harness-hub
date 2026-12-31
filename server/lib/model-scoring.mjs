@@ -260,8 +260,21 @@ export function normalizeModelKey(modelId) {
     .replace(/\[1m\]$/i, "")
     .trim();
 
-  if (stripped === "claude-gm-4-carbon") stripped = "gemini-4-carbon";
-  else if (stripped === "claude-oa-6-2-sol") stripped = "gpt-6.2-sol";
+  const desktopAliasMap = {
+    "claude-gm-4-carbon": "gemini-4-carbon",
+    "claude-gm-4-neon": "gemini-4-neon",
+    "claude-gm-4-hydrogen": "gemini-4-hydrogen",
+    "claude-gk-4-7": "grok-4.7",
+    "claude-oa-6-2-sol": "gpt-6.2-sol",
+    "claude-oa-6-1-sol": "gpt-6.1-sol",
+    "claude-oa-6-1-terra": "gpt-6.1-terra",
+    "claude-oa-6-sol": "gpt-6-sol",
+    "claude-oa-6-luna": "gpt-6-luna",
+    "claude-oa-5-6-sol": "gpt-5.6-sol",
+    "claude-oa-5-6-luna": "gpt-5.6-luna",
+    "claude-cx-5-3": "gpt-5.3-codex",
+  };
+  if (Object.hasOwn(desktopAliasMap, stripped)) stripped = desktopAliasMap[stripped];
 
   let canonical = stripped;
   if (!Object.hasOwn(DEFAULT_MODEL_PROFILES, canonical)) {
