@@ -366,6 +366,129 @@ test("remote ASR runtime probing, hotword context, inference, and automatic loca
   }
 });
 
+test("transcribeVoiceAudio survives broken ffmpeg dylib via afconvert, WAV passthrough, and remote raw audio passthrough", async () => {
+  const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-voice-ffmpeg-fallback-"));
+  try {
+    clearVoiceProbeCache();
+    const fakeModel = path.join(fakeDir, "ggml-large-v3-turbo-q8_0.bin");
+    const fakeWhisper = path.join(fakeDir, "whisper-cli");
+    const fakeFfmpeg = path.join(fakeDir, "ffmpeg");
+    const fakeAfconvert = path.join(fakeDir, "afconvert");
+    fs.writeFileSync(fakeModel, Buffer.alloc(16, 1));
+    fs.writeFileSync(fakeWhisper, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(fakeFfmpeg, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(fakeAfconvert, "#!/bin/sh\n", { mode: 0o755 });
+
+    const dyldErr = new Error("dyld: Library not loaded: /opt/homebrew/opt/x265/lib/libx265.217.dylib");
+
+    // 1. M4A input with broken ffmpeg -> falls back cleanly to afconvert + local whisper-cli
+    const m4aCalls = [];
+    const afconvertExec = async (bin, args) => {
+      m4aCalls.push(bin);
+      if (bin === fakeFfmpeg) throw dyldErr;
+      if (bin === fakeAfconvert) {
+        const outWav = args[args.length - 1];
+        fs.writeFileSync(outWav, Buffer.alloc(512, 0));
+      } else if (bin === fakeWhisper) {
+        const prefix = args[args.indexOf("-of") + 1];
+        fs.writeFileSync(`${prefix}.txt`, "afconvert 兜底转写成功\n");
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const m4aRes = await transcribeVoiceAudio(
+      { audioBase64: Buffer.from("mock-m4a").toString("base64"), mimeType: "audio/mp4", locale: "zh-CN" },
+      {
+        env: {
+          ...process.env,
+          HARNESS_HUB_VOICE_SERVER_URL: "",
+          HARNESS_HUB_WHISPER_SERVER_URL: "",
+          HARNESS_HUB_WHISPER_BIN: fakeWhisper,
+          HARNESS_HUB_WHISPER_MODEL: fakeModel,
+          HARNESS_HUB_FFMPEG_BIN: fakeFfmpeg,
+          HARNESS_HUB_AFCONVERT_BIN: fakeAfconvert,
+        },
+        execRunner: afconvertExec,
+      }
+    );
+    assert.equal(m4aRes.ok, true);
+    assert.equal(m4aRes.text, "afconvert 兜底转写成功");
+    assert.deepEqual(m4aCalls, [fakeFfmpeg, fakeAfconvert, fakeWhisper]);
+
+    // 2. Valid 16kHz PCM WAV with broken ffmpeg and unavailable afconvert -> passes WAV directly to whisper-cli
+    const wavPath = path.join(fakeDir, "voiced.wav");
+    const sr = 16000;
+    const samples = new Int16Array(Math.floor(sr * 1.6));
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] =
+        i >= Math.floor(sr * 0.4) && i < Math.floor(sr * 1.2)
+          ? Math.round(9000 * Math.sin((2 * Math.PI * 240 * i) / sr))
+          : Math.round(20 * Math.sin(i * 0.07));
+    }
+    writeSyntheticWav(wavPath, samples, sr);
+    const wavRes = await transcribeVoiceAudio(
+      { audioBase64: fs.readFileSync(wavPath).toString("base64"), mimeType: "audio/wav", locale: "zh-CN" },
+      {
+        env: {
+          ...process.env,
+          HARNESS_HUB_VOICE_SERVER_URL: "",
+          HARNESS_HUB_WHISPER_SERVER_URL: "",
+          HARNESS_HUB_WHISPER_BIN: fakeWhisper,
+          HARNESS_HUB_WHISPER_MODEL: fakeModel,
+          HARNESS_HUB_FFMPEG_BIN: fakeFfmpeg,
+          HARNESS_HUB_AFCONVERT_BIN: fakeAfconvert,
+        },
+        execRunner: async (bin, args) => {
+          if (bin === fakeFfmpeg || bin === fakeAfconvert) throw dyldErr;
+          const prefix = args[args.indexOf("-of") + 1];
+          fs.writeFileSync(`${prefix}.txt`, "WAV 直通转写成功\n");
+          return { stdout: "", stderr: "" };
+        },
+      }
+    );
+    assert.equal(wavRes.ok, true);
+    assert.equal(wavRes.text, "WAV 直通转写成功");
+
+    // 3. WebM input with both ffmpeg and afconvert failing -> passes raw audio/webm directly to remote GPU ASR
+    let uploadedFile = null;
+    const remoteRes = await transcribeVoiceAudio(
+      { audioBase64: Buffer.from("mock-webm-opus-bytes").toString("base64"), mimeType: "audio/webm", locale: "auto" },
+      {
+        env: {
+          ...process.env,
+          HARNESS_HUB_VOICE_SERVER_URL: "http://10.0.0.5:18795",
+          HARNESS_HUB_WHISPER_BIN: fakeWhisper,
+          HARNESS_HUB_WHISPER_MODEL: fakeModel,
+          HARNESS_HUB_FFMPEG_BIN: fakeFfmpeg,
+          HARNESS_HUB_AFCONVERT_BIN: fakeAfconvert,
+        },
+        execRunner: async (bin) => {
+          if (bin === fakeFfmpeg || bin === fakeAfconvert) throw dyldErr;
+          throw new Error("should not invoke local whisper-cli when remote succeeds");
+        },
+        fetchImpl: async (url, init = {}) => {
+          if (url.endsWith("/health")) {
+            return { ok: true, status: 200, json: async () => ({ ok: true, engine: "qwen3-asr", model: "Qwen/Qwen3-ASR-1.7B" }) };
+          }
+          uploadedFile = init.body.get("file");
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, engine: "qwen3-asr", model: "Qwen/Qwen3-ASR-1.7B", text: "WebM 远程直通成功" }),
+          };
+        },
+      }
+    );
+    assert.equal(remoteRes.ok, true);
+    assert.equal(remoteRes.remote, true);
+    assert.equal(remoteRes.text, "WebM 远程直通成功");
+    assert.equal(uploadedFile?.name, "audio.webm");
+    assert.equal(uploadedFile?.type, "audio/webm");
+  } finally {
+    clearVoiceProbeCache();
+    fs.rmSync(fakeDir, { recursive: true, force: true });
+  }
+});
+
 test("real local Whisper Large v3 Turbo end-to-end accuracy and anti-hallucination on macOS", async (t) => {
   const runtime = resolveVoiceRuntime();
   if (!runtime.available || runtime.backend !== "whisper-cli" || !runtime.ffmpegBin || process.platform !== "darwin") {

@@ -197,6 +197,10 @@ export function resolveVoiceRuntime(env = process.env) {
     "/usr/local/bin/ffmpeg",
     "ffmpeg",
   ]);
+  const afconvertBin = findExecutable([
+    String(env.HARNESS_HUB_AFCONVERT_BIN || "").trim(),
+    "/usr/bin/afconvert",
+  ]);
   const hasLocalFallback = Boolean(whisperBin && modelPath);
   const fallbackModelName = hasLocalFallback ? path.basename(modelPath) : "";
 
@@ -215,6 +219,7 @@ export function resolveVoiceRuntime(env = process.env) {
       vadModelPath,
       vadModelName,
       ffmpegBin,
+      afconvertBin,
       reason: "",
     };
   }
@@ -233,6 +238,7 @@ export function resolveVoiceRuntime(env = process.env) {
       vadModelPath,
       vadModelName,
       ffmpegBin,
+      afconvertBin,
       reason: "",
     };
   }
@@ -253,6 +259,7 @@ export function resolveVoiceRuntime(env = process.env) {
     vadModelPath,
     vadModelName,
     ffmpegBin,
+    afconvertBin,
     reason: `服务端未检测到 ${missing.join(" 与 ")}，请配置远程语音服务（HARNESS_HUB_VOICE_SERVER_URL）或在本机安装 whisper-cpp 并放置 ggml 模型`,
   };
 }
@@ -721,6 +728,15 @@ function normalizeAudioMimeType(raw) {
   return String(raw || "audio/mp4").trim().toLowerCase().split(";", 1)[0];
 }
 
+function isRiffWaveBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length > 44 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WAVE"
+  );
+}
+
 function optimalWhisperThreads() {
   const cpuCount = typeof os.cpus === "function" ? os.cpus().length : 4;
   return String(Math.min(8, Math.max(4, Math.floor(cpuCount * 0.6))));
@@ -764,35 +780,90 @@ export async function transcribeVoiceAudio(
     fs.writeFileSync(inputPath, audioBuffer);
 
     let audioForWhisper = inputPath;
+    const inputIsValidWav = isRiffWaveBuffer(audioBuffer);
+    let audioIsWav = inputIsValidWav || inputExt === "wav";
+    let uploadFileName = audioIsWav ? "audio.wav" : `audio.${inputExt}`;
+    let uploadMimeType = audioIsWav ? "audio/wav" : normalizedMime;
+    let localDecodeError = null;
+    let normalizedToWav = false;
+
     if (runtime.ffmpegBin) {
-      await execRunner(
-        runtime.ffmpegBin,
-        [
-          "-y",
-          "-loglevel",
-          "error",
-          "-i",
-          inputPath,
-          "-vn",
-          "-af",
-          "highpass=f=70,lowpass=f=7600",
-          "-ar",
-          "16000",
-          "-ac",
-          "1",
-          "-c:a",
-          "pcm_s16le",
-          wavPath,
-        ],
-        20_000
-      );
-      audioForWhisper = wavPath;
-    } else if (inputExt !== "wav") {
-      throw Object.assign(new Error("服务端缺少 ffmpeg，无法解码非 WAV 音频"), { statusCode: 503 });
+      try {
+        await execRunner(
+          runtime.ffmpegBin,
+          [
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            inputPath,
+            "-vn",
+            "-af",
+            "highpass=f=70,lowpass=f=7600",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            wavPath,
+          ],
+          20_000
+        );
+        audioForWhisper = wavPath;
+        audioIsWav = true;
+        uploadFileName = "audio.wav";
+        uploadMimeType = "audio/wav";
+        normalizedToWav = true;
+      } catch (err) {
+        localDecodeError = err;
+      }
+    }
+
+    if (!normalizedToWav && runtime.afconvertBin) {
+      try {
+        await execRunner(
+          runtime.afconvertBin,
+          ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", inputPath, wavPath],
+          20_000
+        );
+        if (fs.existsSync(wavPath) && fs.statSync(wavPath).size > 44) {
+          audioForWhisper = wavPath;
+          audioIsWav = true;
+          uploadFileName = "audio.wav";
+          uploadMimeType = "audio/wav";
+          normalizedToWav = true;
+          localDecodeError = null;
+        }
+      } catch (err) {
+        if (!localDecodeError) localDecodeError = err;
+      }
+    }
+
+    if (!normalizedToWav) {
+      if (inputIsValidWav) {
+        audioForWhisper = inputPath;
+        audioIsWav = true;
+        uploadFileName = "audio.wav";
+        uploadMimeType = "audio/wav";
+      } else if (runtime.remoteServerUrls.length > 0 && typeof fetchImpl === "function") {
+        // Remote GPU ASR decodes WebM/Opus/M4A/OGG/MP3 natively when local ffmpeg/afconvert are unavailable.
+        audioForWhisper = inputPath;
+        audioIsWav = false;
+        uploadFileName = `audio.${inputExt}`;
+        uploadMimeType = normalizedMime;
+      } else if (localDecodeError) {
+        throw Object.assign(
+          new Error(`本机音频转码失败：${String(localDecodeError?.message || localDecodeError).slice(0, 240)}`),
+          { statusCode: 503 }
+        );
+      } else if (inputExt !== "wav") {
+        throw Object.assign(new Error("服务端缺少 ffmpeg，无法解码非 WAV 音频"), { statusCode: 503 });
+      }
     }
 
     const wavStat = fs.statSync(audioForWhisper);
-    if (wavStat.size <= 44) {
+    if (wavStat.size === 0 || (audioIsWav && wavStat.size <= 44)) {
       return {
         ok: true,
         text: "",
@@ -838,12 +909,12 @@ export async function transcribeVoiceAudio(
       if (!targetUrls.length) {
         fallbackReason = probe.reason || "remote_unreachable";
       } else {
-        const wavData = fs.readFileSync(audioForWhisper);
+        const uploadData = fs.readFileSync(audioForWhisper);
         let lastRemoteError = null;
         for (const targetUrl of targetUrls) {
           try {
             const form = new FormData();
-            form.append("file", new Blob([wavData], { type: "audio/wav" }), "audio.wav");
+            form.append("file", new Blob([uploadData], { type: uploadMimeType }), uploadFileName);
             form.append("language", lang);
             form.append("prompt", hotwordContext);
             form.append("context", hotwordContext);
@@ -906,6 +977,12 @@ export async function transcribeVoiceAudio(
 
     if (!runtime.hasLocalFallback) {
       throw Object.assign(new Error("语音转写后端不可用"), { statusCode: 503 });
+    }
+    if (!audioIsWav && !["wav", "flac", "mp3", "ogg"].includes(inputExt)) {
+      const detail = localDecodeError ? `（${String(localDecodeError.message || localDecodeError).slice(0, 160)}）` : "";
+      throw Object.assign(new Error(`本机音频解码不可用且远程服务未响应，无法本地回退解码 ${inputExt} 音频${detail}`), {
+        statusCode: 503,
+      });
     }
 
     const outPrefix = path.join(tempDir, "transcript");
