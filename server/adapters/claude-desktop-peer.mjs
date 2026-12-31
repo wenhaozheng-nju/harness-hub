@@ -169,20 +169,31 @@ export async function submitClaudeDesktopText({ readOwner, registry, sessionId, 
 }
 
 export async function observeClaudeDesktopReply({ file, cursor, sessionId, messageId, ownerPid, signal,
-  readOwner, readDelivery, onDelivery = () => {}, onActivity = () => {}, onRow = () => {} }) {
+  readOwner, readDelivery, onDelivery = () => {}, onActivity = () => {}, onRow = () => {},
+  idleStallTimeoutMs = 30 * 60_000, maxWallTimeoutMs = 4 * 60 * 60_000 }) {
   const startedAt = Date.now();
+  let lastProgressAt = startedAt;
+  let lastOwnerStatusAt = 0;
   const turnRows = new Set();
   let deliveredId = "";
   let nativePrompt = "";
   let finalText = "";
   let previousDelivery = "";
-  while (!signal.aborted && Date.now() - startedAt < 30 * 60_000) {
+  while (!signal.aborted && Date.now() - lastProgressAt < idleStallTimeoutMs && Date.now() - startedAt < maxWallTimeoutMs) {
     const delivery = readDelivery();
     if (delivery === "denied" || delivery === "expired") return { delivery };
     if (delivery !== previousDelivery) onDelivery(delivery);
     previousDelivery = delivery;
     const owner = await readOwner();
-    if (owner) onActivity(owner);
+    if (owner) {
+      const statusUpdatedAt = Number(owner.statusUpdatedAt || 0);
+      if (statusUpdatedAt > lastOwnerStatusAt) {
+        lastOwnerStatusAt = statusUpdatedAt;
+        if (owner.status !== "idle") lastProgressAt = Date.now();
+      }
+      onActivity(owner);
+    }
+    const prevOffset = cursor.offset;
     for (const row of await readClaudeDesktopTranscriptDelta(file, cursor)) {
       if (row?.sessionId !== sessionId || row.isSidechain) continue;
       const input = readClaudeDesktopPeerInput(row);
@@ -201,6 +212,7 @@ export async function observeClaudeDesktopReply({ file, cursor, sessionId, messa
           ["end_turn", "stop_sequence"].includes(row.message.stop_reason)) finalText = text;
       onRow(row);
     }
+    if (cursor.offset > prevOffset || delivery === "held") lastProgressAt = Date.now();
     if (owner?.status === "idle" && owner.pid === ownerPid && deliveredId && finalText) return { text: finalText };
     if (!owner || owner.pid !== ownerPid || (!deliveredId && delivery !== "held" && Date.now() - startedAt > 15_000) ||
         (deliveredId && owner.status === "idle" && Date.now() - Number(owner.statusUpdatedAt || startedAt) > 8000)) break;

@@ -6,6 +6,41 @@ export function shouldAcceptRunEvent(run, event) {
     event.type === "interaction.resolved";
 }
 
+export function evaluateStaleRunReconciliation({
+  owns = null,
+  exactCompletion = false,
+  hasIdleProbe = true,
+  idle = null,
+  detail = null,
+  firstObservedIdleAtMs = 0,
+  quietMs = 0,
+  now = Date.now(),
+  stableIdleMs = 15_000,
+  unconfirmedQuietMs = 90_000,
+} = {}) {
+  const nativeBusy = Boolean(
+    ["running", "waiting_input"].includes(detail?.session?.status) || detail?.activeTurnId
+  );
+  const idleConfirmed = idle === true;
+  const idleTimedOutOrUnknown = hasIdleProbe && idle === null;
+  const detailIdle = detail?.session?.status === "idle";
+  const observedIdle = !nativeBusy && idle !== false && (
+    owns === true
+      ? (idleConfirmed && (detailIdle || exactCompletion))
+      : (idleConfirmed || (!idleTimedOutOrUnknown && detailIdle))
+  );
+  const nextFirstObservedIdleAtMs = observedIdle ? (firstObservedIdleAtMs || now) : 0;
+  const stableIdle = Boolean(observedIdle && now - nextFirstObservedIdleAtMs >= stableIdleMs);
+  const allowUnconfirmedClose = Boolean(stableIdle && owns === false && quietMs >= unconfirmedQuietMs);
+  return {
+    nativeBusy,
+    observedIdle,
+    firstObservedIdleAtMs: nextFirstObservedIdleAtMs,
+    stableIdle,
+    allowUnconfirmedClose,
+  };
+}
+
 export function shouldExpireHubRunningSession({ status, updatedAtMs, hubOwned, nativeRunning, now = Date.now() }) {
   return status === "running" &&
     now - Number(updatedAtMs || 0) > 15 * 60_000 &&

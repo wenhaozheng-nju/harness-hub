@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export function classifyDispatchFailure({ errorText = '', status = '', isEmptyCompleted = false, brokenToolBridge = false } = {}) {
+export function classifyDispatchFailure({ errorText = '', errorCode = '', status = '', isEmptyCompleted = false, brokenToolBridge = false } = {}) {
   if (brokenToolBridge) return { category: 'broken_tool_bridge', cooldownMs: 45 * 60_000 };
   if (isEmptyCompleted) return { category: 'empty_output', cooldownMs: 25 * 60_000 };
+  if (String(errorCode || '').trim().toUpperCase() === 'BRIDGE_RESTART_INTERRUPTED') return { category: 'bridge_restart', cooldownMs: 0 };
   if (status === 'interrupted') return { category: 'interrupted', cooldownMs: 0 };
   const text = String(errorText || '');
   if (/context_window_exceeded|context (?:length|window) exceeded|ran out of room in the model['’]?s context window/i.test(text)) return { category: 'context_overflow', cooldownMs: 0 };

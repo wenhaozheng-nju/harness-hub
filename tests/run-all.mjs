@@ -56,6 +56,7 @@ const SUITES = [
   { name: "windows-compat", file: "test-windows-compat.mjs" },
   { name: "freeze-hardening", file: "test-freeze-hardening.mjs" },
   { name: "maintenance-gate", file: "test-maintenance-gate.mjs" },
+  { name: "session-lifecycle-hardening", file: "test-session-lifecycle-hardening.mjs" },
 ];
 
 const SUITE_TIMEOUT_MS = Number(process.env.HARNESS_HUB_TEST_TIMEOUT_MS || 90_000);
