@@ -149,11 +149,16 @@ export function isBrokenWorkerToolBridgeReply(text, harness = "") {
   if (!harness || ["codex", "copilot", "claude", "antigravity", "gemini", "openclaw"].includes(harness)) {
     const unquoted = withoutFences.replace(/`+/g, "");
     if (
-      /(?:当前运行(?:时|环境)|当前会话|当前环境|本轮运行环境|本轮环境|该模型|当前模型)[^。！？\n]{0,40}(?:没有(?:可用的)?|缺少|不具备|未提供|未挂载|未接入|不支持|无)[^。！？\n]{0,28}(?:(?:本地|本机)[^。！？\n]{0,18}(?:工具|通道|能力|权限|接口)|(?:本地|本机)?(?:命令执行|文件(?:系统)?(?:读取|访问)?|执行|终端|shell|bash|exec)\s*(?:工具|通道|能力|权限)|<codex_tool_call>)/i.test(unquoted) ||
+      /(?:当前运行(?:时|环境)|当前会话|当前环境|本轮运行环境|本轮环境|该模型|当前模型)[^。！？\n]{0,40}(?:没有(?:可用的|挂载|接入)?|缺少|不具备|未提供|未挂载|未接入|不支持|无)[^。！？\n]{0,28}(?:(?:本地|本机)[^。！？\n]{0,18}(?:工具|通道|能力|权限|接口|命令)|(?:exec|shell|bash)\s*等?(?:宿主|本地|本机)?工具|宿主(?:执行)?工具|(?:本地|本机)?(?:命令执行|文件(?:系统)?(?:读取|访问)?|执行|终端|shell|bash|exec)\s*(?:工具|通道|能力|权限)|<codex_tool_call>)/i.test(unquoted) ||
       /(?:未接入|缺少)宿主的?\s*<codex_tool_call>\s*(?:执行)?回调/i.test(unquoted) ||
       /无法通过[^。！？\n]{0,36}<codex_tool_call>/i.test(unquoted) ||
-      /(?:没有(?:本地|本机)命令执行工具|无\s*exec\b|缺少(?:本地|本机)\s*exec\b|无法调用(?:本地|本机)命令或文件工具|(?:本轮|当前)?无法(?:直接)?(?:执行(?:本地|本机)命令|访问(?:你)?(?:本地|本机)(?:文件|文件系统|目录)?|读取(?:你)?(?:本地|本机)[^。！？\n]{0,40}(?:内容|文件)|在宿主上实际运行))/i.test(unquoted) ||
-      /\b(?:no local command execution tool|missing local shell\/exec tool|runtime has no exec tool|(?:do not|don['’]t|cannot|can['’]t|unable to)\s+(?:directly\s+)?(?:have access to|access|read|open|execute|run)\s+(?:the\s+|your\s+|a\s+|any\s+)?local\s+(?:files?|filesystem|file\s+system|director(?:y|ies)|commands?|shell|terminal|exec)|no\s+(?:local\s+(?:filesystem|file\s*system|files?|shell|command|exec)|<codex_tool_call>)[^.\n]{0,80}\b(?:access|tool|bridge|callback|available|connected|mounted))\b/i.test(unquoted)
+      /(?:仍|依然|还是|我)?(?:无法|不能|不支持)(?:在(?:当前|本轮|本)?(?:会话|对话|环境|运行时|上下文)中?)?(?:直接)?(?:执行|输出|发送|生成|调用|使用)\s*<codex_tool_call>/i.test(unquoted) ||
+      /(?:对话|消息|提示词)内的?协议声明(?:不会|无法)为网页端挂载宿主(?:执行)?工具/i.test(unquoted) ||
+      /(?:没有(?:本地|本机)命令执行工具|无\s*exec\b|缺少(?:本地|本机)\s*exec\b|无法调用(?:本地|本机)命令或文件工具|(?:仍|依然|本轮|当前|我)?(?:无法|不能)[^。！？\n]{0,28}(?:执行(?:本地|本机)命令|访问(?:你的?)?(?:本地|本机)(?:文件|文件系统|目录|路径|命令|工具)?|读取(?:你的?)?(?:本地|本机)[^。！？\n]{0,40}(?:内容|文件|文件系统|目录|路径)?|在宿主上实际运行))/i.test(unquoted) ||
+      /\b(?:still\s+)?(?:do not|don['’]t|does not|doesn['’]t|cannot|can['’]t|will not|won['’]t|am unable to|unable to)\s+(?:still\s+)?(?:emit|output|produce|generate|write|send|execute|run|use|perform)\s+(?:a\s+|an\s+|any\s+)?<codex_tool_call>/i.test(unquoted) ||
+      /\b(?:runtime|session|environment|sandbox|model)(?:\s+here)?\s+(?:does not|doesn['’]t|do not|don['’]t)\s+have\s+(?:a\s+|an\s+|any\s+)?(?:host[- ]execution\s+bridge|mounted\s+(?:local\s+)?tools?|local\s+(?:tools?|exec|shell|terminal|commands?|filesystem|file\s*system))\b/i.test(unquoted) ||
+      /\binstructions\s+(?:in|inside)\s+(?:a\s+|the\s+)?(?:user\s+message|conversation|chat|prompt)\s+(?:cannot|can['’]t|do not|don['’]t)\s+(?:grant|enable|mount|provide)\s+(?:local\s+|host\s+)?(?:tool\s+access|tools?|execution|them)\b/i.test(unquoted) ||
+      /\b(?:no local command execution tool|missing local shell\/exec tool|runtime has no exec tool|(?:still\s+)?(?:do not|don['’]t|does not|doesn['’]t|cannot|can['’]t|am unable to|unable to)\s+(?:still\s+)?(?:directly\s+)?(?:have access to|access|read|open|inspect|view|execute|run)\s+(?:the\s+|your\s+|a\s+|any\s+)?local\s+(?:files?|filesystem|file\s+system|director(?:y|ies)|commands?|shell|terminal|exec|tools?)|no\s+(?:local\s+(?:filesystem|file\s*system|files?|shell|command|exec|tools?)|<codex_tool_call>)[^.\n]{0,80}\b(?:access|tool|tools|bridge|callback|available|connected|mounted))\b/i.test(unquoted)
     ) {
       return true;
     }

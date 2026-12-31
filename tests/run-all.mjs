@@ -41,6 +41,8 @@ const SUITES = [
   { name: "claude-openclaw-interactions", file: "test-claude-openclaw-interactions.mjs" },
   { name: "antigravity-interactions", file: "test-antigravity-interactions.mjs" },
   { name: "model-scoring", file: "test-model-scoring.mjs" },
+  { name: "codex-tool-guardrails", file: "test-codex-tool-guardrails.mjs" },
+  { name: "assistant-quota-handoff", file: "test-assistant-quota-handoff.mjs" },
   { name: "assistant-routing-model-policy", file: "test-assistant-routing-model-policy.mjs" },
   { name: "ui-overflow-and-model-catalogs", file: "test-ui-overflow-and-model-catalogs.mjs" },
   { name: "backend-regressions", file: "test-backend-regressions.mjs" },

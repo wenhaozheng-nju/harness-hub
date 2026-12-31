@@ -1,4 +1,4 @@
-import { compareModelScores, rankModelsForHarness } from "./model-scoring.mjs";
+import { compareModelScores, isCodexTranslationRelay, rankModelsForHarness } from "./model-scoring.mjs";
 
 export function hasExhaustedSubscriptionQuota({ errorCode, errorText }) {
   return /^(?:QUOTA_EXHAUSTED|INSUFFICIENT_QUOTA|USAGE_LIMIT_REACHED|QUOTA_LIMIT_REACHED)$/i.test(errorCode || "") ||
@@ -16,7 +16,10 @@ export function pickWorkerForQuotaPeriod({
     if (entry.quotaPeriod !== period || entry.unroutable || entry.quotaBlocked || entry.healthBlocked ||
         entry.modelObj?.healthBlocked || entry.modelObj?.leavingSoon) return false;
     if (!Number.isFinite(period === "hourly" ? entry.fiveHourRemainingPct : entry.remainingPct)) return false;
-    if (needsTools && (entry.quotaPool === "gemini_app" || entry.modelObj?.supportsToolCalls === false)) return false;
+    // gemini_app/* on worker harnesses is a plain-text web XML translation relay whose upstream blocks
+    // <codex_tool_call> local execution; never promote it ahead of native tool-capable worker pools.
+    if (entry.quotaPool === "gemini_app" || isCodexTranslationRelay(entry)) return false;
+    if (needsTools && entry.modelObj?.supportsToolCalls === false) return false;
     if (effort && effort !== "highest" && !entry.modelObj?.efforts?.includes(effort)) return false;
     if ((difficulty === "hard" || difficulty === "expert") && entry.tier !== "tier1") return false;
     return !needsTools || entry.tier !== "tier3" || baseline?.tier === "tier3";

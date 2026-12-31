@@ -2057,7 +2057,16 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
       }
     }
     const modelCatalog = await listModels();
-    const resolvedModel = requestedModel || record?.session.model || modelCatalog[0].id;
+    const storedModel = String(record?.session.model || "").trim();
+    const defaultNativeModel =
+      modelCatalog.find((entry) => entry?.id && !String(entry.id).toLowerCase().startsWith("gemini_app/"))?.id ||
+      modelCatalog[0]?.id ||
+      "";
+    const resolvedModel =
+      requestedModel ||
+      (storedModel && !storedModel.toLowerCase().startsWith("gemini_app/")
+        ? storedModel
+        : defaultNativeModel || storedModel);
     await validateEffortForModel(resolvedModel, requestedEffort);
     const previousEffort = record?.session.reasoningEffort;
     const supported = modelCatalog.find((entry) => entry.id === resolvedModel)?.efforts;

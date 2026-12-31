@@ -626,6 +626,13 @@ function normalizeGeminiAppQuota(input = {}, now = Date.now()) {
   const rawPct = value.remainingPct ?? value.primaryPct ?? rawQuota.remainingPct ?? rawQuota.primaryPct;
   const parsedPct = (typeof rawPct === "number" || (typeof rawPct === "string" && rawPct.trim())) ? Number(rawPct) : NaN;
   const remainingPct = Number.isFinite(parsedPct) && parsedPct >= 0 && parsedPct <= 100 ? round1(parsedPct) : null;
+  const windows = Object.fromEntries(["fiveHour", "weekly", "daily"].flatMap((key) => {
+    const win = (rawQuota.windows ?? value.windows)?.[key];
+    const wRaw = win?.remainingPct;
+    const wNum = (typeof wRaw === "number" || (typeof wRaw === "string" && wRaw.trim())) ? Number(wRaw) : NaN;
+    const pct = Number.isFinite(wNum) && wNum >= 0 && wNum <= 100 ? round1(wNum) : null;
+    return pct == null ? [] : [[key, { remainingPct: pct, resetLabel: String(win?.resetLabel || "") }]];
+  }));
   const modesRaw = value.modeCooldowns ?? value.cooldowns ?? rawQuota.modeCooldowns ?? rawQuota.cooldowns;
   const modeCooldowns = modesRaw && typeof modesRaw === "object" && !Array.isArray(modesRaw)
     ? Object.fromEntries(Object.entries(modesRaw).flatMap(([name, entry]) => {
@@ -642,7 +649,7 @@ function normalizeGeminiAppQuota(input = {}, now = Date.now()) {
   const status = captcha ? "captcha" : signedOut || explicitlyUnavailable ? "offline" :
     remainingPct === 0 || knownStatus === "cooldown" || Object.keys(modeCooldowns).length ? "cooldown" :
     explicitlyAvailable || remainingPct != null ? "available" : "unknown";
-  return { status, remainingPct, modeCooldowns };
+  return { status, remainingPct, windows, modeCooldowns };
 }
 
 export function resolveModelQuota({
@@ -703,7 +710,7 @@ export function resolveModelQuota({
       quotaScore: blocked ? 0 : gemini.remainingPct == null ? 88 : mapped.quotaScore,
       quotaPool: "gemini_app",
       quotaPeriod: "hourly",
-      fiveHourRemainingPct: gemini.windows.fiveHour?.remainingPct ?? null,
+      fiveHourRemainingPct: gemini.windows?.fiveHour?.remainingPct ?? null,
       independentPool: true,
       quotaBlocked: blocked,
     };
@@ -986,7 +993,7 @@ function compareQuotaTie(a, b) {
   return b.remainingPct - a.remainingPct;
 }
 
-function isCodexTranslationRelay(entry) {
+export function isCodexTranslationRelay(entry) {
   return Boolean(entry && entry.harness === "codex" && entry.quotaPool === "gemini_app");
 }
 

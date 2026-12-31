@@ -16,8 +16,10 @@ import {
   allCatalogScores,
   assertDispatchModelAllowed,
   ensureResolvedScoringConfig,
+  isCodexTranslationRelay,
   isMaiModel,
   isModelQuotaExhausted,
+  normalizeModelKey,
   rankModelsByCapability,
   rankModelsForHarness,
   resolveModelScoringConfig,
@@ -1099,10 +1101,11 @@ export function buildDefaultEscalationBackup({
   const curModels = normalizeModelList(normalizedMap?.[currentHarness]).filter((m) => !isMaiModel(m));
   const curModelObj = curModels.find((m) => m.id === currentModel);
   const curIsMai = isMaiModel(currentModel);
+  const curIsRelay = currentHarness === "codex" && normalizeModelKey(currentModel || "").isGeminiAppPool;
   const curEfforts = curModelObj?.efforts || [];
   const curTier = curIsMai ? "tier3" : classifyModelTier(currentHarness, currentModel, effectiveScoring);
   const excludedSet = new Set(Array.isArray(excludeModels) ? excludeModels.filter(Boolean) : []);
-  if (curIsMai && currentModel) excludedSet.add(currentModel);
+  if ((curIsMai || curIsRelay) && currentModel) excludedSet.add(currentModel);
   const filterModels = (h, models) => {
     const list = normalizeModelList(models).filter((m) => !isMaiModel(m));
     if (!excludedSet.size) return list;
@@ -1117,18 +1120,30 @@ export function buildDefaultEscalationBackup({
     ? { scoringConfig: effectiveScoring, quotaSnapshot: quotaSnapshot || {} }
     : effectiveScoring;
 
-  if ((failureKind !== "runtime_error" && curTier !== "tier1") || curIsMai || curModelObj?.healthBlocked === true) {
+  if ((failureKind !== "runtime_error" && curTier !== "tier1") || curIsMai || curIsRelay || curModelObj?.healthBlocked === true) {
     const top = pickBestModelForHarness(currentHarness, filteredModelsByHarness, "expert", pickOpts);
-    if (top.model && top.model !== currentModel && !excludedSet.has(top.model) && !isMaiModel(top.model)) {
+    if (
+      top.model &&
+      top.model !== currentModel &&
+      !excludedSet.has(top.model) &&
+      !isMaiModel(top.model) &&
+      !(currentHarness === "codex" && normalizeModelKey(top.model).isGeminiAppPool)
+    ) {
       return {
         harness: currentHarness,
         model: top.model,
         reasoningEffort: top.effort,
-        reason: L(
-          lang,
-          "Upgrade to the flagship model tier with higher reasoning effort on the same harness.",
-          "升级至同引擎旗舰模型与更高推理深度以彻底解决问题。"
-        ),
+        reason: curIsRelay
+          ? L(
+              lang,
+              "Switch off the gemini_app web translation relay to native Codex tool model " + top.model + ".",
+              "脱离 gemini_app 网页转译中继，切回同引擎原生工具模型 " + top.model + " 恢复本机工具调用。"
+            )
+          : L(
+              lang,
+              "Upgrade to the flagship model tier with higher reasoning effort on the same harness.",
+              "升级至同引擎旗舰模型与更高推理深度以彻底解决问题。"
+            ),
       };
     }
   }
@@ -1137,7 +1152,7 @@ export function buildDefaultEscalationBackup({
   const maxEffort = curEfforts.length
     ? [...curEfforts].sort((a, b) => (EFFORT_RANK[b] ?? 0) - (EFFORT_RANK[a] ?? 0))[0]
     : "";
-  if (!curIsMai && failureKind !== "runtime_error" && !curModelObj?.healthBlocked && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
+  if (!curIsMai && !curIsRelay && failureKind !== "runtime_error" && !curModelObj?.healthBlocked && maxEffort && (EFFORT_RANK[maxEffort] ?? 0) >= curRank + 2) {
     return {
       harness: currentHarness,
       model: currentModel,
@@ -1572,12 +1587,19 @@ export function validateAndNormalizeRoutingDecision({
   const rawAvailModels = normalizeModelList(modelsByHarness?.[harness]);
   const availModels = rawAvailModels.filter((m) => !isMaiModel(m));
   const reqModel = safeTrim(d.model ?? targetSession?.model);
-  const requestedModel = matchRequestedModel(prompt, rawAvailModels);
+  const requestedModel =
+    detectRequestedModel(prompt, rawAvailModels) || matchRequestedModel(prompt, rawAvailModels);
   if (requestedModel) {
     assertDispatchModelAllowed(requestedModel);
     explicitModel = true;
   }
-  const nonMaiReqModel = !explicitModel && isMaiModel(reqModel) ? "" : reqModel;
+  const hasNativeCodexPool =
+    harness === "codex" && availModels.some((m) => !normalizeModelKey(m.id).isGeminiAppPool);
+  const nonMaiReqModel =
+    !explicitModel &&
+    (isMaiModel(reqModel) || (hasNativeCodexPool && normalizeModelKey(reqModel).isGeminiAppPool))
+      ? ""
+      : reqModel;
   let matchedModel =
     matchModelInCatalog(requestedModel || nonMaiReqModel, availModels) ||
     availModels.find((m) => m.id.toLowerCase() === (requestedModel || nonMaiReqModel).toLowerCase()) ||
@@ -1707,7 +1729,7 @@ export function validateAndNormalizeRoutingDecision({
   if (useWave3CatalogScoring && action === "create_session" && !explicitModel && !explicitMode) {
     const baseline = scoreCatalogModel({ harness, modelId: finalModel, modelObj: matchedModel, difficulty,
       quotaSnapshot: effectiveQuotaSnapshot || {}, scoringConfig: resolvedScoringCfg });
-    if (baseline.quotaPeriod !== "hourly" || baseline.quotaBlocked || baseline.healthBlocked ||
+    if (baseline.quotaPeriod !== "hourly" || isCodexTranslationRelay(baseline) || baseline.quotaBlocked || baseline.healthBlocked ||
         baseline.unroutable || !Number.isFinite(baseline.fiveHourRemainingPct)) {
       const options = {
         catalogs: modelsByHarness, difficulty, quotaSnapshot: effectiveQuotaSnapshot || {},
@@ -3340,6 +3362,35 @@ export function createUnifiedAssistantManager({
         repairInstruction,
         L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
       ].filter(Boolean).join("\n\n");
+    }
+
+    // Hard execution-time choke-point guardrail: no non-explicit dispatch on Codex may ever launch
+    // on gemini_app/* while any healthy non-blocked native Codex model exists in catalog.
+    if (
+      routing.harness === "codex" &&
+      normalizeModelKey(routing.model || "").isGeminiAppPool &&
+      routing.modelExplicit !== true &&
+      turn.routing?.modelExplicit !== true
+    ) {
+      const guardCtx = await Promise.resolve().then(() => getRuntimeContext()).catch(() => null);
+      if (getThread(th.id) !== th) return null;
+      const nativeGuardPick = pickBestModelForHarness(
+        "codex",
+        guardCtx?.models || {},
+        routing.difficulty || "hard",
+        {
+          quotaSnapshot: routingQuotaSnapshot(guardCtx?.subscriptions) || {},
+          scoringConfig: assistantConfig.modelScoring,
+        }
+      );
+      if (
+        nativeGuardPick.model &&
+        !normalizeModelKey(nativeGuardPick.model).isGeminiAppPool &&
+        !nativeGuardPick.quotaBlocked
+      ) {
+        routing.model = nativeGuardPick.model;
+        routing.reasoningEffort = nativeGuardPick.effort || routing.reasoningEffort || "";
+      }
     }
 
     if (routing.model) {
@@ -5005,6 +5056,7 @@ export function createUnifiedAssistantManager({
       projectCwd: ws.cwd,
       projectName: ws.projectName,
       model: targetModel,
+      modelExplicit: Boolean(safeTrim(overrides.model) || (turn.routing?.harness === targetHarness && turn.routing?.model === targetModel && turn.routing?.modelExplicit)),
       modelScore: targetModel
         ? scoreModel(targetHarness, targetModel, turn.routing?.difficulty || "hard", assistantConfig.modelScoring)
         : undefined,

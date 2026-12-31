@@ -855,8 +855,18 @@ export function createCodexAppServer({
           throw httpError("A shared Codex thread must use its original workspace", 409);
         }
         if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
-        threadResponse = await client.call("thread/resume", { threadId, excludeTurns: true, config: CODEX_HANDOFF_CONFIG })
-          .catch((error) => {
+        for (let resumeAttempt = 0; ; resumeAttempt += 1) {
+          try {
+            threadResponse = await client.call("thread/resume", { threadId, excludeTurns: true, config: CODEX_HANDOFF_CONFIG });
+            break;
+          } catch (error) {
+            if (
+              resumeAttempt < 4 &&
+              /is closing;\s*retry thread\/resume after the thread is closed/i.test(String(error?.message || ""))
+            ) {
+              await delay(250 * (resumeAttempt + 1));
+              continue;
+            }
             if (error.rpcRejection && /already has (?:an active|a live local) writer/i.test(error.message)) {
               throw Object.assign(httpError("Another native client still holds this Codex session. Continue here once it releases the session.", 409), {
                 code: "CODEX_THREAD_WRITER_BUSY",
@@ -864,7 +874,8 @@ export function createCodexAppServer({
               });
             }
             throw error;
-          });
+          }
+        }
         subscribedThreadId = threadId;
       } else {
         workingDir = requireWorkspace(String(cwd || config.workspaces?.[0] || process.cwd()));
@@ -890,13 +901,22 @@ export function createCodexAppServer({
       if (nativeStatus(thread) === "running") throw httpError("Codex already has an active turn in this session", 409);
       const nativeModel = [threadResponse.model, thread.model]
         .find((value) => typeof value === "string" && value.trim())?.trim() || "";
-      const effectiveModel = requestedModel || (sessionId ? nativeModel : "");
-      const modelChanged = Boolean(requestedModel && nativeModel && requestedModel !== nativeModel);
+      let healedResumeModel = "";
+      if (!requestedModel && sessionId && nativeModel.toLowerCase().startsWith("gemini_app/")) {
+        const listed = await client.call("model/list", {}).catch(() => null);
+        const items = Array.isArray(listed?.data) ? listed.data : Array.isArray(listed?.models) ? listed.models : [];
+        healedResumeModel =
+          items.find((m) => m?.isDefault && m?.id && !String(m.id).toLowerCase().startsWith("gemini_app/"))?.id ||
+          items.find((m) => m?.id && !String(m.id).toLowerCase().startsWith("gemini_app/"))?.id ||
+          "";
+      }
+      const effectiveModel = requestedModel || healedResumeModel || (sessionId ? nativeModel : "");
+      const modelChanged = Boolean(effectiveModel && nativeModel && effectiveModel !== nativeModel);
       const inheritedEffort = modelChanged
         ? ""
         : ([threadResponse.reasoningEffort, thread.reasoningEffort]
             .find((value) => typeof value === "string" && value.trim())?.trim() || "");
-      if (!requestedModel && effort) await validateReasoningEffort?.(nativeModel, effort);
+      if (!requestedModel && effort) await validateReasoningEffort?.(effectiveModel || nativeModel, effort);
       let collaboration;
       if (requestedCollabMode) {
         const collaborationModel = effectiveModel || nativeModel;

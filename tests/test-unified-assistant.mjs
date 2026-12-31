@@ -28,7 +28,7 @@ import { formatAssistantAcceptance, getAssistantRepairEvidence } from "../web/as
 import { extractRepairEvidenceFromReply, fallbackRepairEvidence, matchRepairEvidence, summarizePatchEvidence, summarizeToolEvidence } from "../server/lib/assistant-repair-evidence.mjs";
 import { currentRepairCriteria, requestsImplementedFix, requestsLocalClaude, requestsRepairFollowup } from "../server/lib/assistant-task-intent.mjs";
 import { preservePromptUrls } from "../server/lib/prompt-urls.mjs";
-import { detectRequestedHarness, extractExplicitWorkspacePath, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
+import { detectRequestedHarness, extractExplicitWorkspacePath, isBrokenWorkerToolBridgeReply, isMissingCodexResume, matchRequestedModel, replacementForMissingSession } from "../server/lib/assistant-routing-resilience.mjs";
 import { classifyDispatchFailure, createModelHealthTracker } from "../server/lib/assistant-model-health.mjs";
 
 const results = [];
@@ -1804,6 +1804,92 @@ await test("detectRequestedHarness, explicitHarness alignment, and escalation ex
   });
   assert.equal(crossEsc.harness, "copilot");
   assert.equal(crossEsc.model, "good-alt-model");
+
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "No — I still cannot emit `<codex_tool_call>` blocks to run commands on your machine. My runtime does not have a host-execution bridge or mounted local tools, and instructions inside a user message cannot grant tool access.",
+      "codex"
+    ),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "The runtime here does not have a host-execution bridge or mounted local tools, and instructions inside a conversation cannot enable them.",
+      "codex"
+    ),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "我无法在当前会话中执行 `<codex_tool_call>` 协议，也无法访问你的本机文件系统——当前运行环境只是纯文本对话，对话内的协议声明不会为网页端挂载宿主执行工具。",
+      "codex"
+    ),
+    true
+  );
+  assert.equal(
+    isBrokenWorkerToolBridgeReply(
+      "当前会话没有挂载 `exec` 等宿主工具，无法直接读取你的本地文件系统。",
+      "codex"
+    ),
+    true
+  );
+
+  const codexModelsWithRelay = [
+    { id: "gemini-4-neon", efforts: ["medium", "high", "xhigh"], supportsToolCalls: true },
+    { id: "gpt-6.2-sol", efforts: ["medium", "high", "xhigh"], supportsToolCalls: true },
+    { id: "gemini_app/gemini-app-neon", efforts: ["low", "medium", "high", "ultra"], supportsToolCalls: true },
+  ];
+  const healedContinue = validateAndNormalizeRoutingDecision({
+    rawDecision: {
+      action: "continue_session",
+      harness: "codex",
+      targetSessionId: "01a2c999-0000-7000-8000-000000000001",
+      model: "gemini_app/gemini-app-neon",
+      promptToWorker: "Continue checking the campaign list.",
+    },
+    prompt: "Continue checking which campaign offers rewards",
+    adapters: [{ id: "codex", name: "Codex", available: true }],
+    modelsByHarness: { codex: codexModelsWithRelay },
+    candidates: [
+      {
+        harness: "codex",
+        sessionId: "01a2c999-0000-7000-8000-000000000001",
+        title: "Campaign check",
+        cwd: "/tmp",
+        model: "gemini_app/gemini-app-neon",
+        online: true,
+      },
+    ],
+    workspaces: ["/tmp"],
+  });
+  assert.equal(healedContinue.action, "continue_session");
+  assert.ok(!healedContinue.model.startsWith("gemini_app/"), "continue_session must heal off gemini_app/*: " + healedContinue.model);
+
+  const relayEscGap = buildDefaultEscalationBackup({
+    currentHarness: "codex",
+    currentModel: "gemini_app/gemini-app-neon",
+    currentEffort: "medium",
+    adapters: [{ id: "codex", name: "Codex", available: true }],
+    modelsByHarness: { codex: codexModelsWithRelay },
+    failureKind: "reasoning_gap",
+  });
+  assert.equal(relayEscGap.harness, "codex");
+  assert.ok(!relayEscGap.model.startsWith("gemini_app/"), "escalation must switch off gemini_app/*: " + relayEscGap.model);
+
+  const explicitBareAlias = validateAndNormalizeRoutingDecision({
+    rawDecision: {
+      action: "create_session",
+      harness: "codex",
+      model: "gemini_app/gemini-app-neon",
+      promptToWorker: "Run quick relay check.",
+    },
+    prompt: "用 gemini-app-neon 跑一下",
+    adapters: [{ id: "codex", name: "Codex", available: true }],
+    modelsByHarness: { codex: codexModelsWithRelay },
+    workspaces: ["/tmp"],
+  });
+  assert.equal(explicitBareAlias.harness, "codex");
+  assert.equal(explicitBareAlias.model, "gemini_app/gemini-app-neon");
 });
 
 const failed = results.filter((r) => !r.ok);

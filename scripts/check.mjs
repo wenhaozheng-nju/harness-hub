@@ -32,6 +32,8 @@ const ARTIFACT_SCRATCH_BASE = path.join(
 
 const QUICK_JS_TESTS = [
   "tests/test-model-scoring.mjs",
+  "tests/test-codex-tool-guardrails.mjs",
+  "tests/test-assistant-quota-handoff.mjs",
   "tests/test-assistant-routing-model-policy.mjs",
   "tests/test-assistant-wire-and-routing.mjs",
   "tests/test-assistant-status.mjs",
@@ -665,6 +667,23 @@ function main() {
     for (const err of esm.errors) console.error(`  ${err}`);
   } else {
     console.log(`✓ Relative ESM import resolution passed (${esm.checked} imports checked)`);
+  }
+
+  if (
+    opts.mode === "pre-commit" &&
+    !failed &&
+    files.some((f) => f.startsWith("server/") || f === "tests/test-codex-tool-guardrails.mjs") &&
+    fs.existsSync(path.join(REPO_ROOT, "tests/test-codex-tool-guardrails.mjs"))
+  ) {
+    const guardRes = runSingleTest("tests/test-codex-tool-guardrails.mjs", 20_000);
+    if (!guardRes.ok) {
+      failed = true;
+      console.error("CODEX TOOL ANTI-RECURRENCE GUARDRAIL FAILED:");
+      if (guardRes.stdout.trim()) console.error(guardRes.stdout.trim());
+      if (guardRes.stderr.trim()) console.error(guardRes.stderr.trim());
+    } else {
+      console.log(`✓ Codex tool anti-recurrence guardrails passed (${(guardRes.ms / 1000).toFixed(2)}s)`);
+    }
   }
 
   if (opts.mode === "syntax" || opts.mode === "pre-commit") {
