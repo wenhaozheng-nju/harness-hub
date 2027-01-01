@@ -61,6 +61,7 @@ const SESSION_FILE_CACHE_MAX = 1500;
 const HUB_FILE_CACHE_MAX = 500;
 const MAX_INDEXED_SESSIONS = 300;
 const PLAIN_STREAM_COPILOT_BINS = new Set();
+const DEFAULT_ACP_STALL_MS = 30 * 60_000;
 let eventsReader;
 const INDEXED_SESSION_COLUMNS = `s.id, s.cwd, s.repository, s.summary, s.created_at, s.updated_at,
   (SELECT substr(t.user_message, 1, 2000) FROM turns t WHERE t.session_id = s.id
@@ -3080,6 +3081,14 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         let finished = false;
         let loadingHistory = false;
         let promptActive = false;
+        let lastPromptProgressAt = 0;
+        let promptStallTimer;
+        let promptKillTimer;
+        let promptStallError;
+        const configuredStallMs = Number(process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS);
+        const promptStallMs = Number.isSafeInteger(configuredStallMs) && configuredStallMs > 0 && configuredStallMs <= 2 ** 31 - 1
+          ? configuredStallMs : DEFAULT_ACP_STALL_MS;
+        const pendingTools = new Map();
         let steeringInFlight = false;
         const awaitingSteeringDelivery = [];
         let acpSessionId = record.cliSessionId || "";
@@ -3142,6 +3151,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               rej(err);
             });
           });
+        };
+
+        const replyToAcpRequest = async (id, result) => {
+          await writeJson({ jsonrpc: "2.0", id, result });
+          recordPromptProgress();
         };
 
         const forgetSteeringDelivery = (request) => {
@@ -3266,16 +3280,61 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             if (child.stdin && !child.stdin.destroyed) child.stdin.end();
           } catch {}
           setTimeout(() => {
-            if (child.exitCode === null && !child.killed) {
+            if (child.exitCode === null && child.signalCode === null && !child.killed) {
               terminateChildProcessTree(child);
             }
           }, 600).unref?.();
         };
 
+        function forceStopStalledProcess() {
+          if (process.platform === "win32") {
+            if (child.exitCode === null && child.signalCode === null) terminateChildProcessTree(child);
+            return;
+          }
+          if (Number.isInteger(child.pid) && child.pid > 0) {
+            try { process.kill(-child.pid, "SIGKILL"); } catch {}
+          }
+        }
+
+        function recordPromptProgress() {
+          if (!promptActive || finished || promptStallError) return;
+          lastPromptProgressAt = Date.now();
+          clearTimeout(promptStallTimer);
+          promptStallTimer = setTimeout(checkPromptStall, promptStallMs).unref();
+        }
+
+        function checkPromptStall() {
+          if (!promptActive || finished || active.interrupted || hasPendingInteractionForRun(activeKey)) return;
+          // Copilot also records progress such as compaction and background tool work on disk.
+          const now = Date.now();
+          let nativeProgressAt = 0;
+          if (acpSessionId) {
+            try {
+              nativeProgressAt = statSync(path.join(copilotStateDir, acpSessionId, "events.jsonl"), { throwIfNoEntry: false })?.mtimeMs || 0;
+            } catch {}
+          }
+          const lastProgressAt = nativeProgressAt <= now ? Math.max(lastPromptProgressAt, nativeProgressAt) : lastPromptProgressAt;
+          const remaining = promptStallMs - (now - lastProgressAt);
+          if (remaining > 0) {
+            promptStallTimer = setTimeout(checkPromptStall, Math.ceil(remaining)).unref();
+            return;
+          }
+          const pending = Array.from(new Set(pendingTools.values())).slice(0, 3).join(", ");
+          promptStallError = new Error(`COPILOT_ACP_STALLED: Copilot made no progress for ${Math.ceil(promptStallMs / 1000)} seconds` +
+            (pending ? ` while waiting for: ${pending}` : "") + ". The turn was stopped. Continue in the same session.");
+          active.canSteer = false;
+          active.cancelAcp();
+          cleanupProcess();
+          // Reap the stalled subprocess before releasing the session for another turn.
+          promptKillTimer = setTimeout(forceStopStalledProcess, 3500).unref();
+        }
+
         const finalizeError = async (err, statusCode = 0) => {
           if (finished) return;
           finished = true;
           promptActive = false;
+          clearTimeout(promptStallTimer);
+          clearTimeout(promptKillTimer);
           for (const request of awaitingSteeringDelivery.splice(0)) request.confirm("pending");
           clearInteractionsForRun(activeKey, "run_failed");
           failPendingRpc(err instanceof Error ? err : new Error(String(err)));
@@ -3308,6 +3367,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           if (finished) return;
           finished = true;
           promptActive = false;
+          clearTimeout(promptStallTimer);
+          clearTimeout(promptKillTimer);
           for (const request of awaitingSteeringDelivery.splice(0)) request.confirm("pending");
           clearInteractionsForRun(activeKey, interrupted ? "interrupted" : "completed");
           failPendingRpc(new Error("Copilot ACP turn finished"));
@@ -3390,7 +3451,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               interaction,
               sending: false,
               onEvent: emit,
-              reply: (body) => writeJson({ jsonrpc: "2.0", id: msg.id, result: getAcpElicitationResponse(interaction, body) }),
+              reply: (body) => replyToAcpRequest(msg.id, getAcpElicitationResponse(interaction, body)),
             });
             emitInteraction(
               { type: "interaction.requested", harness: "copilot", sessionId: sid, runId: activeKey, interaction },
@@ -3434,7 +3495,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               reply(body) {
                 const decision = String(body?.decision || body?.action || "").trim();
                 if (decision === "cancel" || decision === "dismiss") {
-                  return writeJson({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } });
+                  return replyToAcpRequest(msg.id, { outcome: { outcome: "cancelled" } });
                 }
                 const exact = rawOpts.find((o) => String(o?.optionId ?? o?.id ?? "") === decision);
                 const mappedKind =
@@ -3452,11 +3513,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 if (!optionId) {
                   throw Object.assign(new Error("Unsupported Copilot permission decision"), { statusCode: 400 });
                 }
-                return writeJson({
-                  jsonrpc: "2.0",
-                  id: msg.id,
-                  result: { outcome: { outcome: "selected", optionId } },
-                });
+                return replyToAcpRequest(msg.id, { outcome: { outcome: "selected", optionId } });
               },
             });
             emitInteraction(
@@ -3479,6 +3536,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               typeof u.content?.text === "string" &&
               u.content.text
             ) {
+              recordPromptProgress();
               const delta = String(u.content.text);
               assistantMsg.text += delta;
               emit({
@@ -3491,6 +3549,17 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 delta,
                 text: assistantMsg.text,
               });
+            } else if (u.sessionUpdate === "agent_thought_chunk" && u.content?.text) {
+              recordPromptProgress();
+            } else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+              recordPromptProgress();
+              if (u.toolCallId) {
+                if (["completed", "failed", "error"].includes(u.status)) {
+                  pendingTools.delete(u.toolCallId);
+                } else if (u.title || !pendingTools.has(u.toolCallId)) {
+                  pendingTools.set(u.toolCallId, toPlainPreview(String(u.title || u.kind || "tool"), 80));
+                }
+              }
             } else if (u.sessionUpdate === "session_info_update" && u.title) {
               const cleanTitle = toPlainPreview(String(u.title), 72);
               if (cleanTitle) {
@@ -3519,8 +3588,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             const evtData = evt.data || {};
             const root = !evt.agentId && !evtData.agentId && !evtData.parentToolCallId &&
               !String(evtData.source || "").startsWith("agent-");
-            if (!loadingHistory && promptActive && root && evt.type === "assistant.turn_start" && evtData.interactionId) {
-              active.nativeInteractionId = evtData.interactionId;
+            if (promptActive && root && evt.type === "assistant.turn_start") {
+              recordPromptProgress();
+              if (evtData.interactionId) active.nativeInteractionId = evtData.interactionId;
             }
             if (!loadingHistory && promptActive && root && evt.type === "user.message" &&
                 (evtData.delivery === "steering" || evtData.delivery === "queued")) {
@@ -3547,6 +3617,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                   continue;
                 }
                 pendingInteractions.delete(reqId);
+                recordPromptProgress();
                 emitInteraction(
                   {
                     type: "interaction.resolved",
@@ -3565,7 +3636,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
 
         const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
         rl.on("line", (line) => {
-          if (!line.trim()) return;
+          if (promptStallError || !line.trim()) return;
           let msg;
           try {
             msg = JSON.parse(line);
@@ -3573,7 +3644,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             return;
           }
           if (msg.id !== undefined && msg.method) {
-            handleAcpServerRequest(msg);
+            if (!finished) handleAcpServerRequest(msg);
           } else if (msg.id !== undefined) {
             const waiter = rpcPending.get(msg.id);
             if (!waiter) return;
@@ -3584,7 +3655,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             } else {
               waiter.resolve(msg.result);
             }
-          } else if (msg.method) {
+          } else if (!finished && msg.method) {
             handleAcpNotification(msg);
           }
         });
@@ -3594,7 +3665,14 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         });
 
         child.on("error", (err) => {
-          void finalizeError(err);
+          void finalizeError(promptStallError || err);
+        });
+
+        child.on("exit", () => {
+          if (!promptStallError) return;
+          // A surviving tool can still hold the CLI's stdout pipe open.
+          forceStopStalledProcess();
+          void finalizeError(promptStallError);
         });
 
         child.on("close", (code) => {
@@ -3725,6 +3803,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             }
 
             promptActive = true;
+            recordPromptProgress();
             const result = await rpcCall("session/prompt", {
               sessionId: acpSessionId,
               prompt: promptBlocks,

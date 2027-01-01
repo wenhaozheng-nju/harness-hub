@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { EventEmitter, once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { createCopilotAdapter } from "../server/adapters/copilot.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-copilot-acp-"));
@@ -57,6 +58,31 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   } else if (method === "session/prompt") {
     fs.writeFileSync("prompt-invoked", "true");
     promptId = id;
+    const text = params.prompt?.[0]?.text;
+    if (text === "stall-on-view") {
+      fs.writeFileSync("stall-pid", String(process.pid));
+      process.on("SIGTERM", () => {});
+      setInterval(() => {}, 1000);
+      send({ method: "session/update", params: { update: {
+        sessionUpdate: "tool_call", toolCallId: "hung-view", title: "Viewing directory", status: "in_progress"
+      } } });
+      return;
+    }
+    if (text === "progress-on-disk") {
+      const path = require("node:path");
+      const dir = path.join(process.env.COPILOT_HOME, "session-state", params.sessionId);
+      fs.mkdirSync(dir, { recursive: true });
+      let updates = 0;
+      const interval = setInterval(() => {
+        fs.appendFileSync(path.join(dir, "events.jsonl"), "{}\\n");
+        if (++updates === 6) {
+          clearInterval(interval);
+          send({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "Finished." } } } });
+          receipt(id, { stopReason: "end_turn" });
+        }
+      }, 170);
+      return;
+    }
     request(41, "elicitation/create", {
       sessionId: params.sessionId,
       mode: "form",
@@ -95,7 +121,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   { mode: 0o700 }
 );
 
-test("Copilot ACP choices remain pending until the exact response is delivered", { timeout: 10000 }, async () => {
+test("Copilot ACP choices remain pending past the stall limit until the exact response is delivered", { timeout: 10000 }, async (t) => {
+  const priorStallLimit = process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS;
+  process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS = "550";
+  t.after(() => {
+    if (priorStallLimit === undefined) delete process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS;
+    else process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS = priorStallLimit;
+  });
   const events = new EventEmitter();
   const seen = [];
   const adapter = createCopilotAdapter({
@@ -114,6 +146,7 @@ test("Copilot ACP choices remain pending until the exact response is delivered",
   });
   try {
     const [deltaEvt] = await ready;
+    await delay(850);
     assert.equal(fs.readFileSync(path.join(root, "model-requested"), "utf8"), "mai-code-2.1");
     const sessionId = deltaEvt.sessionId;
     assert.equal(await adapter.isSessionIdle(sessionId), false);
@@ -161,6 +194,32 @@ test("Copilot ACP choices remain pending until the exact response is delivered",
   } finally {
     await adapter.interruptTurn({ runId }).catch(() => {});
   }
+});
+
+test("ACP ends a stalled tool turn exactly once, reaps its process, and releases the same session", { timeout: 12000 }, async (t) => {
+  const priorStallLimit = process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS;
+  process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS = "550";
+  t.after(() => {
+    if (priorStallLimit === undefined) delete process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS;
+    else process.env.HARNESS_HUB_COPILOT_ACP_STALL_MS = priorStallLimit;
+  });
+  const cwd = fs.mkdtempSync(path.join(root, "stall-"));
+  const adapter = createCopilotAdapter({ config: { copilotBin, copilotHome, stateDir } });
+  const events = [];
+  await assert.rejects(
+    adapter.startTurn({ cwd, prompt: "stall-on-view", onEvent: (event) => events.push(event) }),
+    /COPILOT_ACP_STALLED.*Viewing directory/
+  );
+  const [error] = events.filter((event) => event.type === "turn.error");
+  assert.equal(events.filter((event) => event.type === "turn.error").length, 1);
+  assert.equal(events.filter((event) => event.type === "turn.completed").length, 0);
+  const pid = Number(fs.readFileSync(path.join(cwd, "stall-pid"), "utf8"));
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  assert.equal(await adapter.isSessionIdle(error.sessionId), true);
+
+  const result = await adapter.startTurn({ cwd, sessionId: error.sessionId, prompt: "progress-on-disk" });
+  assert.equal(result.sessionId, error.sessionId);
+  assert.equal(result.reply, "Finished.");
 });
 
 test("ACP blocks the prompt when an explicitly selected Copilot model is rejected or replaced", { timeout: 10000 }, async () => {
