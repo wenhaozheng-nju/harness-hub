@@ -217,10 +217,12 @@ test("workbench opens PDF, plays and seeks video, and reads text and HTML in the
   await fs.copyFile(fixtureVideo, path.join(files, "clip.webm"));
   await fs.writeFile(path.join(files, "report.txt"), "Plain output <strong>is shown literally</strong>");
   await fs.writeFile(path.join(files, "report.html"),
-    '<h1>Rendered HTML</h1><script>window.parent.document.title="Script ran";</script>');
+    '<h1 id="artifact-heading">Rendered HTML</h1><script>document.getElementById("artifact-heading").textContent="Script ran";</script>');
   const browser = await playwright.chromium.launch({ executablePath: process.env.HARNESS_HUB_TEST_CHROME || undefined });
   t.after(() => browser.close());
-  const context = await browser.newContext({ serviceWorkers: "block", viewport: { width: 1280, height: 880 } });
+  // The worker bypasses API requests. Playwright's block mode injects a script
+  // that reads navigator.serviceWorker in the opaque-origin preview frame.
+  const context = await browser.newContext({ viewport: { width: 1280, height: 880 } });
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
@@ -273,6 +275,7 @@ test("workbench opens PDF, plays and seeks video, and reads text and HTML in the
 
   const title = await page.title();
   await transcript.getByRole("button", { name: "验收 HTML" }).click();
+  assert.equal(await preview.locator("iframe[sandbox]").getAttribute("sandbox"), "");
   const frame = preview.frameLocator("iframe[sandbox]");
   await frame.getByRole("heading", { name: "Rendered HTML" }).waitFor();
   assert.equal(await page.title(), title);
