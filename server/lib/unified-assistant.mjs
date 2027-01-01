@@ -2823,7 +2823,39 @@ export function createUnifiedAssistantManager({
       return dispatch.requiresNativeReview
         ? finalizeAndVerifyDispatch(thread, turn, dispatch, dispatch.replyPreview || "", "", options)
         : reverifyTurn(thread.id, turn.id, options);
-    }).catch(() => {});
+    }).catch(() => {
+      if (getThread(thread.id) !== thread || turn.status !== "verifying" || turn.dispatches?.at(-1) !== dispatch || verifyingDispatches.has(dispatch)) return;
+      if (dispatch.status === "interrupted") {
+        finalizeInterruptedDispatch(thread, turn, dispatch);
+        return;
+      }
+      const lang = turn.lang || "en";
+      const stopReason = L(
+        lang,
+        "Could not automatically finish re-verification after bridge restart.",
+        "桥接恢复后无法自动完成本轮重验。"
+      );
+      if (!dispatch.acceptance) {
+        dispatch.acceptance = {
+          verdict: dispatch.status === "error" ? "failed" : "unverified",
+          checkedAtMs: nowMs(),
+          verifierModel: "deterministic",
+          summary: stopReason,
+          unmetGaps: [stopReason],
+          shouldEscalate: false,
+          escalationPlan: null,
+        };
+      }
+      turn.status = getAssistantDispatchOutcome(dispatch) || "needs_review";
+      turn.updatedAtMs = nowMs();
+      thread.updatedAtMs = nowMs();
+      saveStore();
+      emit("assistant.turn.updated", { threadId: thread.id, turn });
+      emit("assistant.acceptance.updated", {
+        threadId: thread.id, turnId: turn.id, attempt: dispatch.attempt, acceptance: dispatch.acceptance, turn,
+      });
+      emit("assistant.thread.updated", { thread: summarizeThread(thread) });
+    });
   }
   for (const item of pendingCopilotStops) {
     Promise.resolve(startupReady).then(() => recoverCopilotStop(item)).catch(() => {});
@@ -3865,7 +3897,22 @@ export function createUnifiedAssistantManager({
   }
 
   function finalizeInterruptedDispatch(th, turn, dispatch, result = {}) {
-    if (getThread(th.id) !== th || (dispatch.status === "interrupted" && dispatch.acceptance?.verdict === "failed")) return;
+    if (getThread(th.id) !== th) return;
+    if (dispatch.status === "interrupted" && dispatch.acceptance?.verdict === "failed") {
+      if (dispatch.runId) {
+        trackedRuns.delete(dispatch.runId);
+        lastProgressBroadcastMs.delete(dispatch.runId);
+      }
+      if (turn.dispatches.at(-1) === dispatch && turn.status !== "interrupted") {
+        turn.status = "interrupted";
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+      }
+      return;
+    }
     const lang = turn.lang || "en";
     if (dispatch.runId) {
       trackedRuns.delete(dispatch.runId);
@@ -5414,6 +5461,14 @@ export function createUnifiedAssistantManager({
       if (previewOnly) lastDispatch.replyPreviewTruncated = true;
       else updateReplyPreview(lastDispatch, reply, turn.lang);
       await verifyDispatch(th, turn, lastDispatch, reply, toolSummary, { allowAutoEscalate, previewOnly });
+      if (getThread(th.id) === th && turn.dispatches.at(-1) === lastDispatch && turn.status === "verifying") {
+        turn.status = getAssistantDispatchOutcome(lastDispatch) || "needs_review";
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+      }
     });
     return { thread: th, turn };
   }

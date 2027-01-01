@@ -81,3 +81,50 @@ test("a rejected adapter stop remains active and surfaces the adapter error", as
   assert.equal(flow.read().status, "worker_running");
   assert.equal(flow.lookupCount(), 0);
 });
+
+test("re-verifying or reloading an interrupted verifying turn settles turn status back to interrupted", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hh-stop-reverify-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, "assistant.json");
+  fs.writeFileSync(stateFile, JSON.stringify({
+    threads: [{
+      id: "assistant-thread",
+      title: "Interrupted verify recovery",
+      linkedSessions: [],
+      turns: [{
+        id: "assistant-turn",
+        userPrompt: "Fix the sample report",
+        status: "verifying",
+        dispatches: [{
+          attempt: 1,
+          harness: "codex",
+          sessionId: "native-session",
+          runId: "stopped-run",
+          status: "interrupted",
+          startedAtMs: 100,
+          finishedAtMs: 200,
+          replyPreview: "Stopped partway.",
+          acceptance: {
+            verdict: "failed",
+            checkedAtMs: 200,
+            verifierModel: "deterministic",
+            summary: "Worker turn was stopped before completion.",
+            unmetGaps: ["Turn interrupted"],
+            shouldEscalate: false,
+            escalationPlan: null,
+          },
+        }],
+      }],
+    }],
+  }));
+  const assistant = createUnifiedAssistantManager({
+    stateFile,
+    getSessionDetail: async () => null,
+    getRuntimeContext: async () => ({ adapters: [], models: {}, workspaces: [] }),
+    discoverProviders: async () => ({}),
+  });
+  await assistant.reverifyTurn("assistant-thread", "assistant-turn", { allowAutoEscalate: false });
+  assert.equal(assistant.getThread("assistant-thread").turns[0].status, "interrupted");
+  assert.equal(assistant.listThreads()[0].status, "interrupted");
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).threads[0].turns[0].status, "interrupted");
+});
