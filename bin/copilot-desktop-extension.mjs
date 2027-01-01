@@ -383,8 +383,14 @@ async function handleOperationRequest(socket, request) {
             await session.switchModel(currentModel, { reasoningEffort: requestedEffort }).catch(() => {});
           }
         }
-        if (typeof request.approveAll === "boolean" && typeof perms?.setApproveAll === "function") {
-          await perms.setApproveAll({ approveAll: request.approveAll }).catch(() => {});
+        if (typeof request.approveAll === "boolean") {
+          try {
+            const result = await perms?.setApproveAll?.({ enabled: request.approveAll });
+            if (result?.success !== true) throw new Error("Copilot did not confirm the permission setting");
+          } catch {
+            replyError(socket, "COPILOT_DESKTOP_PERMISSION_FAILED", "Copilot App 未能应用权限设置，已取消发送。", 502);
+            return;
+          }
         }
         if (activeInteractionId) {
           replyError(socket, "COPILOT_DESKTOP_BUSY", "Copilot Desktop is still running this turn.", 409, { activeTurnId: activeTurnId() });

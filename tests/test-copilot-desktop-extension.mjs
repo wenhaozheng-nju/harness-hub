@@ -214,10 +214,15 @@ test("Desktop extension supports bidirectional startTurn, passive live stream, r
       const listeners = new Set();
       const permissions = [];
       const exitPlans = [];
+      let permissionOutcome = "success";
       const emit = (evt) => { for (const fn of listeners) fn(evt); };
       process.on("message", (msg) => {
         if (msg?.cmd === "addPermission") permissions.push(msg.item);
         else if (msg?.cmd === "addExitPlan") exitPlans.push(msg.item);
+        else if (msg?.cmd === "permissionOutcome") {
+          permissionOutcome = msg.outcome;
+          process.send?.("permission-ack");
+        }
         else if (msg?.cmd === "event") {
           emit(msg.event);
           process.send?.("event-ack");
@@ -235,7 +240,13 @@ test("Desktop extension supports bidirectional startTurn, passive live stream, r
         rpc: {
           mode: { async set(args) { log({ op: "mode.set", args }); } },
           permissions: {
-            async setApproveAll(args) { log({ op: "setApproveAll", args }); },
+            async setApproveAll(args) {
+              if (typeof args.enabled !== "boolean") throw new Error("enabled is required");
+              log({ op: "setApproveAll", args });
+              if (permissionOutcome === "reject") throw new Error("permission denied");
+              if (permissionOutcome === "unconfirmed") return {};
+              return { success: permissionOutcome === "success" };
+            },
             async pendingRequests() { return { items: permissions }; },
             async handlePendingPermissionRequest({ requestId, result }) {
               log({ op: "replyPermission", requestId, result });
@@ -380,6 +391,19 @@ test("Desktop extension supports bidirectional startTurn, passive live stream, r
   assert.ok(turnEvents.some((e) => e.type === "message.delta" && e.delta === "Hello "));
   assert.ok(turnEvents.some((e) => e.type === "turn.completed" && e.reply === "Hello from Desktop!"));
 
+  const setPermissionOutcome = async (outcome) => {
+    const ack = once(runtime, "message");
+    runtime.send({ cmd: "permissionOutcome", outcome });
+    assert.equal((await ack)[0], "permission-ack");
+  };
+  const sandboxTurn = () => adapter.startTurn({ sessionId: liveSessionId, prompt: "auto-reply-turn", sandbox: "sandbox" });
+  for (const outcome of ["failure", "reject", "unconfirmed"]) {
+    await setPermissionOutcome(outcome);
+    await assert.rejects(sandboxTurn, { code: "COPILOT_DESKTOP_PERMISSION_FAILED", statusCode: 502 });
+  }
+  await setPermissionOutcome("success");
+  assert.equal((await sandboxTurn()).reply, "Hello from Desktop!");
+
   adapter.startObserver({ shouldPoll: () => true, onEvent: (e) => liveEvents.push(e) });
   await new Promise((r) => setTimeout(r, 150));
 
@@ -458,7 +482,10 @@ test("Desktop extension supports bidirectional startTurn, passive live stream, r
   const logged = (await fs.readFile(actionsLog, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
   assert.ok(logged.some((l) => l.op === "switchModel" && l.modelId === "claude-opus-4.6"));
   assert.ok(logged.some((l) => l.op === "mode.set" && l.args?.mode === "plan"));
-  assert.ok(logged.some((l) => l.op === "setApproveAll" && l.args?.approveAll === true));
+  assert.deepEqual(logged.filter((l) => l.op === "setApproveAll").map((l) => l.args), [
+    { enabled: true }, { enabled: false }, { enabled: false }, { enabled: false }, { enabled: false },
+  ]);
+  assert.equal(logged.filter((l) => l.op === "send").length, 2);
   assert.ok(logged.some((l) => l.op === "replyPermission" && l.result?.kind === "approve-for-session"));
   assert.ok(logged.some((l) => l.op === "replyExitPlanMode" && l.response?.approved === true && l.response?.selectedAction === "autopilot"));
   assert.ok(logged.some((l) => l.op === "abort"));
