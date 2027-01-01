@@ -562,6 +562,7 @@ export function createInteractionStore() {
     for (const [key, item] of byRequestId.entries()) {
       if (harness && item.harness !== harness) continue;
       if (sessionId && item.sessionId !== sessionId) continue;
+      if (reason === "completed" && !item.isBlocking) continue;
       if (runId || turnId) {
         const hasScope = Boolean(item.runId || item.turnId);
         if (!hasScope) {
@@ -597,6 +598,7 @@ export function createInteractionStore() {
     const removed = [];
     for (const [key, item] of byRequestId.entries()) {
       if (item.runId !== target) continue;
+      if (reason === "completed" && !item.isBlocking) continue;
       byRequestId.delete(key);
       responders.delete(key);
       removed.push({ ...item, resolvedReason: reason, resolvedAtMs: Date.now() });
@@ -621,11 +623,11 @@ export function createInteractionStore() {
     return items;
   }
 
-  function countForSession(harness, sessionId) {
+  function countForSession(harness, sessionId, { blockingOnly = false } = {}) {
     if (!harness || !sessionId) return 0;
     let count = 0;
     for (const item of byRequestId.values()) {
-      if (item.harness === harness && item.sessionId === sessionId) count++;
+      if (item.harness === harness && item.sessionId === sessionId && (!blockingOnly || item.isBlocking)) count++;
     }
     return count;
   }
@@ -637,7 +639,7 @@ export function createInteractionStore() {
   function decorateSession(session) {
     if (!session || typeof session !== "object") return session;
     const count = countForSession(session.harness, session.id);
-    if (count > 0) {
+    if (count > 0 && countForSession(session.harness, session.id, { blockingOnly: true }) > 0) {
       return {
         ...session,
         waitingInput: true,
@@ -648,7 +650,7 @@ export function createInteractionStore() {
     return {
       ...session,
       waitingInput: false,
-      pendingInteractionCount: 0,
+      pendingInteractionCount: count,
       ...(session.status === "waiting_input" ? { status: "idle" } : {}),
     };
   }

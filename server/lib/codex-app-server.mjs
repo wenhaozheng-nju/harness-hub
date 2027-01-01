@@ -12,6 +12,13 @@ import {
 import { sanitizeMessageText, toPlainPreview } from "./sanitize.mjs";
 import { assertPathUnderRoots, safeSessionId, scrubSecrets } from "./security.mjs";
 import { NATIVE_INPUT_IMAGE_PATHS } from "./input-images.mjs";
+import {
+  codexAsyncQuestion,
+  codexAsyncQuestionInput,
+  createCodexAsyncQuestions,
+  readCodexAsyncQuestionReplies,
+  sendCodexAsyncQuestionReply,
+} from "./codex-async-questions.mjs";
 
 const RPC_TIMEOUT_MS = 15_000;
 const MAX_TURN_MS = 60 * 60 * 1000;
@@ -242,7 +249,34 @@ function itemTimestampMs(item, turn, fallbackMs) {
   );
 }
 
-function messageFromItem(item, createdAtMs, status = "completed") {
+function isAsyncQuestionItem(item) {
+  return item?.type === "agentMessage" && Boolean(item.id) && Array.isArray(item.questions) && item.questions.length > 0;
+}
+
+function itemAsyncReplies(item) {
+  const content = item.type === "userMessage" ? item.content
+    : item.type === "steeringUserMessage" && item.status === "accepted" ? item.input : null;
+  const text = Array.isArray(content) ? content.filter((part) => part?.type === "text").map((part) => part.text).join("\n") : "";
+  return readCodexAsyncQuestionReplies(text);
+}
+
+function asyncQuestionAnswers(turns) {
+  const items = turns.flatMap((turn) => turn.items || []);
+  const byItem = new Map(items.filter(isAsyncQuestionItem).map(({ id }) => [id, new Map()]));
+  const replyIds = new Set();
+  if (!byItem.size) return { byItem, replyIds };
+  for (const item of items) {
+    for (const { itemId, index, answer } of itemAsyncReplies(item)) {
+      const answers = byItem.get(itemId);
+      if (!answers) continue;
+      answers.set(index, answer);
+      replyIds.add(item.id);
+    }
+  }
+  return { byItem, replyIds };
+}
+
+function messageFromItem(item, createdAtMs, status = "completed", answers = null) {
   let role;
   let rawText;
   let localImagePaths;
@@ -259,6 +293,15 @@ function messageFromItem(item, createdAtMs, status = "completed") {
   } else if (item.type === "agentMessage") {
     role = "assistant";
     rawText = item.text;
+    if (isAsyncQuestionItem(item)) {
+      const rows = item.questions.flatMap((question, index) => [
+        `${index + 1}. ${question.title || question.question || ""}`,
+        ...(Array.isArray(question.options) ? question.options : []).map((option) => `   - **${option}**`),
+        ...(answers?.has(index) ? [`   - Answer: ${answers.get(index)}`] : []),
+      ]);
+      return { id: item.id, role, phase: "interaction", isInteractionPrompt: true,
+        text: sanitizeMessageText(["**Interactive Question**", ...rows].join("\n"), { role }), status, createdAtMs };
+    }
   } else if (item.type === "commandExecution" || item.type === "mcpToolCall" || item.type === "fileChange") {
     role = "tool";
     rawText = item.command || item.tool || item.type;
@@ -326,12 +369,123 @@ export function createCodexAppServer({
   onServerNotification = null,
   onClientClosed = null,
   getObservedSessions = null,
+  onInteraction = () => {},
+  allowFullAccess = false,
 }) {
   const activeByThread = new Map();
   const activeByRun = new Map();
   const pendingThreads = new Set();
   const watchedThreads = new Map();
   const recentWatchTails = new Map();
+  const answerTurns = new Map();
+  const asyncQuestions = createCodexAsyncQuestions(onInteraction);
+
+  function publishAsyncQuestion(threadId, turnId, item, answers, createdAtMs) {
+    const existing = asyncQuestions.get(threadId);
+    const firstSeenAtMs = existing?.turnId === turnId && existing.details.itemId === item.id
+      ? existing.createdAtMs : createdAtMs;
+    return asyncQuestions.sync(threadId, codexAsyncQuestion({ sessionId: threadId, turnId,
+      itemId: item.id, questions: item.questions, answered: answers, createdAtMs: firstSeenAtMs }));
+  }
+
+  function reconcileAsyncQuestion(thread, answers, live = null) {
+    if (thread.archived) return asyncQuestions.sync(thread.id, null);
+    const activeTurnId = live?.turnId || nativeActiveTurnId(thread);
+    if (live?.asyncQuestion && !live.recovering && live.turnId === activeTurnId) {
+      const { item, createdAtMs } = live.asyncQuestion;
+      return publishAsyncQuestion(thread.id, activeTurnId, item, answers.get(item.id) || new Map(), createdAtMs);
+    }
+    const turn = thread.turns?.findLast((entry) => entry.items?.some(isAsyncQuestionItem));
+    if (!turn || (activeTurnId ? turn.id !== activeTurnId
+      : thread.status?.type === "active" || turn.status !== "completed")) {
+      return asyncQuestions.sync(thread.id, null);
+    }
+    const item = turn.items.findLast(isAsyncQuestionItem);
+    return publishAsyncQuestion(thread.id, turn.id, item, answers.get(item.id) || new Map(),
+      itemTimestampMs(item, turn, Number(thread.createdAt) * 1000 || 1));
+  }
+
+  async function respondToAsyncQuestion({ sessionId, requestId, body }) {
+    const expired = { ok: false, notFound: true, statusCode: 404, error: "Codex question was already answered or changed." };
+    const threadId = await resolveNativeId(sessionId);
+    const previous = asyncQuestions.get(threadId);
+    if (previous?.requestId !== requestId || await readArchived(threadId)) return expired;
+    let client;
+    let resumeAttempted = false;
+    let admittedTurnId = "";
+    let earlyTerminalTurnId = "";
+    let retentionTimer;
+    let closed = false;
+    const release = (reason = "turn_ended") => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(retentionTimer);
+      if (answerTurns.get(threadId) === release) answerTurns.delete(threadId);
+      try { onClientClosed?.(client, { threadId, turnId: admittedTurnId, reason }); }
+      finally { client.close(); }
+    };
+    client = await connectClient(config, (method, params) => {
+      if (!resumeAttempted || (params.threadId && params.threadId !== threadId)) return;
+      if (method === "turn/completed") {
+        const terminalTurnId = params.turn?.id;
+        if (terminalTurnId === admittedTurnId || !admittedTurnId) earlyTerminalTurnId = terminalTurnId;
+        if (terminalTurnId && terminalTurnId === admittedTurnId) {
+          onServerNotification?.(method, params, { threadId, turnId: admittedTurnId });
+          if (params.turn.status !== "completed" && asyncQuestions.get(threadId)?.turnId === admittedTurnId) {
+            asyncQuestions.sync(threadId, null);
+          }
+          release();
+        }
+      } else if (method === "serverRequest/resolved") {
+        onServerNotification?.(method, params, { threadId, turnId: admittedTurnId });
+      } else if (method === "item/completed" && params.turnId && (!admittedTurnId || params.turnId === admittedTurnId) &&
+          isAsyncQuestionItem(params.item)) {
+        publishAsyncQuestion(threadId, params.turnId, params.item, new Map(), itemTimestampMs(params.item, null, Date.now()));
+      }
+    }, {
+      passive: true,
+      onServerRequest: onServerRequest ? (message, sendResponse, sendError) => {
+        const requestThreadId = message.params?.threadId;
+        if (!resumeAttempted || (requestThreadId && requestThreadId !== threadId)) return false;
+        return onServerRequest(message, sendResponse, { client, fallbackThreadId: threadId,
+          turnId: admittedTurnId, source: "observer", sendError });
+      } : undefined,
+    });
+    try {
+      const thread = await readThread(client, threadId);
+      const { byItem } = asyncQuestionAnswers(thread.turns || []);
+      const interaction = reconcileAsyncQuestion(thread, byItem, activeByThread.get(threadId));
+      if (interaction?.requestId !== requestId) return expired;
+      if (interaction !== previous) return { ok: false, statusCode: 409, error: "Review the updated Codex question before replying." };
+      const input = codexAsyncQuestionInput(interaction, body || {});
+      if (!input) return { ok: false, statusCode: 400, error: "Answer each pending Codex question." };
+      const turnId = await sendCodexAsyncQuestionReply(client.call, interaction, input, async (id) => {
+        resumeAttempted = true;
+        const resumed = await client.call("thread/resume", { threadId: id, excludeTurns: true, config: CODEX_HANDOFF_CONFIG });
+        if (resumed?.sandbox?.type === "dangerFullAccess" && !allowFullAccess) {
+          throw httpError("Codex full access is disabled for this Hub connection.", 403);
+        }
+        return resumed;
+      });
+      if (!turnId) return { ok: false, statusCode: 409, error: "Codex's active turn changed. Refresh and retry." };
+      if (resumeAttempted && turnId !== earlyTerminalTurnId) {
+        // The App Server interrupts a new round when its writer disconnects before completion.
+        admittedTurnId = turnId;
+        answerTurns.set(threadId, release);
+        retentionTimer = setTimeout(() => release("turn_timeout"), MAX_TURN_MS);
+        retentionTimer.unref?.();
+        void client.unexpectedClose.then(() => release("socket_closed"));
+      }
+      asyncQuestions.markAccepted(interaction);
+      return { ok: true, requestId, sessionId: threadId, response: { turnId } };
+    } finally {
+      if (!admittedTurnId) release();
+    }
+  }
+
+  function closeAnswerTurns() {
+    for (const release of answerTurns.values()) release("shutdown");
+  }
 
   function requireWorkspace(cwd) {
     const cleaned = stripWinVerbatimPrefix(expandUserPath(typeof cwd === "string" ? cwd : ""));
@@ -350,7 +504,7 @@ export function createCodexAppServer({
   }
 
   function hasActiveTurn(threadId) {
-    return Boolean(threadId && (pendingThreads.has(threadId) || activeByThread.has(threadId)));
+    return Boolean(threadId && (pendingThreads.has(threadId) || activeByThread.has(threadId) || answerTurns.has(threadId)));
   }
 
   function connectObserver({ onNotification, onServerRequest: handleRequest } = {}) {
@@ -585,6 +739,9 @@ export function createCodexAppServer({
       } else if (live) {
         session.status = "running";
       }
+      const { byItem: answers, replyIds } = asyncQuestionAnswers(thread.turns || []);
+      if (session.archived) asyncQuestions.sync(threadId, null);
+      else reconcileAsyncQuestion(thread, answers, live);
       const messages = new Map();
       const lastTurns = (thread.turns || []).slice(-Math.max(1, Math.min(200, Number(limit) || 200)));
       const totalItems = lastTurns.reduce(
@@ -602,7 +759,7 @@ export function createCodexAppServer({
           const ts = rawTs > lastTs ? rawTs : lastTs + 1;
           lastTs = ts;
           seqIdx++;
-          const message = messageFromItem(item, ts);
+          const message = replyIds.has(item.id) ? null : messageFromItem(item, ts, "completed", answers.get(item.id));
           if (message) messages.set(message.id, { ...message, turnId: turn.id });
         }
       }
@@ -672,6 +829,7 @@ export function createCodexAppServer({
     const client = await connectClient(config, undefined, { passive: true });
     try {
       await client.call("thread/archive", { threadId });
+      asyncQuestions.sync(threadId, null, "session_deleted");
       return { ok: true, threadId };
     } finally {
       client.close();
@@ -743,7 +901,7 @@ export function createCodexAppServer({
     const key = runId || crypto.randomUUID();
     let threadId = sessionId ? await resolveNativeId(sessionId) : "";
     const lockedThread = threadId;
-    if (threadId && (pendingThreads.has(threadId) || activeByThread.has(threadId))) {
+    if (hasActiveTurn(threadId)) {
       throw httpError("Codex session already has an active turn", 409);
     }
     if (threadId) pendingThreads.add(threadId);
@@ -808,6 +966,13 @@ export function createCodexAppServer({
         ) {
           hadToolItem = true;
         }
+        if (method === "item/completed" && isAsyncQuestionItem(params.item)) {
+          hadToolItem = true;
+          const createdAtMs = itemTimestampMs(params.item, null, Date.now());
+          run.asyncQuestion = { item: params.item, createdAtMs };
+          publishAsyncQuestion(threadId, run.turnId, params.item, new Map(), createdAtMs);
+        }
+        if (itemAsyncReplies(params.item).length) return;
         const message = messageFromItem(params.item, Date.now(), method === "item/started" ? "running" : "completed");
         if (!message) return;
         const previous = run.messages.get(message.id);
@@ -816,9 +981,12 @@ export function createCodexAppServer({
           if (!message.phase && previous.phase) message.phase = previous.phase;
         }
         run.messages.set(message.id, message);
-        if (message.role === "assistant" && message.phase !== "commentary" && method === "item/completed") reply = message.text;
+        if (message.role === "assistant" && !message.isInteractionPrompt && message.phase !== "commentary" && method === "item/completed") reply = message.text;
         emit({ type: method === "item/started" ? "message.created" : "message.completed", message });
       } else if (method === "turn/completed") {
+        if (params.turn?.status !== "completed" && asyncQuestions.get(threadId)?.turnId === run.turnId) {
+          asyncQuestions.sync(threadId, null);
+        }
         onServerNotification?.(method, params, {
           threadId,
           runId: key,
@@ -964,6 +1132,7 @@ export function createCodexAppServer({
       });
       if (run.detached) return { sessionId: threadId, turnId: run.turnId, detached: true };
       run.turnId = safeSessionId(result?.turn?.id);
+      if (asyncQuestions.get(threadId)?.turnId !== run.turnId) asyncQuestions.sync(threadId, null);
       if (effectiveModel) session.model = effectiveModel;
       const effectiveEffort = result?.turn?.reasoningEffort || result?.turn?.effort ||
         collaboration?.settings.reasoning_effort || effort || inheritedEffort;
@@ -991,8 +1160,8 @@ export function createCodexAppServer({
       let final = await waitForOutcome(result?.turn, done);
       const readAssistantReply = (turnObj) =>
         (turnObj?.items || []).filter((item) => item.phase !== "commentary").map((item) => messageFromItem(item, Date.now()))
-          .filter((message) => message?.role === "assistant").at(-1)?.text ||
-        [...run.messages.values()].filter((message) => message.role === "assistant" && message.phase !== "commentary").at(-1)?.text || "";
+          .filter((message) => message?.role === "assistant" && !message.isInteractionPrompt).at(-1)?.text ||
+        [...run.messages.values()].filter((message) => message.role === "assistant" && !message.isInteractionPrompt && message.phase !== "commentary").at(-1)?.text || "";
       const turnItems = Array.isArray(final?.items) ? final.items : [];
       const hasFinalReasoning = hadReasoningItem || turnItems.some((item) => /^(?:reasoning|Reasoning)$/.test(String(item?.type || "")));
       const hasFinalTools = hadToolItem || turnItems.some((item) => {
@@ -1102,6 +1271,8 @@ export function createCodexAppServer({
     listModels,
     listSessions,
     getSessionDetail,
+    respondToAsyncQuestion,
+    closeAnswerTurns,
     watchSession,
     steerTurn,
     renameSession,

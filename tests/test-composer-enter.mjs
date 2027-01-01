@@ -77,7 +77,7 @@ test("Copilot native run starts enable immediate steering before a watcher refre
   const { apply, turn } = runInNewContext(source.slice(start, end) + "\n({ apply: applyCopilotSteeringStart, turn: getFollowupSteeringTurn });", {
     state,
     isSessionRunning: (s) => s.status === "running",
-    isSessionWaitingInput: () => false,
+    isSessionBlockingForInput: () => false,
   });
   assert.equal(turn("copilot", "native"), "desktop:turn", "connected native session can steer despite an older idle snapshot");
   detail.desktopLiveBridge = false;

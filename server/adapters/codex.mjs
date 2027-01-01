@@ -21,6 +21,7 @@ import {
 } from "../lib/security.mjs";
 import { COPILOT_IMAGE_ONLY_PROMPT, stripInputImageMarkers } from "../lib/input-images.mjs";
 import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interactions.mjs";
+import { readCodexAsyncQuestionReplies } from "../lib/codex-async-questions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
 import {
@@ -258,20 +259,13 @@ function parseRequestUserInputOutput(rawOutput) {
 }
 
 function parseAsyncQuestionReplies(text, questionItemsByCallId) {
-  const wrapper = text.trim().match(/^<send_user_message_question_reply>\s*([\s\S]+?)\s*<\/send_user_message_question_reply>$/);
-  if (!wrapper) return null;
-  let rows;
-  try { rows = JSON.parse(wrapper[1]); } catch { return null; }
-  if (!Array.isArray(rows) || !rows.length) return null;
+  const rows = readCodexAsyncQuestionReplies(text);
+  if (!rows.length) return null;
   const replies = [];
-  for (const row of rows) {
-    let key;
-    try { key = JSON.parse(row?.questionItemId); } catch { return null; }
-    if (!Array.isArray(key) || key.length !== 3 || key[0] !== "request_user_input_async" ||
-        !Number.isSafeInteger(key[2]) || key[2] < 0 || typeof row?.answer !== "string") return null;
-    const question = questionItemsByCallId.get(key[1]);
-    if (!question?.isAsync || !question.parsedArgs.questions?.[key[2]]) return null;
-    replies.push({ question, questionIndex: key[2], answer: scrubSecrets(sanitizeToolText(row.answer).trim()) });
+  for (const { itemId, index, answer } of rows) {
+    const question = questionItemsByCallId.get(itemId);
+    if (!question?.isAsync || !question.parsedArgs.questions?.[index]) return null;
+    replies.push({ question, questionIndex: index, answer: scrubSecrets(sanitizeToolText(answer).trim()) });
   }
   return replies;
 }
@@ -1273,6 +1267,8 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
     readArchived: async (id) => (await readArchivedThreadIds([id])).has(id),
     ...(connectAppServerClient ? { connectClient: connectAppServerClient } : {}),
     onServerRequest: handleRpcServerRequest,
+    onInteraction: emitInteraction,
+    allowFullAccess: canUseFullAccess,
     onServerNotification: (method, params, ctx = {}) => {
       if (method === "serverRequest/resolved") {
         resolvePendingByServerNotification(params, ctx.onEvent);
@@ -2645,6 +2641,7 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
   const stopObserver = () => {
     observerState.enabled = false;
     observerState.shouldPoll = null;
+    appServer?.closeAnswerTurns();
     if (observerState.pollTimer) {
       clearInterval(observerState.pollTimer);
       observerState.pollTimer = null;
@@ -2680,6 +2677,9 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
 
   const respondToInteraction = async ({ sessionId = "", requestId = "", body = {} } = {}) => {
     const key = String(requestId || "").trim();
+    if (appServer && key.startsWith("codex-async:")) {
+      return appServer.respondToAsyncQuestion({ sessionId, requestId: key, body });
+    }
     const entry = pendingRpcInteractions.get(key);
     if (!entry) {
       return {

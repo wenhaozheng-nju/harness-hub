@@ -1408,7 +1408,7 @@ export async function createHubServer(opts = {}) {
         (removed.runId ? relays.get(removed.runId) : null) ||
         (evt.runId ? relays.get(evt.runId) : null) ||
         relays.findRunningBySession(removed.harness, removed.sessionId);
-      if (resolvedRelay && !interactions.hasPendingForSession(removed.harness, removed.sessionId)) {
+      if (resolvedRelay && !interactions.hasForSession(removed.harness, removed.sessionId)) {
         const resumed = relays.markInteractionResolved?.(resolvedRelay.runId);
         if (resumed) {
           broadcastEvent({

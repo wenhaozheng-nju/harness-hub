@@ -16,8 +16,8 @@ const workspace = process.cwd();
 const threadId = "fixture-native-thread";
 const turnId = "fixture-native-turn";
 
-function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = false, foreignWriter = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort } = {}) {
-  const thread = { id: threadId, cwd: workspace, status: { type: "idle" }, turns: [] };
+function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = false, foreignWriter = false, sandboxType = "readOnly", nativeModel, nativeReasoningEffort, nativeSandbox, turns = [] } = {}) {
+  const thread = { id: threadId, cwd: workspace, status: { type: turns.at(-1)?.status === "inProgress" ? "active" : "idle" }, turns: structuredClone(turns) };
   const clients = new Set();
   const calls = [];
   const events = new EventEmitter();
@@ -36,9 +36,11 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
   async function connectClient(_config, listener = () => {}, { passive = false } = {}) {
     clients.add(listener);
     let closeUnexpectedly;
+    let asyncReplyTurn;
     const unexpectedClose = new Promise((resolve) => { closeUnexpectedly = resolve; });
     function disconnect() {
       clients.delete(listener);
+      if (asyncReplyTurn?.status === "inProgress") finish("interrupted");
       closeUnexpectedly(disconnectError());
     }
     return {
@@ -55,7 +57,13 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
         if (method === "thread/turns/list") {
           const data = structuredClone(thread.turns);
           events.emit("readback");
-          return { data };
+          return { data: params.sortDirection === "desc" ? data.reverse().slice(0, params.limit) : data };
+        }
+        if (method === "thread/items/read") {
+          assert.equal(params.threadId, threadId);
+          const turn = thread.turns.find(({ id }) => id === params.turnId);
+          return { data: (turn?.items || []).filter(({ id }) => params.itemIds.includes(id))
+            .map((item) => ({ turnId: turn.id, item: structuredClone(item) })) };
         }
         if (method === "thread/read" || method === "thread/resume") {
           assert.equal(params.threadId, threadId);
@@ -67,6 +75,7 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
             thread: structuredClone(thread),
             ...(nativeModel ? { model: nativeModel } : {}),
             ...(nativeReasoningEffort ? { reasoningEffort: nativeReasoningEffort } : {}),
+            ...(nativeSandbox ? { sandbox: nativeSandbox } : {}),
           };
         }
         if (method === "thread/unsubscribe") {
@@ -82,16 +91,21 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
         }
         if (method === "turn/start") {
           assert.equal(params.threadId, threadId);
-          assert.equal(params.sandboxPolicy.type, sandboxType);
-          assert.equal(params.approvalPolicy, "never");
-          const turn = { id: turnId, status: "inProgress", items: [{
+          const isAsyncAnswer = params.turnTrigger === "send_user_message_async_question";
+          if (!isAsyncAnswer) {
+            assert.equal(params.sandboxPolicy.type, sandboxType);
+            assert.equal(params.approvalPolicy, "never");
+          }
+          const id = isAsyncAnswer ? "fixture-answer-turn" : turnId;
+          const turn = { id, status: "inProgress", items: [{
             id: "fixture-user", type: "userMessage", clientId: params.clientUserMessageId, content: params.input,
           }] };
+          if (isAsyncAnswer) asyncReplyTurn = turn;
           thread.turns.push(turn);
           thread.status = { type: "active" };
           broadcast("thread/status/changed", { threadId, status: thread.status });
           // Notifications can arrive before the acknowledgment.
-          broadcast("item/completed", { threadId, turnId, item: turn.items[0] });
+          broadcast("item/completed", { threadId, turnId: id, item: turn.items[0] });
           dropTurnSocket = disconnect;
           if (loseAck) throw Object.assign(new Error("Response lost"), { statusCode: 504 });
           if (loseTransportBeforeAck) {
@@ -127,7 +141,7 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
       resolveNativeId: async (id) => id,
       readArchived: async () => archived,
     }),
-    connectClient, finish, broadcast, calls, events,
+    connectClient, finish, broadcast, calls, events, thread,
     dropTurnSocket: () => dropTurnSocket(),
     addAssistantReply: (text) => thread.turns.at(-1).items.push({ id: "fixture-final", phase: "final_answer", type: "agentMessage", text }),
     addCommentary: (text) => {
@@ -140,6 +154,136 @@ function daemon({ loseAck = false, loseTransportBeforeAck = false, archived = fa
     clientCount: () => clients.size,
   };
 }
+
+const asyncQuestionsItem = {
+  type: "agentMessage", id: "fixture-async-item", text: "", delivery: "async",
+  questions: [
+    { title: "Pick a colour", options: ["Blue", "Green"] },
+    { title: "Pick a size", options: ["Small", "Large"] },
+  ],
+};
+
+function nativeAnswer(index, answer) {
+  return {
+    type: "userMessage", id: `fixture-answer-${index}`,
+    content: [{ type: "text", text: `<send_user_message_question_reply>\n${JSON.stringify([{
+      questionItemId: JSON.stringify(["request_user_input_async", asyncQuestionsItem.id, index]),
+      question: asyncQuestionsItem.questions[index].title, answer,
+    }])}\n</send_user_message_question_reply>` }],
+  };
+}
+
+function asyncQuestionAdapter(t, app, config = {}) {
+  const interactions = createInteractionStore();
+  interactions.subscribe((event) => {
+    if (event.type === "interaction.requested") interactions.upsert(event.interaction);
+    else interactions.resolve(event.requestId, event);
+  });
+  const adapter = createCodexAdapter({
+    config: { codexAppServerUrl: "ws://127.0.0.1:1", allowedRoots: [workspace], ...config },
+    connectAppServerClient: app.connectClient,
+    interactions,
+  });
+  t.after(() => adapter.stopObserver());
+  return { adapter, interactions };
+}
+
+test("Codex reopens a completed async question and sends it to the original native session", async (t) => {
+  const app = daemon({ turns: [
+    { id: "fixture-old-turn", status: "completed", items: [{ ...asyncQuestionsItem, id: "fixture-superseded" }] },
+    { id: turnId, status: "completed", items: [asyncQuestionsItem, nativeAnswer(0, "Blue")] },
+    { id: "fixture-followup", status: "completed", items: [{ type: "agentMessage", id: "fixture-final", text: "Ordinary follow-up" }] },
+  ] });
+  const { adapter, interactions } = asyncQuestionAdapter(t, app);
+  const detail = await adapter.getSessionDetail(threadId);
+  const [pending] = interactions.list({ harness: "codex", sessionId: threadId });
+  assert.equal(pending.turnId, turnId);
+  assert.equal(pending.isBlocking, false);
+  assert.deepEqual(pending.questions.map(({ id, options }) => [id, options.map(({ label }) => label)]), [["1", ["Small", "Large"]]]);
+  assert.equal(interactions.decorateSession(detail.session).status, "idle");
+  assert.equal(interactions.decorateSession(detail.session).pendingInteractionCount, 1);
+  assert.deepEqual(interactions.resolveBySession("codex", threadId, { turnId, reason: "completed" }), []);
+  assert.match(detail.messages.find(({ id }) => id === asyncQuestionsItem.id).text, /Answer: Blue/);
+  assert.ok(!detail.messages.some(({ id }) => id === "fixture-answer-0"));
+
+  const submission = { sessionId: threadId, requestId: pending.requestId, body: { answers: { 1: { answers: ["Large"] } } } };
+  const result = await adapter.respondToInteraction(submission);
+  assert.deepEqual(result.response, { turnId: "fixture-answer-turn" });
+  assert.deepEqual(app.calls.filter(({ method }) => method === "thread/items/read").map(({ params }) => params), [
+    { threadId, turnId, itemIds: [asyncQuestionsItem.id] },
+  ]);
+  const writes = app.calls.filter(({ method }) => /^turn\/(?:start|steer)$/.test(method));
+  assert.deepEqual(writes.map(({ method }) => method), ["turn/start"]);
+  assert.deepEqual(writes[0].params.input[0].text, nativeAnswer(1, "Large").content[0].text);
+  assert.equal(writes[0].params.threadId, threadId);
+  assert.equal(interactions.list().length, 0);
+  assert.equal((await adapter.respondToInteraction(submission)).notFound, true);
+  assert.equal(app.thread.turns.at(-1).status, "inProgress", "Closing the answer socket would interrupt its turn");
+  assert.equal(app.clientCount(), 1);
+  assert.equal(adapter.isSessionIdle(threadId), false);
+  app.broadcast("turn/completed", { threadId, turn: { id: "fixture-unrelated", status: "completed" } });
+  assert.equal(app.clientCount(), 1, "A late completion from another turn must not close the answer socket");
+  app.finish();
+  assert.equal(app.clientCount(), 0, "The exact turn's completion releases its native connection");
+  const reread = await adapter.getSessionDetail(threadId);
+  assert.match(reread.messages.find(({ id }) => id === asyncQuestionsItem.id).text, /Answer: Large/);
+  assert.equal(interactions.list().length, 0);
+});
+
+test("Codex async responses steer only the question's active turn and expire on replacement", async (t) => {
+  const app = daemon({ turns: [{ id: turnId, status: "inProgress", items: [asyncQuestionsItem] }] });
+  const { adapter, interactions } = asyncQuestionAdapter(t, app);
+  await adapter.getSessionDetail(threadId);
+  const [pending] = interactions.list();
+  const submission = { sessionId: threadId, requestId: pending.requestId, body: { answers: { 0: "Blue", 1: "Large" } } };
+  const { response } = await adapter.respondToInteraction(submission);
+  assert.equal(response.turnId, turnId);
+  assert.deepEqual(app.calls.filter(({ method }) => method.startsWith("turn/")).map(({ method, params }) => [method, params.expectedTurnId]), [["turn/steer", turnId]]);
+  app.thread.turns.at(-1).items.push({ ...asyncQuestionsItem, id: "fixture-replacement" });
+  await adapter.getSessionDetail(threadId);
+  const [replacement] = interactions.list();
+  assert.notEqual(replacement.requestId, pending.requestId);
+  app.finish();
+  app.thread.turns.push({ id: "fixture-unrelated", status: "inProgress", items: [] });
+  app.thread.status = { type: "active" };
+  assert.equal((await adapter.respondToInteraction({ ...submission, requestId: replacement.requestId })).notFound, true);
+  assert.equal(interactions.list().length, 0);
+  assert.equal(app.calls.filter(({ method }) => method === "turn/steer").length, 1);
+});
+
+test("a live Hub native question remains answerable across the turn's normal completion", async (t) => {
+  const app = daemon();
+  const { adapter, interactions } = asyncQuestionAdapter(t, app);
+  const started = new EventEmitter();
+  const ready = once(started, "turn.started");
+  const turn = adapter.startTurn({ runId: "fixture-async-live", sessionId: threadId, mode: "read-only",
+    prompt: "Ask about the fixture.", onEvent: (event) => started.emit(event.type) });
+  await ready;
+  app.thread.turns.at(-1).items.push(asyncQuestionsItem);
+  app.broadcast("item/completed", { threadId, turnId, item: asyncQuestionsItem });
+  const [pending] = interactions.list();
+  assert.equal(pending?.details.itemId, asyncQuestionsItem.id);
+  app.finish();
+  assert.equal((await turn).reply, "", "A question must not count as the final assistant reply");
+  assert.equal(interactions.list()[0].requestId, pending.requestId);
+  const result = await adapter.respondToInteraction({ sessionId: threadId, requestId: pending.requestId,
+    body: { answers: { 0: "Blue", 1: "Large" } } });
+  assert.equal(result.ok, true);
+  assert.equal(result.response.turnId, "fixture-answer-turn");
+  assert.equal(interactions.list().length, 0);
+});
+
+test("a completed async question respects the Hub's existing Codex full-access setting", async (t) => {
+  const app = daemon({ nativeSandbox: { type: "dangerFullAccess" },
+    turns: [{ id: turnId, status: "completed", items: [asyncQuestionsItem] }] });
+  const { adapter, interactions } = asyncQuestionAdapter(t, app, { codexAllowFullAccess: false });
+  await adapter.getSessionDetail(threadId);
+  const [pending] = interactions.list();
+  await assert.rejects(adapter.respondToInteraction({ sessionId: threadId, requestId: pending.requestId,
+    body: { answers: { 0: "Blue", 1: "Large" } } }), { statusCode: 403 });
+  assert.equal(app.calls.some(({ method }) => method === "turn/start"), false);
+  assert.equal(interactions.list()[0].requestId, pending.requestId);
+});
 
 test("native Codex retains progress, same-turn steering, and the final reply in order", async () => {
   const app = daemon();

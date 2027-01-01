@@ -119,7 +119,7 @@ function setup(followupQueue = null) {
     [
       appCode("function getPendingInteractionsForSession(", "\nconst ATT_LABELS = {"),
       appCode("function canConnectSSE(", "\nasync function refreshDiscoverySilent("),
-      "bindInteractionEvents(); connectSSE(); ({ getOrInitInteractionDraft, renderInteractionDock, reconcileSessionInteractions });"
+      "bindInteractionEvents(); connectSSE(); ({ getOrInitInteractionDraft, renderInteractionDock, reconcileSessionInteractions, isSessionRunning });"
     ].join("\n"),
     context
   );
@@ -224,6 +224,23 @@ await test("updated question contents render with the same request ID and delive
     }
   ]);
   assert.equal(state.pendingInteractions.length, 0);
+});
+
+await test("an idle Codex session shows the async question while its ordinary composer can send", async () => {
+  const { app, state, emit, requests, dock, click } = setup();
+  state.sessions[0].status = "idle";
+  state.liveStream.clear();
+  const asyncQuestion = { ...question, method: "codex/asyncQuestion", isBlocking: false, details: { canDismiss: false } };
+  await emit("interaction.requested", { seq: 21, interaction: asyncQuestion });
+  assert.equal(state.sessions[0].status, "idle");
+  assert.equal(state.sessions[0].pendingInteractionCount, 1);
+  assert.equal(app.isSessionRunning(state.sessions[0]), false);
+  assert.match(dock.innerHTML, /Choose an option/);
+  await click("[data-iq-select-opt]", { reqId: question.requestId, qid: "target", optValue: "route/a" });
+  await click("[data-iq-action]", { reqId: question.requestId, iqAction: "submit_user_input" });
+  assert.deepEqual(requests[0].body.answers, { target: { answers: ["route/a"] } });
+  assert.equal(dock.hidden, true);
+  assert.equal(state.sessions[0].status, "idle");
 });
 
 await test("a session summary advertising an unanswered request backfills a missed question", async () => {

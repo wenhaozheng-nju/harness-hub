@@ -2321,6 +2321,11 @@ function isSessionWaitingInput(s) {
   return getPendingInteractionsForSession(s.harness, s.id).length > 0;
 }
 
+function isSessionBlockingForInput(s) {
+  return s?.status === "waiting_input" || Boolean(s?.waitingInput) ||
+    getPendingInteractionsForSession(s?.harness, s?.id).some((item) => item.isBlocking);
+}
+
 function getPendingCountForSession(s) {
   if (!s) return 0;
   const liveCount = getPendingInteractionsForSession(s.harness, s.id).length;
@@ -2331,7 +2336,7 @@ function getPendingCountForSession(s) {
 function isSessionRunning(s) {
   if (!s) return false;
   const liveSt = state.liveStream.get(s.harness + ":" + s.id)?.status;
-  return s.status === "running" || s.status === "waiting_input" || liveSt === "running" || isSessionWaitingInput(s);
+  return s.status === "running" || liveSt === "running" || isSessionBlockingForInput(s);
 }
 
 let lastRenderedRailHtml = "";
@@ -2380,11 +2385,12 @@ function syncSessionWaitingMetadata(harness, sessionId) {
   if (!harness || !sessionId) return;
   const list = getPendingInteractionsForSession(harness, sessionId);
   const count = list.length;
+  const isBlocking = list.some((item) => item.isBlocking);
   const applyTo = (sess) => {
     if (!sess) return;
-    sess.waitingInput = count > 0;
+    sess.waitingInput = isBlocking;
     sess.pendingInteractionCount = count;
-    if (count > 0) {
+    if (isBlocking) {
       sess.status = "waiting_input";
     } else if (sess.status === "waiting_input") {
       const liveSt = state.liveStream.get(harness + ":" + sessionId)?.status;
@@ -3508,16 +3514,16 @@ const ATT_LABELS = {
   idle: "空闲",
 };
 
-function getPendingInteractionKeys({ includeSessionHints = true } = {}) {
+function getPendingInteractionKeys({ includeSessionHints = true, blockingOnly = false } = {}) {
   const keys = new Set();
   for (const it of state.pendingInteractions || []) {
-    if (it?.harness && it?.sessionId) {
+    if (it?.harness && it?.sessionId && (!blockingOnly || it.isBlocking)) {
       keys.add(it.harness + ":" + it.sessionId);
     }
   }
   if (includeSessionHints) {
     for (const s of state.sessions || []) {
-      if (s && (s.status === "waiting_input" || s.waitingInput || Number(s.pendingInteractionCount || 0) > 0)) {
+      if (s && (s.status === "waiting_input" || s.waitingInput || (!blockingOnly && Number(s.pendingInteractionCount || 0) > 0))) {
         keys.add(s.harness + ":" + s.id);
       }
     }
@@ -4055,7 +4061,7 @@ function getFollowupSteeringTurn(harness, id) {
   if (state.activeSession?.harness !== harness || state.activeSession?.id !== id) return null;
   const detail = state.chatDetail;
   if (detail?.session?.id !== id || detail.canReply === false || detail.session.archived || !isSessionRunning(detail.session) ||
-      isSessionWaitingInput(detail.session)) return null;
+      isSessionBlockingForInput(detail.session)) return null;
   if (harness === "copilot") {
     const turnId = detail.activeTurnId || getFollowupActiveTurn(harness, id);
     const canSteer = detail.canSteer ?? (detail.desktopLiveBridge === true && isCopilotDesktopTurn(turnId));
@@ -6341,7 +6347,7 @@ function renderActiveChat({ scrollToBottom = false } = {}) {
   const liveKey = harness + ":" + id;
   const live = state.liveStream.get(liveKey);
   const activePending = getPendingInteractionsForSession(harness, id);
-  const isWaiting = activePending.length > 0 || s.status === "waiting_input" || Boolean(s.waitingInput);
+  const isWaiting = isSessionBlockingForInput(s);
   const isRunning = live?.status === "running" || s.status === "running" || isWaiting;
   $("chatHeader")?.classList.toggle("is-running", isRunning);
   $("btnStopRun").classList.toggle("hidden", !isRunning || (harness === "claude" && s.nativeDesktopConnected));
@@ -8215,7 +8221,7 @@ function smartMergeSessions(incoming, activeKeys = null) {
   for (const s of state.sessions || []) {
     if (s?.harness && s?.id) prevByKey.set(s.harness + ":" + s.id, s);
   }
-  const pendingKeys = getPendingInteractionKeys({ includeSessionHints: false });
+  const pendingKeys = getPendingInteractionKeys({ includeSessionHints: false, blockingOnly: true });
   return list.map((item) => {
     if (!item?.harness || !item?.id) return item;
     const key = item.harness + ":" + item.id;
