@@ -32,7 +32,7 @@ test("session detail unlocks sending and displays the queue after preview", asyn
     $,
     state,
     followupSubmitInFlight: false,
-    followupPayloadSendLocks: new Set(),
+    followupPayloadSendLocks: new Map(),
     followupQueue: { isSending: () => false },
     followupImages: null,
     canDirectSteerFollowup: () => state.chatDetail?.session?.status === "running",

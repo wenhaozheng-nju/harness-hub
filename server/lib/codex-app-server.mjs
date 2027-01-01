@@ -1022,6 +1022,9 @@ export function createCodexAppServer({
         if (cwd && !samePath(requireWorkspace(cwd), workingDir)) {
           throw httpError("A shared Codex thread must use its original workspace", 409);
         }
+        if (!(await fs.stat(workingDir).catch(() => null))?.isDirectory()) {
+          throw httpError("Codex working directory does not exist or is not a directory", 400);
+        }
         if (nativeStatus(snapshot) === "running") throw httpError("Codex already has an active turn in this session", 409);
         for (let resumeAttempt = 0; ; resumeAttempt += 1) {
           try {

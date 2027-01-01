@@ -16,6 +16,7 @@ import {
   isDirectModuleRun,
   writeFileAtomicSync,
 } from "./lib/platform.mjs";
+import { matchesSessionWorkspace, sameSessionWorkspace } from "./lib/session-workspace.mjs";
 import {
   getSlashCatalog,
   parseInlineSlashDirectives,
@@ -1364,7 +1365,7 @@ export async function createHubServer(opts = {}) {
     const decorated = sessionMeta.decorateSession(session);
     return interactions.decorateSession(sanitizeSessionPreview({
       ...decorated,
-      projectName: decorated.projectName || (decorated.cwd ? path.basename(decorated.cwd) : ""),
+      projectName: decorated.projectName || path.basename(decorated.projectCwd ?? decorated.cwd ?? ""),
       ...(bridgeInterruptedAtMs > 0
         ? {
             status: "error",
@@ -1886,6 +1887,23 @@ export async function createHubServer(opts = {}) {
     let effectiveCwd = body.cwd && !(baseHarness === "muse" && body.cwd === "__none__")
       ? String(body.cwd).trim() : undefined;
     if (!remoteTarget) {
+      const usesNativeWorkspace = ["codex", "copilot", "claude"].includes(baseHarness);
+      if (usesNativeWorkspace && cleanSessionId && adapters.getSessionDetail) {
+        const detail = await Promise.resolve().then(() => adapters.getSessionDetail(cleanHarness, cleanSessionId, { limit: 1 }))
+          .catch(() => null);
+        const session = detail?.session;
+        if (session?.archived || session?.status === "archived") {
+          throw makeHttpError("The native session is archived", 409);
+        }
+        const nativeCwd = session?.projectCwd ?? session?.cwd;
+        if (nativeCwd && path.isAbsolute(nativeCwd)) {
+          if (effectiveCwd && effectiveCwd !== "__general__" &&
+              !sameSessionWorkspace(nativeCwd, effectiveCwd) && !sameSessionWorkspace(session.cwd, effectiveCwd)) {
+            throw makeHttpError("The requested workspace does not match the native session", 409);
+          }
+          effectiveCwd = nativeCwd;
+        }
+      }
       if (effectiveCwd && !(isCopilot && effectiveCwd === "__general__")) {
         effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
       } else if (!effectiveCwd && !cleanSessionId && fromAssistant) {
@@ -1893,6 +1911,10 @@ export async function createHubServer(opts = {}) {
         fs.mkdirSync(effectiveCwd, { recursive: true, mode: 0o700 });
       } else if (!effectiveCwd && !cleanSessionId && baseHarness !== "muse" && config.workspaces.length > 0) {
         effectiveCwd = config.workspaces[0];
+      }
+      if (usesNativeWorkspace && effectiveCwd && effectiveCwd !== "__general__" &&
+          !(await fs.promises.stat(effectiveCwd).catch(() => null))?.isDirectory()) {
+        throw makeHttpError("The working directory does not exist or is unavailable", 400);
       }
     }
 
@@ -2115,6 +2137,7 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: runRecord.sessionId,
           turnId: runRecord.turnId || null,
+          cwd: evt.session?.projectCwd || evt.session?.cwd || effectiveCwd,
           ...Object.fromEntries(["sessionKey", "projectName", "artifactUrl", "museUrl", "externalUrl", "museMode", "contextPreset"]
             .map((key) => [key, evt[key] ?? evt.session?.[key]]).filter(([, value]) => typeof value === "string")),
           ...(typeof evt.canSteer === "boolean" ? { canSteer: evt.canSteer } : {}),
@@ -2187,6 +2210,7 @@ export async function createHubServer(opts = {}) {
           harness: cleanHarness,
           sessionId: finalSessionId,
           turnId: finalTurnId || null,
+          cwd: result?.cwd || effectiveCwd,
           ...(runRecord.model ? { model: runRecord.model } : {}),
           ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
         });
@@ -3371,7 +3395,7 @@ export async function createHubServer(opts = {}) {
         const cwd = url.searchParams.get("cwd") || "";
         const fresh = url.searchParams.get("fresh") === "1";
         const raw = await listSessionDirectory({ harness, search, cwd, fresh, limit: cwd ? 500 : limit });
-        const matched = cwd ? raw.filter((session) => session.cwd === cwd).slice(0, limit) : raw;
+        const matched = cwd ? raw.filter((session) => matchesSessionWorkspace(session, cwd)).slice(0, limit) : raw;
         sendJson(res, 200, { ok: true, sessions: decorateSessionList(matched) });
         return;
       }

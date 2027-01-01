@@ -22,6 +22,7 @@ import {
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import { sameSessionWorkspace } from "../lib/session-workspace.mjs";
 import {
   deduplicateDatedModelSnapshots,
   formatHumanModelName,
@@ -1068,14 +1069,17 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
         throw claudeError("This conversation is owned by a Claude Code background agent. Continue it with Claude Code Agent view or claude attach.", 409);
       }
     }
-    const rawCwd = cwd
-      ? String(cwd)
-      : record?.session?.cwd
-        ? (config.allowedRoots?.length
-            ? assertPathUnderRoots(record.session.cwd, config.allowedRoots)
-            : record.session.cwd)
-        : (config.workspaces?.[0] || process.cwd());
+    const nativeCwd = record?.session?.cwd;
+    if (nativeCwd && cwd && !sameSessionWorkspace(nativeCwd, cwd)) {
+      throw claudeError("The requested workspace does not match the native session", 409);
+    }
+    const rawCwd = nativeCwd && config.allowedRoots?.length
+      ? assertPathUnderRoots(nativeCwd, config.allowedRoots)
+      : nativeCwd || cwd || config.workspaces?.[0] || process.cwd();
     const resolvedCwd = canonicalizeExistingPath(rawCwd) || rawCwd;
+    if (!(await fs.stat(resolvedCwd).catch(() => null))?.isDirectory()) {
+      throw claudeError("Claude working directory does not exist or is unavailable", 400);
+    }
     const resolvedModel = requestedModel || record?.session?.model || "sonnet";
     if (!record) {
       record = {

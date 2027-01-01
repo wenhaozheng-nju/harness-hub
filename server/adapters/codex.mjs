@@ -24,6 +24,7 @@ import { normalizeInteraction, normalizeUserInputAnswers } from "../lib/interact
 import { readCodexAsyncQuestionReplies } from "../lib/codex-async-questions.mjs";
 import { sanitizeMessageText, sanitizeToolText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import { sameSessionWorkspace } from "../lib/session-workspace.mjs";
 import {
   deduplicateDatedModelSnapshots,
   formatHumanModelName,
@@ -2042,11 +2043,13 @@ export function createCodexAdapter({ config = {}, discovery, interactions, conne
       }
       if (!record?.cliSessionId) throw makeHttpError(`Codex session not found or cannot be resumed: ${sid}`, 404);
     }
-    let resolvedCwd = stripWinVerbatimPrefix(
-      cwd ? String(cwd) : record?.session.cwd || config.workspaces?.[0] || process.cwd()
-    );
+    const nativeCwd = record?.session.cwd;
+    if (nativeCwd && cwd && !sameSessionWorkspace(nativeCwd, cwd)) {
+      throw makeHttpError("The requested workspace does not match the native session", 409);
+    }
+    let resolvedCwd = stripWinVerbatimPrefix(nativeCwd || cwd || config.workspaces?.[0] || process.cwd());
     if (config.allowedRoots?.length) resolvedCwd = assertPathUnderRoots(resolvedCwd, config.allowedRoots);
-    if (!sessionId && resolvedCwd) {
+    if (resolvedCwd) {
       const cwdStat = await fs.stat(resolvedCwd).catch(() => null);
       if (!cwdStat || !cwdStat.isDirectory()) {
         throw makeHttpError("Codex working directory does not exist or is not a directory", 400);

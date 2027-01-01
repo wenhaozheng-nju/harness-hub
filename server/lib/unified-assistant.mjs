@@ -2,7 +2,8 @@ import { hasExhaustedSubscriptionQuota, pickWorkerForQuotaPeriod } from "./assis
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { canonicalizeExistingPath, normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
+import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
+import { sameSessionWorkspace as sameWorkspacePath } from "./session-workspace.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { hasTruncationMarker, isUntruncatedExpansion } from "./transcript-integrity.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
@@ -635,6 +636,7 @@ export function rankExistingSessions({
   sessions = [],
   thread = null,
   availableHarnessIds = null,
+  workspaceCwd = "",
   limit = 16,
 }) {
   const recentAssistantContext = Array.isArray(thread?.turns)
@@ -655,10 +657,11 @@ export function rankExistingSessions({
   const now = nowMs();
   const scored = [];
   for (const s of sessions || []) {
-    if (!s || !s.id || !s.harness || s.archived) continue;
+    if (!s || !s.id || !s.harness || s.archived || s.status === "archived" || s.canReply === false) continue;
     const key = s.harness + ":" + s.id;
     const title = String(s.title || "");
     const cwd = String(s.projectCwd ?? s.cwd ?? "");
+    if (workspaceCwd && !sameWorkspacePath(cwd, workspaceCwd)) continue;
     const projectName = String(s.projectName || (cwd ? path.basename(cwd) : ""));
     const preview = String(s.preview || s.lastMessagePreview || "");
     const hayTitle = (title + " " + projectName + " " + cwd.replace(/\\/g, "/")).toLowerCase();
@@ -936,24 +939,29 @@ export function pickBestModelForHarness(harness, modelsByHarness, difficulty, mo
   };
 }
 
+function requestedWorkspacePath(prompt, workspaces = []) {
+  const explicit = extractExplicitWorkspacePath(prompt);
+  if (explicit) return explicit;
+  const permitted = workspaces.filter((cwd) => cwd && (!isHubWorkspace(cwd) || refersToAssistantProject(prompt)));
+  const absoluteMatches = permitted.filter((cwd) => namesWorkspace(prompt, cwd));
+  if (absoluteMatches.length === 1) return absoluteMatches[0];
+  const nameMatches = permitted.filter((cwd) => namesWorkspace(prompt, path.basename(cwd)));
+  return nameMatches.length === 1 ? nameMatches[0] : "";
+}
+
 function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "", explicit = false) {
   const permitsHub = explicit || refersToAssistantProject(prompt);
   const list = Array.isArray(workspaces) ? workspaces.filter(Boolean) : [];
   const cleaned = safeTrim(rawCwd);
   if (cleaned) {
-    const cleanedKey = normalizePathKey(cleaned);
-    const exact =
-      (cleanedKey && list.find((w) => samePath(w, cleaned))) ||
-      list.find(
-        (w) =>
-          path.basename(w).toLowerCase() === cleaned.toLowerCase() ||
-          path.basename(w).toLowerCase() === path.basename(cleaned).toLowerCase()
-      );
+    const alias = path.isAbsolute(cleaned) ? [] : list.filter((w) => path.basename(w).toLowerCase() === cleaned.toLowerCase());
+    const exact = list.find((w) => sameWorkspacePath(w, cleaned)) || (alias.length === 1 ? alias[0] : "");
     if (exact && (permitsHub || !isHubWorkspace(exact))) {
       return { cwd: exact, projectName: path.basename(exact) || exact };
     }
     try {
       if (
+        path.isAbsolute(cleaned) &&
         (permitsHub || !isHubWorkspace(cleaned)) && !isBlockedSystemPath(cleaned) &&
         fs.existsSync(cleaned) &&
         fs.statSync(cleaned).isDirectory()
@@ -963,20 +971,10 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "", explicit = f
     } catch {}
   }
 
-  if (prompt && list.length > 0) {
-    const hit = list.find((w) => {
-      const base = path.basename(w).toLowerCase();
-      return (permitsHub || !isHubWorkspace(w)) && namesWorkspace(prompt, base);
-    });
-    if (hit) return { cwd: hit, projectName: path.basename(hit) || hit };
-  }
+  const hit = requestedWorkspacePath(prompt, list);
+  if (hit) return { cwd: hit, projectName: path.basename(hit) || hit };
 
   return { cwd: "", projectName: "" };
-}
-
-function sameWorkspacePath(left, right) {
-  return samePath(left, right) || (path.isAbsolute(left || "") && path.isAbsolute(right || "") &&
-    samePath(canonicalizeExistingPath(left), canonicalizeExistingPath(right)));
 }
 
 function requireHandoffWorkspace(cwd, lang, remote = false) {
@@ -1541,11 +1539,17 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
-  const explicitCwd = extractExplicitWorkspacePath(prompt);
+  const requestCwd = inheritedWorkspaceCwd || requestedWorkspacePath(prompt, workspaces);
+  if (targetSession && requestCwd && !sameWorkspacePath(targetSession.cwd, requestCwd)) {
+    action = "create_session";
+    targetSession = null;
+    adjustments.push(L(lang, "The candidate session uses a different workspace. A new session will use the requested directory.",
+      "候选会话使用其他工作区，已改为在指定目录新建会话。"));
+  }
   const continuationCwd = continuationSource?.harness !== harness && path.isAbsolute(continuationSource?.cwd || "")
     ? continuationSource.cwd : "";
-  const boundCwd = inheritedWorkspaceCwd || explicitCwd || continuationCwd;
-  const workspaceSourceHarness = inheritedWorkspaceHarness || (continuationCwd ? continuationSource.harness : "");
+  const boundCwd = requestCwd || continuationCwd;
+  const workspaceSourceHarness = inheritedWorkspaceHarness || (!requestCwd && continuationCwd ? continuationSource.harness : "");
   const ws =
     action === "continue_session" && targetSession
       ? {
@@ -3595,11 +3599,11 @@ export function createUnifiedAssistantManager({
       (actionOverride || routing.action) === "continue_session" && Boolean(routing.targetSessionId);
     const targetKey = isContinue ? routing.harness + ":" + routing.targetSessionId : "";
     const scopedContinuation = isContinue && (repairContinuation || turn.repairSourcePrompt);
-    if (scopedContinuation) {
+    if (isContinue) {
       const detail = await getSessionDetail?.(routing.harness, routing.targetSessionId, { limit: 1 }).catch(() => null);
       const nativeCwd = detail?.session?.projectCwd ?? detail?.session?.cwd;
       if (detail?.canReply === false || detail?.session?.archived ||
-          (nativeCwd && !sameWorkspacePath(nativeCwd, routing.projectCwd)) ||
+          (nativeCwd && routing.projectCwd && !sameWorkspacePath(nativeCwd, routing.projectCwd)) ||
           ["running", "waiting_input"].includes(detail?.session?.status)) {
         throw Object.assign(new Error(L(lang, "The original session is busy or unavailable in its original workspace.",
           "原生会话仍在执行或无法在原工作区继续。")), { statusCode: 409 });
@@ -4838,8 +4842,9 @@ export function createUnifiedAssistantManager({
             "原任务只授权查看或规划，实际修改需要明确更新授权范围。"));
         }
         const current = sessions.find((session) => session.harness === repairSource.harness && session.id === repairSource.sessionId);
+        const currentCwd = current?.projectCwd ?? current?.cwd;
         if (current?.archived || current?.canReply === false || !availableSet.has(repairSource.harness) ||
-            (current?.cwd && !samePath(current.cwd, repairSource.cwd))) {
+            (currentCwd && !sameWorkspacePath(currentCwd, repairSource.cwd))) {
           throw new Error(L(lang, "The original session is unavailable in its original workspace.",
             "上一轮原生会话已无法在原工作区继续。"));
         }
@@ -4848,10 +4853,11 @@ export function createUnifiedAssistantManager({
       const ranked = rankExistingSessions({
         prompt: scopePrompt,
         sessions: refersToAssistantProject(turn.userPrompt) ? sessions : sessions.filter((session) =>
-          !isHubWorkspace(session.cwd) || (explicitlyContinuesLinkedWork(turn.userPrompt) &&
+          !isHubWorkspace(session.projectCwd ?? session.cwd) || (explicitlyContinuesLinkedWork(turn.userPrompt) &&
             th.linkedSessions.some((linked) => linked.harness === session.harness && linked.sessionId === session.id))),
         thread: th,
         availableHarnessIds: availableSet,
+        workspaceCwd: requestedWorkspacePath(scopePrompt, workspaces),
         limit: 16,
       });
       if (repairSource && !ranked.some((candidate) =>

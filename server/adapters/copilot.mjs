@@ -22,6 +22,7 @@ import {
 } from "../lib/security.mjs";
 import { sanitizeMessageText, toPlainPreview } from "../lib/sanitize.mjs";
 import { assertDispatchModelAllowed } from "../lib/model-scoring.mjs";
+import { sameSessionWorkspace } from "../lib/session-workspace.mjs";
 import {
   deduplicateDatedModelSnapshots,
   formatHumanModelName,
@@ -1272,18 +1273,24 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       return null;
     }
     const map = await readDatabase(desktopDbPath, (db) => {
-      const { selectCols, hasUpdatedAt } = inspectDesktopDbSchema(db, mtimeMs);
+      const { selectCols, hasArchived, hasUpdatedAt } = inspectDesktopDbSchema(db, mtimeMs);
       const where = runningOnly ? "WHERE s.is_running = 1" : "";
       const order = hasUpdatedAt ? "ORDER BY s.updated_at DESC" : "";
       const limit = runningOnly ? "" : `LIMIT ${MAX_INDEXED_SESSIONS}`;
       const rows = db.prepare(`SELECT ${selectCols} FROM sessions s ${where} ${order} ${limit}`).all();
-      return new Map(rows.map((row) => [row.id, {
+      const sessions = new Map(rows.map((row) => [row.id, {
         ...row,
         _plainTitle: row.title ? toPlainPreview(String(row.title).trim(), 80) : "",
         _plainTitle72: row.title ? toPlainPreview(String(row.title).trim(), 72) : "",
         _updatedAtMs: row.updated_at ? nativeTimeMs(row.updated_at) : 0,
         _createdAtMs: row.created_at ? nativeTimeMs(row.created_at) : 0,
       }]));
+      if (!runningOnly && hasArchived) {
+        for (const row of db.prepare("SELECT id, archived_at FROM sessions WHERE archived_at IS NOT NULL AND archived_at <> ''").iterate()) {
+          if (!sessions.has(row.id)) sessions.set(row.id, row);
+        }
+      }
+      return sessions;
     });
     if (!map) return null;
     if (runningOnly) {
@@ -1693,7 +1700,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const addNative = ({ sid, eventsPath, data, desktop, wsMeta }) => {
       if (!targetId && desktop?.archived_at) return;
       data = applyDesktopStatus(data, desktop, wsMeta, steerCheck);
-      const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
+      const canonicalId = targetId && map.get(targetId)?.data.cliSessionId === sid ? targetId
+        : map.has(sid) ? sid : aliasToCanonical.get(sid);
       const existing = canonicalId ? map.get(canonicalId) : null;
       if (existing?.kind === "hub") {
         existing.data = mergeHubWithNative(existing.rawHubData, data, {
@@ -1738,7 +1746,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               harness: "copilot",
               title: toPlainPreview(desktop.title || wsMeta?.name || "", 72) || `Copilot ${lookupId.slice(0, 12)}`,
               preview: "",
-              cwd: stripWinVerbatimPrefix(String(wsMeta?.cwd || desktop.workspace_cwd || desktop.project_cwd || process.cwd())),
+              cwd: stripWinVerbatimPrefix(String(wsMeta?.cwd || desktop.workspace_cwd || desktop.project_cwd || "")),
               model: String(desktop.model || "claude-sonnet-4.5"),
               reasoningEffort: normalizeCopilotEffort(desktop.reasoning_effort),
               status: desktop.is_running ? "running" : "idle",
@@ -1807,7 +1815,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               harness: "copilot",
               title: toPlainPreview(desktop.title || wsMeta?.name || "", 72) || `Copilot ${sid.slice(0, 12)}`,
               preview: "",
-              cwd: stripWinVerbatimPrefix(String(wsMeta?.cwd || desktop.workspace_cwd || desktop.project_cwd || process.cwd())),
+              cwd: stripWinVerbatimPrefix(String(wsMeta?.cwd || desktop.workspace_cwd || desktop.project_cwd || "")),
               model: String(desktop.model || "claude-sonnet-4.5"),
               reasoningEffort: normalizeCopilotEffort(desktop.reasoning_effort),
               status: desktop.is_running ? "running" : "idle",
@@ -1884,26 +1892,43 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         }
       }
     }
+    for (const [id, { data }] of map) {
+      const nativeId = data.cliSessionId || data.session.nativeSessionId || id;
+      if (desktopSessions?.get(nativeId)?.archived_at) map.delete(id);
+    }
     return { map, aliasToCanonical, steerCheck };
   };
+
+  function sessionWorkspace(entry, activeCwd = "") {
+    const observed = entry.nativeData?.session;
+    const observedCwd = (observed?.projectCwd ?? observed?.cwd) || entry.wsMeta?.cwd || "";
+    const desktopCwd = stripWinVerbatimPrefix(String(entry.desktop?.workspace_cwd || entry.desktop?.project_cwd || ""));
+    const chatRoot = path.join(copilotDbRoot, "chats") + path.sep;
+    const stored = entry.rawHubData?.session;
+    return activeCwd ||
+      (path.isAbsolute(observedCwd) && !observedCwd.startsWith(chatRoot) ? observedCwd : desktopCwd) ||
+      (stored?.projectCwd ?? stored?.cwd) || observedCwd;
+  }
 
   const listSessions = async ({ search = "", limit = 80 } = {}) => {
     const { map, steerCheck = desktopSteeringAvailable } = await scanLocalSessions();
     const q = String(search || "").trim().toLowerCase();
-    let list = Array.from(map.values()).map(({ data }) => data.cliSessionId
-      ? {
-          ...data.session,
+    let list = Array.from(map.values(), (entry) => {
+      const { data } = entry;
+      const session = { ...data.session, projectCwd: sessionWorkspace(entry) };
+      return data.cliSessionId ? {
+          ...session,
           nativeSessionId: data.cliSessionId,
           nativeClient: "copilot",
           nativeResumeMode: steerCheck(data.cliSessionId) ? "shared" : "after-turn",
-        }
-      : data.session);
+        } : session;
+    });
     if (q) {
       list = list.filter(
         (s) =>
           s.title.toLowerCase().includes(q) ||
           s.preview.toLowerCase().includes(q) ||
-          s.cwd.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
+          s.cwd.toLowerCase().includes(q) || s.projectCwd.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
       );
     }
     list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -1944,14 +1969,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
     const allMessages = found.data.messages || [];
     const totalMessages = allMessages.length;
-    const nativeCwd = nativeData?.session?.projectCwd ?? nativeData?.session?.cwd ?? "";
-    const desktopCwd = stripWinVerbatimPrefix(String(desktop?.workspace_cwd || desktop?.project_cwd || ""));
-    const chatRoot = path.join(copilotDbRoot, "chats") + path.sep;
-    const observedCwd = nativeCwd || wsMeta?.cwd || "";
-    const projectCwd = active?.record?.session?.cwd ||
-      (path.isAbsolute(observedCwd) && !observedCwd.startsWith(chatRoot) ? observedCwd : desktopCwd || observedCwd) ||
-      (found.kind === "hub" ? found.rawHubData?.session?.cwd || "" : "");
-    const session = { ...found.data.session, projectCwd };
+    const archived = Boolean(desktop?.archived_at);
+    const projectCwd = sessionWorkspace(found, active?.record?.session?.projectCwd);
+    const session = { ...found.data.session, projectCwd, ...(archived ? { archived, status: "archived" } : {}) };
     return {
       session: found.data.cliSessionId
         ? {
@@ -1970,7 +1990,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           },
       messages: allMessages.slice(-maxLimit),
       artifacts: [],
-      canReply: true,
+      canReply: !archived,
       desktopRegistered,
       desktopLiveBridge: liveBridge,
       activeTurnId,
@@ -2166,6 +2186,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sid });
       const canonicalId = map.has(sid) ? sid : aliasToCanonical.get(sid);
       const found = canonicalId ? map.get(canonicalId) : null;
+      if (found?.desktop?.archived_at) {
+        throw Object.assign(new Error("Copilot Desktop session is archived"), { statusCode: 409 });
+      }
       const busyTarget = found?.data?.cliSessionId || found?.data?.session?.nativeSessionId || sid;
       const busyLiveEntry = getLiveDesktopStreamEntry(busyTarget);
       const busyLiveStream = getLiveDesktopStreamStatus(busyTarget);
@@ -2201,6 +2224,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             messages: Array.isArray(found.data.messages) ? found.data.messages.slice() : [],
             cliSessionId: sid
           };
+        }
+        record.session.projectCwd = sessionWorkspace(found);
+        if (record.session.projectCwd && cwd && cwd !== "__general__" &&
+            !sameSessionWorkspace(record.session.projectCwd, cwd) && !sameSessionWorkspace(record.session.cwd, cwd)) {
+          throw Object.assign(new Error("The requested workspace does not match the native session"), { statusCode: 409 });
         }
       }
       if (!record?.cliSessionId) {
@@ -2654,16 +2682,17 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (!sid) {
       sid = newNativeId || `copilot_${crypto.randomBytes(6).toString("hex")}`;
     }
-    const rawCwd =
-      cwd === "__general__"
+    const rawCwd = record?.session?.projectCwd ||
+      (cwd === "__general__"
         ? path.join(copilotDbRoot, "chats", new Date().toISOString().slice(0, 10), `hub-${sid.slice(0, 8)}`)
-        : cwd
-        ? String(cwd)
-        : record?.session?.cwd || config.workspaces?.[0] || process.cwd();
-    if (cwd === "__general__") {
-      await fs.mkdir(rawCwd, { recursive: true, mode: 0o700 }).catch(() => {});
+        : cwd || config.workspaces?.[0] || process.cwd());
+    if (!sessionId && cwd === "__general__") {
+      await fs.mkdir(rawCwd, { recursive: true, mode: 0o700 });
     }
     const resolvedCwd = canonicalizeExistingPath(rawCwd) || rawCwd;
+    if (!(await fs.stat(resolvedCwd).catch(() => null))?.isDirectory()) {
+      throw Object.assign(new Error("Copilot working directory does not exist or is unavailable"), { statusCode: 400 });
+    }
     const desktopTitleArg = nativeTitle || (!sessionId ? record?.session?.title || "" : "");
     const desktopTitleSource = nativeTitle ? "user" : "";
     const resolvedModel = requestedModel || record?.session?.model || "claude-sonnet-4.5";
@@ -2686,6 +2715,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     } else if (!record.session.cwd) {
       record.session.cwd = resolvedCwd;
     }
+    record.session.projectCwd = resolvedCwd;
 
     const turnStartMs = Math.max(now, (Number(record.session.updatedAtMs) || 0) + 1);
     const userMsg = {

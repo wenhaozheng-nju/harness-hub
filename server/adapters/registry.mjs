@@ -1,5 +1,6 @@
 import path from "node:path";
 import { assertPathUnderRoots, safeSessionId } from "../lib/security.mjs";
+import { matchesSessionWorkspace } from "../lib/session-workspace.mjs";
 import { acceptsInputImages } from "../lib/input-images.mjs";
 import { createAntigravityDesktopCatalog } from "../lib/antigravity-desktop.mjs";
 import { createAntigravityAdapter } from "./antigravity.mjs";
@@ -221,13 +222,15 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return task;
   };
 
-  const listSessions = async ({ harness = "all", search = "", limit = 80 } = {}) => {
+  const listSessions = async ({ harness = "all", search = "", cwd = "", limit = 80 } = {}) => {
     const maxLimit = Math.max(1, Math.min(500, Number(limit) || 80));
+    const adapterQuery = { search, limit: cwd ? 500 : maxLimit };
+    const matchesWorkspace = (session) => !cwd || matchesSessionWorkspace(session, cwd);
     if (harness && harness !== "all") {
       const adapter = getAdapter(harness);
       if (!adapter) return [];
-      const sessions = await adapter.listSessions({ search, limit: maxLimit }).catch(() => []);
-      return sessions.slice(0, maxLimit);
+      const sessions = await adapter.listSessions(adapterQuery).catch(() => []);
+      return sessions.filter(matchesWorkspace).slice(0, maxLimit);
     }
 
     syncRemoteAdapters();
@@ -244,13 +247,13 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     }
 
     const settled = await Promise.allSettled(
-      targets.map((adapter) => adapter.listSessions({ search, limit: maxLimit }))
+      targets.map((adapter) => adapter.listSessions(adapterQuery))
     );
 
     const merged = [];
     for (const item of settled) {
       if (item.status === "fulfilled" && Array.isArray(item.value)) {
-        merged.push(...item.value);
+        merged.push(...item.value.filter(matchesWorkspace));
       }
     }
     merged.sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
