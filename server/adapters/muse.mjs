@@ -13,6 +13,18 @@ const MAX_REPLY_CHARS = 48_000;
 const REPLY_CHUNK_CHARS = 1400;
 const MAX_RPC_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 20_000;
+const MUSE_SNAPSHOT_REF_SRC = "((?:f\\d+)?e\\d+)";
+const SNAPSHOT_REF_RE = /\[ref=((?:f\d+)?e\d+)\]/g;
+const MUSE_COMPOSE_INPUT_RE = new RegExp(
+  `textbox\\s+"[^"]*(?:消息|询问|Ask|Message|输入)[^"]*"\\s*(?:\\[[^\\]]*\\]\\s*)*\\[ref=${MUSE_SNAPSHOT_REF_SRC}\\]`,
+  "i"
+);
+const MUSE_GENERIC_INPUT_RE = new RegExp(`textbox[^\\n]*\\[ref=${MUSE_SNAPSHOT_REF_SRC}\\]`, "i");
+const MUSE_ONETAP_REF_RE = new RegExp(
+  `button\\s+"(?:[^"]*的身份登录|(?:Continue|Log\\s*in|Sign\\s*in)\\s+as\\b[^"]*)"[^\\n]*\\[ref=${MUSE_SNAPSHOT_REF_SRC}\\]`,
+  "i"
+);
+const MUSE_LOGIN_PROMPT_RE = /登录\s*Muse|登录或创建账户|的身份登录|\b(?:Sign\s*in|Log\s*in|Continue\s+as)\b/i;
 
 function normalizedPrompt(text) {
   return String(text || "").replace(/\s+/g, " ").trim();
@@ -68,10 +80,166 @@ async function readRpcReply(response, id) {
   }
 }
 
+function createBrowserOsRunCaller(rpc, taskName = "harness-hub-muse") {
+  let taskId = "";
+  const targetsByPage = new Map();
+
+  const runCode = async (code) => {
+    const res = await rpc("tools/call", { name: "run", arguments: { code } });
+    const val = evaluatedValue(res);
+    if (res?.structuredContent && typeof res.structuredContent === "object" && "value" in res.structuredContent) {
+      return val ?? res.structuredContent.value;
+    }
+    return val;
+  };
+
+  const ensureTaskPrefix = async () => {
+    if (!taskId) {
+      const created = await runCode(`const task = await neo.createTask(${JSON.stringify(taskName)}); return { id: task.id };`);
+      if (created?.id) taskId = String(created.id);
+    }
+    return taskId ? `const task = await neo.task(${JSON.stringify(taskId)}); ` : "";
+  };
+
+  return async (name, args = {}) => {
+    const prefix = await ensureTaskPrefix();
+    const pageNum = Number.isInteger(args.page) && args.page >= 0 ? args.page : null;
+    const target = pageNum != null ? `const p = task ? await task.page(${pageNum}) : page; ` : "";
+
+    if (name === "tabs" && args.action === "list") {
+      const value = await runCode(
+        `${prefix}const pages = task ? await task.pages() : context.pages(); return { pages: pages.map((p) => ({ page: p.tabId, url: p.url(), ownership: p.taskId === null ? "user" : (!task || p.taskId === task.id ? "mine" : "other-agent") })) };`
+      );
+      return { structuredContent: value || { pages: [] } };
+    }
+    if (name === "tabs" && args.action === "new") {
+      const url = typeof args.url === "string" && args.url ? `await p.goto(${JSON.stringify(args.url)}); ` : "";
+      const value = await runCode(
+        `${prefix}const p = task ? await task.newPage() : await context.newPage(); ${url}return { page: p.tabId };`
+      );
+      return { structuredContent: value || {} };
+    }
+    if (name === "tabs" && args.action === "close" && target) {
+      targetsByPage.delete(pageNum);
+      const value = await runCode(`${prefix}${target}await p.close(); return { ok: true };`);
+      return { structuredContent: value || { ok: true } };
+    }
+    if (name === "snapshot" && target) {
+      const value = await runCode(`${prefix}${target}return await p.ariaSnapshot({ text: true });`);
+      const text = typeof value?.text === "string" ? value.text : typeof value === "string" ? value : "";
+      const refs = new Set();
+      for (const m of text.matchAll(SNAPSHOT_REF_RE)) refs.add(m[1]);
+      targetsByPage.set(pageNum, refs);
+      return { content: [{ type: "text", text }], structuredContent: { text } };
+    }
+    if (name === "wait" && target && args.for === "time") {
+      const ms = Math.min(5000, Math.max(0, Number(args.value) || 0));
+      const value = await runCode(`${prefix}${target}await p.waitForTimeout(${ms}); return { ok: true };`);
+      return { structuredContent: value || { ok: true } };
+    }
+    if (name === "act" && target && args.kind === "muse_onetap") {
+      const value = await runCode(
+        `${prefix}${target}` +
+          `const chatUi = p.locator('[role="log"], textarea').first();\n` +
+          `const oneTapBtn = p.getByRole('button', { name: /的身份登录|^Continue as\\b|^Log in as\\b|^Sign in as\\b/i }).first();\n` +
+          `const passwordInput = p.locator('input[type="password"], input[autocomplete="one-time-code"]').first();\n` +
+          `const detectDeadline = Date.now() + 6000;\n` +
+          `let canClickOneTap = false;\n` +
+          `while (Date.now() < detectDeadline) {\n` +
+          `  const url = p.url();\n` +
+          `  if (url.startsWith('https://muse.ai') && !url.includes('auth.muse.ai') && !url.includes('aymh')) {\n` +
+          `    if (await chatUi.isVisible().catch(() => false)) return { ok: true, status: 'authenticated', clicked: false };\n` +
+          `  }\n` +
+          `  if (await oneTapBtn.isVisible().catch(() => false)) { canClickOneTap = true; break; }\n` +
+          `  if (await passwordInput.isVisible().catch(() => false)) return { ok: false, status: 'interactive_login_required', clicked: false };\n` +
+          `  await p.waitForTimeout(300);\n` +
+          `}\n` +
+          `if (!canClickOneTap) return { ok: false, status: 'no_onetap', clicked: false };\n` +
+          `await oneTapBtn.click({ timeout: 5000 });\n` +
+          `const authDeadline = Date.now() + 12000;\n` +
+          `while (Date.now() < authDeadline) {\n` +
+          `  const url = p.url();\n` +
+          `  if (url.startsWith('https://muse.ai') && !url.includes('auth.muse.ai') && !url.includes('aymh')) {\n` +
+          `    if (await chatUi.isVisible().catch(() => false)) return { ok: true, status: 'authenticated', clicked: true };\n` +
+          `  }\n` +
+          `  if (await passwordInput.isVisible().catch(() => false)) return { ok: false, status: 'interactive_login_required', clicked: true };\n` +
+          `  await p.waitForTimeout(350);\n` +
+          `}\n` +
+          `return { ok: false, status: 'timeout', clicked: true };`
+      );
+      return { structuredContent: value && typeof value === "object" ? value : { ok: false, status: "unreadable" } };
+    }
+    if (name === "act" && target && args.kind === "click" && targetsByPage.get(pageNum)?.has(args.ref)) {
+      const value = await runCode(
+        `${prefix}${target}await p.getByRef(${JSON.stringify(args.ref)}).click({ timeout: 5000 }); return { ok: true };`
+      );
+      return { structuredContent: value || { ok: true } };
+    }
+    if (name === "act" && target && args.kind === "fill" && targetsByPage.get(pageNum)?.has(args.ref)) {
+      const value = await runCode(
+        `${prefix}${target}const composer = p.getByRole('textbox'); await composer.fill(${JSON.stringify(args.value)}); return { ok: true };`
+      );
+      return { structuredContent: value || { ok: true } };
+    }
+    if (name === "act" && target && args.kind === "press") {
+      const value = await runCode(`${prefix}${target}await p.keyboard.press(${JSON.stringify(args.key)}); return { ok: true };`);
+      return { structuredContent: value || { ok: true } };
+    }
+    if (name === "evaluate_in_page" && target && typeof args.code === "string") {
+      const value = await runCode(`${prefix}${target}return await p.evaluate(async () => {\n${args.code}\n});`);
+      return { structuredContent: { value } };
+    }
+    throw new Error(`Unsupported BrowserOS run operation: ${name}`);
+  };
+}
+
+function extractSnapshotText(snap) {
+  if (typeof snap?.structuredContent?.text === "string") return snap.structuredContent.text;
+  if (!Array.isArray(snap?.content)) return "";
+  return snap.content.filter((c) => c?.type === "text").map((c) => c.text || "").join("\n");
+}
+
+async function ensureMusePageOneTap(callTool, pageId) {
+  const direct = await callTool("act", { page: pageId, kind: "muse_onetap", diff: "none" }).catch(() => null);
+  const directSc = direct?.structuredContent;
+  if (directSc && typeof directSc === "object" && typeof directSc.ok === "boolean") {
+    return {
+      ok: directSc.ok,
+      status: String(directSc.status || (directSc.ok ? "authenticated" : "login_required")),
+      clicked: Boolean(directSc.clicked),
+    };
+  }
+
+  let snapText = extractSnapshotText(await callTool("snapshot", { page: pageId }).catch(() => null));
+  if (MUSE_COMPOSE_INPUT_RE.test(snapText) || (!MUSE_LOGIN_PROMPT_RE.test(snapText) && MUSE_GENERIC_INPUT_RE.test(snapText))) {
+    return { ok: true, status: "authenticated", clicked: false, snapText };
+  }
+  const oneTapMatch = snapText.match(MUSE_ONETAP_REF_RE);
+  if (!oneTapMatch) {
+    return { ok: false, status: MUSE_LOGIN_PROMPT_RE.test(snapText) ? "login_required" : "no_onetap", clicked: false, snapText };
+  }
+  const clickRes = await callTool("act", { page: pageId, kind: "click", ref: oneTapMatch[1], diff: "none" }).catch(() => null);
+  if (!clickRes) {
+    return { ok: false, status: "click_failed", clicked: false, snapText };
+  }
+  for (let i = 0; i < 4; i++) {
+    await callTool("wait", { page: pageId, for: "time", value: 1200 }).catch(
+      () => new Promise((r) => setTimeout(r, 250))
+    );
+    snapText = extractSnapshotText(await callTool("snapshot", { page: pageId }).catch(() => null));
+    if (MUSE_COMPOSE_INPUT_RE.test(snapText) || (!MUSE_LOGIN_PROMPT_RE.test(snapText) && MUSE_GENERIC_INPUT_RE.test(snapText))) {
+      return { ok: true, status: "authenticated", clicked: true, snapText };
+    }
+  }
+  return { ok: false, status: "login_required", clicked: true, snapText };
+}
+
 async function connect(endpoint, fetchImpl, signal) {
   let nextId = 0;
   let sessionId = "";
   let version = "2025-03-26";
+  let runCaller = null;
+  let checkedTools = false;
   async function rpc(method, params, notification = false) {
     const id = notification ? undefined : ++nextId;
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
@@ -101,7 +269,23 @@ async function connect(endpoint, fetchImpl, signal) {
   });
   version = init?.protocolVersion || version;
   await rpc("notifications/initialized", {}, true);
-  return (name, args) => rpc("tools/call", { name, arguments: args });
+  return async (name, args) => {
+    if (runCaller) return runCaller(name, args);
+    try {
+      return await rpc("tools/call", { name, arguments: args });
+    } catch (err) {
+      if (!checkedTools) {
+        checkedTools = true;
+        const listed = await rpc("tools/list", {}).catch(() => null);
+        const toolNames = new Set((listed?.tools || []).map((t) => t?.name).filter(Boolean));
+        if (toolNames.has("run") && !toolNames.has("tabs")) {
+          runCaller = createBrowserOsRunCaller(rpc);
+          return runCaller(name, args);
+        }
+      }
+      throw err;
+    }
+  };
 }
 
 function isPage(url, origin) {
@@ -136,8 +320,11 @@ async function findReplyInPage(promptHash, offset, chunkSize) {
   }
   let log = document.querySelector('[role="log"]');
   if (!log) {
-    const login = Array.from(document.querySelectorAll("a, button")).some((node) =>
-      node.offsetParent !== null && /^(?:sign in|log in|登录)(?: (?:to )?Muse)?$/i.test((node.innerText || "").trim()));
+    const login = Array.from(document.querySelectorAll("a, button, h1, h2")).some((node) =>
+      node.offsetParent !== null &&
+      /(?:^(?:sign in|log in|登录)\s*(?:(?:to )?Muse)?$|的身份登录|^(?:continue|log\s*in|sign\s*in) as\b)/i.test(
+        (node.innerText || "").trim()
+      ));
     return { status: login ? "login_required" : "unreadable_log" };
   }
   while (log.children.length === 1 && log.firstElementChild.children.length) log = log.firstElementChild;
@@ -256,7 +443,13 @@ export function createMuseSync({ runtimeFile = "", fetchImpl = globalThis.fetch,
         const code = `return await (${findReplyInPage.toString()})(${JSON.stringify(hash)}, ${offset}, ${REPLY_CHUNK_CHARS});`;
         return evaluatedValue(await callTool("evaluate_in_page", { page: musePages[0].page, code }));
       }
-      const first = await readChunk(0);
+      let first = await readChunk(0);
+      if (first?.status === "login_required") {
+        const oneTap = await ensureMusePageOneTap(callTool, musePages[0].page).catch(() => null);
+        if (oneTap?.ok) {
+          first = await readChunk(0);
+        }
+      }
       if (first?.status !== "synced") {
         return { status: KNOWN_STATUSES.has(first?.status) ? first.status : "unreadable_log" };
       }
@@ -886,10 +1079,16 @@ export function createMuseAdapter({
         mode = "browseros-neo";
         detail = `BrowserOS 已连接 muse.ai（标签 #${museTabs[0].page} · 已保存 ${knownArtifactsCount} 个会话）`;
       } else if (authTabs.length > 0) {
-        online = false;
-        loggedIn = false;
-        mode = "login_required";
-        detail = "BrowserOS 在线，但 muse.ai 需先完成登录（https://auth.muse.ai）";
+        const oneTap = await ensureMusePageOneTap(callTool, authTabs[0].page).catch(() => null);
+        if (oneTap?.ok) {
+          mode = "browseros-neo";
+          detail = `BrowserOS 已通过快捷登录恢复 muse.ai 会话（标签 #${authTabs[0].page} · 已保存 ${knownArtifactsCount} 个会话）`;
+        } else {
+          online = false;
+          loggedIn = false;
+          mode = "login_required";
+          detail = "BrowserOS 在线，但 muse.ai 需先完成登录（https://auth.muse.ai）";
+        }
       }
 
       const res = {
@@ -1227,12 +1426,26 @@ export function createMuseAdapter({
           /^\d{1,12}$/.test(String(tab?.page)) &&
           (pageId == null || String(tab.page) === String(pageId))
       );
-      if (selectable.some((tab) => isPage(tab.url, MUSE_AUTH_ORIGIN))) {
-        return { submitted: false, status: "login_required" };
-      }
-      const musePages = selectable.filter(
+      const authTab = selectable.find((tab) => isPage(tab.url, MUSE_AUTH_ORIGIN));
+      let musePages = selectable.filter(
         (tab) => isPage(tab.url, MUSE_ORIGIN) && !new URL(tab.url).pathname.startsWith("/library/artifacts/")
       );
+      if (authTab && musePages.length === 0) {
+        const oneTap = await ensureMusePageOneTap(callTool, authTab.page).catch(() => null);
+        if (!oneTap?.ok) {
+          return { submitted: false, status: "login_required" };
+        }
+        const refreshed = await callTool("tabs", { action: "list" }).catch(() => null);
+        const refreshedPages = Array.isArray(refreshed?.structuredContent?.pages) ? refreshed.structuredContent.pages : [];
+        musePages = refreshedPages.filter(
+          (tab) =>
+            tab?.ownership !== "other-agent" &&
+            /^\d{1,12}$/.test(String(tab?.page)) &&
+            (pageId == null || String(tab.page) === String(pageId)) &&
+            isPage(tab.url, MUSE_ORIGIN) &&
+            !new URL(tab.url).pathname.startsWith("/library/artifacts/")
+        );
+      }
       let targetPage = musePages[0]?.page ?? null;
       if (targetPage == null && pageId == null) {
         const opened = await callTool("tabs", { action: "new", url: `${MUSE_ORIGIN}/` }).catch(() => null);
@@ -1245,16 +1458,23 @@ export function createMuseAdapter({
         return { submitted: false, status: "no_muse_tab" };
       }
 
-      const snap = await callTool("snapshot", { page: targetPage }).catch(() => null);
-      const snapText = Array.isArray(snap?.content)
-        ? snap.content.filter((c) => c?.type === "text").map((c) => c.text || "").join("\n")
-        : "";
-      if (/登录或创建账户|Sign in|Log in/i.test(snapText) && !/textbox/i.test(snapText)) {
+      let snapText = extractSnapshotText(await callTool("snapshot", { page: targetPage }).catch(() => null));
+      let refMatch = snapText.match(MUSE_COMPOSE_INPUT_RE) || (!MUSE_LOGIN_PROMPT_RE.test(snapText) ? snapText.match(MUSE_GENERIC_INPUT_RE) : null);
+      if (!refMatch) {
+        const oneTap = await ensureMusePageOneTap(callTool, targetPage).catch(() => null);
+        if (oneTap?.ok) {
+          snapText =
+            typeof oneTap.snapText === "string" && oneTap.snapText
+              ? oneTap.snapText
+              : extractSnapshotText(await callTool("snapshot", { page: targetPage }).catch(() => null));
+          refMatch = snapText.match(MUSE_COMPOSE_INPUT_RE) || snapText.match(MUSE_GENERIC_INPUT_RE);
+        } else if (typeof oneTap?.snapText === "string" && oneTap.snapText) {
+          snapText = oneTap.snapText;
+        }
+      }
+      if (MUSE_LOGIN_PROMPT_RE.test(snapText) && !refMatch) {
         return { submitted: false, status: "login_required", openedTempPage, callTool };
       }
-      const refMatch =
-        snapText.match(/textbox\s+"[^"]*(?:消息|询问|Ask|Message|输入)[^"]*"\s*(?:\[[^\]]*\]\s*)*\[ref=(e\d+)\]/i) ||
-        snapText.match(/textbox[^\n]*\[ref=(e\d+)\]/i);
       if (!refMatch) {
         return { submitted: false, status: "unreadable_input", pageId: targetPage, openedTempPage, callTool };
       }
@@ -1479,7 +1699,7 @@ export function createMuseAdapter({
           const directSync = await museSync.syncSession({ prompt: cleanPrompt, pageId });
           if (directSync.status === "synced") syncRes = directSync;
         }
-        if (syncRes.status === "not_found" || syncRes.status === "no_muse_tab") {
+        if (syncRes.status === "not_found" || syncRes.status === "no_muse_tab" || syncRes.status === "login_required") {
           const driven = await driveBrowserOsSubmission({
             promptToSubmit: assembledPrompt,
             pageId,

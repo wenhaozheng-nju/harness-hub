@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createMuseSync } from "../server/adapters/muse.mjs";
+import { createMuseSync, createMuseAdapter, resetMuseProbeCacheForTests } from "../server/adapters/muse.mjs";
 import { createHubServer } from "../server/index.mjs";
 
 const userPrompt = "Compare the sample artifact";
@@ -164,6 +164,114 @@ test("configured Muse sync reads through the Hub API and requires a same-origin 
     await hub?.stop();
     mock.closeAllConnections();
     await new Promise((resolve) => mock.close(resolve));
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Muse adapter recovers via One-Tap and supports frame-prefixed ARIA refs over BrowserOS run MCP", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "hub-muse-onetap-"));
+  try {
+    resetMuseProbeCacheForTests();
+    const runtimeFile = path.join(tmp, "runtime.json");
+    await writeFile(runtimeFile, JSON.stringify({ url: "http://127.0.0.1:19299" }));
+
+    let authenticated = false;
+    let submittedPrompt = "";
+    let oneTapClicks = 0;
+
+    const fetchImpl = async (url, opts) => {
+      assert.equal(new URL(url).pathname, "/mcp");
+      const req = JSON.parse(opts.body);
+      if (req.method === "initialize") {
+        return Response.json(
+          { jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-03-26" } },
+          { headers: { "mcp-session-id": "run-fixture" } }
+        );
+      }
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "tools/list") {
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { tools: [{ name: "run" }] } });
+      }
+      if (req.method === "tools/call") {
+        const { name, arguments: args } = req.params;
+        if (name !== "run") {
+          return Response.json({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Unknown tool" } });
+        }
+        const code = String(args?.code || "");
+        let value = { ok: true };
+        if (code.includes("neo.createTask")) {
+          value = { id: "task-1" };
+        } else if (code.includes("task.pages()")) {
+          value = {
+            pages: [
+              {
+                page: 21,
+                url: authenticated ? "https://muse.ai/" : "https://auth.muse.ai/aymh",
+                ownership: "mine",
+              },
+            ],
+          };
+        } else if (code.includes("oneTapBtn")) {
+          oneTapClicks += 1;
+          authenticated = true;
+          value = { ok: true, status: "authenticated", clicked: true };
+        } else if (code.includes("ariaSnapshot")) {
+          value = {
+            text: authenticated
+              ? '- heading "Chat — Muse" [level=1]\n- textbox "Message" [ref=f15e21]'
+              : '- heading "登录Muse" [level=1]\n- button "以 demo@example.com 的身份登录" [ref=e49]',
+          };
+        } else if (code.includes("composer.fill(")) {
+          const match = code.match(/composer\.fill\(("[\s\S]*?")\)/);
+          submittedPrompt = match ? JSON.parse(match[1]) : "";
+          value = { ok: true };
+        } else if (code.includes("p.evaluate(")) {
+          if (!submittedPrompt) {
+            value = { status: "not_found" };
+          } else {
+            const answer = "Recovered via BrowserOS run One-Tap.";
+            value = {
+              status: "synced",
+              hash: createHash("sha256").update(JSON.stringify([answer, [artifact]])).digest("hex"),
+              length: answer.length,
+              chunk: answer,
+              artifactUrls: [artifact],
+            };
+          }
+        }
+        return Response.json({ jsonrpc: "2.0", id: req.id, result: { structuredContent: { value } } });
+      }
+      throw new Error("Unexpected RPC method");
+    };
+
+    const adapter = createMuseAdapter({
+      config: { dataDir: tmp, museBrowserosRuntimeFile: runtimeFile },
+      fetchImpl,
+      pollIntervalMs: 10,
+      maxPollAttempts: 3,
+    });
+
+    const probeRes = await adapter.probe({ force: true });
+    assert.equal(probeRes.online, true);
+    assert.equal(probeRes.mode, "browseros-neo");
+    assert.equal(oneTapClicks, 1);
+
+    authenticated = false;
+    const turn = await adapter.startTurn({
+      runId: "run-onetap-1",
+      prompt: "Verify public adapter One-Tap",
+      museMode: "chat",
+      contextPreset: "none",
+    });
+    await turn.done;
+    assert.equal(oneTapClicks, 2);
+    assert.match(submittedPrompt, /Verify public adapter One-Tap/);
+    const detail = await adapter.getSessionDetail(turn.sessionId);
+    assert.match(detail.messages.at(-1).text, /Recovered via BrowserOS run One-Tap/);
+  } finally {
+    resetMuseProbeCacheForTests();
     await rm(tmp, { recursive: true, force: true });
   }
 });
