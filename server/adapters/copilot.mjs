@@ -2806,6 +2806,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             cwd: resolvedCwd,
             env: copilotEnv,
             stdio: ["ignore", "pipe", "pipe"],
+            detached: process.platform !== "win32",
             windowsHide: true
           });
         } catch (err) {
@@ -3100,6 +3101,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             cwd: resolvedCwd,
             env: copilotEnv,
             stdio: ["pipe", "pipe", "pipe"],
+            detached: process.platform !== "win32",
             windowsHide: true,
           });
         } catch (err) {
@@ -4768,6 +4770,11 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
   return {
     id: "copilot",
     supportsImageInput: true,
+    hasActiveRun: (runId) => Boolean(runId && activeProcs.has(runId)),
+    isSubprocessRun: (runId) => {
+      const entry = runId ? activeProcs.get(runId) : null;
+      return Boolean(entry && entry.transport !== "desktop");
+    },
     getDescriptor,
     listModels,
     listSessions,

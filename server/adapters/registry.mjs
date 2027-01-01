@@ -474,10 +474,21 @@ export function createAdapterRegistry({ config = {}, discovery, interactions } =
     return true;
   };
 
+  const isSubprocessRun = (runId, harness = "") => {
+    const entry = runId ? activeRuns.get(runId) : null;
+    const adapter = entry?.adapter || (harness ? getAdapter(harness) : null);
+    if (typeof adapter?.isSubprocessRun === "function") {
+      return Boolean(adapter.isSubprocessRun(runId));
+    }
+    const hid = String(adapter?.id || harness || "").toLowerCase();
+    return hid === "copilot" || hid === "openclaw" || hid === "claude" || hid === "gemini";
+  };
+
   return {
     listAdapters,
     getAdapter,
     hasActiveRun,
+    isSubprocessRun,
     listModels,
     listSessions,
     getSessionDetail,

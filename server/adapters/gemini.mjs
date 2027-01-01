@@ -555,12 +555,17 @@ export function createGeminiAdapter({ config = {}, discovery } = {}) {
   };
 
   const hasActiveRun = (runId) => Boolean(runId && activeRuns.has(runId));
+  const isSubprocessRun = (runId) => {
+    const entry = runId ? activeRuns.get(runId) : null;
+    return Boolean(entry && entry.type !== "api");
+  };
 
   return {
     id: "gemini",
     getDescriptor,
     probe: ({ force = false } = {}) => probeGemini(config, { force }),
     hasActiveRun,
+    isSubprocessRun,
     listModels,
     listSessions,
     getSessionDetail,

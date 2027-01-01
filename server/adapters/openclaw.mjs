@@ -1671,6 +1671,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
           cwd: resolvedCwd,
           env: sanitizeChildEnv(openclawEnvExtra),
           stdio: ["ignore", "pipe", "pipe"],
+          detached: process.platform !== "win32",
           windowsHide: true
         });
       } catch (err) {
@@ -2147,6 +2148,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     id: "openclaw",
     getDescriptor,
     hasActiveRun: (runId) => Boolean(runId && activeProcs.has(runId)),
+    isSubprocessRun: (runId) => Boolean(runId && activeProcs.has(runId)),
     listModels,
     listAgents,
     listSessions,

@@ -622,6 +622,14 @@ export function terminateChildProcessTree(child) {
     );
     return;
   }
+  if (!IS_WIN && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+      return;
+    } catch {
+      // Fall back to direct child signaling when not a process group leader.
+    }
+  }
   try {
     child.kill("SIGTERM");
   } catch {

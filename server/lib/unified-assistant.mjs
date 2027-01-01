@@ -65,6 +65,7 @@ const MAX_THREADS = 60;
 const MAX_TURNS_PER_THREAD = 100;
 const MAX_AUTO_ESCALATIONS = 1;
 const MAX_SAME_SESSION_COMPLETIONS = 2;
+const MAX_BRIDGE_RESTART_RECOVERIES = 8;
 const MAX_REPLY_PREVIEW_CHARS = 1800;
 const MAX_VERIFICATION_REPLY_CHARS = 12_000;
 const TERMINAL_DISPATCH_STATUSES = new Set(["completed", "error", "interrupted"]);
@@ -2594,6 +2595,7 @@ export async function defaultCallMasterLlm({
 export function createUnifiedAssistantManager({
   stateFile,
   recoverableRunIds,
+  bridgeRestartRunIds,
   startupReady,
   assistantConfig = {},
   getRuntimeContext,
@@ -2852,7 +2854,214 @@ export function createUnifiedAssistantManager({
     }).catch(() => {});
   }
 
+  async function recoverBridgeRestartDispatch(th, turn, dispatch, result = {}) {
+    if (!th || !turn || !dispatch || dispatch.acceptance || verifyingDispatches.has(dispatch)) return;
+    await withDispatchVerification(dispatch, async () => {
+      await Promise.resolve(startupReady).catch(() => {});
+      if (getThread(th.id) !== th || turn.dispatches?.at(-1) !== dispatch || dispatch.acceptance) return;
+      const lang = turn.lang || "en";
+      if (dispatch.runId) {
+        trackedRuns.delete(dispatch.runId);
+        lastProgressBroadcastMs.delete(dispatch.runId);
+      }
+      if (result?.sessionId && !dispatch.sessionId) {
+        dispatch.sessionId = String(result.sessionId);
+      }
+      const interruptedAtMs = Number(
+        result?.bridgeRestartInterruptedAtMs || dispatch.bridgeRestartInterruptedAtMs || result?.finishedAtMs || nowMs()
+      );
+      dispatch.status = "error";
+      dispatch.bridgeRestartInterrupted = true;
+      dispatch.bridgeRestartInterruptedAtMs = interruptedAtMs;
+      dispatch.finishedAtMs = Number(result?.finishedAtMs || dispatch.finishedAtMs || interruptedAtMs);
+      dispatch.errorCode = "BRIDGE_RESTART_INTERRUPTED";
+      dispatch.errorText = L(
+        lang,
+        "Hub restarted while subprocess turn was running (not stopped by user).",
+        "桥接服务重启导致子进程中途中断（非用户手动停止）。"
+      );
+      delete dispatch.emptyOutput;
+      if (String(result?.reply || "").trim()) updateReplyPreview(dispatch, result.reply, lang);
+
+      const priorBridgeRecoveries = (turn.dispatches || []).filter(
+        (d) => d?.infraRecoveryReason === "bridge_restart"
+      ).length;
+      const canAutoResume =
+        Boolean(dispatch.sessionId && !String(dispatch.sessionId).startsWith("pending")) &&
+        priorBridgeRecoveries < MAX_BRIDGE_RESTART_RECOVERIES &&
+        !refusesRepairContinuation(taskScopePrompt(turn)) &&
+        !dispatch.requiresNativeReview;
+
+      dispatch.progressText = canAutoResume
+        ? L(lang, "Hub restarted; auto-resuming session...", "桥接重启中断，正在原会话自动续跑…")
+        : L(lang, "Hub restarted; auto-resume limit reached", "桥接重启中断，已达自动续跑上限");
+      dispatch.acceptance = {
+        verdict: "failed",
+        checkedAtMs: nowMs(),
+        verifierModel: "deterministic",
+        summary: canAutoResume
+          ? L(
+              lang,
+              "Hub restarted while subprocess was running; automatically resuming the same session.",
+              "桥接服务重启导致子进程中断（非手动停止），正在同一原生会话自动续跑。"
+            )
+          : L(
+              lang,
+              "Hub restarted while subprocess was running and auto-resume limit was reached. Inspect the worker session.",
+              "桥接服务重启导致子进程中断，且已达自动续跑次数上限，请打开原会话核对。"
+            ),
+        unmetGaps: [
+          L(lang, "Interrupted by Hub restart before turn completion", "桥接服务重启导致子进程中断（非手动停止）"),
+        ],
+        shouldEscalate: false,
+        escalationPlan: null,
+      };
+
+      if (!canAutoResume) {
+        turn.status = "failed";
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.acceptance.updated", {
+          threadId: th.id,
+          turnId: turn.id,
+          attempt: dispatch.attempt,
+          acceptance: dispatch.acceptance,
+          turn,
+        });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+        return;
+      }
+
+      for (let waitIdx = 0; waitIdx < 12; waitIdx += 1) {
+        const live = getLiveSessionStatus?.(dispatch.harness, dispatch.sessionId);
+        if (live?.status !== "running" && live?.status !== "waiting_input") break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      const nextRouting = {
+        ...(turn.routing || {}),
+        action: "continue_session",
+        harness: dispatch.harness,
+        targetSessionId: dispatch.sessionId,
+        targetSessionTitle: dispatch.sessionTitle || turn.routing?.targetSessionTitle || "",
+        projectCwd: dispatch.cwd || turn.routing?.projectCwd || "",
+        projectName: dispatch.projectName || turn.routing?.projectName || "",
+        model: dispatch.model || turn.routing?.model || "",
+        reasoningEffort: dispatch.reasoningEffort ?? turn.routing?.reasoningEffort ?? "",
+        mode: dispatch.workerPolicy?.mode || turn.routing?.mode || "",
+        ...(typeof dispatch.workerPolicy?.networkAccess === "boolean"
+          ? { networkAccess: dispatch.workerPolicy.networkAccess }
+          : {}),
+        promptToWorker: turn.routing?.promptToWorker || turn.userPrompt,
+      };
+
+      turn.status = "dispatching";
+      turn.updatedAtMs = nowMs();
+      th.updatedAtMs = nowMs();
+      saveStore();
+      emit("assistant.acceptance.updated", {
+        threadId: th.id,
+        turnId: turn.id,
+        attempt: dispatch.attempt,
+        acceptance: dispatch.acceptance,
+        turn,
+      });
+
+      try {
+        await executeDispatch(th, turn, nextRouting, {
+          actionOverride: "continue_session",
+          infraRecoveryReason: "bridge_restart",
+          workerPromptOverride: L(
+            lang,
+            "[Bridge Restart Auto-Resume] The previous subprocess turn was interrupted by a Hub restart (not stopped by user). Check current workspace and session progress first, then continue the unfinished steps and complete verification without repeating completed side effects.",
+            "【桥接重启自动续跑】上一轮因桥接服务重启导致本地子进程在中途中断（非用户手动停止）。请先核对当前工作区与会话已有进度，接着未完成的步骤继续执行并完成全部验收，避免重复已完成的副作用。"
+          ),
+        });
+      } catch (err) {
+        turn.status = "failed";
+        turn.errorText = safeTrim(err?.message || "Bridge restart auto-resume failed", 320);
+        dispatch.progressText = L(
+          lang,
+          "Auto-resume failed: " + turn.errorText,
+          "桥接重启自动续跑失败：" + turn.errorText
+        );
+        turn.updatedAtMs = nowMs();
+        th.updatedAtMs = nowMs();
+        saveStore();
+        emit("assistant.turn.updated", { threadId: th.id, turn });
+        emit("assistant.thread.updated", { thread: summarizeThread(th) });
+      }
+    });
+  }
+
+  function markBridgeRestartRuns(entries = [], interruptedAtMs = nowMs()) {
+    const runIds = new Set();
+    const sessionKeys = new Set();
+    for (const item of Array.isArray(entries) ? entries : []) {
+      if (typeof item === "string" && item) {
+        runIds.add(item);
+      } else if (item && typeof item === "object") {
+        if (item.runId) runIds.add(String(item.runId));
+        if (item.harness && item.sessionId) {
+          sessionKeys.add(`${item.harness}:${item.sessionId}`);
+        }
+      }
+    }
+    if (!runIds.size && !sessionKeys.size) return false;
+    let dirty = false;
+    for (const th of store.threads) {
+      for (const turn of th.turns || []) {
+        const last = turn.dispatches?.at(-1);
+        if (!last || last.acceptance || !["running", "waiting_input"].includes(last.status)) continue;
+        const matchedRun = Boolean(last.runId && runIds.has(last.runId));
+        const matchedSession = Boolean(
+          last.harness && last.sessionId && sessionKeys.has(`${last.harness}:${last.sessionId}`)
+        );
+        if (!matchedRun && !matchedSession) continue;
+        last.bridgeRestartInterrupted = true;
+        last.bridgeRestartInterruptedAtMs = Number(interruptedAtMs || nowMs());
+        if (last.runId) {
+          trackedRuns.delete(last.runId);
+          lastProgressBroadcastMs.delete(last.runId);
+        }
+        dirty = true;
+      }
+    }
+    if (dirty) saveStore();
+    return dirty;
+  }
+
+  function willRecoverSession(harness, sessionId = "", runId = "") {
+    if (!harness && !runId) return false;
+    for (const th of store.threads) {
+      for (const turn of th.turns || []) {
+        const last = turn.dispatches?.at(-1);
+        if (!last) continue;
+        const sameRun = Boolean(runId && last.runId === runId);
+        const sameSession = Boolean(harness && sessionId && last.harness === harness && last.sessionId === sessionId);
+        if (!sameRun && !sameSession) continue;
+        if (
+          ["worker_running", "verifying", "dispatching"].includes(turn.status) &&
+          (!last.acceptance || last.errorCode === "BRIDGE_RESTART_INTERRUPTED")
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   async function recoverCopilotStop({ thread, turn, dispatch, missingReceipt }) {
+    if (
+      dispatch.bridgeRestartInterrupted ||
+      Number(dispatch.bridgeRestartInterruptedAtMs || 0) > 0 ||
+      bridgeRestartRunIds?.has(dispatch.runId)
+    ) {
+      await recoverBridgeRestartDispatch(thread, turn, dispatch);
+      return;
+    }
     const detail = await Promise.resolve()
       .then(() => getSessionDetail?.("copilot", dispatch.sessionId, { limit: 10, includeNativeMessages: true }))
       .catch(() => null);
@@ -2899,20 +3108,30 @@ export function createUnifiedAssistantManager({
         const last = turn.dispatches?.at(-1);
         if (last?.runId !== runId || last.acceptance ||
           !["worker_running", "verifying"].includes(turn.status)) continue;
-        if (turn.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last.status)) return;
-        if (last.sessionId !== result.sessionId) return;
+        if (turn.status === "verifying" && TERMINAL_DISPATCH_STATUSES.has(last.status)) return true;
+        if (result?.sessionId && last.sessionId && last.sessionId !== result.sessionId) return false;
+        const isBridgeRestart =
+          result?.bridgeRestartInterrupted === true ||
+          last.bridgeRestartInterrupted === true ||
+          Number(last.bridgeRestartInterruptedAtMs || 0) > 0 ||
+          Boolean(bridgeRestartRunIds?.has(runId));
+        if (isBridgeRestart && result?.status !== "completed") {
+          void recoverBridgeRestartDispatch(th, turn, last, result);
+          return true;
+        }
         if (result.status === "interrupted") {
           finalizeInterruptedDispatch(th, turn, last, result);
-          return;
+          return true;
         }
         applyRecoveredOutcome(turn, last, result);
         th.updatedAtMs = turn.updatedAtMs;
         saveStore();
         emit("assistant.turn.updated", { threadId: th.id, turn });
         emit("assistant.thread.updated", { thread: summarizeThread(th) });
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   function emit(type, payload) {
@@ -5273,6 +5492,8 @@ export function createUnifiedAssistantManager({
     reverifyTurn,
     stopTurnDispatch,
     settleRecoveredRun,
+    markBridgeRestartRuns,
+    willRecoverSession,
     handleWorkerBroadcastEvent,
   };
 }

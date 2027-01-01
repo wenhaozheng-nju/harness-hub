@@ -1730,6 +1730,8 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
   return {
     id: "claude",
     supportsImageInput: true,
+    hasActiveRun: (runId) => Boolean(runId && activeProcs.has(runId)),
+    isSubprocessRun: (runId) => Boolean(runId && activeProcs.has(runId)),
     getDescriptor,
     listModels,
     listSessions,

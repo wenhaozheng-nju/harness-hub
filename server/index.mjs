@@ -10,6 +10,7 @@ import { transcriptMessageLimit } from "./adapters/transcript.mjs";
 import { parseRemoteHarnessId } from "./adapters/remote-node.mjs";
 import { createAuthManager } from "./lib/auth.mjs";
 import { createInFlightRequests } from "./lib/in-flight-requests.mjs";
+import { createInFlightRunJournal } from "./lib/in-flight-runs.mjs";
 import {
   expandUserPath,
   isDirectModuleRun,
@@ -796,6 +797,27 @@ export async function createHubServer(opts = {}) {
   };
   const openSockets = new Set();
   const runJournalFile = path.join(config.dataDir, "turn-receipts.json");
+  const inFlightRunsFile =
+    opts.inFlightRunsFile !== undefined
+      ? opts.inFlightRunsFile
+        ? path.resolve(opts.inFlightRunsFile)
+        : ""
+      : path.join(config.dataDir, "in-flight-runs.json");
+  const inFlightRunJournal = createInFlightRunJournal({ filePath: inFlightRunsFile });
+  const startupDetectedAtMs = Date.now();
+  const startupInterruptedRuns = inFlightRunJournal
+    .getStartupEntries()
+    .filter((entry) => entry && entry.isSubprocess !== false);
+  const startupRunIds = new Set(startupInterruptedRuns.map((entry) => entry.runId));
+  const autoResumeInterruptedSessions =
+    opts.autoResumeInterruptedSessions !== undefined
+      ? Boolean(opts.autoResumeInterruptedSessions)
+      : !config.demo;
+  const startupRecoveryDelayMs =
+    opts.startupRecoveryDelayMs !== undefined ? Math.max(0, Number(opts.startupRecoveryDelayMs) || 0) : 250;
+  const MAX_WORKBENCH_BRIDGE_AUTO_RESUMES = 6;
+  let shuttingDownForBridgeRestart = false;
+  let startupRecoveryTimer = null;
   const runReceipts = new Map();
   const recoveryRuns = new Map();
   const titleUpdates = new Map();
@@ -817,6 +839,7 @@ export async function createHubServer(opts = {}) {
         }
         if (!receipt.harness || !receipt.sessionId) continue;
         try {
+          const bridgeInterruptedAtMs = Number(receipt.bridgeRestartInterruptedAtMs || 0);
           const record = {
             runId: receipt.runId,
             harness: safeHarnessId(receipt.harness),
@@ -824,6 +847,12 @@ export async function createHubServer(opts = {}) {
             turnId: receipt.turnId,
             assistantMessageId: receipt.assistantMessageId,
             status: receipt.status,
+            ...(receipt.bridgeRestartInterrupted || bridgeInterruptedAtMs > 0
+              ? {
+                  bridgeRestartInterrupted: true,
+                  bridgeRestartInterruptedAtMs: bridgeInterruptedAtMs || startupDetectedAtMs,
+                }
+              : {}),
           };
           runReceipts.set(record.runId, record);
           recoveryRuns.set(record.runId, { ...record, attempts: 0 });
@@ -834,6 +863,35 @@ export async function createHubServer(opts = {}) {
     }
   } catch {
     // The journal is optional on first run or when no valid receipts are available.
+  }
+
+  for (const entry of startupInterruptedRuns) {
+    if (!entry?.runId || !entry.harness || !entry.sessionId || String(entry.sessionId).startsWith("pending")) continue;
+    try {
+      const cleanHarness = safeHarnessId(entry.harness);
+      const cleanSid = safeSessionId(entry.sessionId);
+      const interruptedAtMs = Number(entry.bridgeRestartInterruptedAtMs || entry.updatedAtMs || startupDetectedAtMs);
+      const existingRecovery = recoveryRuns.get(entry.runId);
+      if (existingRecovery) {
+        existingRecovery.status = "running";
+        existingRecovery.bridgeRestartInterrupted = true;
+        existingRecovery.bridgeRestartInterruptedAtMs = interruptedAtMs;
+      } else {
+        const synth = {
+          runId: entry.runId,
+          harness: cleanHarness,
+          sessionId: cleanSid,
+          turnId: String(entry.turnId || ""),
+          assistantMessageId: "",
+          status: "running",
+          bridgeRestartInterrupted: true,
+          bridgeRestartInterruptedAtMs: interruptedAtMs,
+        };
+        recoveryRuns.set(entry.runId, { ...synth, attempts: 0 });
+      }
+    } catch {
+      // Ignore invalid journal entry.
+    }
   }
 
   function flushRunReceiptsSave() {
@@ -874,6 +932,12 @@ export async function createHubServer(opts = {}) {
       turnId: run.turnId || "",
       assistantMessageId: run.assistantMessageId || "",
       status: run.status,
+      ...(run.bridgeRestartInterrupted
+        ? {
+            bridgeRestartInterrupted: true,
+            bridgeRestartInterruptedAtMs: Number(run.bridgeRestartInterruptedAtMs || Date.now()),
+          }
+        : {}),
     };
     const existing = runReceipts.get(receipt.runId);
     if (existing && Object.keys(receipt).every((key) => receipt[key] === existing[key])) return;
@@ -884,6 +948,59 @@ export async function createHubServer(opts = {}) {
       runReceipts.delete(oldestTerminal?.runId || runReceipts.keys().next().value);
     }
     saveRunReceipts({ immediate });
+  }
+
+  function hasPostBridgeRestartAssistantReply(messages, interruptedAtMs) {
+    const cutoff = Number(interruptedAtMs || 0);
+    if (!cutoff || !Array.isArray(messages)) return false;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!msg || msg.role !== "assistant") continue;
+      if (
+        msg.phase === "commentary" ||
+        msg.status === "running" ||
+        msg.status === "streaming" ||
+        msg.status === "error"
+      ) {
+        continue;
+      }
+      const ts = Number(msg.completedAtMs || msg.updatedAtMs || msg.createdAtMs || 0);
+      if (ts > cutoff && String(msg.text || "").trim()) return true;
+    }
+    return false;
+  }
+
+  function isSubprocessBackedRun(run) {
+    if (!run || isRemoteHarness(run.harness)) return false;
+    if (run.bridgeRestartInterrupted || run.isSubprocess === true) return true;
+    if (run.isSubprocess === false) return false;
+    if (typeof adapters?.isSubprocessRun === "function") {
+      return Boolean(adapters.isSubprocessRun(run.runId, run.harness));
+    }
+    const adapter = adapters?.getAdapter?.(run.harness);
+    if (typeof adapter?.isSubprocessRun === "function") {
+      return Boolean(adapter.isSubprocessRun(run.runId));
+    }
+    return !["codex", "antigravity"].includes(run.harness);
+  }
+
+  function buildWorkbenchBridgeRestartPrompt(lang, originalPrompt = "") {
+    const isZh = String(lang || "").toLowerCase().startsWith("zh");
+    const cleanOrig = String(originalPrompt || "").trim();
+    if (isZh) {
+      return [
+        "【桥接重启自动续跑】上一轮执行因桥接服务重启导致本地子进程中断（非用户手动停止）。请先核对当前工作区与会话已有进度，接着未完成的步骤继续执行并完成验收，避免重复已完成的副作用。",
+        cleanOrig ? `原始请求摘要：${toPlainPreview(cleanOrig, 360)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+    return [
+      "[Bridge Restart Auto-Resume] The previous subprocess turn was interrupted by a Hub restart (not stopped by user). Check current workspace and session progress first, then continue the unfinished steps and complete verification without repeating completed side effects.",
+      cleanOrig ? `Original request summary: ${toPlainPreview(cleanOrig, 360)}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   async function withDeadline(work, timeoutMs) {
@@ -1122,7 +1239,7 @@ export async function createHubServer(opts = {}) {
   }
 
   function decorateSessionList(list) {
-    return (list || []).map(decorateSingleSession);
+    return (list || []).map((session) => decorateSingleSession(session));
   }
 
   function activeConsoleRuns() {
@@ -1191,7 +1308,7 @@ export async function createHubServer(opts = {}) {
     const run = activeRuns.get(state.activeRunId);
     return {
       ok: true, ...detail, ...state,
-      session: decorateSingleSession(detail.session),
+      session: decorateSingleSession(detail.session, detail.messages),
       liveRun: run ? { ...consoleRun(run), assistantText: sanitizeMessageText(run.reply || "", { role: "assistant" }) } : null,
       links: lineage.getSessionLinksGrouped(harness, resolvedSid),
       messages: sanitizeMessagesForResponse(inputImageStore.merge(harness, sid, detail.messages, limit)),
@@ -1226,14 +1343,32 @@ export async function createHubServer(opts = {}) {
     }
   }
 
-  function decorateSingleSession(session) {
+  function decorateSingleSession(session, detailMessages = null) {
     if (!session) return session;
     const run = [...activeRuns.values()].findLast((r) =>
       r.harness === session.harness && r.sessionId === session.id && r.status === "running");
+    const journalEntry = !run ? inFlightRunJournal.findBySession(session.harness, session.id) : null;
+    let bridgeInterruptedAtMs = 0;
+    if (journalEntry && startupRunIds.has(journalEntry.runId) && journalEntry.isSubprocess !== false) {
+      const cutoff = Number(journalEntry.bridgeRestartInterruptedAtMs || journalEntry.updatedAtMs || startupDetectedAtMs);
+      if (detailMessages && hasPostBridgeRestartAssistantReply(detailMessages, cutoff)) {
+        inFlightRunJournal.consumeStartupEntry(journalEntry.runId);
+        startupRunIds.delete(journalEntry.runId);
+      } else {
+        bridgeInterruptedAtMs = cutoff;
+      }
+    }
     const decorated = sessionMeta.decorateSession(session);
     return interactions.decorateSession(sanitizeSessionPreview({
       ...decorated,
       projectName: decorated.projectName || (decorated.cwd ? path.basename(decorated.cwd) : ""),
+      ...(bridgeInterruptedAtMs > 0
+        ? {
+            status: "error",
+            bridgeRestartInterrupted: true,
+            bridgeRestartInterruptedAtMs: bridgeInterruptedAtMs,
+          }
+        : {}),
       ...(run ? { status: session.status === "waiting_input" ? "waiting_input" : "running",
         activeRunId: run.runId, activeTurnId: run.turnId || session.activeTurnId } : {}),
     }));
@@ -1685,7 +1820,7 @@ export async function createHubServer(opts = {}) {
     harness,
     body,
     { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt,
-      allowTextQuestions = false, fromHubChoice = false } = {}
+      allowTextQuestions = false, fromHubChoice = false, autoResumeCount = 0 } = {}
   ) {
     const cleanHarness = safeHarnessId(harness);
     const baseHarness = parseRemoteHarnessId(cleanHarness)?.remoteHarness || cleanHarness;
@@ -1798,6 +1933,37 @@ export async function createHubServer(opts = {}) {
       ...(recall ? { memoryRecall } : {}),
     };
     activeRuns.set(runId, runRecord);
+    if (!remoteTarget && baseHarness !== "codex" && baseHarness !== "antigravity") {
+      if (cleanSessionId) startupRunIds.delete(inFlightRunJournal.findBySession(cleanHarness, cleanSessionId)?.runId || "");
+      inFlightRunJournal.upsert({
+        runId,
+        harness: cleanHarness,
+        sessionId: cleanSessionId || "",
+        sessionKey: body.sessionKey ? String(body.sessionKey) : "",
+        cwd: effectiveCwd || "",
+        projectId: body.projectId ? String(body.projectId) : "",
+        model: effectiveModel || "",
+        mode: effectiveMode || "",
+        sandbox: effectiveSandbox || "",
+        claudeMode: effectiveClaudeMode || "",
+        copilotMode: effectiveCopilotMode || "",
+        agyMode: body.agyMode ? String(body.agyMode) : "",
+        agyPermission: effectiveAgyPermission || "",
+        collaborationMode: effectiveCollaborationMode || "",
+        ...(typeof body.networkAccess === "boolean" ? { networkAccess: body.networkAccess } : {}),
+        reasoningEffort: effectiveReasoningEffort || "",
+        thinking: effectiveThinking || "",
+        agentId: effectiveAgentId || "",
+        allowTextQuestions: Boolean(allowTextQuestions),
+        fromAssistant: Boolean(fromAssistant),
+        userPrompt: rawPrompt,
+        originalUserPrompt: String(body.originalUserPrompt || rawPrompt),
+        autoResumeCount: Number(autoResumeCount || 0),
+        isSubprocess: true,
+        startedAtMs: runRecord.startedAtMs,
+        bridgeRestartInterruptedAtMs: 0,
+      });
+    }
     if (activeRuns.size > 200) {
       for (const [k, rec] of activeRuns.entries()) {
         if (rec.status !== "running") {
@@ -1850,6 +2016,9 @@ export async function createHubServer(opts = {}) {
       const evtType = String(evt.type || "");
       const terminalStatus = TERMINAL_TURN_STATES.get(evtType);
       if (terminalStatus && runRecord.terminalEmitted) return;
+      if (shuttingDownForBridgeRestart && terminalStatus && isSubprocessBackedRun(runRecord)) {
+        return;
+      }
       if (evt.sessionId && (!runRecord.sessionId || evtType === "turn.started")) {
         runRecord.sessionId = String(evt.sessionId);
       }
@@ -1876,6 +2045,8 @@ export async function createHubServer(opts = {}) {
       }
 
       if (terminalStatus) {
+        inFlightRunJournal.remove(runId);
+        startupRunIds.delete(runId);
         runRecord.terminalEmitted = true;
         runRecord.status = terminalStatus;
         runRecord.completedAtMs = Date.now();
@@ -1919,6 +2090,21 @@ export async function createHubServer(opts = {}) {
       if (terminalStatus === "completed") offerTextQuestion();
 
       if (evtType === "turn.started" && runRecord.sessionId) {
+        const subprocessBacked = isSubprocessBackedRun(runRecord);
+        runRecord.isSubprocess = subprocessBacked;
+        if (subprocessBacked) {
+          inFlightRunJournal.patch(runId, {
+            sessionId: runRecord.sessionId,
+            turnId: runRecord.turnId || "",
+            ...(typeof evt.sessionKey === "string" ? { sessionKey: evt.sessionKey } : {}),
+            ...(runRecord.model ? { model: runRecord.model } : {}),
+            ...(runRecord.reasoningEffort !== undefined ? { reasoningEffort: runRecord.reasoningEffort } : {}),
+            isSubprocess: true,
+          });
+        } else {
+          inFlightRunJournal.remove(runId);
+          startupRunIds.delete(runId);
+        }
         if (typeof evt.nativeInputId === "string") runRecord.nativeInputId = evt.nativeInputId;
         recordInputImages();
         resolveStarted({
@@ -1970,6 +2156,11 @@ export async function createHubServer(opts = {}) {
     runRecord.turnPromise = turnPromise;
     turnPromise.then(
       (result) => {
+        if (shuttingDownForBridgeRestart && isSubprocessBackedRun(runRecord)) {
+          return;
+        }
+        inFlightRunJournal.remove(runId);
+        startupRunIds.delete(runId);
         if (result?.detached) {
           upload?.discard();
           const error = makeHttpError("Hub stopped observing the native turn", 503);
@@ -2012,6 +2203,11 @@ export async function createHubServer(opts = {}) {
         }
       },
       (err) => {
+        if (shuttingDownForBridgeRestart && isSubprocessBackedRun(runRecord)) {
+          return;
+        }
+        inFlightRunJournal.remove(runId);
+        startupRunIds.delete(runId);
         upload?.discard();
         if (err?.code === "COPILOT_DESKTOP_BUSY") {
           activeRuns.delete(runId);
@@ -2063,9 +2259,15 @@ export async function createHubServer(opts = {}) {
     if (run.terminalEmitted || run.status !== "running") {
       return { ok: false, error: "Run is no longer active" };
     }
+    const preserveForBridgeRestart = reason === "bridge_restart";
     // Pass the run identity alone. An adapter's session fallback can select another
     // concurrent turn when this run has just exited.
     const result = await adapters.interruptTurn(run.harness, { runId, turnId: run.turnId, ...(reason ? { reason } : {}) });
+    if (!preserveForBridgeRestart && result?.ok !== false) {
+      inFlightRunJournal.remove(runId);
+      startupRunIds.delete(runId);
+      if (run.sessionId) inFlightRunJournal.removeBySession(run.harness, run.sessionId);
+    }
     if (run.status !== "running") {
       return { ok: true, alreadyTerminal: true, status: run.status, sessionId: run.sessionId };
     }
@@ -2123,6 +2325,7 @@ export async function createHubServer(opts = {}) {
   const unifiedAssistant = createUnifiedAssistantManager({
     stateFile: config.assistantFile,
     recoverableRunIds: new Set(recoveryRuns.keys()),
+    bridgeRestartRunIds: new Set(startupInterruptedRuns.map((entry) => entry.runId)),
     startupReady,
     assistantConfig: config.assistant || {},
     getRuntimeContext: async ({ probe = true, fresh = false } = {}) => {
@@ -2240,6 +2443,7 @@ export async function createHubServer(opts = {}) {
         let status = receipt.status;
         let error = "";
         if (status === "running") {
+          const isBridgeInterrupted = Boolean(receipt.bridgeRestartInterrupted || startupRunIds.has(runId));
           if (message?.status === "error") {
             status = "error";
             error = "The recovered worker response records an error.";
@@ -2248,6 +2452,25 @@ export async function createHubServer(opts = {}) {
             return;
           } else if (message?.status === "completed") {
             status = "completed";
+          } else if (isBridgeInterrupted) {
+            const settledByAssistant = unifiedAssistant.settleRecoveredRun(runId, {
+              status: "error",
+              errorCode: "BRIDGE_RESTART_INTERRUPTED",
+              bridgeRestartInterrupted: true,
+              bridgeRestartInterruptedAtMs: Number(receipt.bridgeRestartInterruptedAtMs || startupDetectedAtMs),
+              sessionId,
+              reply: "",
+              error: "Hub restarted while subprocess turn was in flight.",
+              recovered: true,
+            });
+            if (settledByAssistant) {
+              inFlightRunJournal.consumeStartupEntry(runId);
+              startupRunIds.delete(runId);
+            }
+            recoveryRuns.delete(runId);
+            runReceipts.delete(runId);
+            receiptsChanged = true;
+            return;
           } else if (receipt.attempts < MAX_RECOVERY_ATTEMPTS) {
             return;
           } else {
@@ -2675,7 +2898,7 @@ export async function createHubServer(opts = {}) {
           const resolvedSid = detail.session?.id || sid;
           sendJson(res, 200, {
             ...detail,
-            session: decorateSingleSession(detail.session),
+            session: decorateSingleSession(detail.session, detail.messages),
             messages: sanitizeMessagesForResponse(detail.messages),
             pendingInteractions: interactions.list({ harness, sessionId: resolvedSid }),
             pendingInteractionsSeq: eventSeq,
@@ -3244,6 +3467,7 @@ export async function createHubServer(opts = {}) {
           });
           return;
         }
+        inFlightRunJournal.removeBySession(harness, sid);
         sendJson(res, 200, { ok: true, sessionId: sid });
         return;
       }
@@ -4216,10 +4440,141 @@ export async function createHubServer(opts = {}) {
     socket.on("close", () => openSockets.delete(socket));
   });
 
-  function stop() {
+  async function recoverInterruptedWorkbenchSessionsOnStartup() {
+    if (closed) return;
+    const entries = inFlightRunJournal.getStartupEntries();
+    if (!entries.length) return;
+    for (const entry of entries) {
+      if (closed) return;
+      if (!entry || entry.isSubprocess === false) continue;
+      if (!entry.sessionId || String(entry.sessionId).startsWith("pending")) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
+      if (entry.fromAssistant || unifiedAssistant.willRecoverSession(entry.harness, entry.sessionId, entry.runId)) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
+      if (!autoResumeInterruptedSessions) {
+        continue;
+      }
+      if (Number(entry.autoResumeCount || 0) >= MAX_WORKBENCH_BRIDGE_AUTO_RESUMES) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
+      for (let waitIdx = 0; waitIdx < 12; waitIdx += 1) {
+        if (closed) return;
+        const idle = await Promise.resolve(adapters?.isSessionIdle?.(entry.harness, entry.sessionId)).catch(() => true);
+        if (idle !== false) break;
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (closed) return;
+      const detail = await withDeadline(
+        () => adapters.getSessionDetail(entry.harness, entry.sessionId, { limit: 16 }),
+        1500
+      ).catch(() => null);
+      if (closed) return;
+      if (!detail?.session || detail.session.archived || detail.canReply === false) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
+      const cutoff = Number(entry.bridgeRestartInterruptedAtMs || entry.updatedAtMs || startupDetectedAtMs);
+      if (hasPostBridgeRestartAssistantReply(detail.messages, cutoff)) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
+      const alreadyRunning = [...activeRuns.values()].some(
+        (r) => r.status === "running" && r.harness === entry.harness && r.sessionId === entry.sessionId
+      );
+      inFlightRunJournal.consumeStartupEntry(entry.runId);
+      startupRunIds.delete(entry.runId);
+      if (alreadyRunning) continue;
+      try {
+        await runAdapterTurn(
+          entry.harness,
+          {
+            sessionId: entry.sessionId,
+            ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
+            ...(entry.cwd ? { cwd: entry.cwd } : {}),
+            ...(entry.projectId ? { projectId: entry.projectId } : {}),
+            ...(entry.model ? { model: entry.model } : {}),
+            ...(entry.mode ? { mode: entry.mode } : {}),
+            ...(entry.sandbox ? { sandbox: entry.sandbox } : {}),
+            ...(entry.claudeMode ? { claudeMode: entry.claudeMode } : {}),
+            ...(entry.copilotMode ? { copilotMode: entry.copilotMode } : {}),
+            ...(entry.agyMode ? { agyMode: entry.agyMode } : {}),
+            ...(entry.agyPermission ? { agyPermission: entry.agyPermission } : {}),
+            ...(entry.collaborationMode ? { collaborationMode: entry.collaborationMode } : {}),
+            ...(typeof entry.networkAccess === "boolean" ? { networkAccess: entry.networkAccess } : {}),
+            ...(entry.reasoningEffort ? { reasoningEffort: entry.reasoningEffort } : {}),
+            ...(entry.thinking ? { thinking: entry.thinking } : {}),
+            ...(entry.agentId ? { agentId: entry.agentId } : {}),
+            originalUserPrompt: entry.originalUserPrompt || entry.userPrompt || "",
+            prompt: buildWorkbenchBridgeRestartPrompt(config.lang, entry.originalUserPrompt || entry.userPrompt || ""),
+          },
+          {
+            allowTextQuestions: Boolean(entry.allowTextQuestions),
+            skipMemoryMentions: true,
+            autoResumeCount: Number(entry.autoResumeCount || 0) + 1,
+          }
+        );
+      } catch {
+        // Best-effort auto-resume; session remains accessible for manual inspection.
+      }
+    }
+  }
+
+  function stop(stopOpts = {}) {
     if (stopping) return stopping;
+    const isBridgeRestart = Boolean(stopOpts?.bridgeRestart);
+    if (isBridgeRestart) {
+      shuttingDownForBridgeRestart = true;
+    }
     closed = true;
     clearTimeout(recoveryTimer);
+    if (startupRecoveryTimer) {
+      clearTimeout(startupRecoveryTimer);
+      startupRecoveryTimer = null;
+    }
+    if (isBridgeRestart) {
+      const shutdownAtMs = Date.now();
+      const subprocessRuns = [...activeRuns.values()].filter(
+        (run) => run.status === "running" && !run.terminalEmitted && isSubprocessBackedRun(run)
+      );
+      if (subprocessRuns.length > 0) {
+        inFlightRunJournal.markBridgeRestart(
+          subprocessRuns.map((r) => r.runId),
+          shutdownAtMs,
+          subprocessRuns
+            .filter((r) => r.sessionId)
+            .map((r) => ({
+              runId: r.runId,
+              harness: r.harness,
+              sessionId: r.sessionId,
+              turnId: r.turnId || "",
+              ...(r.model ? { model: r.model } : {}),
+              ...(r.reasoningEffort !== undefined ? { reasoningEffort: r.reasoningEffort } : {}),
+              isSubprocess: true,
+              startedAtMs: r.startedAtMs,
+            }))
+        );
+        for (const run of subprocessRuns) {
+          run.bridgeRestartInterrupted = true;
+          run.bridgeRestartInterruptedAtMs = shutdownAtMs;
+          persistRunReceipt(run, { immediate: false });
+        }
+        saveRunReceipts({ immediate: true });
+        unifiedAssistant.markBridgeRestartRuns(
+          subprocessRuns.map((r) => ({ runId: r.runId, harness: r.harness, sessionId: r.sessionId })),
+          shutdownAtMs
+        );
+      }
+    }
     flushRunReceiptsSave();
     stopping = (async () => {
       try { unsubscribeInteractions?.(); } catch {}
@@ -4236,9 +4591,17 @@ export async function createHubServer(opts = {}) {
       await withDeadline(() => Promise.allSettled([
         Promise.resolve().then(() => discovery?.stop?.()),
         ...[...activeRuns.values()]
-          .filter((run) => run.status === "running" && !run.terminalEmitted)
+          .filter(
+            (run) =>
+              run.status === "running" &&
+              !run.terminalEmitted &&
+              (!isBridgeRestart || isSubprocessBackedRun(run))
+          )
           .map(async (run) => {
-            const result = await interruptActiveRunById(run.runId, "shutdown");
+            const result = await interruptActiveRunById(
+              run.runId,
+              isBridgeRestart ? "bridge_restart" : "shutdown"
+            );
             if (result?.ok) await run.turnPromise;
           }),
       ]), 1500);
@@ -4307,6 +4670,13 @@ export async function createHubServer(opts = {}) {
 
   markStartupReady();
   if (recoveryRuns.size) void reconcileRunReceipts();
+  if (startupInterruptedRuns.length > 0) {
+    startupRecoveryTimer = setTimeout(() => {
+      startupRecoveryTimer = null;
+      void recoverInterruptedWorkbenchSessionsOnStartup();
+    }, startupRecoveryDelayMs);
+    startupRecoveryTimer.unref?.();
+  }
 
   const lanUrls = config.getLanUrls(actualPort);
 
@@ -4344,7 +4714,7 @@ if (isDirectModuleRun(import.meta.url)) {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    await hub.stop();
+    await hub.stop({ bridgeRestart: true });
     process.exit(0);
   };
   process.once("SIGINT", shutdown);
