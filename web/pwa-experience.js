@@ -409,3 +409,22 @@ export function registerPwaServiceWorker({
     win.addEventListener?.("load", start, { once: true });
   }
 }
+
+export async function readStandaloneAssetUpdate(moduleUrl, win = typeof window !== "undefined" ? window : null) {
+  if (!win || !isStandalonePwa(win)) return false;
+  const running = new URL(moduleUrl);
+  const current = running.searchParams.get("v");
+  if (!current) return false;
+  try {
+    const response = await win.fetch("/", { cache: "no-store", signal: AbortSignal.timeout(4000) });
+    if (!response.ok) return false;
+    const html = new win.DOMParser().parseFromString(await response.text(), "text/html");
+    const path = [...html.querySelectorAll('script[type="module"][src]')]
+      .map((script) => new URL(script.getAttribute("src"), running))
+      .find((url) => url.origin === running.origin && url.pathname === running.pathname);
+    const latest = path?.searchParams.get("v");
+    return Boolean(latest && latest !== current);
+  } catch {
+    return false;
+  }
+}

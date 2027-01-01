@@ -2647,45 +2647,79 @@ html[data-theme="light"] .code-block { background: #161b26; border-color: rgba(1
   .mlb-nav { width: 34px; height: 46px; font-size: 22px; }
   .mlb-prev { left: 6px; }
   .mlb-next { right: 6px; }
+}
 
-  /* Mobile soft-keyboard open: compact chrome so the focused textarea & typed content stay clearly visible */
-  html.kbd-open .topbar {
-    padding: calc(5px + var(--safe-top, 0px)) max(10px, var(--safe-right, 0px)) 5px max(10px, var(--safe-left, 0px));
-    gap: 4px;
-  }
-  html.kbd-open .topbar .main-tabs { display: none; }
-  html.kbd-open.kbd-hero .hero-stage { padding: 6px 10px 10px; }
-  html.kbd-open.kbd-hero .hero-header,
-  html.kbd-open.kbd-hero .harness-grid,
-  html.kbd-open.kbd-hero .quick-starters { display: none; }
-  html.kbd-open.kbd-hero .composer-studio { border-radius: 12px; }
-  html.kbd-open.kbd-hero .composer-body { padding: 8px 12px 6px; }
-  html.kbd-open.kbd-hero .composer-body textarea { min-height: 84px; max-height: 36dvh; }
-  html.kbd-open.kbd-hero .composer-assist-strip { padding-top: 4px; }
-  html.kbd-open.kbd-hero .composer-footer { padding: 6px 10px 8px; }
-  html.kbd-open .chat-header { padding: 5px 10px; gap: 6px; }
-  html.kbd-open .chat-header .chat-mobile-meta,
-  html.kbd-open .chat-header .mac-sync-receipt,
-  html.kbd-open .chat-header .chat-header-actions,
-  html.kbd-open .chat-header.is-running:not(.is-mobile-expanded) .chat-header-actions,
-  html.kbd-open .chat-header .chat-header-toggle { display: none; }
-  html.kbd-open .live-progress-strip:not(.is-running):not(.is-waiting),
-  html.kbd-open .global-interaction-banner { display: none !important; }
-  html.kbd-open .live-progress-strip.is-running,
-  html.kbd-open .live-progress-strip.is-waiting { padding: 4px 9px; margin-bottom: 4px; font-size: 11px; }
-  html.kbd-open .messages-viewport { padding: 8px 10px 10px; }
-  html.kbd-open .interaction-dock { width: calc(100% - 12px); max-height: 32dvh; margin-bottom: 6px; }
-  html.kbd-open .chat-controls-bar { display: none; }
-  html.kbd-open #planProgressStrip { display: none; }
-  html.kbd-open .followup-bar {
-    width: calc(100% - 12px); margin-bottom: 5px; padding: 6px 9px; gap: 4px;
-  }
-  html.kbd-open .followup-bar textarea { min-height: 28px; max-height: 88px; }
+/* The keyboard can shrink and pan the visual viewport at tablet widths too. */
+html.kbd-open body {
+  position: fixed;
+  inset: var(--vv-top, 0px) 0 auto;
+  height: var(--app-h, 100dvh);
+}
+html[data-platform="ipad"][data-standalone="1"].kbd-open body {
+  /* Home Screen WebKit can move the document while retaining its layout viewport. */
+  position: absolute;
+}
+html[data-platform="ipad"].kbd-open {
+  --keyboard-editor-max: clamp(76px, calc(var(--app-h, 100dvh) - 125px), 130px);
+}
+html.kbd-open .topbar {
+  padding: calc(5px + var(--safe-top, 0px)) max(10px, var(--safe-right, 0px)) 5px max(10px, var(--safe-left, 0px));
+  gap: 4px;
+}
+html.kbd-open .topbar .main-tabs { display: none; }
+html.kbd-open.kbd-hero .hero-stage { padding: 6px 10px 10px; }
+html.kbd-open.kbd-hero .hero-header,
+html.kbd-open.kbd-hero .harness-grid,
+html.kbd-open.kbd-hero .capability-bar,
+html.kbd-open.kbd-hero .quick-starters { display: none; }
+html.kbd-open.kbd-hero .composer-studio { border-radius: 12px; }
+html.kbd-open.kbd-hero .composer-body { padding: 8px 12px 6px; }
+html.kbd-open.kbd-hero .composer-body textarea {
+  min-height: 48px;
+  height: clamp(48px, calc(var(--app-h, 100dvh) - 230px), 84px);
+  max-height: calc(var(--app-h, 100dvh) * 0.36);
+}
+html.kbd-open.kbd-hero .composer-assist-strip { padding-top: 4px; }
+html.kbd-open.kbd-hero .composer-footer { padding: 6px 10px 8px; }
+html.kbd-open .chat-header { padding: 5px 10px; gap: 6px; }
+html.kbd-open .chat-header .chat-mobile-meta,
+html.kbd-open .chat-header .mac-sync-receipt,
+html.kbd-open .chat-header .chat-header-actions,
+html.kbd-open .chat-header.is-running:not(.is-mobile-expanded) .chat-header-actions,
+html.kbd-open .chat-header .chat-header-toggle { display: none; }
+html.kbd-open .live-progress-strip:not(.is-running):not(.is-waiting),
+html.kbd-open .global-interaction-banner { display: none !important; }
+html.kbd-open .live-progress-strip.is-running,
+html.kbd-open .live-progress-strip.is-waiting { padding: 4px 9px; margin-bottom: 4px; font-size: 11px; }
+html.kbd-open .messages-viewport { padding: 8px 10px 10px; }
+html.kbd-open .interaction-dock { width: calc(100% - 12px); max-height: calc(var(--app-h, 100dvh) * 0.32); margin-bottom: 6px; }
+html.kbd-open .chat-controls-bar { display: none; }
+html.kbd-open #planProgressStrip { display: none; }
+html.kbd-open .followup-bar {
+  margin-bottom: 5px; padding: 6px 9px; gap: 4px;
+}
+html.kbd-open .followup-bar textarea { min-height: 28px; max-height: 88px; }
+html[data-platform="ipad"].kbd-open .followup-bar textarea {
+  min-height: 76px;
+  max-height: var(--keyboard-editor-max);
+  overflow-y: auto;
+}
+html[data-platform="ipad"].kbd-open .interaction-dock {
+  flex-shrink: 1;
+  min-height: 0;
+}
+html[data-platform="ipad"].kbd-open .composer-image-previews,
+html[data-platform="ipad"].kbd-open .composer-quote-previews {
+  max-height: 48px;
+  overflow-y: auto;
+}
+html.kbd-open .toast-stack {
+  top: calc(var(--vv-top, 0px) + var(--topbar-actual-h, 52px) + 6px);
+  bottom: auto; right: 10px; max-width: calc(100vw - 20px);
+}
+
+@media (max-width: 680px) {
   html.kbd-open .ca-mini-trigger { width: 28px; height: 28px; min-width: 28px; min-height: 28px; font-size: 12.5px; }
-  html.kbd-open .toast-stack {
-    top: calc(var(--vv-top, 0px) + var(--topbar-actual-h, 52px) + 6px);
-    bottom: auto; right: 10px; max-width: calc(100vw - 20px);
-  }
 }
 
 @media (max-width: 680px) and (pointer: coarse) {
@@ -3150,4 +3184,9 @@ html[data-theme="light"] .user-quote-card {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* A text size of 16px prevents focus zoom in iPadOS Safari. */
+@media (any-pointer: coarse) {
+  .chat-title-input, .iq-input { font-size: 16px; }
 }

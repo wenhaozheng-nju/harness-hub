@@ -1449,10 +1449,24 @@ html[data-theme="light"] .ast-accept-card.verdict-partial {
   .ast-composer-foot {
     display: none;
   }
+}
 
-  html.kbd-open .ast-header-controls {
-    display: none;
-  }
+html.kbd-open .ast-header-controls {
+  display: none;
+}
+html.kbd-open .ast-composer-wrap {
+  padding-block: 6px;
+}
+@media (any-pointer: coarse) {
+  .ast-composer-input { font-size: 16px; }
+}
+html.kbd-open .ast-composer-input {
+  max-height: min(100px, calc(var(--app-h, 100dvh) * 0.35));
+}
+html[data-platform="ipad"].kbd-open .ast-composer-input {
+  min-height: 76px;
+  max-height: var(--keyboard-editor-max);
+  overflow-y: auto;
 }
 
 .ast-thread-item {

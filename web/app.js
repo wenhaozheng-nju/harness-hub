@@ -40,12 +40,15 @@ import { mountComposerVoice } from "./composer-voice.js";
 import {
   shouldAutoFocusPickerSearch,
   triggerHaptic,
+  detectPlatformKind,
+  isStandalonePwa,
   syncStandaloneRootAttributes,
   mountTopbarHeightObserver,
   mountSheetSwipeToDismiss,
   mountEdgeSwipeDrawer,
   mountAppLifecycle,
   registerPwaServiceWorker,
+  readStandaloneAssetUpdate,
 } from "./pwa-experience.js";
 import { mountComposerQuotes, mountSelectionQuotePopover } from "./quote-reply.js";
 import {
@@ -10556,18 +10559,18 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.__hhGetActivePickerSelect = () => activePickerSelect;
 
   (function boot() {
-    let blurCloseTimer = null;
-    let lastViewportW = window.innerWidth || 0;
-    let lastViewportOrient = (window.innerWidth || 0) > (window.innerHeight || 0) ? "L" : "P";
-    const getViewportBucket = (w, orient) => orient + ":" + Math.round((w || 0) / 40);
-    const maxViewportHByBucket = new Map();
-    let maxObservedViewportH = window.visualViewport ? window.visualViewport.height : (window.innerHeight || 0);
-    if (maxObservedViewportH > 0) {
-      maxViewportHByBucket.set(getViewportBucket(lastViewportW, lastViewportOrient), maxObservedViewportH);
-    }
+    const root = document.documentElement;
+    const touchInput = window.matchMedia?.("(any-pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+    const standaloneIPad = detectPlatformKind(window) === "ipad" && isStandalonePwa(window);
+    let restingViewport = null;
+    let keyboardOpen = false;
+    let touchedEditor = null;
+    let sawKeyboardResize = false;
+    let updateCheckInFlight = false;
 
     const isEditableTarget = (el) => {
-      if (!el) return false;
+      if (!el || el.readOnly || el.disabled || el.classList.contains("op-search")) return false;
+      if (el.isContentEditable) return true;
       const tag = el.tagName;
       if (tag === "TEXTAREA") return true;
       if (tag === "INPUT") {
@@ -10577,15 +10580,10 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       return false;
     };
 
-    const syncTopbarActualHeight = () => {
-      const tb = document.querySelector(".topbar");
-      if (tb && tb.offsetHeight > 0) {
-        document.documentElement.style.setProperty("--topbar-actual-h", tb.offsetHeight + "px");
-      }
-    };
+    const isMainComposer = (el) => ["followupInput", "astComposerInput", "inputPrompt"].includes(el?.id);
 
     const ensureFocusedInputVisible = (el) => {
-      if (!el || window.innerWidth > 680) return;
+      if (!el || document.activeElement !== el) return;
       if (el.id === "followupInput" || el.id === "astComposerInput") {
         return;
       }
@@ -10604,84 +10602,77 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       }
     };
 
-    const syncViewportHeight = (opts) => {
-      const forceReset = opts === true;
+    let lastWrittenAppH = "";
+    let lastWrittenVvTop = "";
+    const syncViewportHeight = () => {
       const vv = window.visualViewport;
-      const h = vv ? vv.height : window.innerHeight;
-      const w = window.innerWidth || 0;
-      const orient = w > (window.innerHeight || 0) ? "L" : "P";
-      const bucket = getViewportBucket(w, orient);
-      const topOffset = vv && w <= 680 ? Math.max(0, Math.round(vv.offsetTop || 0)) : 0;
+      const layoutHeight = window.innerHeight;
+      const width = window.innerWidth;
+      const zoomed = Math.abs((vv?.scale || 1) - 1) > 0.02;
+      const measuredHeight = zoomed ? layoutHeight : (vv?.height || layoutHeight);
       const active = document.activeElement;
-      const editing = isEditableTarget(active) && !active.classList.contains("op-search");
-      const widthChangedSignificantly = Math.abs(w - lastViewportW) > 60;
-      const orientChanged = orient !== lastViewportOrient;
-      if ((forceReset || widthChangedSignificantly || orientChanged) && !editing) {
-        maxObservedViewportH = h;
-        maxViewportHByBucket.set(bucket, h);
-      } else {
-        const bucketMax = maxViewportHByBucket.get(bucket) || 0;
-        if (!editing && h > bucketMax) {
-          maxViewportHByBucket.set(bucket, h);
-          maxObservedViewportH = h;
-        } else {
-          maxObservedViewportH = bucketMax || h;
-        }
+      const editing = isEditableTarget(active);
+      const sameWidth = restingViewport && Math.abs(width - restingViewport.width) < 60;
+      const layoutOcclusion = layoutHeight - measuredHeight;
+      // Safari only resizes the visual viewport. Some touch browsers also
+      // resize their layout viewport, so compare with the last unoccluded height.
+      const touchResize = touchInput && sameWidth && restingViewport.height - measuredHeight > 95;
+      keyboardOpen = !zoomed && (editing || keyboardOpen) && (layoutOcclusion > 95 || touchResize);
+      if (keyboardOpen && touchedEditor === active) sawKeyboardResize = true;
+      // A Home Screen app can leave both viewport heights unchanged when its
+      // keyboard covers the editor. Reserve room only after a touch on a composer.
+      const fallback = standaloneIPad && width > layoutHeight && !zoomed && !keyboardOpen &&
+        editing && touchedEditor === active && !sawKeyboardResize;
+      const height = fallback ? Math.min(285, Math.round(layoutHeight * 0.34)) : measuredHeight;
+      if (!zoomed && !keyboardOpen && layoutOcclusion <= 95 && (!editing || !sameWidth || measuredHeight > restingViewport.height)) {
+        restingViewport = { width, height: measuredHeight };
       }
-      lastViewportW = w;
-      lastViewportOrient = orient;
-      if (h > 100) {
-        document.documentElement.style.setProperty("--app-h", Math.round(h) + "px");
+
+      const nextAppH = Math.round(height) + "px";
+      if (height > 0 && nextAppH !== lastWrittenAppH) {
+        lastWrittenAppH = nextAppH;
+        root.style.setProperty("--app-h", nextAppH);
       }
-      document.documentElement.style.setProperty("--vv-top", topOffset + "px");
-      if (window.innerWidth <= 680) {
-        const shrunk = maxObservedViewportH > 0 && maxObservedViewportH - h > 95;
-        const kbdActive = editing || shrunk;
-        document.documentElement.classList.toggle("kbd-open", kbdActive);
-        const inHero = Boolean(editing && $("launchForm")?.contains(active));
-        document.documentElement.classList.toggle("kbd-hero", kbdActive && inHero);
-      } else {
-        document.documentElement.classList.remove("kbd-open", "kbd-hero");
-        document.documentElement.style.setProperty("--vv-top", "0px");
+      const visualOffset = Math.max(0, vv?.offsetTop || 0);
+      const pageOffset = Math.max(0, vv?.pageTop || 0, (window.scrollY || 0) + visualOffset);
+      const top = keyboardOpen || fallback ? Math.round(standaloneIPad ? pageOffset : visualOffset) : 0;
+      const nextVvTop = top + "px";
+      if (nextVvTop !== lastWrittenVvTop) {
+        lastWrittenVvTop = nextVvTop;
+        root.style.setProperty("--vv-top", nextVvTop);
       }
-      syncTopbarActualHeight();
-      if (editing && window.innerWidth <= 680) {
-        requestAnimationFrame(() => ensureFocusedInputVisible(active));
-      }
+      root.classList.toggle("kbd-open", keyboardOpen || fallback);
+      root.classList.toggle("kbd-standalone-fallback", fallback);
+      root.classList.toggle("kbd-hero", Boolean((keyboardOpen || fallback) && editing && $("launchForm")?.contains(active)));
+      if ((keyboardOpen || fallback) && editing) ensureFocusedInputVisible(active);
+    };
+    let vvSyncRaf = 0;
+    const scheduleSyncViewportHeight = () => {
+      if (vvSyncRaf) return;
+      vvSyncRaf = requestAnimationFrame(() => {
+        vvSyncRaf = 0;
+        syncViewportHeight();
+      });
     };
 
     document.addEventListener("focusin", (ev) => {
-      if (window.innerWidth > 680) return;
-      const target = ev.target;
-      if (!isEditableTarget(target) || target.classList.contains("op-search")) return;
-      if (blurCloseTimer) {
-        clearTimeout(blurCloseTimer);
-        blurCloseTimer = null;
-      }
-      if (!target.classList.contains("chat-title-input")) {
-        setChatHeaderExpanded(false);
-      }
-      document.documentElement.classList.add("kbd-open");
-      const inHero = Boolean($("launchForm")?.contains(target));
-      document.documentElement.classList.toggle("kbd-hero", inHero);
-      syncViewportHeight();
-      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 60);
-      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 240);
-      setTimeout(() => { syncViewportHeight(); ensureFocusedInputVisible(target); }, 450);
+      if (!isEditableTarget(ev.target)) return;
+      if (window.innerWidth <= 680 && !ev.target.classList.contains("chat-title-input")) setChatHeaderExpanded(false);
+      scheduleSyncViewportHeight();
+      // Safari can finish its focus animation after the first resize event.
+      setTimeout(scheduleSyncViewportHeight, 350);
     });
-
-    document.addEventListener("focusout", () => {
-      if (window.innerWidth > 680) return;
-      if (blurCloseTimer) clearTimeout(blurCloseTimer);
-      blurCloseTimer = setTimeout(() => {
-        blurCloseTimer = null;
-        const active = document.activeElement;
-        if (isEditableTarget(active) && !active.classList.contains("op-search")) return;
-        document.documentElement.classList.remove("kbd-open", "kbd-hero");
-        document.documentElement.style.setProperty("--vv-top", "0px");
-        try { window.scrollTo(0, 0); } catch {}
-        syncViewportHeight();
-      }, 190);
+    if (standaloneIPad) {
+      document.addEventListener("pointerdown", ({ target, pointerType }) => {
+        if (pointerType !== "touch" || !isMainComposer(target)) return;
+        touchedEditor = target;
+        sawKeyboardResize = false;
+        scheduleSyncViewportHeight();
+      }, { passive: true });
+    }
+    document.addEventListener("focusout", ({ target }) => {
+      if (touchedEditor === target) touchedEditor = null;
+      scheduleSyncViewportHeight();
     });
 
     const taMeasureCache = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -10735,19 +10726,22 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     });
 
     syncViewportHeight();
-    window.addEventListener("resize", syncViewportHeight);
+    window.addEventListener("resize", scheduleSyncViewportHeight);
     window.addEventListener("orientationchange", () => {
-      const active = document.activeElement;
-      const editing = isEditableTarget(active) && !active.classList.contains("op-search");
-      if (!editing) {
-        maxViewportHByBucket.clear();
-        maxObservedViewportH = 0;
-      }
-      setTimeout(() => syncViewportHeight(!editing), 120);
-      setTimeout(() => syncViewportHeight(false), 320);
+      restingViewport = null;
+      scheduleSyncViewportHeight();
+      setTimeout(scheduleSyncViewportHeight, 350);
     });
-    window.visualViewport?.addEventListener("resize", syncViewportHeight);
-    window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+    window.visualViewport?.addEventListener("resize", scheduleSyncViewportHeight);
+    window.visualViewport?.addEventListener("scroll", scheduleSyncViewportHeight);
+    if (standaloneIPad) {
+      window.addEventListener("scroll", scheduleSyncViewportHeight, { passive: true });
+      window.addEventListener("pageshow", scheduleSyncViewportHeight);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") scheduleSyncViewportHeight();
+        else touchedEditor = null;
+      });
+    }
     syncStandaloneRootAttributes();
     mountTopbarHeightObserver();
     mountEdgeSwipeDrawer({
@@ -10777,6 +10771,14 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
         if (!state.authenticated) return;
         if (!state.es || state.es.readyState !== EventSource.OPEN) connectSSE();
         void refreshBootstrapSilent();
+        if (standaloneIPad && !updateCheckInFlight && !isEditableTarget(document.activeElement)) {
+          updateCheckInFlight = true;
+          void readStandaloneAssetUpdate(import.meta.url).then((available) => {
+            if (available && document.visibilityState === "visible" && !isEditableTarget(document.activeElement)) {
+              window.location.reload();
+            }
+          }).finally(() => { updateCheckInFlight = false; });
+        }
         if (state.activeView === "assistant") {
           void ensureAssistantLoaded({ force: false, probe: false });
         }
