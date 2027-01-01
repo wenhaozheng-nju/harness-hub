@@ -3896,7 +3896,7 @@ async function sendFollowupPayload(params, { fromQueue = false, onAccepted } = {
         ? "Claude Desktop 暂扣消息，请在桌面确认" : "已提交插话，等待 Claude Desktop 确认送达")
         : antigravitySteer ? (res.steered === true ? "已插话引导反重力当前轮次" : "已提交反重力插话，等待原生会话确认")
         : res.steered === true ? "已引导 Copilot 当前轮次" : res.delivery === "queued"
-        ? "Copilot App 已将此消息排入下一轮" : "Copilot App 已接收消息，可在会话中查看送达状态");
+        ? "Copilot 已将此消息排入下一轮" : "Copilot 已接收消息，正在等待原生会话确认送达");
       return true;
     }
     if (!expectedTurnId && state.activeSession?.harness === harness && state.activeSession?.id === id) {

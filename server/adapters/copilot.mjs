@@ -2044,8 +2044,8 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
       if (!active.canSteer || typeof active.steerAcp !== "function") {
         throw acpSteerError(503, "COPILOT_ACP_STEER_UNAVAILABLE", "This Copilot CLI version does not support mid-turn ACP steering.");
       }
-      await active.steerAcp(text);
-      return { sessionId, turnId: active.turnId, steered: true };
+      const delivery = await active.steerAcp(text);
+      return { sessionId, turnId: active.turnId, steered: delivery === "steering", accepted: true, delivery };
     }
     const { map, aliasToCanonical } = await scanLocalSessions({ targetId: sessionId });
     const found = map.get(sessionId) || map.get(aliasToCanonical.get(sessionId));
@@ -3080,6 +3080,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         let loadingHistory = false;
         let promptActive = false;
         let steeringInFlight = false;
+        const awaitingSteeringDelivery = [];
         let acpSessionId = record.cliSessionId || "";
         let nextRpcId = 1;
         let stderrBuf = "";
@@ -3141,6 +3142,43 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           });
         };
 
+        const forgetSteeringDelivery = (request) => {
+          const index = awaitingSteeringDelivery.indexOf(request);
+          if (index !== -1) awaitingSteeringDelivery.splice(index, 1);
+        };
+
+        const saveNativeFollowup = (data, text) => {
+          const now = Date.now();
+          const input = {
+            id: data.messageId || `msg_${crypto.randomBytes(4).toString("hex")}`,
+            role: "user",
+            text,
+            status: "completed",
+            delivery: data.delivery,
+            ...(data.delivery === "steering" ? { steering: true } : {}),
+            ...(data.interactionId ? { turnId: "desktop:" + data.interactionId } : {}),
+            createdAtMs: now,
+          };
+          const emitMessage = (type, message) => emit({ type, runId: activeKey, harness: "copilot",
+            sessionId: sid, message: { ...message } });
+          if (assistantMsg.text) {
+            assistantMsg.status = "completed";
+            emitMessage("message.completed", assistantMsg);
+            assistantMsg = { id: `msg_${crypto.randomBytes(4).toString("hex")}`,
+              role: "assistant", text: "", status: "running", createdAtMs: now };
+            record.messages.push(input, assistantMsg);
+            emitMessage("message.created", input);
+            emitMessage("message.created", assistantMsg);
+          } else {
+            const index = record.messages.indexOf(assistantMsg);
+            if (index >= 0) record.messages.splice(index, 0, input);
+            else record.messages.push(input);
+            emitMessage("message.created", input);
+          }
+          record.session.updatedAtMs = Math.max(now, Number(record.session.updatedAtMs) + 1 || 0);
+          void persistRecord().catch(() => {});
+        };
+
         const active = {
           child,
           runId: activeKey,
@@ -3162,6 +3200,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               throw acpSteerError(409, "COPILOT_ACP_STEER_BUSY", "A steering message is already being submitted to this Copilot turn.");
             }
             steeringInFlight = true;
+            const request = { text, interactionId: active.nativeInteractionId, delivery: "" };
+            const confirmed = new Promise((resolve) => { request.confirm = resolve; });
+            awaitingSteeringDelivery.push(request);
+            let confirmationTimer;
             try {
               let res;
               try {
@@ -3174,76 +3216,27 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                   120_000
                 );
               } catch (err) {
-                if (finished || !promptActive) {
-                  throw acpSteerError(409, "COPILOT_ACP_TURN_CHANGED", "The active Copilot turn has already finished.");
-                }
+                if (request.delivery) return request.delivery;
                 throw acpSteerError(
                   502,
                   "COPILOT_ACP_STEER_UNCONFIRMED",
                   scrubSecrets(err?.message || "Copilot ACP did not confirm delivery.")
                 );
               }
+              if (request.delivery) return request.delivery;
               if (res?.outcome === "injected") {
-                const steerTs = Date.now();
-                const steeredUserMsg = {
-                  id: `msg_${crypto.randomBytes(4).toString("hex")}`,
-                  role: "user",
-                  text,
-                  status: "completed",
-                  createdAtMs: steerTs,
-                };
-                if (assistantMsg.text) {
-                  assistantMsg.status = "completed";
-                  emit({
-                    type: "message.completed",
-                    runId: activeKey,
-                    harness: "copilot",
-                    sessionId: sid,
-                    message: { ...assistantMsg },
-                  });
-                  assistantMsg = {
-                    id: `msg_${crypto.randomBytes(4).toString("hex")}`,
-                    role: "assistant",
-                    text: "",
-                    status: "running",
-                    createdAtMs: steerTs,
-                  };
-                  record.messages.push(steeredUserMsg, assistantMsg);
-                  emit({
-                    type: "message.created",
-                    runId: activeKey,
-                    harness: "copilot",
-                    sessionId: sid,
-                    message: { ...steeredUserMsg },
-                  });
-                  emit({
-                    type: "message.created",
-                    runId: activeKey,
-                    harness: "copilot",
-                    sessionId: sid,
-                    message: { ...assistantMsg },
-                  });
-                } else {
-                  const idx = record.messages.indexOf(assistantMsg);
-                  if (idx >= 0) record.messages.splice(idx, 0, steeredUserMsg);
-                  else record.messages.push(steeredUserMsg);
-                  emit({
-                    type: "message.created",
-                    runId: activeKey,
-                    harness: "copilot",
-                    sessionId: sid,
-                    message: { ...steeredUserMsg },
-                  });
-                }
-                record.session.updatedAtMs = Math.max(steerTs, (Number(record.session.updatedAtMs) || 0) + 1);
-                await persistRecord().catch(() => {});
-                return { outcome: "injected" };
+                // The ACK means accepted; the native user event determines delivery.
+                return await Promise.race([confirmed, new Promise((resolve) => {
+                  confirmationTimer = setTimeout(resolve, 1200, "pending");
+                })]);
               }
               if (res?.outcome === "promptRequired") {
+                forgetSteeringDelivery(request);
                 throw acpSteerError(409, "COPILOT_ACP_TURN_CHANGED", "The active Copilot turn has already finished.");
               }
               throw acpSteerError(502, "COPILOT_ACP_STEER_UNCONFIRMED", "Copilot ACP did not confirm delivery.");
             } finally {
+              clearTimeout(confirmationTimer);
               steeringInFlight = false;
             }
           },
@@ -3281,6 +3274,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           if (finished) return;
           finished = true;
           promptActive = false;
+          for (const request of awaitingSteeringDelivery.splice(0)) request.confirm("pending");
           clearInteractionsForRun(activeKey, "run_failed");
           failPendingRpc(err instanceof Error ? err : new Error(String(err)));
           if (acpSessionId) {
@@ -3312,6 +3306,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           if (finished) return;
           finished = true;
           promptActive = false;
+          for (const request of awaitingSteeringDelivery.splice(0)) request.confirm("pending");
           clearInteractionsForRun(activeKey, interrupted ? "interrupted" : "completed");
           failPendingRpc(new Error("Copilot ACP turn finished"));
           if (acpSessionId && !interrupted) {
@@ -3520,6 +3515,22 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           if (msg.method === "github.com/copilot/sessionEvent") {
             const evt = params.event && typeof params.event === "object" ? params.event : params;
             const evtData = evt.data || {};
+            const root = !evt.agentId && !evtData.agentId && !evtData.parentToolCallId &&
+              !String(evtData.source || "").startsWith("agent-");
+            if (!loadingHistory && promptActive && root && evt.type === "assistant.turn_start" && evtData.interactionId) {
+              active.nativeInteractionId = evtData.interactionId;
+            }
+            if (!loadingHistory && promptActive && root && evt.type === "user.message" &&
+                (evtData.delivery === "steering" || evtData.delivery === "queued")) {
+              const request = awaitingSteeringDelivery.find((entry) => entry.text === evtData.content &&
+                (evtData.delivery === "queued" || !entry.interactionId || entry.interactionId === evtData.interactionId));
+              if (request) {
+                forgetSteeringDelivery(request);
+                request.delivery = evtData.delivery;
+                saveNativeFollowup(evtData, request.text);
+                request.confirm(request.delivery);
+              }
+            }
             if (["elicitation.completed", "permission.completed", "user_input.completed", "human_response.recorded"].includes(evt.type)) {
               const toolCallId = String(evtData.toolCallId || "");
               const rawId = String(evtData.requestId ?? "");
@@ -3603,7 +3614,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 clientInfo: { name: "harness-hub", version: "1.0.0" },
                 clientCapabilities: {
                   elicitation: { form: {}, url: {} },
-                  _meta: { sessionEvents: true },
+                  _meta: { sessionEvents: true, "github.com/copilot": { interactive: true, events: ["user.message", "assistant.turn_start"] } },
                 },
               },
               15_000

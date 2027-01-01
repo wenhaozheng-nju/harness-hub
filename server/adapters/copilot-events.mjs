@@ -156,7 +156,8 @@ export function parseCopilotEvents(rawText, sessionId, stat) {
         role: "user",
         text,
         ...((interactionId || (data.delivery === 'steering' && rootInteractionId)) ? { turnId: 'desktop:' + (interactionId || rootInteractionId) } : {}),
-        ...(data.delivery === "steering" ? { delivery: 'steering', steering: true } : {}),
+        ...(data.delivery === "steering" ? { delivery: 'steering', steering: true }
+          : data.delivery === "queued" ? { delivery: 'queued' } : {}),
         status: "completed",
         createdAtMs: msgTs
       });

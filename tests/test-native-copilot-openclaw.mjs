@@ -760,6 +760,12 @@ rl.on("line", (line) => {
   } else if (msg.method === "_session/steering") {
     const steered = msg.params?.prompt?.[0]?.text || "";
     send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "injected" } });
+    if (steered === "Awaiting native confirmation") return;
+    const delivery = steered === "Queued by native runtime" ? "queued" : "steering";
+    send({ jsonrpc: "2.0", method: "github.com/copilot/sessionEvent", params: {
+      type: "user.message", data: { interactionId: delivery === "queued" ? "later-turn" : "current-turn", content: steered, delivery },
+    } });
+    if (delivery === "queued") return;
     setTimeout(() => {
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Handled steer: " + steered } } } });
       send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
@@ -815,17 +821,26 @@ rl.on("line", (line) => {
     assert.equal((await staleRes.json()).code, "COPILOT_ACP_TURN_CHANGED");
   }
 
-  const steerRes = await fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
+  const steer = (prompt) => fetch(hub.url + "/api/sessions/copilot/" + started.sessionId + "/steer", {
     method: "POST",
     headers: { origin: hub.url, "content-type": "application/json" },
-    body: JSON.stringify({ expectedTurnId: started.turnId, prompt: "Mid-turn addition" }),
+    body: JSON.stringify({ expectedTurnId: started.turnId, prompt }),
   });
+  for (const [prompt, delivery] of [["Awaiting native confirmation", "pending"], ["Queued by native runtime", "queued"]]) {
+    const receipt = await steer(prompt);
+    assert.equal(receipt.status, 200);
+    assert.deepEqual(await receipt.json(), { ok: true, sessionId: started.sessionId,
+      turnId: started.turnId, steered: false, accepted: true, delivery });
+  }
+  const steerRes = await steer("Mid-turn addition");
   assert.equal(steerRes.status, 200);
   assert.deepEqual(await steerRes.json(), {
     ok: true,
     sessionId: started.sessionId,
     turnId: started.turnId,
     steered: true,
+    accepted: true,
+    delivery: "steering",
   });
 
   let finalDetail = null;
@@ -843,6 +858,7 @@ rl.on("line", (line) => {
     [
       ["user", "Initial ACP prompt"],
       ["assistant", "First part."],
+      ["user", "Queued by native runtime"],
       ["user", "Mid-turn addition"],
       ["assistant", "Handled steer: Mid-turn addition"],
     ]

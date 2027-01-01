@@ -434,8 +434,8 @@ function steeringFixture(receipt) {
 await test("Copilot accepted queued and pending delivery is not falsely reported as failed", async () => {
   for (const [receipt, message] of [
     [{ steered: true, turnId: "turn" }, "已引导 Copilot 当前轮次"],
-    [{ accepted: true, steered: false, delivery: "queued", turnId: "turn" }, "Copilot App 已将此消息排入下一轮"],
-    [{ accepted: true, steered: false, delivery: "pending", turnId: "turn" }, "Copilot App 已接收消息，可在会话中查看送达状态"],
+    [{ accepted: true, steered: false, delivery: "queued", turnId: "turn" }, "Copilot 已将此消息排入下一轮"],
+    [{ accepted: true, steered: false, delivery: "pending", turnId: "turn" }, "Copilot 已接收消息，正在等待原生会话确认送达"],
   ]) {
     const fixture = steeringFixture(receipt);
     assert.equal(await fixture.send(), true);
