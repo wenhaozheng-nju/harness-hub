@@ -59,6 +59,34 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     fs.writeFileSync("prompt-invoked", "true");
     promptId = id;
     const text = params.prompt?.[0]?.text;
+    if (text.startsWith("native-terminal:")) {
+      const mode = text.slice("native-terminal:".length);
+      const notify = (type, data, extra = {}) => send({
+        method: "github.com/copilot/sessionEvent", params: { event: { type, data, ...extra } },
+      });
+      notify("user.message", { messageId: "original-input", interactionId: "original-interaction" });
+      notify("assistant.turn_start", { interactionId: "original-interaction" });
+      if (mode === "queued") {
+        notify("user.message", { messageId: "queued-input", interactionId: "queued-interaction", delivery: "queued" });
+        notify("assistant.turn_start", { interactionId: "queued-interaction" });
+      }
+      if (mode === "user-abort" || mode === "foreign-abort") {
+        notify("abort", { reason: "user_initiated", interactionId: mode === "user-abort" ? "original-interaction" : "other" });
+      } else if (["end_turn", "cancelled", "exit", "queued", "subagent"].includes(mode)) {
+        notify("session.error", { originatingMessageId: "original-input", message: "Native model HTTP stream timed out" },
+          mode === "subagent" ? { agentId: "side-task" } : {});
+      }
+      if (mode === "exit") return process.stdout.write("", () => process.exit(0));
+      const stopReason = mode === "max_tokens" ? "max_tokens"
+        : ["cancelled", "bare-cancel", "user-abort", "foreign-abort"].includes(mode) ? "cancelled" : "end_turn";
+      if (mode === "success") {
+        send({ method: "session/update", params: { update: {
+          sessionUpdate: "agent_message_chunk", content: { text: "Continued in the same session." },
+        } } });
+      }
+      receipt(id, mode === "missing" ? {} : { stopReason });
+      return;
+    }
     if (text === "stall-on-view") {
       fs.writeFileSync("stall-pid", String(process.pid));
       process.on("SIGTERM", () => {});
@@ -238,6 +266,32 @@ test("ACP blocks the prompt when an explicitly selected Copilot model is rejecte
   fs.writeFileSync(path.join(cwd, "legacy-model-receipt"), "");
   await start();
   assert.equal(fs.existsSync(path.join(cwd, "prompt-invoked")), true);
+});
+
+test("ACP distinguishes native errors, other turns, and confirmed stops", { timeout: 10000 }, async () => {
+  const adapter = createCopilotAdapter({ config: { copilotBin, copilotHome, stateDir } });
+  const failures = new Map([
+    ...["end_turn", "cancelled", "exit"].map((mode) => [mode, /Native model HTTP stream timed out/]),
+    ["bare-cancel", /without a user stop receipt/],
+    ["foreign-abort", /without a user stop receipt/],
+    ["max_tokens", /output token limit/],
+    ["missing", /no stop reason/],
+  ]);
+  for (const mode of [...failures.keys(), "queued", "subagent", "user-abort"]) {
+    const events = [];
+    const cwd = fs.mkdtempSync(path.join(root, "native-terminal-"));
+    const done = adapter.startTurn({ cwd, prompt: "native-terminal:" + mode, onEvent: (event) => events.push(event) });
+    if (failures.has(mode)) await assert.rejects(done, failures.get(mode), mode);
+    else await done;
+    const terminals = events.filter(({ type }) => ["turn.error", "turn.completed", "turn.interrupted"].includes(type));
+    assert.equal(terminals.length, 1, mode);
+    assert.equal(terminals[0].type, failures.has(mode) ? "turn.error" : mode === "user-abort" ? "turn.interrupted" : "turn.completed", mode);
+    if (mode === "end_turn") {
+      const resumed = await adapter.startTurn({ sessionId: terminals[0].sessionId, cwd, prompt: "native-terminal:success" });
+      assert.equal(resumed.sessionId, terminals[0].sessionId);
+      assert.equal(resumed.reply, "Continued in the same session.");
+    }
+  }
 });
 
 test("failed ACP setup does not silently start an unanswerable print-mode turn", { timeout: 10000 }, async () => {

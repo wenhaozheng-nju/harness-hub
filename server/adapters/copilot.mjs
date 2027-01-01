@@ -3121,6 +3121,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
         const pendingTools = new Map();
         let steeringInFlight = false;
         const awaitingSteeringDelivery = [];
+        const promptInteractionsByMessage = new Map();
+        let nativePromptFailure = null;
+        let nativeUserAbortInteraction = null;
         let acpSessionId = record.cliSessionId || "";
         let nextRpcId = 1;
         let stderrBuf = "";
@@ -3304,6 +3307,10 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
           },
         };
         activeProcs.set(activeKey, active);
+
+        const currentInteraction = () => active.nativeInteractionId || "";
+        const currentNativePromptError = () => nativePromptFailure?.interactionId === currentInteraction()
+          ? nativePromptFailure.error : "";
 
         const cleanupProcess = () => {
           try {
@@ -3620,7 +3627,26 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               !String(evtData.source || "").startsWith("agent-");
             if (promptActive && root && evt.type === "assistant.turn_start") {
               recordPromptProgress();
-              if (evtData.interactionId) active.nativeInteractionId = evtData.interactionId;
+              if (evtData.interactionId) active.nativeInteractionId = String(evtData.interactionId);
+            }
+            if (promptActive && root && evt.type === "user.message" && evtData.messageId && evtData.interactionId) {
+              promptInteractionsByMessage.set(String(evtData.messageId), String(evtData.interactionId));
+            }
+            if (promptActive && root && evt.type === "session.error") {
+              const failedInteraction = evtData.originatingMessageId
+                ? promptInteractionsByMessage.get(String(evtData.originatingMessageId))
+                : String(evtData.interactionId || currentInteraction());
+              if (failedInteraction === currentInteraction()) {
+                recordPromptProgress();
+                const reason = scrubSecrets(String(evtData.message || evtData.error?.message || evtData.error || "Native Copilot execution failed").trim()).slice(0, 420);
+                nativePromptFailure = { interactionId: failedInteraction, error: "Copilot ACP native turn failed: " + reason };
+                emit({ type: "tool.started", runId: activeKey, harness: "copilot", sessionId: sid, turnId,
+                  messageId: "copilot-native-error-" + (evt.id || activeKey), title: "Copilot native turn failed",
+                  text: reason, status: "error", timestampMs: Date.now() });
+              }
+            }
+            if (promptActive && root && evt.type === "abort" && evtData.reason === "user_initiated") {
+              nativeUserAbortInteraction = String(evtData.interactionId || currentInteraction());
             }
             if (!loadingHistory && promptActive && root && evt.type === "user.message" &&
                 (evtData.delivery === "steering" || evtData.delivery === "queued")) {
@@ -3711,7 +3737,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             void finalizeCompleted(true);
             return;
           }
-          const safeErr = stderrBuf.trim() || `copilot --acp exited unexpectedly with code ${code}`;
+          const safeErr = currentNativePromptError() || stderrBuf.trim() || `copilot --acp exited unexpectedly with code ${code}`;
           void finalizeError(new Error(safeErr));
         });
 
@@ -3724,7 +3750,9 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
                 clientInfo: { name: "harness-hub", version: "1.0.0" },
                 clientCapabilities: {
                   elicitation: { form: {}, url: {} },
-                  _meta: { sessionEvents: true, "github.com/copilot": { interactive: true, events: ["user.message", "assistant.turn_start"] } },
+                  _meta: { sessionEvents: true, "github.com/copilot": {
+                    interactive: true, events: ["user.message", "assistant.turn_start", "session.error", "abort"],
+                  } },
                 },
               },
               15_000
@@ -3839,13 +3867,29 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
               prompt: promptBlocks,
             });
             promptActive = false;
-            const interrupted = active.interrupted || result?.stopReason === "cancelled";
-            await finalizeCompleted(interrupted);
+            const stopReason = String(result?.stopReason || "");
+            const interrupted = active.interrupted || (stopReason === "cancelled" && nativeUserAbortInteraction === currentInteraction());
+            const nativeError = currentNativePromptError();
+            if (interrupted) {
+              await finalizeCompleted(true);
+            } else if (nativeError) {
+              await finalizeError(new Error(nativeError));
+            } else if (stopReason === "end_turn") {
+              await finalizeCompleted();
+            } else {
+              const reason = {
+                max_tokens: "output token limit reached",
+                max_turn_requests: "turn request limit reached",
+                refusal: "the model refused the request",
+                cancelled: "cancelled without a user stop receipt",
+              }[stopReason] || (stopReason ? "unknown stop reason " + stopReason : "no stop reason received");
+              await finalizeError(new Error("Copilot ACP did not complete: " + reason));
+            }
           } catch (err) {
             if (active.interrupted) {
               await finalizeCompleted(true);
             } else {
-              await finalizeError(err, err?.statusCode || 0);
+              await finalizeError(currentNativePromptError() || err, err?.statusCode || 0);
             }
           }
         })();
