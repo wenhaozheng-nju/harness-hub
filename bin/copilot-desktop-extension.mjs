@@ -385,8 +385,14 @@ async function handleOperationRequest(socket, request) {
         }
         if (typeof request.approveAll === "boolean") {
           try {
-            const result = await perms?.setApproveAll?.({ enabled: request.approveAll });
-            if (result?.success !== true) throw new Error("Copilot did not confirm the permission setting");
+            // Extensions cannot elevate permissions. A host session that already
+            // auto-approves tools needs no mutation for an allow-all follow-up.
+            const current = request.approveAll && typeof perms?.getAllowAll === "function"
+              ? await perms.getAllowAll() : null;
+            if (current?.approveAllTools !== true) {
+              const result = await perms?.setApproveAll?.({ enabled: request.approveAll });
+              if (result?.success !== true) throw new Error("Copilot did not confirm the permission setting");
+            }
           } catch {
             replyError(socket, "COPILOT_DESKTOP_PERMISSION_FAILED", "Copilot App 未能应用权限设置，已取消发送。", 502);
             return;
