@@ -490,7 +490,7 @@ export function applySecurityHeaders(res, { isHtml = false } = {}) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
-  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(self), geolocation=()");
   if (isHtml) {
     res.setHeader(
       "Content-Security-Policy",
@@ -500,7 +500,8 @@ export function applySecurityHeaders(res, { isHtml = false } = {}) {
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob:",
         "font-src 'self' data:",
-        "connect-src 'self'",
+        "connect-src 'self' https:",
+        "media-src 'self' blob: data:",
         "frame-ancestors 'none'",
         "base-uri 'self'",
         "form-action 'self'",

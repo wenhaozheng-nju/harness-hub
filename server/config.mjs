@@ -232,6 +232,18 @@ export function loadConfig(overrides = {}) {
     overrides.trustProxy ?? env.HARNESS_HUB_TRUST_PROXY ?? fileCfg.trustProxy,
     false
   );
+  const httpsOrigin = (() => {
+    const raw = String(
+      overrides.httpsOrigin ?? env.HARNESS_HUB_HTTPS_ORIGIN ?? fileCfg.httpsOrigin ?? ""
+    ).trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "https:" && parsed.host ? "https://" + parsed.host : "";
+    } catch {
+      return "";
+    }
+  })();
 
   const envWorkspaces = splitPathList(env.HARNESS_HUB_WORKSPACES);
   const hasExplicitWorkspaces =
@@ -380,6 +392,7 @@ export function loadConfig(overrides = {}) {
     password,
     cookieSecure,
     trustProxy,
+    httpsOrigin,
     workspaces,
     allowedRoots,
     getLanUrls(portOverride) {

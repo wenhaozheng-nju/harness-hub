@@ -2402,6 +2402,7 @@ export async function createHubServer(opts = {}) {
 
       // 1. Public API routes
       if (method === "GET" && (pathname === "/healthz" || pathname === "/api/bridge-health")) {
+        res.setHeader("Access-Control-Allow-Origin", "*");
         sendJson(res, 200, {
           ok: true,
           mode: config.mode,
@@ -2435,8 +2436,42 @@ export async function createHubServer(opts = {}) {
       if (method === "GET" && pathname === "/api/auth/status") {
         sendJson(res, 200, {
           ...auth.getStatus(req),
+          ...(config.httpsOrigin ? { httpsOrigin: config.httpsOrigin } : {}),
           defaultLang: config.explicitLang || config.lang,
           explicitLang: config.explicitLang,
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/https-handoff") {
+        const originCheck = auth.verifySameOrigin(req);
+        if (!originCheck.ok) {
+          sendJson(res, 403, { ok: false, error: originCheck.error });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = auth.createHttpsHandoff(req, body);
+        sendJson(res, result.status, {
+          ...result,
+          ...(result.ok && config.httpsOrigin ? { httpsOrigin: config.httpsOrigin } : {}),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/auth/https-redeem") {
+        const originCheck = auth.verifySameOrigin(req);
+        if (!originCheck.ok) {
+          sendJson(res, 403, { ok: false, error: originCheck.error });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = auth.redeemHttpsHandoff(req, res, body);
+        if (result.retryAfterSec) {
+          res.setHeader("Retry-After", String(result.retryAfterSec));
+        }
+        sendJson(res, result.status, {
+          ...result,
+          ...(result.ok && config.httpsOrigin ? { httpsOrigin: config.httpsOrigin } : {}),
         });
         return;
       }

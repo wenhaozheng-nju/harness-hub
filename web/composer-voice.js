@@ -83,13 +83,55 @@ export function resolveVoiceLang(preferredLocaleId, nav = typeof navigator !== "
   return navLang;
 }
 
-export function formatVoiceError(errorCode, { isSecureContext = true } = {}) {
+export function normalizeHttpsOrigin(rawOrigin) {
+  const text = String(rawOrigin || "").trim();
+  if (!text) return "";
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "https:" || !parsed.host) return "";
+    return `https://${parsed.host}`;
+  } catch {
+    return "";
+  }
+}
+
+export function parseHttpsVoiceHandoffHash(rawHash) {
+  const stripped = String(rawHash || "").replace(/^#+/, "").trim();
+  if (!stripped.startsWith("hh_handoff=")) return null;
+  const params = new URLSearchParams(stripped);
+  const code = String(params.get("hh_handoff") || "").trim();
+  if (!code) return null;
+  const route = String(params.get("route") || "").replace(/^#+/, "").trim();
+  return { code, route };
+}
+
+export function buildHttpsVoiceHandoffUrl(rawOrigin, { code = "", currentHash = "" } = {}) {
+  const origin = normalizeHttpsOrigin(rawOrigin);
+  if (!origin) return "";
+  const existingHandoff = parseHttpsVoiceHandoffHash(currentHash);
+  const cleanRoute = existingHandoff
+    ? existingHandoff.route
+    : String(currentHash || "").replace(/^#+/, "").trim();
+  const trimmedCode = String(code || "").trim();
+  if (!trimmedCode) {
+    return cleanRoute ? `${origin}/#${cleanRoute}` : `${origin}/`;
+  }
+  const params = new URLSearchParams();
+  params.set("hh_handoff", trimmedCode);
+  if (cleanRoute) params.set("route", cleanRoute);
+  return `${origin}/#${params.toString()}`;
+}
+
+export function formatVoiceError(errorCode, { isSecureContext = true, httpsOrigin = "" } = {}) {
+  const cleanOrigin = normalizeHttpsOrigin(httpsOrigin);
   switch (String(errorCode || "").toLowerCase()) {
     case "not-allowed":
     case "service-not-allowed":
     case "notallowederror":
       if (!isSecureContext) {
-        return "当前为非 HTTPS 页面，浏览器禁止麦克风访问；请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入";
+        return cleanOrigin
+          ? `当前为非 HTTPS 页面，浏览器禁止麦克风访问；请改用安全入口 ${cleanOrigin} 或 iOS App 版 Whisper 语音输入`
+          : "当前为非 HTTPS 页面，浏览器禁止麦克风访问；请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入";
       }
       return "麦克风或语音识别权限已被拒绝，请在浏览器地址栏权限设置中开启";
     case "audio-capture":
@@ -103,7 +145,9 @@ export function formatVoiceError(errorCode, { isSecureContext = true } = {}) {
       return "";
     default:
       if (!isSecureContext) {
-        return "网页语音输入需要 HTTPS 或 localhost 安全上下文，也可直接使用 iOS App 版 Whisper 语音输入";
+        return cleanOrigin
+          ? `网页语音输入需要 HTTPS 安全上下文，请访问 ${cleanOrigin} 或使用 iOS App 版 Whisper 语音输入`
+          : "网页语音输入需要 HTTPS 或 localhost 安全上下文，也可直接使用 iOS App 版 Whisper 语音输入";
       }
       return errorCode ? `语音识别出错（${errorCode}）` : "语音识别暂不可用";
   }
@@ -158,6 +202,9 @@ export function mountComposerVoice({
   notify,
   onInput,
   onStateChange,
+  httpsOrigin = "",
+  getHttpsOrigin = null,
+  onInsecureContext = null,
   win = typeof window !== "undefined" ? window : null,
   nav = typeof navigator !== "undefined" ? navigator : null,
 } = {}) {
@@ -417,20 +464,30 @@ export function mountComposerVoice({
       return true;
     } catch (err) {
       finishSession();
-      const msg = formatVoiceError(err?.name || err?.message, { isSecureContext: isSecure });
+      const msg = formatVoiceError(err?.name || err?.message, {
+        isSecureContext: isSecure,
+        httpsOrigin: resolveHttpsOrigin(),
+      });
       notify?.(msg || `无法启动麦克风：${err?.message || err}`);
       return false;
     }
   }
 
+  function resolveHttpsOrigin() {
+    return normalizeHttpsOrigin(typeof getHttpsOrigin === "function" ? getHttpsOrigin() : httpsOrigin);
+  }
+
   function startSpeechRecognition() {
     const SpeechRecognitionCtor = detectSpeechRecognitionConstructor(win);
     const isSecure = win?.isSecureContext !== false;
+    const configuredHttpsOrigin = resolveHttpsOrigin();
     if (!SpeechRecognitionCtor) {
       notify?.(
         isSecure
           ? "当前浏览器不支持语音输入，建议使用 Chrome / Safari 或 iOS App 版 Whisper 语音输入"
-          : "非 HTTPS 页面下浏览器禁止麦克风访问，请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入"
+          : configuredHttpsOrigin
+            ? formatVoiceError("not-allowed", { isSecureContext: false, httpsOrigin: configuredHttpsOrigin })
+            : "非 HTTPS 页面下浏览器禁止麦克风访问，请改用 HTTPS 入口或 iOS App 版 Whisper 语音输入"
       );
       return false;
     }
@@ -473,7 +530,10 @@ export function mountComposerVoice({
 
     instance.onerror = (event) => {
       if (recognition !== instance) return;
-      const msg = formatVoiceError(event?.error, { isSecureContext: isSecure });
+      const msg = formatVoiceError(event?.error, {
+        isSecureContext: isSecure,
+        httpsOrigin: resolveHttpsOrigin(),
+      });
       if (msg && !cancelRequested) {
         notify?.(msg);
       }
@@ -511,6 +571,22 @@ export function mountComposerVoice({
     if (listening || transcribing) return true;
     if (activeVoiceController && activeVoiceController !== controller) {
       activeVoiceController.stop({ silent: true });
+    }
+    if (win && win.isSecureContext === false && typeof onInsecureContext === "function") {
+      Promise.resolve(
+        onInsecureContext({
+          textarea,
+          localeId,
+          httpsOrigin: resolveHttpsOrigin(),
+        })
+      ).catch((err) => {
+        const msg = formatVoiceError(err?.name || "", {
+          isSecureContext: false,
+          httpsOrigin: resolveHttpsOrigin(),
+        });
+        if (msg) notify?.(msg);
+      });
+      return false;
     }
     if (typeof transcribeAudio === "function" && detectMediaRecorderSupport(win, nav)) {
       startWhisperRecording();

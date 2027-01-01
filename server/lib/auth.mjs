@@ -100,6 +100,9 @@ export function createAuthManager({
   const resolvedAuthFile = authFile ? path.resolve(authFile) : "";
   const sessions = new Map(); // sha256(token) -> { username, createdAtMs, expiresAtMs }
   const failedAttempts = new Map(); // ip -> number[] timestamps
+  const httpsHandoffs = new Map(); // code -> { username, draft, composerTarget, expiresAtMs }
+  const HTTPS_HANDOFF_TTL_MS = 30_000;
+  const MAX_HTTPS_HANDOFFS = 64;
   let credentials = null; // { username, passwordHash, createdAt, updatedAt }
   let generatedPassword = null;
 
@@ -333,6 +336,7 @@ export function createAuthManager({
       return {
         authenticated: true,
         authRequired: false,
+        secureRequest: isRequestSecure(req),
         lanMode: Boolean(lanMode),
         mode,
         username: session?.username || credentials?.username || "local",
@@ -341,9 +345,98 @@ export function createAuthManager({
     return {
       authenticated: Boolean(session),
       authRequired: true,
+      secureRequest: isRequestSecure(req),
       lanMode: Boolean(lanMode),
       mode,
       ...(session ? { username: session.username } : {}),
+    };
+  }
+
+  function pruneHttpsHandoffs(now = Date.now()) {
+    for (const [k, rec] of httpsHandoffs.entries()) {
+      if (!rec || rec.expiresAtMs <= now) httpsHandoffs.delete(k);
+    }
+    while (httpsHandoffs.size > MAX_HTTPS_HANDOFFS) {
+      const oldest = httpsHandoffs.keys().next().value;
+      if (oldest === undefined) break;
+      httpsHandoffs.delete(oldest);
+    }
+  }
+
+  function createHttpsHandoff(req, { draft = "", composerTarget = "launch" } = {}) {
+    const status = getStatus(req);
+    if (!status.authenticated) {
+      return { ok: false, status: 401, error: "Authentication required" };
+    }
+    const now = Date.now();
+    pruneHttpsHandoffs(now);
+    const code = crypto.randomBytes(32).toString("base64url");
+    const safeTarget = ["launch", "followup", "assistant"].includes(String(composerTarget || "").trim())
+      ? String(composerTarget).trim()
+      : "launch";
+    httpsHandoffs.set(code, {
+      username: status.username || credentials?.username || username || "admin",
+      draft: typeof draft === "string" ? draft.slice(0, 16_000) : "",
+      composerTarget: safeTarget,
+      expiresAtMs: now + HTTPS_HANDOFF_TTL_MS,
+    });
+    pruneHttpsHandoffs(now);
+    return {
+      ok: true,
+      status: 200,
+      code,
+      expiresInMs: HTTPS_HANDOFF_TTL_MS,
+    };
+  }
+
+  function redeemHttpsHandoff(req, res, { code = "" } = {}) {
+    const ip = getClientIp(req);
+    const limit = checkRateLimit(ip);
+    if (!limit.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: limit.retryAfterSec,
+        error: "Too many failed login attempts. Try again later.",
+      };
+    }
+    if (!isRequestSecure(req)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "HTTPS handoff requires an HTTPS secure request",
+      };
+    }
+    const trimmed = String(code || "").trim();
+    const now = Date.now();
+    pruneHttpsHandoffs(now);
+    const ticket = trimmed ? httpsHandoffs.get(trimmed) : null;
+    if (trimmed) httpsHandoffs.delete(trimmed);
+    if (!ticket || ticket.expiresAtMs <= now) {
+      recordFailedAttempt(ip);
+      return {
+        ok: false,
+        status: 401,
+        error: "Invalid or expired HTTPS handoff token",
+      };
+    }
+    clearFailedAttempts(ip);
+    if (authRequired) {
+      const rawToken = crypto.randomBytes(32).toString("base64url");
+      sessions.set(tokenDigest(rawToken), {
+        username: ticket.username,
+        createdAtMs: now,
+        expiresAtMs: now + SESSION_TTL_MS,
+      });
+      res.setHeader("Set-Cookie", createSessionCookieHeader(rawToken, req));
+    }
+    return {
+      ok: true,
+      status: 200,
+      authenticated: true,
+      username: ticket.username,
+      draft: ticket.draft,
+      composerTarget: ticket.composerTarget,
     };
   }
 
@@ -398,6 +491,8 @@ export function createAuthManager({
     login,
     logout,
     getStatus,
+    createHttpsHandoff,
+    redeemHttpsHandoff,
     verifySameOrigin,
   };
 }

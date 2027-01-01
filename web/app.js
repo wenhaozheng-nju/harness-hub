@@ -36,7 +36,12 @@ import { scrollTranscriptToBottom } from "./transcript-scroll.js";
 import { cacheCompletedTranscriptReply, clearTranscriptPreview, readTranscriptPreview, refreshSections, retainObservedTranscriptTail, saveTranscriptPreview } from "./refresh-content.js";
 import { bindComposerEnter } from "./composer-enter.js";
 import { mountComposerImages } from "./composer-images.js";
-import { mountComposerVoice } from "./composer-voice.js";
+import {
+  buildHttpsVoiceHandoffUrl,
+  mountComposerVoice,
+  normalizeHttpsOrigin,
+  parseHttpsVoiceHandoffHash,
+} from "./composer-voice.js";
 import {
   shouldAutoFocusPickerSearch,
   triggerHaptic,
@@ -8490,13 +8495,139 @@ function loadAuthenticatedSections() {
   ]);
 }
 
+let httpsUpgradeInFlight = false;
+let pendingHttpsVoiceDraft = null;
+let configuredHttpsOrigin = "";
+
+function applyPendingHttpsVoiceDraft() {
+  if (!pendingHttpsVoiceDraft) return;
+  const { composerTarget, draft } = pendingHttpsVoiceDraft;
+  const targetEl =
+    composerTarget === "followup"
+      ? $("followupInput")
+      : composerTarget === "assistant"
+        ? $("astComposerInput")
+        : $("inputPrompt");
+  if (!targetEl) return;
+  pendingHttpsVoiceDraft = null;
+  if (draft && !String(targetEl.value || "").trim()) {
+    targetEl.value = draft;
+    targetEl.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  targetEl.focus?.();
+}
+
+async function upgradeToHttpsForVoice({ textarea, composerTarget = "launch" } = {}) {
+  if (httpsUpgradeInFlight) return;
+  httpsUpgradeInFlight = true;
+  try {
+    let origin = normalizeHttpsOrigin(configuredHttpsOrigin);
+    if (!origin) {
+      try {
+        const stRes = await fetch("/api/auth/status", {
+          credentials: "same-origin",
+          cache: "no-store",
+          signal: AbortSignal.timeout(3000),
+        });
+        const stData = await stRes.json().catch(() => ({}));
+        origin = normalizeHttpsOrigin(stData?.httpsOrigin);
+        if (origin) configuredHttpsOrigin = origin;
+      } catch {}
+    }
+    if (!origin) {
+      toast("当前为非 HTTPS 页面，浏览器禁止麦克风访问；请改用 HTTPS 安全入口或 iOS App 版 Whisper 语音输入");
+      return;
+    }
+    if (window.location.origin === origin) {
+      toast("浏览器限制了当前页面的麦克风权限，请在地址栏权限设置中开启");
+      return;
+    }
+    toast("正在切换至 HTTPS 安全入口以启用语音输入…");
+    const probeRes = await fetch(origin + "/healthz", {
+      mode: "cors",
+      cache: "no-store",
+      signal: AbortSignal.timeout(3500),
+    }).catch(() => null);
+    if (!probeRes || !probeRes.ok) {
+      toast("暂无法连接 HTTPS 安全入口（" + origin + "），请检查网络连接或改用 iOS App 版语音输入");
+      return;
+    }
+    let code = "";
+    if (state.authenticated) {
+      try {
+        const handoff = await api("/api/auth/https-handoff", {
+          method: "POST",
+          body: JSON.stringify({
+            draft: String(textarea?.value || "").slice(0, 16000),
+            composerTarget,
+          }),
+        });
+        code = String(handoff?.code || "").trim();
+      } catch {}
+    }
+    const targetUrl = buildHttpsVoiceHandoffUrl(origin, {
+      code,
+      currentHash: window.location.hash,
+    });
+    if (targetUrl) {
+      window.location.assign(targetUrl);
+    }
+  } finally {
+    httpsUpgradeInFlight = false;
+  }
+}
+
 async function verifyAndLoadPage() {
   const generation = authGeneration;
+  const handoff = parseHttpsVoiceHandoffHash(window.location.hash);
+  if (handoff) {
+    const cleanUrl = handoff.route
+      ? "#" + handoff.route
+      : window.location.pathname + window.location.search;
+    try {
+      window.history.replaceState(null, "", cleanUrl);
+    } catch {}
+    try {
+      const redeemRes = await fetch("/api/auth/https-redeem", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: handoff.code }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
+      const redeemData = await redeemRes.json().catch(() => ({}));
+      if (redeemRes.ok && redeemData?.ok) {
+        if (redeemData.httpsOrigin) {
+          configuredHttpsOrigin = normalizeHttpsOrigin(redeemData.httpsOrigin);
+        }
+        if (redeemData.draft) {
+          pendingHttpsVoiceDraft = {
+            composerTarget: String(redeemData.composerTarget || "launch"),
+            draft: String(redeemData.draft),
+          };
+        }
+        if (generation !== authGeneration || state.authenticated) return;
+        syncAuthControlsVisibility();
+        setMacOffline(false);
+        restoreAuthenticatedPage(redeemData.username || "");
+        applyPendingHttpsVoiceDraft();
+        void loadAuthenticatedSections().finally(() => {
+          applyPendingHttpsVoiceDraft();
+        });
+        toast("已切换至 HTTPS 安全连接，请点击麦克风开始语音输入");
+        return;
+      }
+    } catch {}
+  }
   try {
     const response = await fetch("/api/auth/status", {
       credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(5000),
     });
     const data = await response.json().catch(() => ({}));
+    if (data?.httpsOrigin) {
+      configuredHttpsOrigin = normalizeHttpsOrigin(data.httpsOrigin);
+    }
     if (generation !== authGeneration || state.authenticated) return;
     if (data.csrfToken) setCsrfToken(data.csrfToken);
     if (typeof data.authRequired === "boolean") state.authRequired = data.authRequired;
@@ -8933,6 +9064,8 @@ function bindEvents() {
     statusEl: $("launchVoiceStatus"),
     textarea: $("inputPrompt"),
     transcribeAudio: (payload) => api("/api/voice/transcribe", { method: "POST", body: JSON.stringify(payload) }),
+    getHttpsOrigin: () => configuredHttpsOrigin,
+    onInsecureContext: ({ textarea }) => upgradeToHttpsForVoice({ textarea, composerTarget: "launch" }),
     notify: toast,
   }) : null;
   followupImages = mountComposerImages({
@@ -8962,6 +9095,8 @@ function bindEvents() {
     statusEl: $("followupVoiceStatus"),
     textarea: $("followupInput"),
     transcribeAudio: (payload) => api("/api/voice/transcribe", { method: "POST", body: JSON.stringify(payload) }),
+    getHttpsOrigin: () => configuredHttpsOrigin,
+    onInsecureContext: ({ textarea }) => upgradeToHttpsForVoice({ textarea, composerTarget: "followup" }),
     notify: toast,
   }) : null;
   followupQuotes = mountComposerQuotes({
@@ -10521,6 +10656,8 @@ function bindEvents() {
     hydrateMermaidBlocks,
     copyTextToClipboard,
     toast,
+    getHttpsOrigin: () => configuredHttpsOrigin,
+    upgradeToHttpsForVoice: ({ textarea } = {}) => upgradeToHttpsForVoice({ textarea, composerTarget: "assistant" }),
     openSession: (h, id) => openSession(h, id),
     switchToView: (v, opts) => switchToView(v, opts),
     syncHashRoute: syncAssistantHashRoute,
