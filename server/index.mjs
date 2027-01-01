@@ -816,6 +816,7 @@ export async function createHubServer(opts = {}) {
   const startupRecoveryDelayMs =
     opts.startupRecoveryDelayMs !== undefined ? Math.max(0, Number(opts.startupRecoveryDelayMs) || 0) : 250;
   const MAX_WORKBENCH_BRIDGE_AUTO_RESUMES = 6;
+  const WORKBENCH_RECOVERY_RECHECK_MS = 5000;
   let shuttingDownForBridgeRestart = false;
   let startupRecoveryTimer = null;
   const runReceipts = new Map();
@@ -1265,7 +1266,9 @@ export async function createHubServer(opts = {}) {
             () => Promise.resolve(adapters?.isSessionIdle?.(run.harness, run.sessionId)),
             1500
           ).catch(() => null);
-          if (idle !== true || run.status !== "running") return;
+          if (closed || idle !== true || run.status !== "running") return;
+          inFlightRunJournal.remove(run.runId);
+          startupRunIds.delete(run.runId);
           run.terminalEmitted = true;
           run.status = "completed";
           run.completedAtMs = Date.now();
@@ -2376,6 +2379,7 @@ export async function createHubServer(opts = {}) {
     },
     listSessions: async (q) => decorateSessionList(await listSessionDirectory(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
+    isShuttingDown: () => shuttingDownForBridgeRestart,
     launchSessionTurn: async (harness, body, { memoryPrompt } = {}) =>
       runAdapterTurn(harness, body, { fromAssistant: true, memoryPrompt, decodedImages: decodeInputImages(body.images) }),
     prepareTurnImages: (images, { threadId, turnId, text, createdAtMs }) => {
@@ -4442,10 +4446,10 @@ export async function createHubServer(opts = {}) {
 
   async function recoverInterruptedWorkbenchSessionsOnStartup() {
     if (closed) return;
-    const entries = inFlightRunJournal.getStartupEntries();
-    if (!entries.length) return;
-    for (const entry of entries) {
+    let needsRetry = false;
+    for (const startupEntry of startupInterruptedRuns) {
       if (closed) return;
+      const entry = inFlightRunJournal.get(startupEntry.runId);
       if (!entry || entry.isSubprocess === false) continue;
       if (!entry.sessionId || String(entry.sessionId).startsWith("pending")) {
         inFlightRunJournal.consumeStartupEntry(entry.runId);
@@ -4465,11 +4469,12 @@ export async function createHubServer(opts = {}) {
         startupRunIds.delete(entry.runId);
         continue;
       }
-      for (let waitIdx = 0; waitIdx < 12; waitIdx += 1) {
-        if (closed) return;
-        const idle = await Promise.resolve(adapters?.isSessionIdle?.(entry.harness, entry.sessionId)).catch(() => true);
-        if (idle !== false) break;
-        await new Promise((r) => setTimeout(r, 120));
+      if (typeof adapters?.isSessionIdle === "function") {
+        const idle = await withDeadline(() => adapters.isSessionIdle(entry.harness, entry.sessionId), 1500).catch(() => null);
+        if (idle !== true) {
+          needsRetry = true;
+          continue;
+        }
       }
       if (closed) return;
       const detail = await withDeadline(
@@ -4477,7 +4482,12 @@ export async function createHubServer(opts = {}) {
         1500
       ).catch(() => null);
       if (closed) return;
-      if (!detail?.session || detail.session.archived || detail.canReply === false) {
+      if (!inFlightRunJournal.get(entry.runId)) continue;
+      if (!detail?.session || ["running", "waiting_input"].includes(detail.session.status) || detail.activeTurnId) {
+        needsRetry = true;
+        continue;
+      }
+      if (detail.session.archived || detail.canReply === false) {
         inFlightRunJournal.consumeStartupEntry(entry.runId);
         startupRunIds.delete(entry.runId);
         continue;
@@ -4491,9 +4501,11 @@ export async function createHubServer(opts = {}) {
       const alreadyRunning = [...activeRuns.values()].some(
         (r) => r.status === "running" && r.harness === entry.harness && r.sessionId === entry.sessionId
       );
-      inFlightRunJournal.consumeStartupEntry(entry.runId);
-      startupRunIds.delete(entry.runId);
-      if (alreadyRunning) continue;
+      if (alreadyRunning) {
+        inFlightRunJournal.consumeStartupEntry(entry.runId);
+        startupRunIds.delete(entry.runId);
+        continue;
+      }
       try {
         await runAdapterTurn(
           entry.harness,
@@ -4523,9 +4535,23 @@ export async function createHubServer(opts = {}) {
             autoResumeCount: Number(entry.autoResumeCount || 0) + 1,
           }
         );
-      } catch {
-        // Best-effort auto-resume; session remains accessible for manual inspection.
+      } catch (error) {
+        if (closed) return;
+        if (error?.code === "COPILOT_DESKTOP_BUSY") {
+          inFlightRunJournal.upsert(entry);
+          needsRetry = true;
+          continue;
+        }
       }
+      inFlightRunJournal.consumeStartupEntry(entry.runId);
+      startupRunIds.delete(entry.runId);
+    }
+    if (needsRetry && !startupRecoveryTimer && !closed) {
+      startupRecoveryTimer = setTimeout(() => {
+        startupRecoveryTimer = null;
+        void recoverInterruptedWorkbenchSessionsOnStartup();
+      }, WORKBENCH_RECOVERY_RECHECK_MS);
+      startupRecoveryTimer.unref?.();
     }
   }
 

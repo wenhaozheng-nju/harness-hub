@@ -2601,6 +2601,7 @@ export function createUnifiedAssistantManager({
   getRuntimeContext,
   listSessions,
   getSessionDetail,
+  isShuttingDown = () => false,
   getLiveSessionStatus,
   launchSessionTurn,
   prepareTurnImages,
@@ -2887,10 +2888,10 @@ export function createUnifiedAssistantManager({
   }
 
   async function recoverBridgeRestartDispatch(th, turn, dispatch, result = {}) {
-    if (!th || !turn || !dispatch || dispatch.acceptance || verifyingDispatches.has(dispatch)) return;
+    if (isShuttingDown() || !th || !turn || !dispatch || dispatch.acceptance || verifyingDispatches.has(dispatch)) return;
     await withDispatchVerification(dispatch, async () => {
       await Promise.resolve(startupReady).catch(() => {});
-      if (getThread(th.id) !== th || turn.dispatches?.at(-1) !== dispatch || dispatch.acceptance) return;
+      if (isShuttingDown() || getThread(th.id) !== th || turn.dispatches?.at(-1) !== dispatch || dispatch.acceptance) return;
       const lang = turn.lang || "en";
       if (dispatch.runId) {
         trackedRuns.delete(dispatch.runId);
@@ -2971,6 +2972,7 @@ export function createUnifiedAssistantManager({
         if (live?.status !== "running" && live?.status !== "waiting_input") break;
         await new Promise((r) => setTimeout(r, 120));
       }
+      if (isShuttingDown()) return;
 
       const nextRouting = {
         ...(turn.routing || {}),
@@ -3051,7 +3053,7 @@ export function createUnifiedAssistantManager({
         const matchedSession = Boolean(
           last.harness && last.sessionId && sessionKeys.has(`${last.harness}:${last.sessionId}`)
         );
-        if (!matchedRun && !matchedSession) continue;
+        if (last.runId && runIds.size ? !matchedRun : !matchedSession) continue;
         last.bridgeRestartInterrupted = true;
         last.bridgeRestartInterruptedAtMs = Number(interruptedAtMs || nowMs());
         if (last.runId) {
@@ -3073,7 +3075,7 @@ export function createUnifiedAssistantManager({
         if (!last) continue;
         const sameRun = Boolean(runId && last.runId === runId);
         const sameSession = Boolean(harness && sessionId && last.harness === harness && last.sessionId === sessionId);
-        if (!sameRun && !sameSession) continue;
+        if (runId && last.runId ? !sameRun : !sameSession) continue;
         if (
           ["worker_running", "verifying", "dispatching"].includes(turn.status) &&
           (!last.acceptance || last.errorCode === "BRIDGE_RESTART_INTERRUPTED")
@@ -3135,6 +3137,7 @@ export function createUnifiedAssistantManager({
   }
 
   function settleRecoveredRun(runId, result) {
+    if (isShuttingDown()) return false;
     for (const th of store.threads) {
       for (const turn of th.turns || []) {
         const last = turn.dispatches?.at(-1);
@@ -3881,6 +3884,7 @@ export function createUnifiedAssistantManager({
   }
 
   async function onTrackedRunFinished(runId, result) {
+    if (isShuttingDown()) return;
     const ref = trackedRuns.get(runId);
     if (!ref) return;
     trackedRuns.delete(runId);
@@ -3945,12 +3949,15 @@ export function createUnifiedAssistantManager({
   }
 
   async function completeDispatch(th, turn, dispatch, result) {
+    if (isShuttingDown()) return;
     if (result?.status === "interrupted") {
       finalizeInterruptedDispatch(th, turn, dispatch, result);
       return;
     }
     if (dispatch.acceptance) return;
     const lang = turn.lang || "en";
+    const detail = await loadDispatchDetail(result?.sessionId ? { ...dispatch, sessionId: String(result.sessionId) } : dispatch);
+    if (isShuttingDown() || dispatch.acceptance || getThread(th.id) !== th) return;
     if (result?.sessionId) dispatch.sessionId = String(result.sessionId);
     if (result?.turnId) dispatch.nativeTurnId = String(result.turnId);
     dispatch.status = TERMINAL_DISPATCH_STATUSES.has(result?.status) ? result.status : "completed";
@@ -3959,8 +3966,6 @@ export function createUnifiedAssistantManager({
     if (result?.errorCode) dispatch.errorCode = String(result.errorCode);
     if (result?.requiresNativeReview) dispatch.requiresNativeReview = true;
 
-    const detail = await loadDispatchDetail(dispatch);
-    if (dispatch.acceptance || getThread(th.id) !== th) return;
     const nativeError = reconcileNativeDispatchError(detail, dispatch);
     if (detail?.session?.title) dispatch.sessionTitle = detail.session.title;
     const { reply: nativeReply, toolSummary } = readDispatchEvidence(getDispatchTranscript(detail, dispatch));
@@ -5375,16 +5380,24 @@ export function createUnifiedAssistantManager({
     const workerPromptOverride = safeTrim(overrides.promptToWorker);
     const handoffPrompt = suggested?.handoffPrompt || suggestedPlan?.handoffPrompt || retryInstruction(lang);
 
+    const retryBridgeInterruption = overrides.action === "continue_session" &&
+      ["interrupted", "error"].includes(lastDispatch?.status) && Number(lastDispatch?.bridgeRestartInterruptedAtMs) > 0;
     const nextMode = offlineMode || (intent.readOnly
       ? "read-only"
-      : requestedMode || (crossHarness ? "" : turn.routing?.mode || ""));
+      : requestedMode || (retryBridgeInterruption ? lastDispatch.workerPolicy?.mode : "") ||
+        (crossHarness ? "" : turn.routing?.mode || ""));
+    const continuePartial = requiresRepairEvidence(turn) && lastDispatch?.status === "completed" &&
+      lastDispatch.acceptance?.verdict === "partial";
     const reuseNative = Boolean(
-      requiresRepairEvidence(turn) && lastDispatch?.status === "completed" &&
-      lastDispatch.acceptance?.verdict === "partial" && lastDispatch.harness === targetHarness &&
-      lastDispatch.sessionId && sameWorkspacePath(lastDispatch.cwd, ws.cwd) &&
+      (continuePartial || retryBridgeInterruption) && lastDispatch?.harness === targetHarness &&
+      lastDispatch.sessionId && !lastDispatch.sessionId.startsWith("pending") && sameWorkspacePath(lastDispatch.cwd, ws.cwd) &&
       (!overrides.targetSessionId || overrides.targetSessionId === lastDispatch.sessionId) &&
       overrides.action !== "create_session"
     );
+    if (retryBridgeInterruption && !reuseNative) {
+      throw Object.assign(new Error(L(lang, "Resume the interrupted turn in its original session and workspace.",
+        "桥接重启后的续跑必须使用原会话与工作区")), { statusCode: 409 });
+    }
     const nextRouting = {
       ...(turn.routing || {}),
       action: reuseNative ? "continue_session" : "create_session",
@@ -5402,7 +5415,8 @@ export function createUnifiedAssistantManager({
         : undefined,
       reasoningEffort: targetEffort,
       mode: nextMode,
-      networkAccess: workerNetworkAccess(intent, targetHarness, nextMode),
+      networkAccess: retryBridgeInterruption && typeof lastDispatch.workerPolicy?.networkAccess === "boolean"
+        ? lastDispatch.workerPolicy.networkAccess : workerNetworkAccess(intent, targetHarness, nextMode),
       promptToWorker: handoffPrompt,
       titleForNewSession:
         L(lang, "Escalated: ", "升级重试 · ") + promptTitle(turn.userPrompt, 24),
@@ -5419,6 +5433,7 @@ export function createUnifiedAssistantManager({
         escalationReason: reason,
         workerPromptOverride,
         repairContinuation: reuseNative,
+        ...(retryBridgeInterruption ? { infraRecoveryReason: "bridge_restart" } : {}),
       }
     );
     return { thread: th, turn, dispatch };

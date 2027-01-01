@@ -293,6 +293,15 @@ test("stop({ bridgeRestart: true }) preserves in-flight journal against child-ex
   await hubInspect.stop();
 
   // Boot with autoResume enabled and verify automatic continuation + healing.
+  let nativeBusy = true;
+  let observedBusy;
+  const checkedBusy = new Promise((resolve) => { observedBusy = resolve; });
+  const isSessionIdle = fx1.adapters.isSessionIdle;
+  fx1.adapters.isSessionIdle = async () => {
+    if (!nativeBusy) return isSessionIdle();
+    observedBusy();
+    return false;
+  };
   const hub2 = await createHubServer({
     dataDir,
     workspaces: [dataDir],
@@ -307,7 +316,11 @@ test("stop({ bridgeRestart: true }) preserves in-flight journal against child-ex
   });
   t.after(() => hub2.stop());
 
-  const deadline = Date.now() + 3000;
+  await checkedBusy;
+  assert.equal(fx1.turns.length, 1, "recovery must not send while the native session is busy");
+  assert.equal(Object.keys(JSON.parse(fs.readFileSync(journalPath, "utf8")).runs).length, 1);
+  nativeBusy = false;
+  const deadline = Date.now() + 7000;
   let detailAfter = null;
   while (Date.now() < deadline) {
     detailAfter = await (await fetch(`${hub2.url}/api/sessions/copilot/sess-subproc-1`)).json();
