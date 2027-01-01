@@ -52,6 +52,7 @@ if (args[0] === "agents") {
   }) + "\\n");
   console.log("backgrounded · " + shortId + "\\n  claude attach " + shortId);
 } else {
+  if (process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS !== "1") process.exit(13);
   if (args.includes("--input-format")) fs.writeFileSync(${JSON.stringify(imageInputFile)}, fs.readFileSync(0));
   const chosen = args[args.indexOf("--session-id") + 1];
   console.log(JSON.stringify({ type: "system", subtype: "init", session_id: chosen }));
@@ -120,6 +121,18 @@ test("Claude print mode reports an empty native result as a failed turn even whe
   const failures = run.events.filter((event) => event.type === "turn.error");
   assert.equal(failures.length, 1);
   assert.ok(failures[0].error.includes(diagnostic));
+  assert.equal(run.events.some((event) => event.type === "turn.completed"), false);
+});
+
+test("Claude print mode requires visible output for a native success", async (t) => {
+  const { adapter, workDir, releaseFile } = await fixture(t, {
+    terminalResult: { subtype: "success", is_error: false, result: " " },
+  });
+  const run = waitForStart(adapter, { cwd: workDir, prompt: "Run the next step" });
+  await run.started;
+  await fs.writeFile(releaseFile, "");
+  await assert.rejects(run.done, /received no model reply/);
+  assert.equal(run.events.filter((event) => event.type === "turn.error").length, 1);
   assert.equal(run.events.some((event) => event.type === "turn.completed"), false);
 });
 

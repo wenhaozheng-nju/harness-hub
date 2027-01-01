@@ -1414,7 +1414,10 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
       try {
         child = spawnCli(binPath, args, {
           cwd: resolvedCwd,
-          env: buildChildEnv({ relayDepth, relayChain }),
+          env: {
+            CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+            ...buildChildEnv({ relayDepth, relayChain }),
+          },
           stdio: [useInteractiveStdio || inputLine ? "pipe" : "ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -1554,7 +1557,7 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
               ? ["Claude Code received no model reply. You can continue in the same session with another model.",
                   resultError, diagnostics].filter(Boolean).join("\n")
               : resultError || diagnostics || "Claude Code reported a failed turn.";
-          } else if (typeof obj.result === "string" && !nativeResultError && !assistantMsg.text) {
+          } else if (typeof obj.result === "string" && !nativeResultError && !assistantMsg.text.trim()) {
             assistantMsg.text = obj.result;
             emit({ type: "message.delta", runId: activeKey, harness: "claude", sessionId: sid, messageId: assistantMsg.id, role: "assistant", delta: obj.result, text: assistantMsg.text });
           }
@@ -1605,6 +1608,8 @@ export function createClaudeAdapter({ config = {}, discovery, interactions } = {
             await finish("error", scrubSecrets(nativeResultError || stderrBuf.trim() || `claude exited with code ${code}`));
           } else if (inputError) {
             await finish("error", "Claude Code stopped before reading the image input.");
+          } else if (!assistantMsg.text.trim()) {
+            await finish("error", "Claude Code received no model reply. You can continue in the same session.");
           } else resolve(await finish("completed"));
         } catch (error) {
           reject(error);
