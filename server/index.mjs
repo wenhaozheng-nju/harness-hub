@@ -1335,6 +1335,45 @@ export async function createHubServer(opts = {}) {
     return Boolean(adapter?.getDescriptor?.()?.remote);
   }
 
+  async function resolveCrossTargetWorkspace(sourceHarness, targetHarness, sourceSession, body) {
+    const displayedCwd = String(sourceSession?.cwd || "").trim();
+    const sourceCwd = String(sourceSession?.projectCwd ?? displayedCwd).trim();
+    const requestedCwd = typeof body.cwd === "string" ? body.cwd.trim() : "";
+    const remoteTarget = isRemoteHarness(targetHarness);
+    const sourceNode = parseRemoteHarnessId(sourceHarness)?.nodeId?.toLowerCase();
+    const targetNode = parseRemoteHarnessId(targetHarness)?.nodeId?.toLowerCase();
+    const sameHost = remoteTarget ? sourceNode && sourceNode === targetNode : !isRemoteHarness(sourceHarness);
+    const targetBase = parseRemoteHarnessId(targetHarness)?.remoteHarness || targetHarness;
+    const inheritCwd = sameHost && targetBase !== "muse" &&
+      (remoteTarget ? path.posix.isAbsolute(sourceCwd) || path.win32.isAbsolute(sourceCwd) : path.isAbsolute(sourceCwd));
+    // Older clients send the source's display path as a target cwd.
+    const explicitCwd = requestedCwd && requestedCwd !== displayedCwd && requestedCwd !== sourceCwd ? requestedCwd : "";
+    let cwd = explicitCwd || (inheritCwd ? sourceCwd : undefined);
+    const projectId = typeof body.projectId === "string" ? body.projectId.trim() : "";
+    if (projectId && targetBase === "codex") {
+      const registeredWorkspaces = adapters.getAdapter?.(targetHarness)?.getDescriptor?.()?.workspaces || [];
+      const projectCwd = registeredWorkspaces.find((entry) => entry.id === projectId)?.path ||
+        (!remoteTarget && config.workspaces.includes(projectId) ? projectId : "");
+      if (!projectCwd) throw makeHttpError("Unknown destination workspace ID", 400);
+      if (!cwd || !requestedCwd) cwd = projectCwd;
+      if (!remoteTarget) {
+        const allowedProjectRoot = assertPathUnderRoots(projectCwd, config.allowedRoots);
+        try {
+          cwd = assertPathUnderRoots(cwd, [allowedProjectRoot]);
+        } catch {
+          throw makeHttpError("Handoff working directory does not belong to the destination workspace ID", 400);
+        }
+      }
+    }
+    if (cwd && !remoteTarget && !(targetBase === "copilot" && cwd === "__general__")) {
+      cwd = assertPathUnderRoots(cwd, config.allowedRoots);
+      if (!(await fs.promises.stat(cwd).catch(() => null))?.isDirectory()) {
+        throw makeHttpError("Handoff working directory is unavailable. Select an existing destination workspace.", 400);
+      }
+    }
+    return { cwd, ...(projectId && targetBase === "codex" ? { projectId } : {}) };
+  }
+
   const interactionReplies = new Set();
 
   function clearRunInteractions(runId, reason = "run_ended", { harness = "", sessionId = "", turnId = "" } = {}) {
@@ -3646,14 +3685,12 @@ export async function createHubServer(opts = {}) {
         const sourceSessionId = safeSessionId(String(body.sourceSessionId || body.fromSessionId || ""));
         const targetHarness = safeHarnessId(String(body.targetHarness || body.toHarness || "demo"));
         const sourceIsRemote = isRemoteHarness(sourceHarness);
-        const targetIsRemote = isRemoteHarness(targetHarness);
-        const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
         const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
         let diffResult = null;
         const previewDiffCwd = !sourceIsRemote
-          ? (explicitCwd && !targetIsRemote ? explicitCwd : sourceDetail?.session?.cwd)
+          ? (sourceDetail?.session?.projectCwd ?? sourceDetail?.session?.cwd)
           : undefined;
-        if (body.includeDiff && !sourceIsRemote && previewDiffCwd) {
+        if (body.includeDiff && previewDiffCwd && path.isAbsolute(previewDiffCwd)) {
           diffResult = await getWorkspaceDiff({
             cwd: previewDiffCwd,
             allowedRoots: config.allowedRoots,
@@ -3690,28 +3727,12 @@ export async function createHubServer(opts = {}) {
         const sourceSessionId = safeSessionId(String(body.sourceSessionId || body.fromSessionId || ""));
         const targetHarness = safeHarnessId(String(body.targetHarness || body.toHarness || ""));
         const sourceIsRemote = isRemoteHarness(sourceHarness);
-        const targetIsRemote = isRemoteHarness(targetHarness);
-        const explicitCwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
         const sourceDetail = await adapters.getSessionDetail(sourceHarness, sourceSessionId, { limit: 60 });
-        const sourceParsed = parseRemoteHarnessId(sourceHarness);
         const targetParsed = parseRemoteHarnessId(targetHarness);
-        const sameRemoteNode = Boolean(
-          sourceIsRemote &&
-            targetIsRemote &&
-            sourceParsed?.nodeId &&
-            targetParsed?.nodeId &&
-            sourceParsed.nodeId.toLowerCase() === targetParsed.nodeId.toLowerCase()
-        );
-        const targetCwd = explicitCwd
-          ? explicitCwd
-          : targetIsRemote
-            ? (sameRemoteNode ? sourceDetail?.session?.cwd || undefined : undefined)
-            : (!sourceIsRemote ? sourceDetail?.session?.cwd : undefined) || config.workspaces[0];
+        const targetWorkspace = await resolveCrossTargetWorkspace(sourceHarness, targetHarness, sourceDetail?.session, body);
         let diffResult = null;
-        const diffCwd = !sourceIsRemote
-          ? (explicitCwd && !targetIsRemote ? explicitCwd : sourceDetail?.session?.cwd || config.workspaces[0])
-          : undefined;
-        if (body.includeDiff && !sourceIsRemote && diffCwd) {
+        const diffCwd = sourceDetail?.session?.projectCwd ?? sourceDetail?.session?.cwd;
+        if (body.includeDiff && !sourceIsRemote && diffCwd && path.isAbsolute(diffCwd)) {
           diffResult = await getWorkspaceDiff({
             cwd: diffCwd,
             allowedRoots: config.allowedRoots,
@@ -3749,7 +3770,7 @@ export async function createHubServer(opts = {}) {
           targetHarness,
           {
             prompt: effectiveHandoffPrompt,
-            cwd: targetCwd,
+            ...targetWorkspace,
             model: body.model || body.targetModel || undefined,
             mode: handoffExecMode,
             reasoningEffort: body.reasoningEffort || undefined,
@@ -3819,20 +3840,27 @@ export async function createHubServer(opts = {}) {
           const expandedRelay = await memory.expandMentions(relayPrompt, { harness: relayTargetBase });
           relayPrompt = expandedRelay.prompt;
         }
-        if (body.includeSourceContext && body.fromHarness && body.fromSessionId) {
-          const source = safeHarnessId(String(body.fromHarness));
+        let sourceHarness = "";
+        let sourceSession;
+        if (body.fromHarness && body.fromSessionId && (body.includeSourceContext || !body.toSessionId)) {
+          sourceHarness = safeHarnessId(String(body.fromHarness));
           const sid = safeSessionId(String(body.fromSessionId));
-          const detail = await adapters.getSessionDetail(source, sid, { limit: 60 });
-          const { snippet } = buildSessionSnippetDetail({
-            detail, harness: source, sessionId: sid, mode: body.mode || "summary", maxChars: 3200,
-          });
-          relayPrompt += "\n\n<referenced_sessions>\n" + snippet + "\n</referenced_sessions>";
+          const detail = await adapters.getSessionDetail(sourceHarness, sid, { limit: body.includeSourceContext ? 60 : 1 });
+          sourceSession = detail?.session;
+          if (body.includeSourceContext) {
+            const { snippet } = buildSessionSnippetDetail({
+              detail, harness: sourceHarness, sessionId: sid, mode: body.mode || "summary", maxChars: 3200,
+            });
+            relayPrompt += "\n\n<referenced_sessions>\n" + snippet + "\n</referenced_sessions>";
+          }
         }
+        const targetWorkspace = body.toSessionId ? {} :
+          await resolveCrossTargetWorkspace(sourceHarness, targetHarness, sourceSession, body);
         const { started, turnPromise, runRecord } = await runAdapterTurn(
           targetHarness,
           {
             sessionId: body.toSessionId,
-            cwd: body.cwd,
+            ...targetWorkspace,
             prompt: relayPrompt,
             model: body.model || body.targetModel || undefined,
             mode: body.targetMode || (["summary", "recent"].includes(body.mode) ? undefined : body.mode),

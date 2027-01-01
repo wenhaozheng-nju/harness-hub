@@ -6,6 +6,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import {
   execCliFile,
+  expandUserPath,
   spawnCli,
   terminateChildProcessTree,
   writeFileAtomic
@@ -724,6 +725,11 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
     const cfg = await readNativeConfig();
     const defaultModel = normalizeSafeModelId(cfg?.agents?.defaults?.model) || "default";
     const defaultThinking = normalizeSafeThinking(cfg?.agents?.defaults?.thinkingDefault || "");
+    const defaultWorkspace = typeof cfg?.agents?.defaults?.workspace === "string" ? cfg.agents.defaults.workspace : "";
+    const agentWorkspace = (entry) => {
+      const configured = (typeof entry?.workspace === "string" ? entry.workspace.trim() : "") || defaultWorkspace.trim();
+      return configured ? expandUserPath(configured, { homeDir: home }) : "";
+    };
 
     const agentDirIds = new Set();
     const dbExistsMap = new Map();
@@ -808,6 +814,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
           ...(emoji ? { emoji } : {}),
           model: normalizeSafeModelId(e?.model) || defaultModel,
           thinkingDefault: normalizeSafeThinking(e?.thinkingDefault) || defaultThinking,
+          workspace: agentWorkspace(e),
           interactive,
           hasDatabase: Boolean(dbExistsMap.get(id) || (meta && meta.dbSizeBytes > 0)),
           ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
@@ -827,6 +834,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
           name,
           model: normalizeSafeModelId(e?.model) || defaultModel,
           thinkingDefault: normalizeSafeThinking(e?.thinkingDefault) || defaultThinking,
+          workspace: agentWorkspace(e),
           interactive: !denyList.includes("*"),
           hasDatabase: Boolean(dbExistsMap.get(id) || (meta && meta.dbSizeBytes > 0)),
           ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
@@ -841,6 +849,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
           name: id,
           model: defaultModel,
           thinkingDefault: defaultThinking,
+          workspace: agentWorkspace(),
           interactive: true,
           hasDatabase: Boolean(dbExistsMap.get(id)),
           ...(meta?.lastSeenAtMs ? { lastSeenAtMs: meta.lastSeenAtMs } : {}),
@@ -855,6 +864,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
           name: "main",
           model: defaultModel,
           thinkingDefault: defaultThinking,
+          workspace: agentWorkspace(),
           interactive: true,
           hasDatabase: false,
         },
@@ -1061,6 +1071,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             title,
             preview,
             cwd: openclawHome,
+            projectCwd: meta.workspace || "",
             model: canonicalModel,
             ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
             status:
@@ -1251,6 +1262,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
             title,
             preview,
             cwd: openclawHome,
+            projectCwd: meta.workspace || "",
             model: canonicalModel,
             ...(entryMeta.thinking ? { thinking: entryMeta.thinking, reasoningEffort: entryMeta.thinking } : {}),
             status:
@@ -1397,6 +1409,7 @@ export function createOpenClawAdapter({ config = {}, discovery, interactions } =
         hasMoreMessages: messages.length < totalMessageCount,
         session: { ...nativeDetail.session, id: cachedSession?.id || nativeDetail.session.id,
           cwd: cachedSession?.cwd || nativeDetail.session.cwd,
+          projectCwd: nativeDetail.session.projectCwd || cachedSession?.cwd || "",
           nativeSessionId: nativeDetail.session.rawSessionId,
           nativeClient: "openclaw", nativeResumeMode: "shared",
           updatedAtMs: Math.max(Number(nativeDetail.session.updatedAtMs) || 0, Number(cachedSession?.updatedAtMs) || 0),

@@ -280,6 +280,7 @@ export function parseCopilotEvents(rawText, sessionId, stat) {
       title: title || `Copilot ${sessionId.slice(0, 12)}`,
       preview: toPlainPreview(last?.text || "", 140),
       cwd: cwd || process.cwd(),
+      projectCwd: cwd,
       model: selectedModel || model,
       reasoningEffort,
       status: "idle",

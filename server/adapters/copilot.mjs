@@ -1203,12 +1203,12 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     if (wsCols.has("session_id")) {
       const wsCandidates = [];
       const wsJoins = [];
-      if (wsCols.has("source_path")) wsCandidates.push("NULLIF(w.source_path, '')");
       if (wsCols.has("worktree_path")) wsCandidates.push("NULLIF(w.worktree_path, '')");
       if (wsCols.has("worktree_id") && wtCols.has("id") && wtCols.has("path")) {
         wsJoins.push("LEFT JOIN worktrees wt ON wt.id = w.worktree_id");
         wsCandidates.push("NULLIF(wt.path, '')");
       }
+      if (wsCols.has("source_path")) wsCandidates.push("NULLIF(w.source_path, '')");
       if (wsCandidates.length > 0) {
         workspaceCwdExpr = `(SELECT COALESCE(${wsCandidates.join(", ")}) FROM workspaces w ${wsJoins.join(" ")} WHERE w.session_id = s.id LIMIT 1) AS workspace_cwd`;
       }
@@ -1943,10 +1943,18 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
     const endedAtMs = desktopTurn?.endedAtMs || (desktop?.was_interrupted ? nativeTimeMs(desktop.updated_at) : 0);
     const allMessages = found.data.messages || [];
     const totalMessages = allMessages.length;
+    const nativeCwd = nativeData?.session?.projectCwd ?? nativeData?.session?.cwd ?? "";
+    const desktopCwd = stripWinVerbatimPrefix(String(desktop?.workspace_cwd || desktop?.project_cwd || ""));
+    const chatRoot = path.join(copilotDbRoot, "chats") + path.sep;
+    const observedCwd = nativeCwd || wsMeta?.cwd || "";
+    const projectCwd = active?.record?.session?.cwd ||
+      (path.isAbsolute(observedCwd) && !observedCwd.startsWith(chatRoot) ? observedCwd : desktopCwd || observedCwd) ||
+      (found.kind === "hub" ? found.rawHubData?.session?.cwd || "" : "");
+    const session = { ...found.data.session, projectCwd };
     return {
       session: found.data.cliSessionId
         ? {
-            ...found.data.session,
+            ...session,
             nativeSessionId: found.data.cliSessionId,
             nativeClient: "copilot",
             nativeResumeMode: liveBridge ? "shared" : "after-turn",
@@ -1954,7 +1962,7 @@ export function createCopilotAdapter({ config = {}, discovery, interactions } = 
             totalMessageCount: totalMessages,
           }
         : {
-            ...found.data.session,
+            ...session,
             nativeResumeMode: liveBridge ? "shared" : (found.data.session.nativeResumeMode || "after-turn"),
             stepCount: totalMessages,
             totalMessageCount: totalMessages,

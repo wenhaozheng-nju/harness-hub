@@ -109,7 +109,7 @@ export function replacementForMissingSession(routing, prompt) {
 export function detectRequestedHarness(prompt) {
   const text = String(prompt || "");
   const mentions = text.matchAll(
-    /(?:使用|用|交给|发给|派发?给|委派给?|让|叫|\buse\b|\b(?:send|delegate|dispatch) (?:this |it |the task )?to\b)\s*(codex|(?:github\s+)?copilot|openclaw|antigravity|反重力|claude(?:\s+code)?|gemini|muse|ollama|demo)(?![a-z0-9-])/gi
+    /(?:使用|用|交给|发给|派发?给|委派给?|转接(?:给|到)|切换到|让|叫|\buse\b|\b(?:send|delegate|dispatch|hand off) (?:this |it |the task )?to\b)\s*(codex|(?:github\s+)?copilot|openclaw|antigravity|反重力|claude(?:\s+code)?|gemini|muse|ollama|demo)(?![a-z0-9-])/gi
   );
   const match = [...mentions].find((m) => {
     const index = m.index ?? 0;

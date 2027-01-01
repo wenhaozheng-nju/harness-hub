@@ -1092,7 +1092,7 @@ function buildEffortOptionsHtml(harness, modelId, selectedEffort) {
     .join("");
 }
 
-function buildProjectOptionsHtml(harness, selectedCwd, selectedAgentId) {
+function buildProjectOptionsHtml(harness, selectedCwd, selectedAgentId, inheritedCwd) {
   const cap = getCaps()[harness] || {};
   if (harness === "openclaw") {
     const agents = Array.isArray(cap.agents) ? cap.agents : [];
@@ -1109,16 +1109,13 @@ function buildProjectOptionsHtml(harness, selectedCwd, selectedAgentId) {
       )
       .join("");
   }
-  const ws = Array.isArray(cap.workspaces) ? cap.workspaces : [];
-  if (!ws.length) {
-    return '<option value="' + esc(selectedCwd || "__none__") + '">' + esc(selectedCwd || "默认空间") + "</option>";
-  }
-  const hasSel = ws.some((w) => (w.path || w.id) === selectedCwd);
-  const opts = [];
-  if (selectedCwd && !hasSel) {
+  const ws = Array.isArray(cap.workspaces) ? cap.workspaces.slice(0, 30) : [];
+  const inheritedLabel = inheritedCwd ? "沿用任务工作区 · " + inheritedCwd : "沿用任务工作区";
+  const opts = ['<option value=""' + (selectedCwd ? "" : " selected") + ">" + esc(inheritedLabel) + "</option>"];
+  if (selectedCwd && !ws.some((w) => (w.path || w.id) === selectedCwd)) {
     opts.push('<option value="' + esc(selectedCwd) + '" selected>' + esc(selectedCwd) + "</option>");
   }
-  for (const w of ws.slice(0, 30)) {
+  for (const w of ws) {
     const v = w.path || w.id;
     opts.push(
       '<option value="' +
@@ -1147,15 +1144,7 @@ function onStreamChange(e) {
     const projSel = formBox.querySelector('[data-override-field="project"]');
     const modelSel = formBox.querySelector('[data-override-field="model"]');
     const effSel = formBox.querySelector('[data-override-field="effort"]');
-    const prevProject = projSel?.value || "";
-    const nextWorkspaces = Array.isArray(cap.workspaces) ? cap.workspaces : [];
-    const sharedProject =
-      nextHarness !== "openclaw" &&
-      prevProject &&
-      nextWorkspaces.some((w) => (w.path || w.id) === prevProject)
-        ? prevProject
-        : "";
-    if (projSel) projSel.innerHTML = buildProjectOptionsHtml(nextHarness, sharedProject, "main");
+    if (projSel) projSel.innerHTML = buildProjectOptionsHtml(nextHarness, "", "main", formBox.dataset.inheritedCwd);
     if (modelSel) modelSel.innerHTML = buildModelOptionsHtml(nextHarness, defModel);
     if (effSel) {
       effSel.disabled = getModelEfforts(nextHarness, defModel).length === 0;
@@ -1645,6 +1634,7 @@ function renderOverrideFormHtml({ turnId, actionName, buttonLabel, harness, proj
     ? ast.imageHarnesses.filter((id) => ast.harnessOnline[id] !== false)
     : ["codex", "antigravity", "copilot", "openclaw", "claude", "gemini", "muse"];
   if (!choices.length) return '<div class="ast-guardrail-box">当前没有可接收图片的在线执行引擎。</div>';
+  const inheritedCwd = projectCwd;
   const draft = ast.overrideDrafts.get(overrideDraftKey(turnId, actionName));
   if (draft && choices.includes(draft.harness)) {
     harness = draft.harness;
@@ -1669,13 +1659,13 @@ function renderOverrideFormHtml({ turnId, actionName, buttonLabel, harness, proj
     )
     .join("");
   return (
-    '<div class="ast-override-form">' +
+    '<div class="ast-override-form" data-inherited-cwd="' + esc(inheritedCwd) + '">' +
     '  <div class="ast-override-grid">' +
     '    <div class="ast-field"><label>目标 Harness</label><select data-override-field="harness">' +
     harnessOptions +
     "</select></div>" +
     '    <div class="ast-field"><label>项目 / Agent</label><select data-override-field="project">' +
-    buildProjectOptionsHtml(harness, projectCwd, agentId) +
+    buildProjectOptionsHtml(harness, projectCwd, agentId, inheritedCwd) +
     "</select></div>" +
     '    <div class="ast-field"><label>模型</label><select data-override-field="model">' +
     buildModelOptionsHtml(harness, model) +

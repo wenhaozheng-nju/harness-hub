@@ -2901,6 +2901,7 @@ private struct AssistantOverrideFormView: View {
     let hasImages: Bool
     let submitTitle: String
     let submitIcon: String
+    let inheritedProjectCwd: String
     let onSubmit: (AssistantTurnOverrides) async -> Void
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -2926,6 +2927,7 @@ private struct AssistantOverrideFormView: View {
         self.hasImages = hasImages
         self.submitTitle = submitTitle
         self.submitIcon = submitIcon
+        self.inheritedProjectCwd = initialProjectCwd
         self.onSubmit = onSubmit
 
         let choices = Self.computeHarnessChoices(coordinator: coordinator, hasImages: hasImages)
@@ -2977,8 +2979,9 @@ private struct AssistantOverrideFormView: View {
             }
             opts.insert((selectedProject, display), at: 0)
         }
-        if opts.isEmpty {
-            opts.append((selectedHarness == "openclaw" ? "main" : "", selectedHarness == "openclaw" ? "main" : "默认工作空间"))
+        if selectedHarness != "openclaw" {
+            let inheritedLabel = inheritedProjectCwd.isEmpty ? "沿用任务工作区" : "沿用任务工作区 · \(inheritedProjectCwd)"
+            opts.insert(("", inheritedLabel), at: 0)
         }
         return opts
     }
@@ -3278,19 +3281,15 @@ private struct AssistantOverrideFormView: View {
     }
 
     private func reconcileAllSelections(preserveExisting: Bool) {
-        let rawProjects = rawProjectOptions(for: selectedHarness)
-        if !preserveExisting {
-            if selectedHarness == "openclaw" {
-                if !rawProjects.contains(where: { $0.value == selectedProject }) {
-                    selectedProject = rawProjects.first(where: { $0.value == "main" })?.value
-                        ?? rawProjects.first?.value
-                        ?? "main"
-                }
-            } else if !rawProjects.contains(where: { $0.value == selectedProject }) {
-                selectedProject = rawProjects.first?.value ?? ""
+        if selectedHarness == "openclaw" {
+            let agents = rawProjectOptions(for: selectedHarness)
+            if selectedProject.isEmpty || (!preserveExisting && !agents.contains(where: { $0.value == selectedProject })) {
+                selectedProject = agents.first(where: { $0.value == "main" })?.value
+                    ?? agents.first?.value
+                    ?? "main"
             }
-        } else if selectedProject.isEmpty, let first = rawProjects.first {
-            selectedProject = first.value
+        } else if !preserveExisting {
+            selectedProject = ""
         }
 
         let cap = coordinator.capabilities[selectedHarness]

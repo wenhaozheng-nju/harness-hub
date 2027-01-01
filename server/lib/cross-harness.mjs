@@ -451,7 +451,7 @@ export function buildSessionSnippetDetail(detailOrOpts = {}, maybeOpts) {
   const resolvedHarness = String(harness || session.harness || "unknown");
   const resolvedId = String(sessionId || session.id || "");
   const title = toPlainPreview(String(session.title || session.explicitName || ""), 100) || resolvedId;
-  const cwd = normalizeDisplayCwd(session.cwd);
+  const cwd = normalizeDisplayCwd(session.projectCwd ?? session.cwd);
   const capTurns = Math.max(1, Math.min(20, Number(maxTurns) || 6));
   const capChars = Math.max(300, Math.min(8000, Number(maxChars) || 3200));
 
@@ -604,7 +604,7 @@ export function buildHandoffPrompt(opts = {}) {
     toPlainPreview(String(sess.title || sess.explicitName || ""), 100) ||
     sourceSessionId ||
     "Session";
-  const sourceCwd = normalizeDisplayCwd(sess.cwd);
+  const sourceCwd = normalizeDisplayCwd(sess.projectCwd ?? sess.cwd);
   const suggestedTitle = buildSuggestedHandoffTitle(sourceTitle, { customTitle });
 
   const fromLabel = HARNESS_LABELS[sourceHarness] || sourceHarness || "source";

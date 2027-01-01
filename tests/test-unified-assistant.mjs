@@ -286,8 +286,9 @@ await test("worker brief restores exact current-request URL without rewriting un
 await test("manager executes continue_session, acceptance verification, runtime-error cross-harness escalation, and plan-first override", async () => {
   const tmp = makeTempDir();
   const stateFile = path.join(tmp, "assistant-threads.json");
-  const repoDir = fixtureWorkspace("web-app");
+  const repoDir = path.join(tmp, "web-app");
   const outsideDir = path.join(tmp, "outside");
+  fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
   const launched = [];
   let mode = "continue_ok";
@@ -468,7 +469,8 @@ await test("manager executes continue_session, acceptance verification, runtime-
     assert.equal(launched[4].harness, "claude");
     assert.equal(launched[4].body.reasoningEffort, "low");
     assert.equal(launched[4].body.model, "claude-opus-4");
-    assert.equal(launched[4].body.cwd, repoDir, "a switched harness must not inherit an out-of-scope continuation workspace");
+    assert.equal(launched[4].body.cwd, outsideDir, "a switched harness keeps the source session workspace");
+    assert.match(launched[4].body.prompt, /@session:codex:outside-session/);
     assert.ok(!launched[4].body.prompt.includes(fixtureLink), "prior turn URL stays out of unrelated dispatch");
 
     const retry = await mgr.escalateTurn(sub1.thread.id, native.turn.id, {
@@ -1521,10 +1523,66 @@ await test("manual same-harness repair escalation resumes the partial native ses
     assert.equal(retry.dispatch.sessionId, "native-id");
     assert.equal(calls[1].sessionId, "native-id");
     assert.equal(calls[1].cwd, undefined);
+    assert.equal(retry.dispatch.cwd, tmp);
     assert.match(calls[1].prompt, /entry readback/);
     assert.match(calls[1].prompt, /Check the live return code too\. https:\/\/example\.test\/readback/);
     assert.doesNotMatch(calls[1].prompt, /Fix the widget\.|@session:|https:\/\/example\.test\/widget/);
     assert.equal(retry.dispatch.acceptance.verdict, "passed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+await test("Copilot handoff and retry retain the native directory even with a stale route and a same-name project", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateFile = path.join(tmp, "assistant.json");
+    const sourceCwd = path.join(tmp, "active", "project");
+    const otherCwd = path.join(tmp, "other", "project");
+    fs.mkdirSync(sourceCwd, { recursive: true });
+    fs.mkdirSync(otherCwd, { recursive: true });
+    const priorPrompt = "Read the sample records and verify the result.";
+    const priorTurn = {
+      id: "source", userPrompt: priorPrompt, status: "partial",
+      routing: { action: "create_session", harness: "copilot", projectCwd: otherCwd },
+      dispatches: [{ harness: "copilot", model: "gpt-5-codex", cwd: sourceCwd,
+        status: "completed", attempt: 1, sessionId: "source-copilot", replyPreview: "Record FIXTURE-123 was located.",
+        acceptance: { verdict: "partial", unmetGaps: ["Read the final result"],
+          escalationPlan: { harness: "codex", model: "gpt-5-codex", projectCwd: otherCwd } } }],
+    };
+    fs.writeFileSync(stateFile, JSON.stringify({ threads: [
+      { id: "retry", turns: [priorTurn] }, { id: "handoff", turns: [priorTurn] }, { id: "missing", turns: [priorTurn] },
+    ] }));
+    const adapters = [...fixtureAdapters(), { id: "copilot", name: "Copilot", available: true, modes: ["default"] }];
+    const master = { id: "fixture", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture" };
+    const launches = [];
+    const manager = createUnifiedAssistantManager({
+      stateFile,
+      getRuntimeContext: async () => ({ adapters, models: fixtureModels(), workspaces: [otherCwd] }),
+      listSessions: async () => [],
+      discoverProviders: async () => ({ models: [master], publicModels: [master], health: {} }),
+      callMasterLlm: async () => ({ modelUsed: master.id, text: JSON.stringify({ action: "create_session", harness: "codex",
+        model: "gpt-5-codex", projectCwd: otherCwd, promptToWorker: "Read the final result" }) }),
+      launchSessionTurn: async (harness, body) => {
+        launches.push({ harness, body });
+        return { started: { harness, sessionId: "codex-session-" + launches.length, runId: "run-" + launches.length, cwd: body.cwd },
+          runRecord: { status: "running" } };
+      },
+    });
+    const retry = await manager.escalateTurn("retry", "source", { harness: "codex" });
+    assert.equal(retry.dispatch.cwd, sourceCwd);
+    assert.match(launches[0].body.prompt, /FIXTURE-123/);
+    const requested = manager.submitUserMessage("handoff", { prompt: "Hand off to Codex and continue the same task.",
+      masterModel: master.id, dispatchMode: "auto" });
+    await requested.done;
+    assert.equal(requested.turn.status, "worker_running", requested.turn.errorText);
+    assert.equal(requested.turn.dispatches[0].cwd, sourceCwd);
+    assert.match(launches[1].body.prompt, /@session:copilot:source-copilot/);
+    assert.ok(launches[1].body.prompt.includes(priorPrompt));
+    assert.deepEqual(launches.map(({ harness, body }) => [harness, body.cwd]), [["codex", sourceCwd], ["codex", sourceCwd]]);
+    fs.rmdirSync(sourceCwd);
+    await assert.rejects(manager.escalateTurn("missing", "source", { harness: "codex" }), { statusCode: 422 });
+    assert.equal(launches.length, 2);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

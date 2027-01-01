@@ -2,12 +2,12 @@ import { hasExhaustedSubscriptionQuota, pickWorkerForQuotaPeriod } from "./assis
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
+import { canonicalizeExistingPath, normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { hasTruncationMarker, isUntruncatedExpansion } from "./transcript-integrity.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
 import { buildSessionTitle, buildSessionTitleMessages, cleanGeneratedTitle, isPromptDerivedTitle } from "./session-titles.mjs";
-import { assertPathUnderRoots, isBlockedSystemPath } from "./security.mjs";
+import { isBlockedSystemPath } from "./security.mjs";
 import { buildMasterRequest, masterEndpoint, normalizeMasterWire } from "./master-wire.mjs";
 import {
   ANTIGRAVITY_LOW_PCT,
@@ -657,7 +657,7 @@ export function rankExistingSessions({
     if (!s || !s.id || !s.harness || s.archived) continue;
     const key = s.harness + ":" + s.id;
     const title = String(s.title || "");
-    const cwd = String(s.cwd || "");
+    const cwd = String(s.projectCwd ?? s.cwd ?? "");
     const projectName = String(s.projectName || (cwd ? path.basename(cwd) : ""));
     const preview = String(s.preview || s.lastMessagePreview || "");
     const hayTitle = (title + " " + projectName + " " + cwd.replace(/\\/g, "/")).toLowerCase();
@@ -973,14 +973,32 @@ function resolveWorkspacePath(rawCwd, workspaces = [], prompt = "", explicit = f
   return { cwd: "", projectName: "" };
 }
 
-function isConfiguredWorkspace(cwd, workspaces) {
-  if (!cwd || !Array.isArray(workspaces) || !workspaces.length) return false;
-  try {
-    assertPathUnderRoots(cwd, workspaces);
-    return true;
-  } catch {
-    return false;
+function sameWorkspacePath(left, right) {
+  return samePath(left, right) || (path.isAbsolute(left || "") && path.isAbsolute(right || "") &&
+    samePath(canonicalizeExistingPath(left), canonicalizeExistingPath(right)));
+}
+
+function requireHandoffWorkspace(cwd, lang, remote = false) {
+  if (remote) return { cwd, projectName: path.basename(cwd) || cwd };
+  if (isBlockedSystemPath(cwd)) {
+    throw Object.assign(new Error(L(lang, "Requested workspace is a protected system path.",
+      "指定工作区属于受保护的系统路径。")), { statusCode: 403 });
   }
+  let isDirectory = false;
+  try {
+    isDirectory = Boolean(fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory());
+  } catch {}
+  if (!isDirectory) {
+    throw Object.assign(new Error(L(lang, "Requested workspace does not exist or is unavailable.",
+      "指定工作区不存在或不可用，任务尚未提交。")), { statusCode: 422 });
+  }
+  return { cwd, projectName: path.basename(cwd) || cwd };
+}
+
+function canUseInheritedWorkspace(harness, descriptor, sourceHarness) {
+  const profile = getHarnessProfile(harness, descriptor);
+  return profile.canEditLocalFiles && (harness === sourceHarness ||
+    (!profile.isRemote && !getHarnessProfile(sourceHarness).isRemote));
 }
 
 function routingQuotaSnapshot(subscriptions) {
@@ -1261,6 +1279,8 @@ export function validateAndNormalizeRoutingDecision({
   candidates = [],
   explicitHarness = "",
   explicitWorkspace = false,
+  inheritedWorkspaceCwd = "",
+  inheritedWorkspaceHarness = "",
   explicitMode = false,
   explicitModel = false,
   explicitEffort = false,
@@ -1387,8 +1407,16 @@ export function validateAndNormalizeRoutingDecision({
     ));
   }
   const availableSet = new Set((adapters || []).filter((a) => a && a.available).map((a) => a.id));
+  if (inheritedWorkspaceCwd && explicitHarness && !availableSet.has(explicitHarness)) {
+    throw Object.assign(new Error(L(lang, "The requested harness is unavailable.",
+      "指定的派发引擎当前不可用，任务尚未提交。")), { statusCode: 503 });
+  }
   const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
   const preferredHarness = safeTrim(explicitHarness) || detectRequestedHarness(prompt);
+  const continuationSource = action === "continue_session" && candidates.find((candidate) =>
+    candidate.sessionId === safeTrim(d.targetSessionId) && (!d.harness || candidate.harness === d.harness) &&
+    (explicitWorkspace || !isHubWorkspace(candidate.cwd) || refersToAssistantProject(prompt) ||
+      (candidate.linkedToCurrentAssistantThread && explicitlyContinuesLinkedWork(prompt))));
   let harness = adapterById.has(d.harness) ? d.harness : "";
   if (
     preferredHarness &&
@@ -1512,6 +1540,11 @@ export function validateAndNormalizeRoutingDecision({
     }
   }
 
+  const explicitCwd = extractExplicitWorkspacePath(prompt);
+  const continuationCwd = continuationSource?.harness !== harness && path.isAbsolute(continuationSource?.cwd || "")
+    ? continuationSource.cwd : "";
+  const boundCwd = inheritedWorkspaceCwd || explicitCwd || continuationCwd;
+  const workspaceSourceHarness = inheritedWorkspaceHarness || (continuationCwd ? continuationSource.harness : "");
   const ws =
     action === "continue_session" && targetSession
       ? {
@@ -1519,18 +1552,8 @@ export function validateAndNormalizeRoutingDecision({
           projectName:
             targetSession.projectName || (targetSession.cwd ? path.basename(targetSession.cwd) : ""),
         }
+      : boundCwd ? requireHandoffWorkspace(boundCwd, lang, getHarnessProfile(harness, adapterById.get(harness)).isRemote)
       : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt, explicitWorkspace);
-  const explicitCwd = extractExplicitWorkspacePath(prompt);
-  if (explicitCwd && action === "create_session") {
-    if (!fs.statSync(explicitCwd, { throwIfNoEntry: false })?.isDirectory()) {
-      throw Object.assign(new Error(L(lang, "Requested workspace does not exist or is unavailable.", "指定工作区不存在或不可用，任务尚未提交。")), { statusCode: 422 });
-    }
-    if (isBlockedSystemPath(explicitCwd)) {
-      throw Object.assign(new Error(L(lang, "Requested workspace is a protected system path.", "指定工作区属于受保护的系统路径。")), { statusCode: 403 });
-    }
-    ws.cwd = explicitCwd;
-    ws.projectName = path.basename(explicitCwd) || explicitCwd;
-  }
 
   const promptDetectedMai = detectRequestedModel(prompt);
   if (promptDetectedMai && isMaiModel(promptDetectedMai)) {
@@ -1739,7 +1762,8 @@ export function validateAndNormalizeRoutingDecision({
           (!explicitHarness || adapter.id === explicitHarness) &&
           (!offlineMode || supportsOfflineWorker(adapter, offlineMode)) &&
           (!intent.readOnly || adapterSupportsMode(adapter, "read-only")) &&
-          (!(profile.needsCodeExecution || path.isAbsolute(ws.cwd)) || getHarnessProfile(adapter.id, adapter).canEditLocalFiles))
+          (!profile.needsCodeExecution || getHarnessProfile(adapter.id, adapter).canEditLocalFiles) &&
+          (!path.isAbsolute(ws.cwd) || canUseInheritedWorkspace(adapter.id, adapter, workspaceSourceHarness || harness)))
           .map(({ id }) => id),
       };
       const hourly = pickWorkerForQuotaPeriod({ ...options, period: "hourly" });
@@ -1757,6 +1781,11 @@ export function validateAndNormalizeRoutingDecision({
   }
 
   const adapterDesc = adapterById.get(harness);
+  if (workspaceSourceHarness && action === "create_session" &&
+      !canUseInheritedWorkspace(harness, adapterDesc, workspaceSourceHarness)) {
+    throw Object.assign(new Error(L(lang, "The target harness cannot use the original workspace.",
+      "目标引擎无法使用原工作区，任务尚未提交。")), { statusCode: 415 });
+  }
   const requestedEffort = normalizeRequestedEffort(d.reasoningEffort ?? d.thinking);
   const finalEffort = resolveWorkerEffort({
     requested: requestedEffort,
@@ -1884,6 +1913,8 @@ export function validateAndNormalizeRoutingDecision({
     harness,
     projectCwd: ws.cwd,
     projectName: ws.projectName,
+    ...(action === "create_session" && continuationSource?.harness !== harness &&
+      sameWorkspacePath(continuationSource?.cwd, ws.cwd) ? { handoffReference: handoffSessionRef(continuationSource) } : {}),
     model: finalModel,
     ...(computedModelScore ? { modelScore: computedModelScore } : {}),
     reasoningEffort: finalEffort,
@@ -3297,6 +3328,9 @@ export function createUnifiedAssistantManager({
       workerPromptOverride = "", infraRecoveryReason = "" } = {}
   ) {
     const lang = turn.lang || "en";
+    if (escalatedFromAttempt && path.isAbsolute(routing.projectCwd || "") && !getHarnessProfile(routing.harness).isRemote) {
+      requireHandoffWorkspace(routing.projectCwd, lang);
+    }
     const intent = inspectTaskIntent(taskScopePrompt(turn));
     if (intent.offline && (routing.harness !== "codex" ||
         routing.mode !== offlineWorkerMode(intent, routing.mode) || routing.networkAccess !== false)) {
@@ -3309,8 +3343,9 @@ export function createUnifiedAssistantManager({
     const scopedContinuation = isContinue && (repairContinuation || turn.repairSourcePrompt);
     if (scopedContinuation) {
       const detail = await getSessionDetail?.(routing.harness, routing.targetSessionId, { limit: 1 }).catch(() => null);
+      const nativeCwd = detail?.session?.projectCwd ?? detail?.session?.cwd;
       if (detail?.canReply === false || detail?.session?.archived ||
-          (detail?.session?.cwd && !samePath(detail.session.cwd, routing.projectCwd)) ||
+          (nativeCwd && !sameWorkspacePath(nativeCwd, routing.projectCwd)) ||
           ["running", "waiting_input"].includes(detail?.session?.status)) {
         throw Object.assign(new Error(L(lang, "The original session is busy or unavailable in its original workspace.",
           "原生会话仍在执行或无法在原工作区继续。")), { statusCode: 409 });
@@ -3320,7 +3355,7 @@ export function createUnifiedAssistantManager({
     const requireRepair = requiresRepairEvidence(turn, routing);
     const isHandoff = Boolean(escalatedFromAttempt || repairContinuation);
     const handoffContext = isHandoff
-      ? turn.dispatches.filter((dispatch) => samePath(dispatch.cwd, routing.projectCwd)) : [];
+      ? turn.dispatches.filter((dispatch) => sameWorkspacePath(dispatch.cwd, routing.projectCwd)) : [];
     const previous = handoffContext.at(-1);
     const nativeContinuation = Boolean(isContinue && previous?.harness === routing.harness &&
       previous.sessionId === routing.targetSessionId && !previous.sessionId.startsWith("pending"));
@@ -3362,6 +3397,9 @@ export function createUnifiedAssistantManager({
         repairInstruction,
         L(lang, MANUAL_VERIFICATION_POLICY.en, MANUAL_VERIFICATION_POLICY.zh),
       ].filter(Boolean).join("\n\n");
+    }
+    if (!isContinue && routing.handoffReference && !taskPrompt.includes(routing.handoffReference)) {
+      taskPrompt += "\n\n" + L(lang, "Previous session for reference: ", "历史材料，仅作证据参考：") + routing.handoffReference;
     }
 
     // Hard execution-time choke-point guardrail: no non-explicit dispatch on Codex may ever launch
@@ -3516,7 +3554,7 @@ export function createUnifiedAssistantManager({
         routing.titleForNewSession ||
         promptTitle(turn.userPrompt, 30),
       projectName: routing.projectName || "",
-      cwd: routing.projectCwd || "",
+      cwd: routing.projectCwd && started.cwd ? started.cwd : routing.projectCwd || "",
       model: runRecord?.model || routing.model || "",
       quotaPeriod: routing.modelScore?.quotaPeriod || null,
       reasoningEffort: runRecord?.reasoningEffort ?? routing.reasoningEffort ?? "",
@@ -3858,6 +3896,9 @@ export function createUnifiedAssistantManager({
     const pinnedHarness = turn.requestedHarness || (turn.routing?.modeExplicit ? dispatch.harness : "");
     const difficulty = turn.routing?.difficulty || "hard";
     const health = modelHealth.snapshot().models;
+    const dispatchCwd = dispatch.cwd || turn.routing?.projectCwd || "";
+    const workspaceAdapters = compatibleAdapters.filter((adapter) => !path.isAbsolute(dispatchCwd) ||
+      canUseInheritedWorkspace(adapter.id, adapter, dispatch.harness));
     const quotaPick = (exhaustedHourlyQuota || hourlyRateLimited) && quotaHandoffAuthorized && terminalKnown &&
       !(exhaustedHourlyQuota && turn.dispatches.some((entry) => entry.infraRecoveryReason === "hourly_quota_exhausted"))
       ? pickWorkerForQuotaPeriod({
@@ -3865,9 +3906,8 @@ export function createUnifiedAssistantManager({
           scoringConfig: assistantConfig.modelScoring, difficulty,
           effort: turn.routing?.effortExplicit ? dispatch.reasoningEffort : "",
           needsTools: inferTaskProfile(taskScopePrompt(turn)).needsCodeExecution || intent.network || Boolean(turn.images?.length),
-          harnesses: compatibleAdapters.filter((adapter) => adapter.available &&
-            (!pinnedHarness || adapter.id === pinnedHarness) &&
-            (!path.isAbsolute(dispatch.cwd || "") || getHarnessProfile(adapter.id, adapter).canEditLocalFiles)).map(({ id }) => id),
+          harnesses: workspaceAdapters.filter((adapter) => adapter.available &&
+            (!pinnedHarness || adapter.id === pinnedHarness)).map(({ id }) => id),
           excludeModels: [dispatch.model, ...Object.values(health).filter((entry) => entry.cooldownBlocked).map((entry) => entry.modelId)],
         }) : null;
     const monthlyPick = quotaPick?.quotaPeriod === "monthly" ? quotaPick : null;
@@ -3882,7 +3922,7 @@ export function createUnifiedAssistantManager({
       currentHarness: dispatch.harness,
       currentModel: dispatch.model,
       currentEffort: dispatch.reasoningEffort,
-      adapters: compatibleAdapters,
+      adapters: workspaceAdapters,
       modelsByHarness: ctx.models || {},
       modelScoring: assistantConfig.modelScoring,
       failureKind: dispatch.status === "error" || isEmptyCompleted || brokenToolBridge ? "runtime_error" : "reasoning_gap",
@@ -3890,14 +3930,12 @@ export function createUnifiedAssistantManager({
     });
 
     const buildEscalationPlan = (reason, handoffPrompt) => {
-      const ws = resolveWorkspacePath(
-        dispatch.cwd || turn.routing?.projectCwd || "",
-        ctx.workspaces || [],
-        turn.userPrompt
-      );
+      const ws = path.isAbsolute(dispatchCwd)
+        ? { cwd: dispatchCwd, projectName: dispatch.projectName || path.basename(dispatchCwd) || dispatchCwd }
+        : resolveWorkspacePath(dispatchCwd, ctx.workspaces || [], turn.userPrompt);
       return {
         harness: backup.harness,
-        projectCwd: quotaPick && dispatch.cwd ? dispatch.cwd : ws.cwd,
+        projectCwd: ws.cwd,
         projectName: ws.projectName,
         model: backup.model,
         reasoningEffort: backup.reasoningEffort || "",
@@ -4497,10 +4535,25 @@ export function createUnifiedAssistantManager({
       const previousDispatch = previousTurn?.dispatches?.at(-1);
       const namesOtherWorkspace = workspaces.some((workspace) => {
         const cwd = typeof workspace === "string" ? workspace : workspace?.path;
-        return cwd && !samePath(cwd, previousDispatch?.cwd) &&
+        return cwd && !sameWorkspacePath(cwd, previousDispatch?.cwd) &&
           (turn.userPrompt.toLowerCase().includes(cwd.toLowerCase()) ||
             namesWorkspace(turn.userPrompt, workspace?.name || path.basename(cwd)));
       });
+      const requestedHarness = turn.requestedHarness || detectRequestedHarness(turn.userPrompt);
+      const namedCwd = extractExplicitWorkspacePath(turn.userPrompt);
+      const handoffSource = requestedHarness && previousDispatch?.sessionId && requestedHarness !== previousDispatch.harness &&
+        path.isAbsolute(previousDispatch.cwd || "") && !namesOtherWorkspace &&
+        (!namedCwd || sameWorkspacePath(namedCwd, previousDispatch.cwd)) &&
+        (explicitlyContinuesLinkedWork(turn.userPrompt) ||
+          /^(?:请(?:你)?|麻烦(?:你)?|直接|帮我|那你|请将|把[^。！？\n]{1,40})*\s*(?:转接(?:给|到)|切换到|(?:please\s+)?hand off\b)/i.test(turn.userPrompt))
+        ? previousDispatch : null;
+      if (handoffSource) {
+        if (!TERMINAL_DISPATCH_STATUSES.has(handoffSource.status) || handoffSource.requiresNativeReview) {
+          throw Object.assign(new Error(L(lang, "The original native session is still active or requires review.",
+            "原任务的原生会话尚未结束，任务未转接。")), { statusCode: 409 });
+        }
+        turn.repairSourcePrompt = taskScopePrompt(previousTurn);
+      }
       const repairSource = previousDispatch?.sessionId && previousTurn.routing &&
         previousDispatch.harness === previousTurn.routing.harness &&
         (!turn.requestedHarness || turn.requestedHarness === previousDispatch.harness) &&
@@ -4617,7 +4670,7 @@ export function createUnifiedAssistantManager({
         };
       }
       const normalized = validateAndNormalizeRoutingDecision({
-        rawDecision,
+        rawDecision: handoffSource ? { ...rawDecision, action: "create_session", targetSessionId: "" } : rawDecision,
         prompt: scopePrompt,
         adapters,
         modelsByHarness,
@@ -4625,13 +4678,16 @@ export function createUnifiedAssistantManager({
         workspaces,
         telemetry,
         candidates: enriched,
-        explicitHarness: turn.requestedHarness || "",
+        explicitHarness: handoffSource ? requestedHarness : turn.requestedHarness || "",
         explicitWorkspace: Boolean(repairSource),
+        inheritedWorkspaceCwd: handoffSource?.cwd || "",
+        inheritedWorkspaceHarness: handoffSource?.harness || "",
         explicitMode: Boolean(repairSource && rawDecision.mode),
         explicitModel: Boolean(repairSource && rawDecision.model),
         explicitEffort: Boolean(repairSource && rawDecision.reasoningEffort),
         lang,
       });
+      if (handoffSource) normalized.handoffReference = handoffSessionRef(handoffSource);
       if (repairSource && (normalized.action !== "continue_session" || normalized.harness !== repairSource.harness ||
           normalized.targetSessionId !== repairSource.sessionId || !samePath(normalized.projectCwd, repairSource.cwd))) {
         throw new Error(L(lang, "The original session cannot satisfy the current task constraints.",
@@ -4805,9 +4861,9 @@ export function createUnifiedAssistantManager({
     const ctx = await getRuntimeContext().catch(() => ({ adapters: [], models: {}, workspaces: [] }));
     const switchedHarness =
       Boolean(overrides.harness) && overrides.harness !== turn.routing.harness;
-    const staleContinuationWorkspace = switchedHarness && turn.routing.action === "continue_session" &&
-      turn.routing.projectCwd && overrides.projectCwd === undefined &&
-      !isConfiguredWorkspace(turn.routing.projectCwd, ctx.workspaces);
+    const selectedCwd = safeTrim(overrides.projectCwd ?? turn.routing.projectCwd);
+    const inheritedWorkspaceCwd = (switchedHarness || overrides.projectCwd !== undefined) && path.isAbsolute(selectedCwd)
+      ? selectedCwd : "";
     const mergedRaw = {
       ...turn.routing,
       ...(switchedHarness
@@ -4815,7 +4871,6 @@ export function createUnifiedAssistantManager({
             action: overrides.action || "create_session",
             targetSessionId: "",
             targetSessionTitle: "",
-            ...(staleContinuationWorkspace ? { projectCwd: "", projectName: "" } : {}),
             model: overrides.model || "",
             reasoningEffort: "",
             mode: overrides.mode || "",
@@ -4845,7 +4900,7 @@ export function createUnifiedAssistantManager({
             harness: mergedRaw.harness || turn.routing.harness,
             sessionId: mergedRaw.targetSessionId,
             title: turn.routing.targetSessionTitle || "",
-            cwd: turn.routing.projectCwd || "",
+            cwd: mergedRaw.projectCwd || "",
             projectName: turn.routing.projectName || "",
             online: true,
           },
@@ -4859,6 +4914,12 @@ export function createUnifiedAssistantManager({
         mergedRaw.targetSessionId = "";
         mergedRaw.targetSessionTitle = "";
       } else if (liveCheck?.session) {
+        const nativeCwd = liveCheck.session.projectCwd ?? liveCheck.session.cwd;
+        if (nativeCwd && candidates[0].cwd && !sameWorkspacePath(nativeCwd, candidates[0].cwd)) {
+          throw Object.assign(new Error(L(turn.lang, "The native session workspace differs from the confirmed directory.",
+            "原生会话的工作区与已确认的目录不同，任务尚未提交。")), { statusCode: 409 });
+        }
+        if (nativeCwd) candidates[0].cwd = nativeCwd;
         candidates[0].model = liveCheck.session.model;
         candidates[0].reasoningEffort = liveCheck.session.reasoningEffort || liveCheck.session.thinking;
       }
@@ -4873,17 +4934,26 @@ export function createUnifiedAssistantManager({
       workspaces: ctx.workspaces || [],
       telemetry: extractTelemetrySnapshot(ctx),
       candidates,
+      explicitHarness: overrides.harness || turn.requestedHarness || "",
       explicitWorkspace: Boolean(turn.repairSourcePrompt) || overrides.projectCwd !== undefined || overrides.targetSessionId !== undefined,
+      inheritedWorkspaceCwd,
+      inheritedWorkspaceHarness: switchedHarness && overrides.projectCwd === undefined ? turn.routing.harness : "",
       explicitMode: Boolean(overrides.mode || (turn.repairSourcePrompt && turn.routing.mode)),
       explicitModel: overrides.model !== undefined,
       explicitEffort: overrides.reasoningEffort !== undefined,
       lang: turn.lang || "en",
     });
-    if (turn.repairSourcePrompt && (normalized.action !== "continue_session" ||
+    if (turn.repairSourcePrompt && turn.routing.action === "continue_session" && (normalized.action !== "continue_session" ||
         normalized.harness !== turn.routing.harness || normalized.targetSessionId !== turn.routing.targetSessionId ||
         !samePath(normalized.projectCwd, turn.routing.projectCwd))) {
       throw Object.assign(new Error(L(turn.lang, "The correction must keep the original session and workspace.",
         "同一任务的纠正需要继续原生会话和原工作区。")), { statusCode: 409 });
+    }
+    if (normalized.action === "create_session" && sameWorkspacePath(normalized.projectCwd, turn.routing.projectCwd)) {
+      const sourceReference = switchedHarness && turn.routing.action === "continue_session"
+        ? handoffSessionRef({ harness: turn.routing.harness, sessionId: turn.routing.targetSessionId }) : "";
+      const handoffReference = sourceReference || turn.routing.handoffReference;
+      if (handoffReference) normalized.handoffReference = handoffReference;
     }
     addRepairCriterion(turn, normalized);
     turn.routing = normalized;
@@ -4992,12 +5062,16 @@ export function createUnifiedAssistantManager({
         throw err;
       }
     }
-    const ws = resolveWorkspacePath(
-      safeTrim(overrides.projectCwd) ||
-        suggested?.projectCwd ||
-        lastDispatch?.cwd ||
-        turn.routing?.projectCwd ||
-        "",
+    const sourceCwd = [lastDispatch?.cwd, turn.routing?.projectCwd].find((cwd) => path.isAbsolute(cwd || ""));
+    const requestedCwd = safeTrim(overrides.projectCwd ?? sourceCwd);
+    const sourceHarness = lastDispatch?.harness || turn.routing?.harness;
+    if (sourceCwd && overrides.projectCwd === undefined && !canUseInheritedWorkspace(targetHarness, targetDesc, sourceHarness)) {
+      throw Object.assign(new Error(L(lang, "The target harness cannot use the original workspace.",
+        "目标引擎无法使用原工作区，任务尚未提交。")), { statusCode: 415 });
+    }
+    const ws = path.isAbsolute(requestedCwd)
+      ? requireHandoffWorkspace(requestedCwd, lang, getHarnessProfile(targetHarness, targetDesc).isRemote) : resolveWorkspacePath(
+      overrides.projectCwd ?? (sourceCwd || suggested?.projectCwd || lastDispatch?.cwd || turn.routing?.projectCwd || ""),
       ctx.workspaces || [],
       turn.userPrompt,
       overrides.projectCwd !== undefined
@@ -5041,7 +5115,7 @@ export function createUnifiedAssistantManager({
     const reuseNative = Boolean(
       requiresRepairEvidence(turn) && lastDispatch?.status === "completed" &&
       lastDispatch.acceptance?.verdict === "partial" && lastDispatch.harness === targetHarness &&
-      lastDispatch.sessionId && samePath(lastDispatch.cwd, ws.cwd) &&
+      lastDispatch.sessionId && sameWorkspacePath(lastDispatch.cwd, ws.cwd) &&
       (!overrides.targetSessionId || overrides.targetSessionId === lastDispatch.sessionId) &&
       overrides.action !== "create_session"
     );

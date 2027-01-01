@@ -929,8 +929,13 @@ test("Copilot and OpenClaw preserve persisted newer Hub replies over longer or l
   const openclawHome = path.join(root, "openclaw");
   const ocAgentDir = path.join(openclawHome, "agents", "main", "agent");
   const ocHubDir = path.join(stateDir, "sessions", "openclaw");
+  const ocWorkspace = path.join(root, "agent-workspace");
   await fs.mkdir(ocAgentDir, { recursive: true });
   await fs.mkdir(ocHubDir, { recursive: true });
+  await fs.mkdir(ocWorkspace);
+  await fs.writeFile(path.join(openclawHome, "openclaw.json"), JSON.stringify({
+    agents: { entries: { main: { workspace: ocWorkspace } } },
+  }));
 
   const ocRawSid = "44444444-4444-4444-8444-444444444444";
   const ocSessionKey = "agent:main:dashboard:" + ocRawSid;
@@ -978,6 +983,7 @@ test("Copilot and OpenClaw preserve persisted newer Hub replies over longer or l
   assert.equal(ocList[0].preview, "Turn 2 latest reply");
   assert.equal(ocList[0].updatedAtMs, t2);
   const ocDetail = await ocAdapter.getSessionDetail(ocSid, { limit: "all" });
+  assert.equal(ocDetail.session.projectCwd, ocWorkspace);
   assert.equal(ocDetail.session.preview, "Turn 2 latest reply");
   assert.equal(ocDetail.session.updatedAtMs, t2);
   assert.deepEqual(
