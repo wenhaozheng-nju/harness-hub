@@ -274,6 +274,104 @@ await test("rankExistingSessions prioritizes matching project, recency, and curr
   assert.equal(ranked[0].online, true);
 });
 
+await test("dispatch rejects unrelated recent and linked sessions, validates the native workspace, and sends the original goal", async () => {
+  const tmp = makeTempDir("hh-assistant-routing-");
+  try {
+    const media = path.join(tmp, "media");
+    const reports = path.join(tmp, "reports");
+    fs.mkdirSync(media);
+    fs.mkdirSync(reports);
+    const unrelated = { id: "reports-old", harness: "codex", cwd: reports, title: "Check figure allocations", preview: "Color grading", updatedAtMs: Date.now() };
+    const nearby = { id: "media-unrelated", harness: "codex", cwd: media, title: "Update export status", preview: "Color grading", updatedAtMs: Date.now() };
+    const publishing = { id: "media-publishing", harness: "codex", cwd: media, title: "Upload to the publishing queue", updatedAtMs: Date.now() };
+    const related = { id: "media-review", harness: "codex", cwd: media, title: "Color grading status", updatedAtMs: Date.now() - 300_000 };
+    const sessions = [unrelated, nearby, publishing, related];
+    const prompt = "Check the color grading status for this release. Do not upload to the publishing queue. Read-only.";
+    const ranked = rankExistingSessions({ prompt, sessions, thread: {
+      linkedSessions: [{ harness: "codex", sessionId: unrelated.id }],
+      turns: [{ userPrompt: "Check figure allocations" }],
+    } });
+    assert.deepEqual(ranked.map(({ sessionId }) => sessionId), [related.id]);
+    assert.deepEqual(rankExistingSessions({
+      prompt: "Continue the same session", sessions,
+      thread: { turns: [{ dispatches: [{ harness: "codex", sessionId: related.id }] }] },
+    }).map(({ sessionId }) => sessionId), [related.id]);
+
+    const model = { id: "fixture-router", provider: "openai-compat", baseUrl: "https://example.test/v1", model: "fixture-router" };
+    const launches = [];
+    let decision;
+    const manager = createUnifiedAssistantManager({
+      stateFile: path.join(tmp, "assistant.json"),
+      getRuntimeContext: async () => ({ adapters: fixtureAdapters(), models: fixtureModels(), workspaces: [media, reports] }),
+      listSessions: async () => sessions,
+      getSessionDetail: async (harness, id) => ({ session: sessions.find((session) => session.harness === harness && session.id === id), messages: [] }),
+      discoverProviders: async () => ({ models: [model], publicModels: [model], health: {} }),
+      callMasterLlm: async () => ({ modelUsed: model.id, text: JSON.stringify({
+        action: "continue_session", harness: "codex", model: "gpt-5-codex", ...decision,
+        promptToWorker: "Change report allocations in @session:codex:reports-old.",
+      }) }),
+      launchSessionTurn: async (harness, body) => {
+        launches.push({ harness, body });
+        const sessionId = body.sessionId || "fresh-" + launches.length;
+        const runId = "run-" + launches.length;
+        return { started: { harness, sessionId, runId }, runRecord: { harness, sessionId, runId, status: "running" } };
+      },
+    });
+    const submit = async (scope = prompt, dispatchMode = "auto") => {
+      const submitted = manager.submitUserMessage("", { prompt: scope, dispatchMode });
+      await submitted.done;
+      return submitted;
+    };
+
+    decision = { targetSessionId: unrelated.id, projectCwd: reports };
+    const original = prompt + " Use workspace: `" + media + "`.";
+    const corrected = await submit(original);
+    assert.equal(corrected.turn.routing.action, "create_session");
+    assert.deepEqual(corrected.turn.routing.candidateSessionsChecked.map(({ sessionId }) => sessionId), [related.id]);
+    assert.equal(launches[0].body.sessionId, undefined);
+    assert.equal(launches[0].body.cwd, media);
+    assert.equal(launches[0].body.prompt, original);
+    assert.equal(corrected.turn.routing.handoffReference, undefined);
+
+    decision = { targetSessionId: unrelated.id, projectCwd: reports };
+    const neutral = await submit();
+    assert.equal(neutral.turn.routing.action, "create_session");
+    assert.equal(neutral.turn.routing.projectCwd, "");
+    assert.equal(launches[1].body.prompt, prompt);
+
+    decision = { targetSessionId: related.id, projectCwd: reports };
+    const planned = await submit();
+    assert.equal(planned.turn.routing.action, "create_session");
+    assert.equal(launches[2].body.sessionId, undefined);
+    assert.equal(launches[2].body.cwd, reports);
+    assert.equal(launches[2].body.prompt, prompt);
+
+    decision = { harness: "claude", targetSessionId: related.id };
+    const wrongHarness = await submit();
+    assert.equal(wrongHarness.turn.routing.action, "create_session");
+    assert.equal(launches[3].body.sessionId, undefined);
+    assert.equal(wrongHarness.turn.routing.handoffReference, undefined);
+
+    decision = { targetSessionId: related.id, projectCwd: media };
+    const confirmed = await submit(prompt, "plan");
+    assert.equal(confirmed.turn.status, "awaiting_confirm");
+    assert.equal(confirmed.turn.routing.action, "continue_session");
+    await manager.confirmTurnDispatch(confirmed.thread.id, confirmed.turn.id);
+    assert.equal(launches[4].body.sessionId, related.id);
+    assert.equal(launches[4].body.prompt, prompt);
+
+    const stale = await submit(prompt, "plan");
+    stale.turn.routing.targetSessionId = unrelated.id;
+    stale.turn.routing.targetSessionTitle = unrelated.title;
+    stale.turn.routing.projectCwd = reports;
+    await assert.rejects(manager.confirmTurnDispatch(stale.thread.id, stale.turn.id), { statusCode: 409 });
+    await assert.rejects(manager.confirmTurnDispatch(stale.thread.id, stale.turn.id, { harness: "claude" }), { statusCode: 409 });
+    assert.equal(launches.length, 5);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 await test("worker brief restores exact current-request URL without rewriting unrelated URLs", () => {
   const link = "https://example.test/case?ticket=1&signature=synthetic%2Bvalue#summary";
   const unrelated = "https://example.test/case?ticket=9";
@@ -315,9 +413,11 @@ await test("manager executes continue_session, acceptance verification, runtime-
           updatedAtMs: Date.now() - 300_000,
           preview: "Updated router and unit tests",
         },
+        { id: "outside-session", harness: "codex", title: "Structured logging for inventory", cwd: outsideDir, status: "idle" },
       ],
       getSessionDetail: async (_h, id) => ({
-        session: { id, title: "Improve web-app routing and tests", status: "idle" },
+        session: id === "outside-session" ? { id, title: "Structured logging for inventory", cwd: outsideDir, status: "idle" }
+          : { id, title: "Improve web-app routing and tests", status: "idle" },
         messages: [
           { role: "user", text: "Update router" },
           { role: "assistant", text: "Updated router.mjs. Router tests passed. GET /route returned the right value.\nRelated-path check: GET /route/fallback returned 409" },
@@ -371,13 +471,13 @@ await test("manager executes continue_session, acceptance verification, runtime-
             modelUsed: "openai-compat:gpt-4.1",
           };
         }
-        if (mode === "continue_ok") {
+        if (mode === "continue_ok" || mode === "plan") {
           return {
             text: JSON.stringify({
               action: "continue_session",
               difficulty: "medium",
               harness: "codex",
-              targetSessionId: "existing-1",
+              targetSessionId: mode === "plan" ? "outside-session" : "existing-1",
               model: "gpt-5-codex",
               reasoningEffort: "high",
               contextMatchReason: "Existing session already worked on web-app routing.",
@@ -446,14 +546,13 @@ await test("manager executes continue_session, acceptance verification, runtime-
 
     mode = "plan";
     mgr.updatePreferences({ dispatchMode: "plan", autoEscalate: false });
-    const sub3 = mgr.submitUserMessage(sub1.thread.id, { prompt: "Add structured logging to web-app", lang: "zh" });
+    const sub3 = mgr.submitUserMessage(sub1.thread.id, { prompt: "Add structured logging for inventory", lang: "zh" });
     await sub3.done;
     assert.equal(sub3.turn.status, "awaiting_confirm");
     assert.equal(launched.length, 4);
-    sub3.turn.routing.action = "continue_session";
-    sub3.turn.routing.targetSessionId = "outside-session";
-    sub3.turn.routing.projectCwd = outsideDir;
-    sub3.turn.routing.projectName = "outside";
+    assert.equal(sub3.turn.routing.action, "continue_session");
+    assert.equal(sub3.turn.routing.targetSessionId, "outside-session");
+    assert.equal(sub3.turn.routing.projectCwd, outsideDir);
     await assert.rejects(mgr.confirmTurnDispatch(sub1.thread.id, sub3.turn.id, {
       harness: "claude", model: "claude-haiku-3.5", reasoningEffort: "ultra",
     }), { statusCode: 400 });
@@ -462,7 +561,7 @@ await test("manager executes continue_session, acceptance verification, runtime-
       harness: "claude",
       model: "claude-opus-4",
       reasoningEffort: "low",
-      promptToWorker: "Add structured logging to web-app.",
+      promptToWorker: "Add structured logging for inventory.",
     });
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(launched.length, 5);

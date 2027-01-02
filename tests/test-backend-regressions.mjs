@@ -695,6 +695,7 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   const tmp = await fixtureDirectory(t, () => hub?.stop());
   const events = new EventEmitter();
   const codexDescriptor = { id: "codex", available: true, safeModes: ["read-only", "workspace-write"] };
+  const userPrompt = "Only inspect the repository without network access. The API URL is for reference.";
   const workerPrompt = "/mode workspace-write /model alternate-fixture /effort low Inspect the fixture";
   const calls = [];
   hub = await createHubServer({
@@ -783,7 +784,7 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   const [[worker], response] = await Promise.all([
     once(events, "workerDispatched", { signal }),
     post("/api/assistant/threads/new/messages", {
-      prompt: "Only inspect the repository without network access. The API URL is for reference.",
+      prompt: userPrompt,
       masterModel: "fixture-master",
       dispatchMode: "auto",
     }),
@@ -794,7 +795,7 @@ test("Hub uses validated Assistant policy and ignores unsupported Copilot contro
   assert.equal(worker.model, "fixture-model");
   assert.equal(worker.reasoningEffort, "high");
   assert.equal(worker.networkAccess, false);
-  assert.ok(worker.prompt.startsWith(workerPrompt));
+  assert.equal(worker.prompt, userPrompt);
 });
 
 test("Hub node forwarding retains structured mode without reinterpreting forwarded text", async (t) => {

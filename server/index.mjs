@@ -1823,7 +1823,7 @@ export async function createHubServer(opts = {}) {
   async function runAdapterTurn(
     harness,
     body,
-    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt,
+    { localOnly = false, fromAssistant = false, skipMemoryMentions = false, decodedImages = [], memoryPrompt, expectedWorkspaceCwd = "",
       allowTextQuestions = false, fromHubChoice = false, autoResumeCount = 0 } = {}
   ) {
     const cleanHarness = safeHarnessId(harness);
@@ -1886,24 +1886,27 @@ export async function createHubServer(opts = {}) {
 
     let effectiveCwd = body.cwd && !(baseHarness === "muse" && body.cwd === "__none__")
       ? String(body.cwd).trim() : undefined;
-    if (!remoteTarget) {
-      const usesNativeWorkspace = ["codex", "copilot", "claude"].includes(baseHarness);
-      if (usesNativeWorkspace && cleanSessionId && adapters.getSessionDetail) {
-        const detail = await Promise.resolve().then(() => adapters.getSessionDetail(cleanHarness, cleanSessionId, { limit: 1 }))
-          .catch(() => null);
-        const session = detail?.session;
-        if (session?.archived || session?.status === "archived") {
-          throw makeHttpError("The native session is archived", 409);
-        }
-        const nativeCwd = session?.projectCwd ?? session?.cwd;
-        if (nativeCwd && path.isAbsolute(nativeCwd)) {
-          if (effectiveCwd && effectiveCwd !== "__general__" &&
-              !sameSessionWorkspace(nativeCwd, effectiveCwd) && !sameSessionWorkspace(session.cwd, effectiveCwd)) {
-            throw makeHttpError("The requested workspace does not match the native session", 409);
-          }
-          effectiveCwd = nativeCwd;
-        }
+    const usesNativeWorkspace = ["codex", "copilot", "claude"].includes(baseHarness);
+    if (cleanSessionId && (expectedWorkspaceCwd || (!remoteTarget && usesNativeWorkspace)) && adapters.getSessionDetail) {
+      const detail = await Promise.resolve().then(() => adapters.getSessionDetail(cleanHarness, cleanSessionId, { limit: 1 }))
+        .catch(() => null);
+      const session = detail?.session;
+      if (session?.archived || session?.status === "archived") {
+        throw makeHttpError("The native session is archived", 409);
       }
+      const nativeCwd = session?.projectCwd ?? session?.cwd;
+      if (expectedWorkspaceCwd && nativeCwd && !sameSessionWorkspace(nativeCwd, expectedWorkspaceCwd)) {
+        throw makeHttpError("The planned workspace does not match the native session", 409);
+      }
+      if (!remoteTarget && usesNativeWorkspace && nativeCwd && path.isAbsolute(nativeCwd)) {
+        if (effectiveCwd && effectiveCwd !== "__general__" &&
+            !sameSessionWorkspace(nativeCwd, effectiveCwd) && !sameSessionWorkspace(session.cwd, effectiveCwd)) {
+          throw makeHttpError("The requested workspace does not match the native session", 409);
+        }
+        effectiveCwd = nativeCwd;
+      }
+    }
+    if (!remoteTarget) {
       if (effectiveCwd && !(isCopilot && effectiveCwd === "__general__")) {
         effectiveCwd = assertPathUnderRoots(effectiveCwd, config.allowedRoots);
       } else if (!effectiveCwd && !cleanSessionId && fromAssistant) {
@@ -2404,8 +2407,8 @@ export async function createHubServer(opts = {}) {
     listSessions: async (q) => decorateSessionList(await listSessionDirectory(q || { limit: 150 })),
     getSessionDetail: async (harness, id, q) => adapters.getSessionDetail(harness, id, q),
     isShuttingDown: () => shuttingDownForBridgeRestart,
-    launchSessionTurn: async (harness, body, { memoryPrompt } = {}) =>
-      runAdapterTurn(harness, body, { fromAssistant: true, memoryPrompt, decodedImages: decodeInputImages(body.images) }),
+    launchSessionTurn: async (harness, body, { memoryPrompt, expectedWorkspaceCwd } = {}) =>
+      runAdapterTurn(harness, body, { fromAssistant: true, memoryPrompt, expectedWorkspaceCwd, decodedImages: decodeInputImages(body.images) }),
     prepareTurnImages: (images, { threadId, turnId, text, createdAtMs }) => {
       const upload = inputImageStore.stage(decodeInputImages(images));
       if (!upload) return [];

@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { normalizePathKey, samePath, writeFileAtomicSync } from "./platform.mjs";
 import { sameSessionWorkspace as sameWorkspacePath } from "./session-workspace.mjs";
+import { latestLinkedAssistantSession, matchingSessionTopics } from "./assistant-session-relevance.mjs";
 import { toPlainPreview } from "./sanitize.mjs";
 import { hasTruncationMarker, isUntruncatedExpansion } from "./transcript-integrity.mjs";
 import { preservePromptUrls, redactHttpUrls } from "./prompt-urls.mjs";
@@ -41,6 +42,7 @@ import {
   matchModelInCatalog,
   matchRequestedModel,
   replacementForMissingSession,
+  requestsSameNativeSession,
 } from "./assistant-routing-resilience.mjs";
 import { createModelHealthTracker } from "./assistant-model-health.mjs";
 import {
@@ -647,6 +649,8 @@ export function rankExistingSessions({
     : "";
   const queryTokens = extractQueryTokens(prompt);
   const threadTokens = recentAssistantContext ? extractQueryTokens(recentAssistantContext) : [];
+  const linkedContinuation = explicitlyContinuesLinkedWork(prompt) || requestsSameNativeSession(prompt)
+    ? latestLinkedAssistantSession(thread) : "";
   const linkedMap = new Map();
   for (const ls of thread?.linkedSessions || []) {
     if (ls?.harness && ls?.sessionId) {
@@ -662,6 +666,7 @@ export function rankExistingSessions({
     const title = String(s.title || "");
     const cwd = String(s.projectCwd ?? s.cwd ?? "");
     if (workspaceCwd && !sameWorkspacePath(cwd, workspaceCwd)) continue;
+    if (!matchingSessionTopics(prompt, { title }).length && key !== linkedContinuation) continue;
     const projectName = String(s.projectName || (cwd ? path.basename(cwd) : ""));
     const preview = String(s.preview || s.lastMessagePreview || "");
     const hayTitle = (title + " " + projectName + " " + cwd.replace(/\\/g, "/")).toLowerCase();
@@ -709,7 +714,7 @@ export function rankExistingSessions({
       updatedAtMs: Number(s.updatedAtMs || 0),
       ageHours: Number(ageHours.toFixed(1)),
       preview: toPlainPreview(preview, 180),
-      linkedToCurrentAssistantThread: Boolean(linked),
+      linkedToCurrentAssistantThread: Boolean(linked) || key === linkedContinuation,
       online,
       score: Number(score.toFixed(2)),
       matchedTokens: Array.from(new Set(matchedTokens)).slice(0, 6),
@@ -943,9 +948,14 @@ function requestedWorkspacePath(prompt, workspaces = []) {
   const explicit = extractExplicitWorkspacePath(prompt);
   if (explicit) return explicit;
   const permitted = workspaces.filter((cwd) => cwd && (!isHubWorkspace(cwd) || refersToAssistantProject(prompt)));
-  const absoluteMatches = permitted.filter((cwd) => namesWorkspace(prompt, cwd));
+  const absoluteMatches = permitted.filter((cwd) => {
+    const escaped = cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(^|[^a-z0-9_./\\\\-])" + escaped + "($|[^a-z0-9_./\\\\-])", "i").test(prompt);
+  });
   if (absoluteMatches.length === 1) return absoluteMatches[0];
-  const nameMatches = permitted.filter((cwd) => namesWorkspace(prompt, path.basename(cwd)));
+  if (absoluteMatches.length > 1) return "";
+  const nameText = String(prompt || "").replace(/(?:https?:\/\/|\/)[^\s，。；！？,;`"']+/gi, " ");
+  const nameMatches = permitted.filter((cwd) => namesWorkspace(nameText, path.basename(cwd)));
   return nameMatches.length === 1 ? nameMatches[0] : "";
 }
 
@@ -1276,6 +1286,7 @@ export function validateAndNormalizeRoutingDecision({
   workspaces = [],
   telemetry = {},
   candidates = [],
+  sessionInventory = [],
   explicitHarness = "",
   explicitWorkspace = false,
   inheritedWorkspaceCwd = "",
@@ -1283,6 +1294,7 @@ export function validateAndNormalizeRoutingDecision({
   explicitMode = false,
   explicitModel = false,
   explicitEffort = false,
+  explicitWorkerPrompt = false,
   lang = "en",
 }) {
   const effectiveScoring = modelScoring ?? scoringConfig;
@@ -1412,10 +1424,9 @@ export function validateAndNormalizeRoutingDecision({
   }
   const adapterById = new Map((adapters || []).map((a) => [a.id, a]));
   const preferredHarness = safeTrim(explicitHarness) || detectRequestedHarness(prompt);
-  const continuationSource = action === "continue_session" && candidates.find((candidate) =>
-    candidate.sessionId === safeTrim(d.targetSessionId) && (!d.harness || candidate.harness === d.harness) &&
-    (explicitWorkspace || !isHubWorkspace(candidate.cwd) || refersToAssistantProject(prompt) ||
-      (candidate.linkedToCurrentAssistantThread && explicitlyContinuesLinkedWork(prompt))));
+  const plannedCwd = safeTrim(d.projectCwd || d.cwd);
+  const plannedWorkspace = path.isAbsolute(plannedCwd) || path.win32.isAbsolute(plannedCwd)
+    ? plannedCwd : plannedCwd ? resolveWorkspacePath(plannedCwd, workspaces, "", explicitWorkspace).cwd : "";
   let harness = adapterById.has(d.harness) ? d.harness : "";
   if (
     preferredHarness &&
@@ -1424,10 +1435,6 @@ export function validateAndNormalizeRoutingDecision({
     harness !== preferredHarness
   ) {
     harness = preferredHarness;
-    if (action === "continue_session" && d.targetSessionId) {
-      const matchingCand = candidates.find((c) => c.sessionId === safeTrim(d.targetSessionId) && c.harness === preferredHarness);
-      if (!matchingCand) action = "create_session";
-    }
     adjustments.push(
       L(
         lang,
@@ -1437,18 +1444,24 @@ export function validateAndNormalizeRoutingDecision({
     );
   }
   let targetSession = null;
+  let continuationSource = null;
+  let rejectedContinuation = false;
+  let staleWorkspace = false;
 
   if (action === "continue_session") {
     const reqSid = safeTrim(d.targetSessionId);
-    const eligibleCandidates = candidates.filter((candidate) =>
-      explicitWorkspace || !isHubWorkspace(candidate.cwd) || refersToAssistantProject(prompt) ||
-      (candidate.linkedToCurrentAssistantThread && explicitlyContinuesLinkedWork(prompt)));
-    targetSession =
-      eligibleCandidates.find((c) => c.sessionId === reqSid && (!harness || c.harness === harness)) ||
-      eligibleCandidates.find((c) => c.sessionId === reqSid) ||
-      null;
+    const reqHarness = safeTrim(explicitHarness) || (adapterById.has(d.harness) ? d.harness : "");
+    targetSession = reqHarness && harness === reqHarness && (!d.harness || d.harness === reqHarness)
+      ? candidates.find((candidate) => candidate.sessionId === reqSid && candidate.harness === reqHarness &&
+        (explicitWorkspace || !isHubWorkspace(candidate.cwd) || refersToAssistantProject(prompt) ||
+          (candidate.linkedToCurrentAssistantThread &&
+            (explicitlyContinuesLinkedWork(prompt) || requestsSameNativeSession(prompt))))) || null
+      : null;
     if (!targetSession) {
       action = "create_session";
+      rejectedContinuation = true;
+      staleWorkspace = !explicitWorkspace && Boolean(plannedWorkspace && sessionInventory.some((session) =>
+        session.id === reqSid && sameWorkspacePath(session.projectCwd ?? session.cwd, plannedWorkspace)));
       adjustments.push(
         L(
           lang,
@@ -1456,8 +1469,15 @@ export function validateAndNormalizeRoutingDecision({
           "指定的已有会话不在活跃候选列表中，已改为新建会话。"
         )
       );
+    } else if (plannedWorkspace && !sameWorkspacePath(targetSession.cwd, plannedWorkspace)) {
+      action = "create_session";
+      targetSession = null;
+      rejectedContinuation = true;
+      adjustments.push(L(lang, "The planned workspace differs from the native session. A new session will use the planned directory.",
+        "路由计划中的工作区与目标原生会话不同，已改为在目标工作区新建会话。"));
     } else if (!availableSet.has(targetSession.harness)) {
       action = "create_session";
+      continuationSource = targetSession;
       targetSession = null;
       adjustments.push(
         L(
@@ -1467,6 +1487,7 @@ export function validateAndNormalizeRoutingDecision({
         )
       );
     } else {
+      continuationSource = targetSession;
       harness = targetSession.harness;
     }
   }
@@ -1543,6 +1564,8 @@ export function validateAndNormalizeRoutingDecision({
   if (targetSession && requestCwd && !sameWorkspacePath(targetSession.cwd, requestCwd)) {
     action = "create_session";
     targetSession = null;
+    continuationSource = null;
+    rejectedContinuation = true;
     adjustments.push(L(lang, "The candidate session uses a different workspace. A new session will use the requested directory.",
       "候选会话使用其他工作区，已改为在指定目录新建会话。"));
   }
@@ -1558,7 +1581,7 @@ export function validateAndNormalizeRoutingDecision({
             targetSession.projectName || (targetSession.cwd ? path.basename(targetSession.cwd) : ""),
         }
       : boundCwd ? requireHandoffWorkspace(boundCwd, lang, getHarnessProfile(harness, adapterById.get(harness)).isRemote)
-      : resolveWorkspacePath(d.projectCwd || d.cwd || "", workspaces, prompt, explicitWorkspace);
+      : resolveWorkspacePath(staleWorkspace ? "" : plannedCwd, workspaces, prompt, explicitWorkspace);
 
   const promptDetectedMai = detectRequestedModel(prompt);
   if (promptDetectedMai && isMaiModel(promptDetectedMai)) {
@@ -1845,22 +1868,7 @@ export function validateAndNormalizeRoutingDecision({
       ? "default" : adapterDesc?.defaultMode || supportedModes[0] || "";
   }
 
-  let promptToWorker = safeTrim(d.promptToWorker, 12000) || prompt;
-  if (
-    action === "create_session" &&
-    d.action === "continue_session" &&
-    d.targetSessionId &&
-    d.harness &&
-    d.harness !== harness &&
-    !promptToWorker.includes("@session:")
-  ) {
-    promptToWorker =
-      L(
-        lang,
-        "Please review prior context @session:" + d.harness + ":" + d.targetSessionId + " and complete the following task:\n\n",
-        "请先参考历史上下文 @session:" + d.harness + ":" + d.targetSessionId + " ，并在此基础上完成以下任务：\n\n"
-      ) + promptToWorker;
-  }
+  const promptToWorker = explicitWorkerPrompt ? safeTrim(d.promptToWorker, 12000) || prompt : prompt;
 
   const escalationBackup = buildDefaultEscalationBackup({
     currentHarness: harness,
@@ -1930,7 +1938,8 @@ export function validateAndNormalizeRoutingDecision({
     ...(networkAccess !== undefined ? { networkAccess } : {}),
     targetSessionId: action === "continue_session" ? targetSession?.sessionId || "" : "",
     targetSessionTitle: action === "continue_session" ? targetSession?.title || "" : "",
-    contextMatchReason: safeTrim(d.contextMatchReason, 320),
+    contextMatchReason: rejectedContinuation ? L(lang,
+      "The target session failed dispatch validation. Using a new session.", "目标会话未通过本轮派发校验，使用独立会话。") : safeTrim(d.contextMatchReason, 320),
     candidateSessionsChecked: candidates.slice(0, 6).map((c) => ({
       harness: c.harness,
       sessionId: c.sessionId,
@@ -1938,9 +1947,9 @@ export function validateAndNormalizeRoutingDecision({
       score: c.score,
     })),
     promptToWorker: workerPromptWithLinks(promptToWorker, prompt, lang),
-    titleForNewSession: cleanGeneratedTitle(d.titleForNewSession),
+    titleForNewSession: rejectedContinuation ? "" : cleanGeneratedTitle(d.titleForNewSession),
     rationale:
-      safeTrim(d.rationale, 500) ||
+      (!rejectedContinuation && safeTrim(d.rationale, 500)) ||
       L(
         lang,
         "Selected " + adapterLabel + (finalModel ? " (" + finalModel + ")" : "") + " for this " + difficulty + " task to ensure reliable end-to-end completion.",
@@ -1950,7 +1959,7 @@ export function validateAndNormalizeRoutingDecision({
       safeTrim(d.quotaRationale, 320) ||
       formatDefaultUsageRationale(harness, telemetry, lang),
     outcomeCriteria:
-      Array.isArray(d.outcomeCriteria) && d.outcomeCriteria.length
+      !rejectedContinuation && Array.isArray(d.outcomeCriteria) && d.outcomeCriteria.length
         ? d.outcomeCriteria.map((x) => safeTrim(x, 140)).filter((x) => x && !manualVerificationOnly(x, prompt)).slice(0, 5)
         : [
             L(
@@ -1961,7 +1970,9 @@ export function validateAndNormalizeRoutingDecision({
           ],
     guardrailAdjustments: adjustments,
     escalationBackup,
-    assistantReply: safeTrim(d.assistantReply, 2000),
+    assistantReply: rejectedContinuation ? L(lang,
+      "Using a new session" + (ws.projectName ? " in " + ws.projectName : "") + ".",
+      (ws.projectName ? "将在「" + ws.projectName + "」" : "将") + "新建会话。") : safeTrim(d.assistantReply, 2000),
   };
 }
 
@@ -3730,7 +3741,11 @@ export function createUnifiedAssistantManager({
 
     let launched;
     try {
-      launched = await launchSessionTurn(routing.harness, body, { memoryPrompt: taskScopePrompt(turn) });
+      const cwd = routing.projectCwd || "";
+      launched = await launchSessionTurn(routing.harness, body, {
+        memoryPrompt: taskScopePrompt(turn),
+        expectedWorkspaceCwd: isContinue && (path.isAbsolute(cwd) || path.win32.isAbsolute(cwd)) ? cwd : "",
+      });
     } catch (err) {
       const replacement = isMissingCodexResume(err, routing.targetSessionId) && replacementForMissingSession(routing, turn.userPrompt);
       const failedDispatch = {
@@ -4850,11 +4865,13 @@ export function createUnifiedAssistantManager({
         }
       }
       const scopePrompt = taskScopePrompt(turn);
+      const requestedContinuation = explicitlyContinuesLinkedWork(turn.userPrompt) || requestsSameNativeSession(turn.userPrompt)
+        ? latestLinkedAssistantSession(th) : "";
       const ranked = rankExistingSessions({
-        prompt: scopePrompt,
-        sessions: refersToAssistantProject(turn.userPrompt) ? sessions : sessions.filter((session) =>
-          !isHubWorkspace(session.projectCwd ?? session.cwd) || (explicitlyContinuesLinkedWork(turn.userPrompt) &&
-            th.linkedSessions.some((linked) => linked.harness === session.harness && linked.sessionId === session.id))),
+        prompt: turn.userPrompt,
+        sessions: sessions.filter((session) => (!turn.requestedHarness || session.harness === turn.requestedHarness) &&
+          (refersToAssistantProject(turn.userPrompt) || !isHubWorkspace(session.projectCwd ?? session.cwd) ||
+            requestedContinuation === session.harness + ":" + session.id)),
         thread: th,
         availableHarnessIds: availableSet,
         workspaceCwd: requestedWorkspacePath(scopePrompt, workspaces),
@@ -4955,6 +4972,7 @@ export function createUnifiedAssistantManager({
         workspaces,
         telemetry,
         candidates: enriched,
+        sessionInventory: sessions,
         explicitHarness: handoffSource ? requestedHarness : turn.requestedHarness || "",
         explicitWorkspace: Boolean(repairSource),
         inheritedWorkspaceCwd: handoffSource?.cwd || "",
@@ -4969,6 +4987,10 @@ export function createUnifiedAssistantManager({
           normalized.targetSessionId !== repairSource.sessionId || !samePath(normalized.projectCwd, repairSource.cwd))) {
         throw new Error(L(lang, "The original session cannot satisfy the current task constraints.",
           "本轮约束与上一轮原生会话不兼容。"));
+      }
+      if (requestsSameNativeSession(turn.userPrompt) && normalized.action !== "continue_session") {
+        throw new Error(L(lang, "The requested native session is unavailable. No task was submitted.",
+          "没有可继续的指定原生会话，任务尚未提交。"));
       }
       addRepairCriterion(turn, normalized);
       if (turn.images?.length) normalized.promptToWorker = turn.userPrompt;
@@ -5170,37 +5192,45 @@ export function createUnifiedAssistantManager({
         : {}),
       ...(overrides.promptToWorker ? { promptToWorker: overrides.promptToWorker } : {}),
     };
-    const candidates =
-      mergedRaw.action === "continue_session" && mergedRaw.targetSessionId
-      ? [
-          {
-            harness: mergedRaw.harness || turn.routing.harness,
-            sessionId: mergedRaw.targetSessionId,
-            title: turn.routing.targetSessionTitle || "",
-            cwd: mergedRaw.projectCwd || "",
-            projectName: turn.routing.projectName || "",
-            online: true,
-          },
-        ]
-      : [];
-    if (candidates.length === 1 && typeof getSessionDetail === "function") {
-      const liveCheck = await getSessionDetail(candidates[0].harness, candidates[0].sessionId, { limit: 1 }).catch(() => null);
-      if (liveCheck?.session?.archived || liveCheck?.canReply === false) {
-        candidates.length = 0;
-        mergedRaw.action = "create_session";
-        mergedRaw.targetSessionId = "";
-        mergedRaw.targetSessionTitle = "";
-      } else if (liveCheck?.session) {
-        const nativeCwd = liveCheck.session.projectCwd ?? liveCheck.session.cwd;
-        if (nativeCwd && candidates[0].cwd && !sameWorkspacePath(nativeCwd, candidates[0].cwd)) {
-          throw Object.assign(new Error(L(turn.lang, "The native session workspace differs from the confirmed directory.",
-            "原生会话的工作区与已确认的目录不同，任务尚未提交。")), { statusCode: 409 });
-        }
-        if (nativeCwd) candidates[0].cwd = nativeCwd;
-        candidates[0].model = liveCheck.session.model;
-        candidates[0].reasoningEffort = liveCheck.session.reasoningEffort || liveCheck.session.thinking;
+    const continuingPlan = mergedRaw.action === "continue_session";
+    const inheritsSessionWorkspace = !continuingPlan && overrides.projectCwd === undefined &&
+      turn.routing.action === "continue_session";
+    const sourcePlan = continuingPlan ? mergedRaw : inheritsSessionWorkspace ? turn.routing : null;
+    let confirmedSource = null;
+    if (sourcePlan?.targetSessionId) {
+      const sourceKey = sourcePlan.harness + ":" + sourcePlan.targetSessionId;
+      const priorSession = latestLinkedAssistantSession({ turns: th.turns.slice(0, th.turns.indexOf(turn)) });
+      const linkedContinuation = priorSession === sourceKey &&
+        (explicitlyContinuesLinkedWork(turn.userPrompt) || requestsSameNativeSession(turn.userPrompt));
+      const liveCheck = await getSessionDetail?.(sourcePlan.harness, sourcePlan.targetSessionId, { limit: 1 }).catch(() => null);
+      const native = liveCheck?.session;
+      const nativeCwd = native?.projectCwd ?? native?.cwd;
+      if (nativeCwd && sourcePlan.projectCwd && !sameWorkspacePath(nativeCwd, sourcePlan.projectCwd)) {
+        throw Object.assign(new Error(L(turn.lang, "The native session workspace differs from the confirmed directory.",
+          "原生会话的工作区与已确认的目录不同，任务尚未提交。")), { statusCode: 409 });
+      }
+      if (continuingPlan && (native?.archived || native?.canReply === false || liveCheck?.canReply === false)) {
+        throw Object.assign(new Error(L(turn.lang, "The native session is archived or cannot accept new tasks.",
+          "原生会话已归档或暂不可续接，任务尚未提交。")), { statusCode: 409 });
+      }
+      confirmedSource = {
+        harness: sourcePlan.harness,
+        sessionId: sourcePlan.targetSessionId,
+        title: native?.title || sourcePlan.targetSessionTitle || "",
+        cwd: nativeCwd || sourcePlan.projectCwd || "",
+        projectName: sourcePlan.projectName || "",
+        model: native?.model,
+        reasoningEffort: native?.reasoningEffort || native?.thinking,
+        linkedToCurrentAssistantThread: linkedContinuation,
+        online: true,
+      };
+      if (!(continuingPlan && overrides.targetSessionId !== undefined) && !turn.repairSourcePrompt &&
+          !linkedContinuation && !matchingSessionTopics(turn.userPrompt, confirmedSource).length) {
+        throw Object.assign(new Error(L(turn.lang, "The saved native session could not be matched to the current task.",
+          "已保存的派活计划无法确认原生会话与本轮目标相关，任务尚未提交。")), { statusCode: 409 });
       }
     }
+    const candidates = continuingPlan && confirmedSource ? [confirmedSource] : [];
     const normalized = validateAndNormalizeRoutingDecision({
       rawDecision: turn.images?.length && mergedRaw.action === "direct_reply"
         ? { ...mergedRaw, action: "create_session" } : mergedRaw,
@@ -5218,8 +5248,14 @@ export function createUnifiedAssistantManager({
       explicitMode: Boolean(overrides.mode || (turn.repairSourcePrompt && turn.routing.mode)),
       explicitModel: overrides.model !== undefined,
       explicitEffort: overrides.reasoningEffort !== undefined,
+      explicitWorkerPrompt: Boolean(overrides.promptToWorker),
       lang: turn.lang || "en",
     });
+    if (mergedRaw.action === "continue_session" && (normalized.action !== "continue_session" ||
+        normalized.targetSessionId !== mergedRaw.targetSessionId || normalized.harness !== mergedRaw.harness)) {
+      throw Object.assign(new Error(L(turn.lang, "The confirmed native session cannot accept this task.",
+        "已确认的原生会话无法续接，任务尚未提交。")), { statusCode: 409 });
+    }
     if (turn.repairSourcePrompt && turn.routing.action === "continue_session" && (normalized.action !== "continue_session" ||
         normalized.harness !== turn.routing.harness || normalized.targetSessionId !== turn.routing.targetSessionId ||
         !samePath(normalized.projectCwd, turn.routing.projectCwd))) {
@@ -5227,8 +5263,7 @@ export function createUnifiedAssistantManager({
         "同一任务的纠正需要继续原生会话和原工作区。")), { statusCode: 409 });
     }
     if (normalized.action === "create_session" && sameWorkspacePath(normalized.projectCwd, turn.routing.projectCwd)) {
-      const sourceReference = switchedHarness && turn.routing.action === "continue_session"
-        ? handoffSessionRef({ harness: turn.routing.harness, sessionId: turn.routing.targetSessionId }) : "";
+      const sourceReference = switchedHarness && inheritsSessionWorkspace ? handoffSessionRef(confirmedSource) : "";
       const handoffReference = sourceReference || turn.routing.handoffReference;
       if (handoffReference) normalized.handoffReference = handoffReference;
     }
