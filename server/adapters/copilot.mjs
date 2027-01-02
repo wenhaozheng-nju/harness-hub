@@ -72,7 +72,7 @@ const INDEXED_SESSION_COLUMNS = `s.id, s.cwd, s.repository, s.summary, s.created
 
 function parseEventsInWorker(eventsPath, sessionId, times, maxBytes) {
   if (!eventsReader) {
-    const worker = new Worker(new URL("./copilot-events-worker.mjs", import.meta.url), { execArgv: [] });
+    const worker = new Worker(new URL("./copilot-events-worker.mjs", import.meta.url), { execArgv: ["--no-warnings=ExperimentalWarning"] });
     const pending = new Map();
     let requestId = 0;
     const stop = (error) => {

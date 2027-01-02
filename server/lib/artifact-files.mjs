@@ -173,6 +173,7 @@ export async function serveArtifactFile(req, res, url, { roots, excludedRoots = 
 
   const { handle, size, type, filename } = artifact;
   try {
+    if (res.destroyed || res.writableEnded || res.closed) return;
     const range = req.method === "GET" && !req.headers["if-range"] ? byteRange(req.headers.range, size) : null;
     const download = url.searchParams.get("download") === "1" || type === "application/octet-stream";
     const encodedName = encodeURIComponent(filename.toWellFormed()).replace(/['()*]/g, (c) =>
@@ -203,11 +204,14 @@ export async function serveArtifactFile(req, res, url, { roots, excludedRoots = 
       res.end();
       return;
     }
+    if (res.destroyed || res.writableEnded || res.closed) return;
     await pipeline(handle.createReadStream({
       start: range?.start ?? 0, end: range?.end ?? size - 1, autoClose: false,
     }), res);
   } catch (err) {
-    if (err?.code !== "ERR_STREAM_PREMATURE_CLOSE") throw err;
+    if (err?.code === "ERR_STREAM_PREMATURE_CLOSE") return;
+    if (err?.code === "ERR_STREAM_UNABLE_TO_PIPE" && (res.destroyed || res.writableEnded || res.closed)) return;
+    throw err;
   } finally {
     await handle.close();
   }

@@ -292,3 +292,42 @@ test("workbench opens PDF, plays and seeks video, and reads text and HTML in the
   assert.equal(context.pages().length, 1);
   assert.deepEqual(errors, []);
 });
+
+test("serveArtifactFile returns cleanly without ERR_STREAM_UNABLE_TO_PIPE when response closes early", async (t) => {
+  const { PassThrough } = await import("node:stream");
+  const { serveArtifactFile } = await import("../server/lib/artifact-files.mjs");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hub-artifact-closed-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const filePath = path.join(dir, "sample.txt");
+  await fs.writeFile(filePath, "hello world");
+
+  // Case 1: response already destroyed before headers are sent.
+  const destroyedRes = new PassThrough();
+  destroyedRes.writeHead = () => {
+    throw new Error("writeHead must not be called on a destroyed response");
+  };
+  destroyedRes.destroy();
+  const res1 = await serveArtifactFile(
+    { method: "GET", headers: {} },
+    destroyedRes,
+    new URL("http://127.0.0.1/api/media/artifact?path=" + encodeURIComponent(filePath)),
+    { roots: [dir] }
+  );
+  assert.equal(res1, undefined);
+
+  // Case 2: response destroyed inside writeHead right before pipeline().
+  const lateClosedRes = new PassThrough();
+  let wroteHead = false;
+  lateClosedRes.writeHead = () => {
+    wroteHead = true;
+    lateClosedRes.destroy();
+  };
+  const res2 = await serveArtifactFile(
+    { method: "GET", headers: {} },
+    lateClosedRes,
+    new URL("http://127.0.0.1/api/media/artifact?path=" + encodeURIComponent(filePath)),
+    { roots: [dir] }
+  );
+  assert.equal(wroteHead, true);
+  assert.equal(res2, undefined);
+});
